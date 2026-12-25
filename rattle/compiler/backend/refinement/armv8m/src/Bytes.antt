@@ -1,0 +1,192 @@
+-- Memory holds bytes, and an instruction leaves it so.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+use RattleThumb.Inst as T
+from RattleThumb.Inst use
+    Inst, addw, b, b_cond, bl, blx, bx, clz, cmp_imm, cmp_reg, cpsid, cpsie, dp_imm, dp_reg, extend,
+    load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop, pop,
+    push, rbit, sdiv, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull, wfi,
+    yield
+from RattleThumbMachine.Execute use
+    Effect, Expanded, execute, interworks, length_of, listed, load_all, only, store_all, words_from,
+    wrap, write
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from native.Bits use test_bit
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use subst, ◌≡◌
+
+abbrev pub Small : (ℕ → ℕ) → Type 0
+Small bytes = (a : ℕ) → bytes a < 256
+
+unfoldable pub SmallAfter : Option Effect → Type 0
+SmallAfter none = Unit
+SmallAfter (some e) = Small e.bytes
+
+small-none : SmallAfter none
+unfolding SmallAfter
+small-none = tt
+
+small-kept : (bytes : ℕ → ℕ)
+    → Small bytes
+    → (regs : Registers) (reads writes : List ℕ)
+    → SmallAfter (some (record { registers = regs; bytes = bytes; reads = reads; writes = writes }))
+unfolding SmallAfter
+small-kept bytes h regs reads writes = h
+
+small-cond :
+    (test : Bool) (x y : Option Effect) → SmallAfter x → SmallAfter y → SmallAfter (cond test x y)
+small-cond true x y hx hy = hx
+small-cond false x y hx hy = hy
+
+small-only : (bytes : ℕ → ℕ) → Small bytes → (regs : Registers) → SmallAfter (only regs bytes)
+unfolding only
+small-only bytes h regs = small-kept bytes h regs [] []
+
+small-guarded : (bytes : ℕ → ℕ)
+    → Small bytes
+    → (test : Bool) (regs : Registers) → SmallAfter (cond test (only regs bytes) none)
+small-guarded bytes h test regs = small-cond test _ _ (small-only bytes h regs) small-none
+
+small-kept-if : (bytes : ℕ → ℕ)
+    → Small bytes
+    → (test : Bool) (regs : Registers) (reads writes : List ℕ)
+    → SmallAfter (
+        cond test
+          (some (record { registers = regs; bytes = bytes; reads = reads; writes = writes }))
+          none)
+small-kept-if bytes h test regs reads writes =
+    small-cond test _ _ (small-kept bytes h regs reads writes) small-none
+
+small-expanded : (x : Option Expanded) (k : Expanded → Option Effect)
+    → ((e : Expanded) → SmallAfter (k e))
+    → SmallAfter (
+        (elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+          | none ↦ λ k. none
+          | some e ↦ λ k. k e
+        ])
+          k)
+small-expanded none k f = small-none
+small-expanded (some e) k f = f e
+
+small-interworks : (bytes : ℕ → ℕ)
+    → Small bytes
+    → (x : Option Registers)
+    → SmallAfter (
+        (elim x as (λ x. (ℕ → ℕ) → Option Effect) [
+          | none ↦ λ bytes'. none
+          | some r ↦ λ bytes'. only r bytes'
+        ])
+          bytes)
+small-interworks bytes h none = small-none
+small-interworks bytes h (some r) = small-only bytes h r
+
+small-popped : (bytes : ℕ → ℕ)
+    → Small bytes
+    → (x : Option Registers) (reads : List ℕ)
+    → SmallAfter (
+        (elim x as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+          | none ↦ λ bytes' reads. none
+          | some r ↦ λ bytes' reads.
+              some (record { registers = r; bytes = bytes'; reads = reads; writes = [] })
+        ])
+          bytes reads)
+small-popped bytes h none reads = small-none
+small-popped bytes h (some r) reads = small-kept bytes h r reads []
+
+small-pick : (test : Bool) (v x : ℕ) → x < 256 → cond test (v % 256) x < 256
+small-pick true v x h = omega
+small-pick false v x h = h
+
+pub write-small :
+    (bytes : ℕ → ℕ) (address size v : ℕ) → Small bytes → Small (write bytes address size v)
+unfolding write
+write-small bytes address zero v h a = h a
+write-small bytes address (suc size) v h a =
+    small-pick (eqb a (wrap address)) v _ (write-small bytes (address + 1) size (v / 256) h a)
+
+store_all-small : (regs : Registers) (rs : List ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → Small bytes
+    → Small (store_all regs bytes address rs)
+unfolding store_all
+store_all-small regs [] bytes address h = h
+store_all-small regs (k ∷ rs) bytes address h =
+    store_all-small regs rs _ (address + 4) (write-small bytes address 4 (regs.r k) h)
+
+small-execute : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → Small bytes
+    → SmallAfter (execute i size regs bytes)
+unfolding execute
+small-execute (dp_reg op s d n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (mov_reg d m) size regs bytes h = small-guarded bytes h _ _
+small-execute (cmp_reg n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (shift_imm kind d m amount) size regs bytes h = small-guarded bytes h _ _
+small-execute (dp_imm op s d n imm12) size regs bytes h =
+    small-cond _ _ _ (small-expanded _ _ λ e. small-only bytes h _) small-none
+small-execute (mov_imm d imm12) size regs bytes h =
+    small-cond _ _ _ (small-expanded _ _ λ e. small-only bytes h _) small-none
+small-execute (cmp_imm n imm12) size regs bytes h =
+    small-cond _ _ _ (small-expanded _ _ λ e. small-only bytes h _) small-none
+small-execute (addw d n imm12) size regs bytes h = small-guarded bytes h _ _
+small-execute (subw d n imm12) size regs bytes h = small-guarded bytes h _ _
+small-execute (movw d imm16) size regs bytes h = small-guarded bytes h _ _
+small-execute (movt d imm16) size regs bytes h = small-guarded bytes h _ _
+small-execute (shift_reg kind d n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (mul d n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (mls d n m a) size regs bytes h = small-guarded bytes h _ _
+small-execute (umull lo hi n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (smull lo hi n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (udiv d n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (sdiv d n m) size regs bytes h = small-guarded bytes h _ _
+small-execute (clz d m) size regs bytes h = small-guarded bytes h _ _
+small-execute (rbit d m) size regs bytes h = small-guarded bytes h _ _
+small-execute (extend signed T.byte d m) size regs bytes h = small-guarded bytes h _ _
+small-execute (extend signed T.half d m) size regs bytes h = small-guarded bytes h _ _
+small-execute (extend signed T.word d m) size regs bytes h = small-none
+small-execute (load w t n offset) size regs bytes h = small-kept-if bytes h _ _ _ _
+small-execute (load_neg w t n offset) size regs bytes h = small-kept-if bytes h _ _ _ _
+small-execute (store w t n offset) size regs bytes h =
+    small-kept-if _ (write-small bytes _ _ _ h) _ _ _ _
+small-execute (store_neg w t n offset) size regs bytes h =
+    small-kept-if _ (write-small bytes _ _ _ h) _ _ _ _
+small-execute (b offset) size regs bytes h = small-only bytes h _
+small-execute (bl offset) size regs bytes h = small-only bytes h _
+small-execute (b_cond c offset) size regs bytes h = small-only bytes h _
+small-execute (bx m) size regs bytes h = small-cond _ _ _ (small-interworks bytes h _) small-none
+small-execute (blx m) size regs bytes h = small-cond _ _ _ (small-interworks bytes h _) small-none
+small-execute (udf imm16) size regs bytes h = small-none
+small-execute yield size regs bytes h = small-only bytes h _
+small-execute wfi size regs bytes h = small-only bytes h _
+small-execute nop size regs bytes h = small-only bytes h _
+small-execute (push mask) size regs bytes h =
+    small-kept-if _ (store_all-small regs (listed 16 0 mask) bytes _ h) _ _ _ _
+small-execute (pop mask) size regs bytes h =
+    let rs = listed 16 0 mask in
+    let base = value regs T.sp in
+    let loaded =
+      load_all (assign (with_pc regs (regs.pc + size)) T.sp (base + 4 * length_of rs)) bytes base
+        rs in
+    small-cond
+      (leb 2 (length_of rs)
+        && not (test_bit mask 13)
+        && not (test_bit mask 14 && test_bit mask 15)
+        && eqb (base % 4) 0)
+      _ _
+      (small-cond (test_bit mask 15) _ _
+        (small-popped bytes h (interworks loaded loaded.pc) (words_from base rs))
+        (small-kept bytes h loaded (words_from base rs) []))
+      small-none
+small-execute cpsid size regs bytes h = small-only bytes h _
+small-execute cpsie size regs bytes h = small-only bytes h _
+small-execute (mrs_primask d) size regs bytes h = small-guarded bytes h _ _
+small-execute (msr_primask n) size regs bytes h = small-guarded bytes h _ _
+
+pub execute-keeps-bytes : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) (e : Effect)
+    → execute i size regs bytes ≡ some e
+    → Small bytes
+    → Small e.bytes
+unfolding SmallAfter
+execute-keeps-bytes i size regs bytes e ran h =
+    subst SmallAfter ran (small-execute i size regs bytes h)

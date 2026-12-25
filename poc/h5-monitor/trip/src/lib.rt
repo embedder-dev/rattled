@@ -1,0 +1,99 @@
+//! The trip logic's types and its threshold: what SR-040, SR-042, SR-043 and SR-044 speak of. The
+//! terms are those of `poc/h5-monitor/reqs/requirements.md`. `monitor::step` makes the decision.
+
+#![total]
+
+/// The largest count of the 12-bit ADC.
+pub const ADC_MAX: u16 = 4095;
+
+/// The largest I_max in mA that a configuration takes, so that the threshold fits in 32 bits.
+pub const I_MAX_LIMIT: u32 = 8388607;
+
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Disarmed,
+    Running,
+    Tripped,
+}
+
+#[derive(Clone, Copy)]
+pub enum Cause {
+    Clear,
+    OverCurrent,
+    InvalidSample,
+}
+
+/// One conversion of the phase-current channel, and the reset command at the same step.
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub counts: u16,
+    pub valid: bool,
+    pub reset: bool,
+}
+
+/// The calibration and threshold, fixed at configuration time. `delta` is I_max in ADC counts of
+/// magnitude, so the per-sample check is one compare.
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub offset: u16,
+    pub gain: u16,
+    pub i_max: u32,
+    pub delta: u32,
+    ghost exact: { (offset ≤ 4095) × specs.IsThreshold offset gain i_max delta },
+}
+
+impl Config {
+    pub fn new(offset: u16, gain: u16, i_max: u32) -> Config
+        requires { (offset ≤ 4095) × (0 < gain) × (i_max ≤ 8388607) }
+        ensures { (result.offset ≡ offset) × (result.gain ≡ gain) × (result.i_max ≡ i_max) }
+    {
+        let scaled = (i_max + 1) * 256;
+        let g = gain as u32;
+        let delta = (scaled + g - 1) / g;
+        Config { offset, gain, i_max, delta }
+    }
+}
+
+/// `|counts − offset|`.
+pub fn magnitude(counts: u16, offset: u16) -> u16
+    ensures { result ≡ specs.magnitude counts offset }
+{
+    if counts >= offset {
+        counts - offset
+    } else {
+        offset - counts
+    }
+}
+
+/// Only a running monitor enables PWM.
+pub fn pwm_enabled(mode: Mode) -> bool
+    ensures { result ≡ specs.pwm_enabled mode }
+{
+    match mode {
+        Mode::Running => true,
+        Mode::Disarmed => false,
+        Mode::Tripped => false,
+    }
+}
+
+/// The state's number in the status frame (SR-045).
+pub fn mode_code(mode: Mode) -> u8
+    ensures { result ≡ specs.mode_code mode }
+{
+    match mode {
+        Mode::Disarmed => 0,
+        Mode::Running => 1,
+        Mode::Tripped => 2,
+    }
+}
+
+/// The cause's number in the status frame (SR-045).
+pub fn cause_code(cause: Cause) -> u8
+    ensures { result ≡ specs.cause_code cause }
+{
+    match cause {
+        Cause::Clear => 0,
+        Cause::OverCurrent => 1,
+        Cause::InvalidSample => 2,
+    }
+}

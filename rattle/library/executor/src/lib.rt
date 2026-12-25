@@ -1,0 +1,158 @@
+//! WS5's executor for bare-metal Rattle, without interrupts yet: the set of queued tasks, which picks
+//! the next one round-robin, and the timer queue, which queues each task whose deadline has passed.
+//! Both are plain data that the caller changes inside its critical sections. The design and its proof
+//! obligations are in docs/ws5/executor-design.md.
+
+#![targets("x86_64-linux", "thumbv8m.main-none")]
+#![total]
+
+ghost {
+    from native.List use get_or, set
+};
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Which of `N` tasks are queued, and where `next` starts looking. A queued task is taken by one of
+/// the next `N` calls of `next`, whatever the wakes in between queue (`proofs/Fair.antt`).
+#[derive(Drop)]
+pub struct ReadySet<const N: usize> {
+    pub ready: [bool; N],
+    pub cursor: usize,
+}
+
+impl<const N: usize> ReadySet<N> {
+    /// Every task queued, as at startup, with `next` starting from the first.
+    pub fn full() -> ReadySet<N>
+        requires { 0 < N }
+        ensures { (task : ℕ) → task < N → get_or result.ready task false ≡ true }
+        ensures { result.cursor ≡ 0 }
+    {
+        ReadySet { ready: [true; N], cursor: 0 }
+    }
+
+    /// Queues `task`. Waking a task that is queued already does nothing.
+    pub fn wake(&mut self, task: usize)
+        requires { task < N }
+        ensures { self.new.ready ≡ set self.old.ready task true }
+        ensures { self.new.cursor ≡ self.old.cursor }
+    {
+        self.ready[task] = true;
+    }
+
+    /// Takes the first queued task from the cursor on, cyclically, and moves the cursor just past it.
+    pub fn next(&mut self) -> Option<usize>
+        requires { self.old.cursor < N }
+        ensures { self.new.cursor < N }
+        ensures { specs.Next N self.old.ready self.new.ready result }
+        ensures { specs.FirstFrom N self.old.cursor self.old.ready self.new.cursor result }
+    {
+        let mut k = 0;
+        while k < N {
+            let task = if k < N - self.cursor { self.cursor + k } else { k - (N - self.cursor) };
+            if self.ready[task] {
+                self.ready[task] = false;
+                self.cursor = if task + 1 < N { task + 1 } else { 0 };
+                return Some(task);
+            }
+            k += 1;
+        }
+        None
+    }
+}
+
+/// The timer queue: each task's deadline, in ticks of a clock that the caller keeps. A deadline is
+/// forgotten when it queues its task.
+#[derive(Drop)]
+pub struct Timers<const N: usize> {
+    pub deadlines: [Option<u64>; N],
+}
+
+impl<const N: usize> Timers<N> {
+    /// No deadlines.
+    pub fn empty() -> Timers<N>
+        ensures { (task : ℕ) → get_or result.deadlines task None ≡ None }
+    {
+        Timers { deadlines: [None; N] }
+    }
+
+    /// `task` is to be queued once the clock reaches `at`. This replaces a deadline that it had.
+    pub fn set(&mut self, task: usize, at: u64)
+        requires { task < N }
+        ensures { self.new.deadlines ≡ set self.old.deadlines task (Some at) }
+    {
+        self.deadlines[task] = Some(at);
+    }
+
+    /// `task` has no deadline.
+    pub fn cancel(&mut self, task: usize)
+        requires { task < N }
+        ensures { self.new.deadlines ≡ set self.old.deadlines task None }
+    {
+        self.deadlines[task] = None;
+    }
+
+    /// Queues each task whose deadline is `now` or earlier, and forgets that deadline. Others keep
+    /// their deadlines and are left as they were in `queue`.
+    pub fn expire(&mut self, now: u64, queue: &mut ReadySet<N>)
+        ensures { specs.Expired now self.old.deadlines self.new.deadlines queue.old.ready queue.new.ready }
+        ensures { queue.new.cursor ≡ queue.old.cursor }
+    {
+        let mut task = 0;
+        while task < N {
+            if let Some(at) = self.deadlines[task] {
+                if at <= now {
+                    self.deadlines[task] = None;
+                    queue.ready[task] = true;
+                }
+            }
+            task += 1;
+        }
+    }
+}
+
+/// An application's tasks of two future types: one variant for each, so that one array holds them all.
+/// A run loop polls a task with a `match`, which is a direct call to that future's `poll` in each arm.
+/// The loop's invariant (`specs.Tracked` over `specs.EitherReaches`) and the facts it needs are in
+/// `lemmas/Loop.antt` and `lemmas/Polls.antt`.
+#[derive(Drop)]
+pub enum Task<A, B> {
+    First(pin A),
+    Second(pin B),
+}
+
+/// Wakes that handlers make and a run loop takes: one flag per task, for at most 32 tasks. A program keeps one
+/// in a `static`, which its handlers and its `main` share. A handler wakes a task with one atomic store, which
+/// needs no critical section and is total, so a handler that wakes stays plain. Setting a flag twice is the same
+/// as setting it once, so whatever the handlers' priorities, a wake is never lost: the loop clears a flag that it
+/// saw set and then polls the task, and that poll comes after every wake that the flag held.
+pub struct Wakes {
+    flags: [AtomicU32; 32],
+}
+
+const UNWOKEN: AtomicU32 = AtomicU32::new(0);
+
+impl Wakes {
+    /// No wakes.
+    pub const fn new() -> Wakes {
+        Wakes { flags: [UNWOKEN; 32] }
+    }
+
+    /// Wakes `task`, from a handler or from `main`.
+    pub fn wake(&self, task: usize)
+        requires { task < 32 }
+    {
+        self.flags[task].store(1, Ordering::Release);
+    }
+
+    /// Whether `task` was woken since it was last taken. If so, its flag is cleared.
+    pub fn take(&self, task: usize) -> bool
+        requires { task < 32 }
+    {
+        if self.flags[task].load(Ordering::Acquire) != 0 {
+            self.flags[task].store(0, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}

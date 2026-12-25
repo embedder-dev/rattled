@@ -1,0 +1,278 @@
+-- The code of a `switch` follows its tree: the core's counterpart of baseline's
+-- `Lemmas/Control/Switches.antt`. The code tests the keys of each arm in turn against the
+-- scrutinee's word in `r0`, and jumps to the first arm that has one, else to the default.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleCoreMachine.Ops use WordSize, eq, r0, r1
+from RattleCoreMachine.Plugin use Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, PublicIn, Shared, along, at_address, the_context,
+    the_declarations, the_runner, unless_fault
+from RattleCoreRefinement.Branches use go_branch, r1_is_scratch, r0_is_scratch, run_load_word
+from RattleCoreRefinement.Codegen use
+    IsScalar, as_scalar, extended, int_bits, operand_repr, scalar_bits
+from RattleCoreRefinement.Constants use concrete_scalar, extended_int, scalar_type
+from RattleCoreRefinement.Continuations use Fits, Position, at, go_jump
+from RattleCoreRefinement.Correct use ArmBodies, CorrectStatement, Runs, body_then
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use
+    Plan, Scalar, an_int, int_repr, local_ty, repr_of, repr_of_scalar, scalar_repr
+from RattleCoreRefinement.Integers use equal-to_word, fits_word, wrap-to_word
+from RattleCoreRefinement.Invariant use Ready, Scope
+from RattleCoreRefinement.Operands use loaded, put-other, put-same, run_load_scalar
+from RattleCoreRefinement.Representing use Typed, int_own, int_scalar
+from RattleCoreRefinement.Running use Core, placement_of, the_processor
+from RattleCoreRefinement.Statement use ArmsCode, Dispatch, KeyBranches, Nesting
+from RattleCoreRefinement.Values use IsWordSized, Represents, to_word
+from RattleDenotation.Context use as_bits, has_type
+from RattleDenotation.Denotation use run_arms
+from RattleDenotation.Expressions use Locals, read
+from RattleFunction.Function use CallSite
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleIntegers.Integer use eqb_ℤ, ℤ
+from RattleLanguage.Options use find, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use fits-from_bits, from_bits-to_bits, to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, IntTy, Operand, Ty, copy, i128, i16, i32, i64, i8, local_types, u128, u16, u32, u64, u8
+from RattleLanguage.Value use Value, fits, from_bits, int, is_signed, to_bits, width
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc
+from native.Bool use eqb
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub int_bits-width : (ty : IntTy) → int_bits ty ≡ width ty
+int_bits-width u8 = refl
+int_bits-width u16 = refl
+int_bits-width u32 = refl
+int_bits-width u64 = refl
+int_bits-width u128 = refl
+int_bits-width i8 = refl
+int_bits-width i16 = refl
+int_bits-width i32 = refl
+int_bits-width i64 = refl
+int_bits-width i128 = refl
+
+-- Two numbers of a type are equal just when their bits are.
+pub same_bits : (ty : IntTy) (n : ℤ) (key : ℕ)
+    → fits ty n ≡ true
+    → key < 2 ^ width ty
+    → eqb_ℤ n (from_bits ty key) ≡ eqb (to_bits ty n) key
+same_bits ty n key fits_n small =
+    grind (from_bits-to_bits ty n fits_n, to_bits-from_bits ty key small)
+
+-- The test of a key against the scrutinee's word.
+pub key_test : (w : WordSize) (ty : IntTy) (n : ℤ) (key : ℕ)
+    → int_repr w ty ≡ scalar_repr (an_int ty)
+    → IsWordSized w ty
+    → fits ty n ≡ true
+    → key < 2 ^ int_bits ty
+    → W.compare w eq (to_word w n) (W.wrap w (W.wrap w (extended w (an_int ty) key)))
+      ≡ eqb (to_bits ty n) key
+key_test w ty n key is_int sized fits_n small =
+    let small_width : key < 2 ^ width ty = rw (int_bits-width ty) at small in
+    let m = from_bits ty key in
+    rw (extended_int w ty key small_width is_int, wrap-to_word w m, wrap-to_word w m)
+      (equal-to_word w (is_signed ty) n m (fits_word w ty n sized fits_n)
+          (fits_word w ty m sized (fits-from_bits ty key small_width))
+        ∙ same_bits ty n key fits_n small_width)
+
+pub as_bits-some : (value : Value) (bits : ℕ)
+    → as_bits value ≡ some bits
+    → (ty : IntTy) × (n : ℤ) × (value ≡ int ty n) × (bits ≡ to_bits ty n)
+as_bits-some (int ty n) bits has_bits = (ty, n, refl, cc only has_bits)
+as_bits-some _ _ never = absurd (cc only never)
+
+-- The type whose repr the code gives an operand.
+abbrev pub operand_ty : Plan → Operand → Ty
+operand_ty plan (copy local) = local_ty plan local
+operand_ty _ (Mir.constant ty _) = ty
+
+pub operand_repr-ty : {p : Plugin} (plan : Plan) (source : Operand)
+    → operand_repr {p = p} plan source ≡ repr_of plan.word plan.shapes (operand_ty plan source)
+operand_repr-ty _ (copy _) = refl
+operand_repr-ty _ (Mir.constant _ _) = refl
+
+-- The arm that the code jumps to for these bits.
+abbrev pub target : Arms → List Label → (default : Label) → (bits : ℕ) → Label
+target (Mir.arm keys _ rest) (label ∷ later) default bits =
+    cond (is_some (find (eqb bits) keys)) label (target rest later default bits)
+target (Mir.arm _ _ _) [] default _ = default
+target (Mir.otherwise _) _ default _ = default
+
+mod _ (this : Activation) (shared : Shared) where
+  -- An integer that an operand of a scalar type holds has that type.
+  pub int_kind : (ty : Ty) (int_ty : IntTy) (n : ℤ)
+      → IsScalar (repr_of this.plan.word this.plan.shapes ty)
+      → has_type (the_context this) (int int_ty n) ty ≡ true
+      → (repr_of this.plan.word this.plan.shapes ty ≡ scalar_repr (an_int int_ty))
+        × (int_repr this.plan.word int_ty ≡ scalar_repr (an_int int_ty))
+  int_kind ty int_ty n is_scalar typed =
+      let st = scalar_type this.plan ty is_scalar in
+      let is_concrete = concrete_scalar this shared ty st in
+      let typed_own : Typed (the_declarations this) st.own (int int_ty n) =
+        rw is_concrete at typed in
+      let own_is = int_own (the_declarations this) st.own int_ty n typed_own in
+      let is_int_repr : IsScalar (int_repr this.plan.word int_ty) =
+        subst (λ own. IsScalar (repr_of_scalar this.plan.word own)) own_is st.is_scalar in
+      let is_int = (int_scalar this.plan.word int_ty is_int_repr).0 in
+      (st.same_repr ∙ ap (repr_of_scalar this.plan.word) own_is ∙ is_int, is_int)
+
+  -- What an operand reads has the operand's type.
+  pub operand_typed : {scope : Scope this} {at_sp : ℕ} {locals : Locals} {s : Core}
+      (source : Operand) (value : Value)
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → has_type (the_context this) value (operand_ty this.plan source) ≡ true
+  operand_typed (copy local) value ready is_read =
+      (ready.frame.has_values local value is_read).can_hold.is_typed
+  operand_typed (Mir.constant ty bits) value _ is_read =
+      let (made, _, gives) =
+        bind_found {B = Value} _ (λ v. only_if (has_type (the_context this) v ty) v) is_read in
+      let (is_typed, same) = only_if_found _ made gives in
+      subst (λ v. has_type (the_context this) v ty ≡ true) same is_typed
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} where
+  -- Each key is tested against the word in `r0`; the code goes to the label at the first that
+  -- matches, and on otherwise.
+  pub run_keys : (labels : Label → ℕ) (kind : Scalar) (word bits : ℕ) (label : Label)
+      (keys : List ℕ) {pc end : ℕ} {s : Core}
+      → KeyBranches {p = this.host.plugin} kind keys label (placement_of (the_runner this) labels)
+          pc end
+      → ((key : ℕ) → key < 2 ^ scalar_bits kind
+          → W.compare this.host.plugin.word eq word
+              (W.wrap this.host.plugin.word
+                (W.wrap this.host.plugin.word (extended this.host.plugin.word kind key)))
+            ≡ eqb bits key)
+      → s.view r0 ≡ word
+      → Ready scope at_sp locals h.shared s
+      → ((t : Core) → t.view r0 ≡ word → Ready scope at_sp locals h.shared t
+          → At aim tree h (cond (is_some (find (eqb bits) keys)) (labels label) end) t)
+      → At aim tree h pc s
+  run_keys _ _ _ _ _ [] code _ has ready rest = at_address code (rest _ has ready)
+  run_keys labels kind word bits label (key ∷ keys) {s = s} code test has ready rest =
+      let w = this.host.plugin.word in
+      run_load_word labels r1 (extended w kind key) r1_is_scratch code.first.code.first ready
+        λ still.
+          let loaded_word = W.wrap w (W.wrap w (extended w kind key)) in
+          let kept : (loaded r1 loaded_word s).view r0 ≡ word =
+            put-other s.view r1 loaded_word r0 (λ same. cc only same) ∙ has in
+          let tests :
+              W.compare w eq ((loaded r1 loaded_word s).view r0)
+                ((loaded r1 loaded_word s).view r1)
+              ≡ eqb bits key =
+            rw (kept, put-same s.view r1 loaded_word) (test key code.first.fact) in
+          go_branch eq r0 r1 label code.first.code.rest
+            (λ holds. at_address (rw (sym tests ∙ holds) refl) (rest _ kept still))
+            λ fails.
+              run_keys labels kind word bits label keys code.rest test kept still
+                λ u kept_u ready_u. at_address (rw (sym tests ∙ fails) refl) (rest u kept_u ready_u)
+
+  -- The code goes to the arm for the bits, or to the default.
+  pub run_dispatch : (labels : Label → ℕ) (kind : Scalar) (word bits : ℕ) (default : Label)
+      (arms : Arms) (targets : List Label) {pc end : ℕ} {s : Core}
+      → Dispatch {p = this.host.plugin} kind arms targets default
+          (placement_of (the_runner this) labels) pc end
+      → ((key : ℕ) → key < 2 ^ scalar_bits kind
+          → W.compare this.host.plugin.word eq word
+              (W.wrap this.host.plugin.word
+                (W.wrap this.host.plugin.word (extended this.host.plugin.word kind key)))
+            ≡ eqb bits key)
+      → s.view r0 ≡ word
+      → Ready scope at_sp locals h.shared s
+      → ((t : Core) → t.view r0 ≡ word → Ready scope at_sp locals h.shared t
+          → At aim tree h (labels (target arms targets default bits)) t)
+      → At aim tree h pc s
+  run_dispatch labels kind word bits default (Mir.arm keys _ others) (label ∷ later) code test has
+        ready rest =
+      run_keys labels kind word bits label keys code.first test has ready λ t kept still.
+        by_test (is_some (find (eqb bits) keys))
+          (λ found. at_address (rw found refl) (rest t kept still))
+          λ missing. at_address (rw missing refl) (
+            run_dispatch labels kind word bits default others later code.rest test kept still
+              λ u kept_u ready_u. at_address (rw missing refl) (rest u kept_u ready_u))
+  run_dispatch _ _ _ _ _ (Mir.arm _ _ _) [] never _ _ _ _ = absurd never
+  run_dispatch labels _ _ _ default (Mir.otherwise _) _ {s = s} code _ has ready rest =
+      go_jump default code (rest s has ready)
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) where
+  -- From the arm that the code jumped to, it runs that arm's body and goes on to the end.
+  pub runs_arms : (here : Position labels this) (nesting : Nesting) (default finished : Label)
+      (to : ℕ) (arms : Arms) (targets : List Label) (from end : ℕ)
+      → ArmBodies labels this Allowed origin arms
+      → ArmsCode {p = this.host.plugin} this.plan nesting default finished arms targets
+          (at labels this) from end
+      → to ≡ end
+      → to ≡ labels finished
+      → Fits labels this here nesting
+      → (bits : ℕ) (s : Core)
+      → Runs labels this Allowed origin here (labels (target arms targets default bits)) to
+          (run_arms (the_context this) (local_types this.plan.f) arms bits) s
+  runs_arms here nesting default finished to (Mir.arm keys body others) (label ∷ later) _ end
+        (correct, others_correct) code is_end is_finished fits bits s rest after continues locals h
+        ready =
+      by_test (is_some (find (eqb bits) keys))
+        (λ found. rw found (
+          at_address (code.first.is_empty ∙ sym code.first.is_here) (
+            body_then labels this Allowed origin body correct here nesting _ _ to code.rest.first
+              (inr (finished, _, is_finished, code.rest.rest.first)) fits s rest after continues
+              locals h ready)))
+        λ missing. rw missing (
+          runs_arms here nesting default finished to others later _ end others_correct
+            code.rest.rest.rest is_end is_finished fits bits s rest after continues locals h ready)
+  runs_arms _ _ _ _ _ (Mir.arm _ _ _) [] _ _ _ never _ _ _ _ _ _ _ _ _ _ _ = absurd never
+  runs_arms here nesting default _ to (Mir.otherwise body) _ _ _ correct code is_end _ fits _ s rest
+        after continues locals h ready =
+      at_address (code.first.is_empty ∙ sym code.first.is_here) (
+        body_then labels this Allowed origin body correct here nesting _ _ to code.rest (inl is_end)
+          fits s rest after continues locals h ready)
+
+  -- The code loads the scrutinee into `r0`, tests the keys, and runs the arm that MIR picks.
+  pub switch_correct : (source : Operand) (arms : Arms)
+      → ArmBodies labels this Allowed origin arms
+      → CorrectStatement labels this Allowed origin (Mir.switch source arms)
+  switch_correct source arms correct here nesting _ to labeled nested s rest after continues
+        locals h ready =
+      along (bind_assoc _ _ rest) (
+        unless_fault _ λ bits gives.
+          let (value, is_read, has_bits) =
+            bind_found (read (the_context this) locals source) as_bits gives in
+          let (ty, n, is_value, is_bits) = as_bits-some value bits has_bits in
+          let targets = labeled.code.code.0 in
+          let code = labeled.code.code.1 in
+          let typed = operand_typed this h.shared source value ready is_read in
+          let (repr_is, is_int) =
+            int_kind this h.shared (operand_ty this.plan source) ty n
+              (subst IsScalar (operand_repr-ty {p = this.host.plugin} this.plan source)
+                code.first.fact)
+              (subst (λ v. has_type (the_context this) v (operand_ty this.plan source) ≡ true)
+                is_value typed) in
+          let kind_is :
+              as_scalar (operand_repr {p = this.host.plugin} this.plan source) ≡ an_int ty =
+            ap as_scalar (operand_repr-ty {p = this.host.plugin} this.plan source ∙ repr_is) in
+          run_load_scalar labels r0 source value r0_is_scratch code.first.code.first ready is_read
+            λ word represents loaded_ready.
+              let (fits_n, is_word, sized) =
+                subst (λ v. Represents this.plan.word (PublicIn this h.shared) word v) is_value
+                  represents in
+              run_dispatch labels (as_scalar (operand_repr {p = this.host.plugin} this.plan source))
+                word bits labeled.code.label arms targets code.first.code.rest
+                (λ key small.
+                  rw (kind_is, is_word, is_bits, ← this.has_word)
+                    (key_test this.plan.word ty n key is_int sized fits_n (rw kind_is at small)))
+                (put-same s.view r0 word) loaded_ready
+                λ t _ still.
+                  runs_arms here nesting labeled.code.label labeled.label to arms targets
+                    code.middle code.rest.middle correct code.rest.first code.rest.rest.is_empty
+                    (code.rest.rest.is_empty ∙ sym code.rest.rest.is_here) nested bits t rest after
+                    continues locals h still)

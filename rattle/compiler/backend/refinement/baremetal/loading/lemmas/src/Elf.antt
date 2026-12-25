@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ELF files that `link/baremetal` writes, and what flashing one writes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from RattleBaremetalLoading.Elf use header_at, is_arm_executable, loads, runs_of_elf, u16, u32, u8
+from RattleBaremetalLoading.Runs use count, drop, take
+from RattleBaremetalLoadingLemmas.Reads use count-append, drop-append, drop-zero, le16, le32, take-append
+from native.Bool use leb
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+-- The file header: ELF32, little-endian, ET_EXEC, EM_ARM, version 1, the program headers at 52, two
+-- of them, and seven section headers at `sections`, the last of which holds their names.
+unfoldable pub elf_header : (entry sections : ℕ) → List ℕ
+elf_header entry sections =
+    [ 127, 69, 76, 70, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ++ le16 2 ++ le16 40 ++ le32 1 ++ le32 entry
+      ++ le32 52 ++ le32 sections ++ le32 83886592 ++ le16 52 ++ le16 32 ++ le16 2 ++ le16 40 ++ le16 7
+      ++ le16 6
+
+-- A `PT_LOAD` program header.
+unfoldable pub segment : (offset virtual physical size flags : ℕ) → List ℕ
+segment offset virtual physical size flags =
+    le32 1 ++ le32 offset ++ le32 virtual ++ le32 physical ++ le32 size ++ le32 size ++ le32 flags
+      ++ le32 8
+
+-- What comes before the segments' bytes: 128 bytes.
+unfoldable pub elf_front : (entry sections flash «data» load size data_size : ℕ) → List ℕ
+elf_front entry sections flash «data» load size data_size =
+    elf_header entry sections ++ segment 128 flash flash size 5
+      ++ segment (128 + size) «data» load data_size 6 ++ zeros 12
+
+pub front-count : (entry sections flash «data» load size data_size : ℕ)
+    → count (elf_front entry sections flash «data» load size data_size) ≡ 128
+unfolding elf_front elf_header segment le16 le32 zeros count
+front-count entry sections flash «data» load size data_size = refl
+
+-- What the program headers say.
+pub front-reads : (entry sections flash «data» load size data_size : ℕ) (rest : List ℕ)
+    → flash < 2 ^ 32 → load < 2 ^ 32 → 128 + size < 2 ^ 32 → size < 2 ^ 32 → data_size < 2 ^ 32
+    → let file : List ℕ = elf_front entry sections flash «data» load size data_size ++ rest in
+      (u32 file 28 ≡ 52) × (u16 file 44 ≡ 2)
+      × (u32 file 52 ≡ 1) × (u32 file 56 ≡ 128) × (u32 file 64 ≡ flash) × (u32 file 68 ≡ size)
+      × (u32 file 84 ≡ 1) × (u32 file 88 ≡ 128 + size) × (u32 file 96 ≡ load) × (u32 file 100 ≡ data_size)
+unfolding elf_front elf_header segment le16 le32 zeros u32 u16 u8 drop
+front-reads entry sections flash «data» load size data_size rest a b c d e =
+    (refl, refl, refl, refl, omega, omega, refl, omega, omega, omega)
+
+pub front-is-arm : (entry sections flash «data» load size data_size : ℕ) (rest : List ℕ)
+    → is_arm_executable (elf_front entry sections flash «data» load size data_size ++ rest) ≡ true
+unfolding is_arm_executable elf_front elf_header segment le16 le32 zeros u16 u8 drop count
+front-is-arm entry sections flash «data» load size data_size rest = grind
+
+-- The file as `link/baremetal` writes it, after the front: the read-only part of flash, `.data`, and
+-- what only tools read.
+unfoldable pub elf_file : (entry sections flash «data» load : ℕ) (read_only initial tail : List ℕ) → List ℕ
+elf_file entry sections flash «data» load read_only initial tail =
+    elf_front entry sections flash «data» load (count read_only) (count initial)
+      ++ (read_only ++ (initial ++ tail))
+
+-- Flashing it writes the read-only part at `flash` and the initial values of `.data` at `load`.
+pub elf_file-runs : (entry sections flash «data» load : ℕ) (read_only initial tail : List ℕ)
+    → flash < 2 ^ 32 → load < 2 ^ 32 → 128 + count read_only + count initial < 2 ^ 32
+    → runs_of_elf (elf_file entry sections flash «data» load read_only initial tail)
+      ≡ some [ record { address = flash; bytes = read_only }, record { address = load; bytes = initial } ]
+unfolding elf_file runs_of_elf loads header_at
+elf_file-runs entry sections flash «data» load read_only initial tail a b c =
+    let front : List ℕ = elf_front entry sections flash «data» load (count read_only) (count initial) in
+    let file : List ℕ = front ++ (read_only ++ (initial ++ tail)) in
+    let reads = front-reads entry sections flash «data» load (count read_only) (count initial)
+        (read_only ++ (initial ++ tail)) a b omega omega omega in
+    let arm = front-is-arm entry sections flash «data» load (count read_only) (count initial)
+        (read_only ++ (initial ++ tail)) in
+    let n = front-count entry sections flash «data» load (count read_only) (count initial) in
+    let sizes : count file ≡ 128 + count read_only + count initial + count tail =
+        grind (count-append front (read_only ++ (initial ++ tail)), count-append read_only (initial ++ tail),
+          count-append initial tail, n) in
+    let past_front : (k : ℕ) → drop (128 + k) file ≡ drop k (read_only ++ (initial ++ tail)) =
+        λ k. ap (λ m. drop (m + k) file) (sym n) ∙ drop-append k front (read_only ++ (initial ++ tail)) in
+    let first : take (count read_only) (drop 128 file) ≡ read_only =
+        let zero_k : 128 + 0 ≡ 128 = omega in
+        ap (λ m. take (count read_only) (drop m file)) (sym zero_k)
+          ∙ ap (take (count read_only)) (past_front 0 ∙ drop-zero (read_only ++ (initial ++ tail)))
+          ∙ take-append read_only (initial ++ tail) in
+    let second : take (count initial) (drop (128 + count read_only) file) ≡ initial =
+        let zero_k : count read_only + 0 ≡ count read_only = omega in
+        ap (take (count initial)) (past_front (count read_only)
+          ∙ ap (λ m. drop m (read_only ++ (initial ++ tail))) (sym zero_k)
+          ∙ drop-append 0 read_only (initial ++ tail) ∙ drop-zero (initial ++ tail))
+          ∙ take-append initial tail in
+    let l1 : leb (128 + count read_only) (count file) ≡ true = grind (sizes) in
+    let l2 : leb (128 + count read_only + count initial) (count file) ≡ true = grind (sizes) in
+    grind_qf (arm, reads.0, reads.1, reads.2, reads.3, reads.4, reads.5, reads.6, reads.7, reads.8, reads.9, first, second, l1, l2)

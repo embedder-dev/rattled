@@ -1,0 +1,214 @@
+-- An instruction changes only the bytes that it writes, and keeps every byte below 256. So with
+-- plain rights, a byte that the rights don't let it write stays as it was.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bits use test_bit
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleThumb.Inst use
+    addw, b, b_cond, bl, blx, bx, byte, clz, cmp_imm, cmp_reg, cpsid, cpsie, dp_imm, dp_reg, extend,
+    half, load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop, pop,
+    lr, push, rbit, sdiv, sp, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull, wfi, word,
+    yield
+from RattleThumbMachine.Execute use
+    Effect, addresses, execute, expand_imm, general, general_or_sp, interworks, inverted, length_of,
+    listed, load_all, only, read, store_all, width_size, words_from, wrap, write
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all, step
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.View.{ran}
+
+abbrev pub Small : (ℕ → ℕ) → Type 0
+Small bytes = (a : ℕ) → bytes a < 256
+
+-- What an instruction's effect, if it has one, does to the bytes.
+abbrev pub Tidy : (ℕ → ℕ) → Option Effect → Type 0
+Tidy bytes none = Unit
+Tidy bytes (some e) =
+    ((p : ℕ → Bool) → all p e.writes ≡ true → (a : ℕ) → p a ≡ false → e.bytes a ≡ bytes a)
+    × (Small bytes → Small e.bytes)
+
+pub all-append : (p : ℕ → Bool) (xs ys : List ℕ) → all p (xs ++ ys) ≡ true
+    → (all p xs ≡ true) × (all p ys ≡ true)
+unfolding all
+all-append p [] ys h = (refl, h)
+all-append p (x ∷ xs) ys h =
+    let rest = all-append p xs ys (grind_qf (h)) in
+    (grind_qf (h, rest.0), rest.1)
+
+pub write-kept : (p : ℕ → Bool) (bytes : ℕ → ℕ) (at n v : ℕ)
+    → all p (addresses at n) ≡ true → (a : ℕ) → p a ≡ false → write bytes at n v a ≡ bytes a
+unfolding write addresses all
+write-kept p bytes at zero v _ a _ = refl
+write-kept p bytes at (suc n) v h a away =
+    let rest = write-kept p bytes (at + 1) n (v / 256) (grind_qf (h)) a away in
+    elim (eqb a (wrap at)) as (λ t. eqb a (wrap at) ≡ t → cond t (v % 256) (write bytes (at + 1) n (v / 256) a) ≡ bytes a) [
+      true ↦ λ same. absurd (grind_qf (h, away, subst (λ x. p x ≡ false) ((eqb-eq-true_iff a (wrap at)).0 same) away))
+    | false ↦ λ _. rest ] refl
+
+pub write-small : (bytes : ℕ → ℕ) (at n v : ℕ) → Small bytes → Small (write bytes at n v)
+unfolding write
+write-small bytes at zero v small = small
+write-small bytes at (suc n) v small = λ a.
+    let rest = write-small bytes (at + 1) n (v / 256) small a in
+    elim (eqb a (wrap at)) as (λ t. cond t (v % 256) (write bytes (at + 1) n (v / 256) a) < 256) [
+      true ↦ omega
+    | false ↦ rest ]
+
+pub store_all-kept : (p : ℕ → Bool) (regs : Registers) (bytes : ℕ → ℕ) (at : ℕ) (rs : List ℕ)
+    → all p (words_from at rs) ≡ true → (a : ℕ) → p a ≡ false → store_all regs bytes at rs a ≡ bytes a
+unfolding store_all words_from
+store_all-kept p regs bytes at [] _ a _ = refl
+store_all-kept p regs bytes at (k ∷ rs) h a away =
+    let parts = all-append p (addresses at 4) (words_from (at + 4) rs) h in
+    store_all-kept p regs (write bytes at 4 (regs.r k)) (at + 4) rs parts.1 a away
+      ∙ write-kept p bytes at 4 (regs.r k) parts.0 a away
+
+pub store_all-small : (regs : Registers) (bytes : ℕ → ℕ) (at : ℕ) (rs : List ℕ)
+    → Small bytes → Small (store_all regs bytes at rs)
+unfolding store_all
+store_all-small regs bytes at [] small = small
+store_all-small regs bytes at (k ∷ rs) small =
+    store_all-small regs (write bytes at 4 (regs.r k)) (at + 4) rs (write-small bytes at 4 (regs.r k) small)
+
+pub tidy-only : (regs : Registers) (bytes : ℕ → ℕ) → Tidy bytes (only regs bytes)
+unfolding only
+tidy-only regs bytes = (λ _ _ _ _. refl, λ small. small)
+
+pub tidy-cond : (bytes : ℕ → ℕ) (c : Bool) (x : Option Effect) → Tidy bytes x → Tidy bytes (cond c x none)
+tidy-cond bytes true x t = t
+tidy-cond bytes false x t = tt
+
+pub tidy-reads : (regs : Registers) (bytes : ℕ → ℕ) (reads : List ℕ)
+    → Tidy bytes (some (record { registers = regs; bytes = bytes; reads = reads; writes = [] }))
+tidy-reads regs bytes reads = (λ _ _ _ _. refl, λ small. small)
+
+pub tidy-write : (regs : Registers) (bytes : ℕ → ℕ) (at n v : ℕ)
+    → Tidy bytes (some (record {
+        registers = regs; bytes = write bytes at n v; reads = []; writes = addresses at n }))
+tidy-write regs bytes at n v = (λ p h a away. write-kept p bytes at n v h a away, write-small bytes at n v)
+
+pub tidy-option : {A : Type 0} (bytes : ℕ → ℕ) (o : Option A) (k : A → Option Effect)
+    → ((x : A) → Tidy bytes (k x))
+    → Tidy bytes
+        ((elim o as (λ _. (A → Option Effect) → Option Effect) [ none ↦ λ k. none | some e ↦ λ k. k e ]) k)
+tidy-option bytes none k t = tt
+tidy-option bytes (some x) k t = t x
+
+pub tidy-both : (bytes : ℕ → ℕ) (c : Bool) (x y : Option Effect) → Tidy bytes x → Tidy bytes y
+    → Tidy bytes (cond c x y)
+tidy-both bytes true x y t _ = t
+tidy-both bytes false x y _ t = t
+
+pub tidy-regs : (o : Option Registers) (bytes : ℕ → ℕ)
+    → Tidy bytes
+        ((elim o as (λ _. (ℕ → ℕ) → Option Effect) [ none ↦ λ b. none | some r ↦ λ b. only r b ]) bytes)
+tidy-regs none bytes = tt
+tidy-regs (some r) bytes = tidy-only r bytes
+
+pub tidy-regs-reads : (o : Option Registers) (bytes : ℕ → ℕ) (reads : List ℕ)
+    → Tidy bytes
+        ((elim o as (λ _. (ℕ → ℕ) → List ℕ → Option Effect) [
+            none ↦ λ b rs. none
+          | some r ↦ λ b rs. some (record { registers = r; bytes = b; reads = rs; writes = [] }) ])
+          bytes reads)
+tidy-regs-reads none bytes reads = tt
+tidy-regs-reads (some r) bytes reads = tidy-reads r bytes reads
+
+pub tidy-push : (regs after : Registers) (bytes : ℕ → ℕ) (base : ℕ) (rs : List ℕ)
+    → Tidy bytes (some (record {
+        registers = after; bytes = store_all regs bytes base rs; reads = []; writes = words_from base rs }))
+tidy-push regs after bytes base rs =
+    (λ p h a away. store_all-kept p regs bytes base rs h a away, store_all-small regs bytes base rs)
+
+pub execute-tidy : (i : _) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → Tidy bytes (execute i size regs bytes)
+unfolding execute
+execute-tidy (dp_reg op s d n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (mov_reg d m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (cmp_reg n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (shift_imm kind d m amount) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (addw d n imm12) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (subw d n imm12) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (movw d imm16) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (movt d imm16) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (shift_reg kind d n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (mul d n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (mls d n m a) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (umull low high n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (smull low high n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (udiv d n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (sdiv d n m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (clz d m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (rbit d m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (extend signed byte d m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (extend signed half d m) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (mrs_primask d) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (msr_primask n) size regs bytes = tidy-cond bytes _ _ (tidy-only _ bytes)
+execute-tidy (extend signed word d m) size regs bytes = tt
+execute-tidy (dp_imm op s d n imm12) size regs bytes = tidy-cond bytes _ _ (tidy-option bytes (expand_imm imm12 regs.flags.c) _ λ e. tidy-only _ bytes)
+execute-tidy (mov_imm d imm12) size regs bytes = tidy-cond bytes _ _ (tidy-option bytes (expand_imm imm12 regs.flags.c) _ λ e. tidy-only _ bytes)
+execute-tidy (cmp_imm n imm12) size regs bytes = tidy-cond bytes _ _ (tidy-option bytes (expand_imm imm12 regs.flags.c) _ λ e. tidy-only _ bytes)
+execute-tidy (load w t n offset) size regs bytes =
+    tidy-cond bytes (general t && general_or_sp n) _
+      (tidy-reads (assign (with_pc regs (regs.pc + size)) t (read bytes (wrap (value regs n + offset)) (width_size w))) bytes
+        (addresses (wrap (value regs n + offset)) (width_size w)))
+execute-tidy (load_neg w t n offset) size regs bytes =
+    tidy-cond bytes (general t && general_or_sp n) _
+      (tidy-reads (assign (with_pc regs (regs.pc + size)) t (read bytes (wrap (value regs n + inverted offset + 1)) (width_size w))) bytes
+        (addresses (wrap (value regs n + inverted offset + 1)) (width_size w)))
+execute-tidy (store w t n offset) size regs bytes =
+    tidy-cond bytes (general t && general_or_sp n) _
+      (tidy-write (with_pc regs (regs.pc + size)) bytes (wrap (value regs n + offset)) (width_size w) (value regs t))
+execute-tidy (store_neg w t n offset) size regs bytes =
+    tidy-cond bytes (general t && general_or_sp n) _
+      (tidy-write (with_pc regs (regs.pc + size)) bytes (wrap (value regs n + inverted offset + 1)) (width_size w) (value regs t))
+execute-tidy (b offset) size regs bytes = tidy-only _ bytes
+execute-tidy (bl offset) size regs bytes = tidy-only _ bytes
+execute-tidy (b_cond c offset) size regs bytes = tidy-only _ bytes
+execute-tidy (bx m) size regs bytes =
+    tidy-cond bytes (general m) _ (tidy-regs (interworks regs (value regs m)) bytes)
+execute-tidy (blx m) size regs bytes =
+    tidy-cond bytes (general m) _
+      (tidy-regs (interworks (assign regs lr (regs.pc + size + 1)) (value regs m)) bytes)
+execute-tidy (udf imm16) size regs bytes = tt
+execute-tidy yield size regs bytes = tidy-only _ bytes
+execute-tidy wfi size regs bytes = tidy-only _ bytes
+execute-tidy nop size regs bytes = tidy-only _ bytes
+execute-tidy (push mask) size regs bytes =
+    let rs = listed 16 0 mask in
+    let base = wrap (value regs sp + inverted (4 * length_of rs) + 1) in
+    tidy-cond bytes
+      (leb 2 (length_of rs) && not (test_bit mask 13) && not (test_bit mask 15)
+        && eqb (value regs sp % 4) 0)
+      _ (tidy-push regs (assign (with_pc regs (regs.pc + size)) sp base) bytes base rs)
+execute-tidy (pop mask) size regs bytes =
+    let rs = listed 16 0 mask in
+    let loaded =
+        load_all (assign (with_pc regs (regs.pc + size)) sp (value regs sp + 4 * length_of rs)) bytes
+          (value regs sp) rs in
+    tidy-cond bytes
+      (leb 2 (length_of rs) && not (test_bit mask 13) && not (test_bit mask 14 && test_bit mask 15)
+        && eqb (value regs sp % 4) 0)
+      _
+      (tidy-both bytes (test_bit mask 15) _ _
+        (tidy-regs-reads (interworks loaded loaded.pc) bytes (words_from (value regs sp) rs))
+        (tidy-reads loaded bytes (words_from (value regs sp) rs)))
+execute-tidy cpsid size regs bytes = tidy-only _ bytes
+execute-tidy cpsie size regs bytes = tidy-only _ bytes
+
+-- With plain rights, a step of the processor keeps every byte that the rights don't let it write,
+-- and keeps the bytes below 256.
+pub step-tidy : (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers)
+    → step image (plain readable writable) c ≡ some c'
+    → ((a : ℕ) → writable a ≡ false → c'.bytes a ≡ c.bytes a) × (Small c.bytes → Small c'.bytes)
+step-tidy image readable writable c c' h =
+    let r = ran image readable writable c c' h in
+    let t : Tidy c.bytes (some r.effect) =
+        subst (Tidy c.bytes) r.runs (execute-tidy r.found.0 r.found.1 c.registers c.bytes) in
+    let bytes_are : c'.bytes ≡ r.effect.bytes = ap (λ (x : Cpu Registers). x.bytes) r.then in
+    (λ a away. ap (λ f. f a) bytes_are ∙ t.0 writable r.writes a away,
+     λ small. subst Small (sym bytes_are) (t.1 small))

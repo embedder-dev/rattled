@@ -1,0 +1,104 @@
+//! TIM1 (RM0481 43) as one PWM output, channel 1, counting up from the kernel clock divided by PSC + 1, with a
+//! period of ARR + 1 counts, high for the first CCR1 of them. Its clock is on (`rcc::enable_apb2(11)`), and PE9
+//! is on AF1 (`gpio::set_alternate(GPIOE, 9, 1)`) for the output to reach the pin.
+//!
+//! ARR and CCR1 are preloaded, so a new duty takes effect at the next update event and never cuts a period
+//! short. Each function's contract lists every TIM1 access it makes.
+
+use stm32h5_registers::tim1;
+use stm32h5_access::tim1 as access;
+
+use crate::poll;
+
+/// CCMR1 with channel 1 an output (CC1S 0) in PWM mode 1 (OC1M 6) with CCR1 preloaded (OC1PE).
+const PWM_MODE_1: u32 = 0x68;
+
+/// EGR with UG: an update event, which loads the preloaded registers and zeroes the counter.
+const UPDATE: u32 = 1;
+
+/// SR written with every bit set but UIF's: it clears UIF and keeps the other flags.
+const CLEAR_UIF: u32 = 0xFFFF_FFFE;
+
+/// CR1 with ARR preloaded (ARPE) and the counter on (CEN).
+const RUN: u32 = 0x81;
+
+/// BDTR with the main output on (MOE) and nothing else: no dead time, no break and no lock.
+const MAIN_OUTPUT: u32 = 0x8000;
+
+/// CCER with channel 1's output on (CC1E), active high.
+const CHANNEL_1: u32 = 1;
+
+/// Starts the counter with its output still off: PSC, ARR and CCR1, then CCMR1 for PWM mode 1, an update event
+/// (EGR UG) to load them, a write of SR that clears the UIF that update set, and CR1 with ARPE and CEN. The
+/// counter has to be stopped.
+#[partial]
+pub fn start_pwm(psc: u32, arr: u32, ccr1: u32)
+    requires { psc < 2 ^ 16 × arr < 2 ^ 16 × ccr1 < 2 ^ 16 }
+    ensures io {
+        specs.Does io.old io.new [
+            specs.device_write 1073818664 4 psc,
+            specs.device_write 1073818668 4 arr,
+            specs.device_write 1073818676 4 ccr1,
+            specs.device_write 1073818648 4 104,
+            specs.device_write 1073818644 4 1,
+            specs.device_write 1073818640 4 4294967294,
+            specs.device_write 1073818624 4 129,
+        ]
+    }
+{
+    access::write_psc(tim1::TIM1, psc);
+    access::write_arr(tim1::TIM1, arr);
+    access::write_ccr1(tim1::TIM1, ccr1);
+    access::write_ccmr1(tim1::TIM1, PWM_MODE_1);
+    access::write_egr(tim1::TIM1, UPDATE);
+    access::write_sr(tim1::TIM1, CLEAR_UIF);
+    access::write_cr1(tim1::TIM1, RUN);
+}
+
+/// Puts the wave on the pin: BDTR with MOE, then CCER with CC1E. The first BDTR write after reset also sets its
+/// lock level, here 0, so later writes stay free.
+#[partial]
+pub fn output_on()
+    ensures io {
+        specs.Does io.old io.new [
+            specs.device_write 1073818692 4 32768,
+            specs.device_write 1073818656 4 1,
+        ]
+    }
+{
+    access::write_bdtr(tim1::TIM1, MAIN_OUTPUT);
+    access::write_ccer(tim1::TIM1, CHANNEL_1);
+}
+
+/// Takes the wave off the pin: one write of CCER with CC1E clear. MOE stays set, so `output_on` puts it back. The
+/// counter keeps running.
+#[partial]
+pub fn output_off()
+    ensures io { specs.Does io.old io.new [ specs.device_write 1073818656 4 0 ] }
+{
+    access::write_ccer(tim1::TIM1, 0);
+}
+
+/// Sets the counts of each period that the output is high, from the next update event on: one write of CCR1.
+#[partial]
+pub fn set_duty(ccr1: u32)
+    requires { ccr1 < 2 ^ 16 }
+    ensures io { specs.Does io.old io.new [ specs.device_write 1073818676 4 ccr1 ] }
+{
+    access::write_ccr1(tim1::TIM1, ccr1);
+}
+
+/// Waits for the next update event, once a period: reads of SR until UIF (bit 0), then a write of SR that
+/// clears UIF only. It doesn't return if the counter is stopped.
+#[partial]
+pub fn wait_update()
+    ensures io {
+        (busy : List ℕ) × (sr : ℕ) × specs.Does io.old io.new (
+            (specs.polls 1073818640 busy ++ [ specs.device_read 1073818640 4 sr ])
+            ++ [ specs.device_write 1073818640 4 4294967294 ])
+        × specs.AllBit 0 0 busy × (sr / 2 ^ 0 % 2 ≡ 1)
+    }
+{
+    poll::until(tim1::TIM1 + tim1::SR, 0, true);
+    access::write_sr(tim1::TIM1, CLEAR_UIF);
+}

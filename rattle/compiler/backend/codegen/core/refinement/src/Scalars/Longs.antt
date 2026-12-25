@@ -1,0 +1,801 @@
+-- The code for a two-word number: loading it into two registers, operating on them, and storing
+-- them in a local's home. The core's counterpart of baseline's `lemmas/Scalars/Long/Registers.antt`,
+-- `Operands.antt` and `Writing.antt`, for the operators that `Number.LongOperator` compiles.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    View, counter_after, is_plain, memory_after, permits, put, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    Op, Register, WordSize, constant, fp, load, r0, r1, r2, r3, sp, store, width_bytes, word32,
+    word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, at_fault, the_context,
+    the_declarations, the_runner, unless_fault, word, world_at
+from RattleCoreRefinement.Changes use is_unreachable, local_is_own, of_in_part, with_written
+from RattleCoreRefinement.Codegen use Address, StoreScalar, home_of, plus, word_width
+from RattleCoreRefinement.Constants use LongType, fit_of, long_bytes, long_type
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleCoreRefinement.Copies use effective, effective-plus, same_effective
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fragments use Is, Label, Placement, ◌▹◌
+from RattleCoreRefinement.Frame use
+    Repr, home_size, int_repr, is_long, local_repr, local_ty, long_repr, repr_of
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Homes use place_size, same_word
+from RattleCoreRefinement.Invariant use CanHold, HasValue, Ready, Scope, home_address
+from RattleCoreRefinement.Number use
+    BinaryValue, LoadLong, LongOperator, LongValue, MultiplyLong, StoreLong
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-other, ready_loaded, scratch_is_not_sp
+from RattleCoreRefinement.Preempting use own_is_live
+from RattleCoreRefinement.Representing use
+    Typed, bool_own, byte_of, byte_of-div, held_number, holds_number, int_own, pointer_own,
+    read-bytes, word_bytes_positive, word_modulus, wrap_bytes, written-inside, written-outside
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, is_live, keeps_sp, may_read, placement_of,
+    rights_of, run_is, same_address, same_core
+from RattleCoreRefinement.Scalars.Pairs use
+    IsLongBinary, IsLongSized, LongAgrees, RepresentsLong, long_agrees, long_bits, long_high,
+    long_low, product_high, product_low
+from RattleCoreRefinement.Scalars.Rvalues use
+    found_lt, read_typed, regroup, unless_undefined, word_binary_performs
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use
+    frame_is_addressable, home_base, word_is_positive, word_width_bytes
+from RattleCoreRefinement.Top use fits_of_each, read_below, write_below
+from RattleCoreRefinement.Transfers use home_at, update-other, update-same
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, run_action, write
+from RattleDenotation.Expressions use Locals, gives_in, read, read_as, scalar_value, update
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Operators use binary_mode, binary_value, constant_value
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Local, Mode, Operand, Ty, any_nan, bit_and, bit_or, bit_xor, constant as const,
+    copy, i128, i16, i32, i64, i8, local_types, strict, u128, u16, u32, u64, u8, wrapping
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use
+    Value, bool, eqb_IntTy, fits, from_bits, int, maybe_nan, no_provenance, ptr, to_bits, width
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use all_below_of_forall, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## A two-word number in bytes
+
+pub long_sized : (w : WordSize) (it : IntTy) (signed : Bool)
+    → int_repr w it ≡ long_repr signed
+    → IsLongSized w it
+unfolding W.modulus
+long_sized word32 u64 _ _ = refl
+long_sized word32 i64 _ _ = refl
+long_sized word64 u128 _ _ = refl
+long_sized word64 i128 _ _ = refl
+long_sized _ _ _ never = absurd (cc only never)
+
+pub high_small : (w : WordSize) (x : ℕ)
+    → x < W.modulus w * W.modulus w
+    → x / W.modulus w % W.modulus w ≡ x / W.modulus w
+unfolding W.modulus
+high_small word32 x small = omega
+high_small word64 x small = omega
+
+pub low_small : (w : WordSize) (x : ℕ) → x % W.modulus w % W.modulus w ≡ x % W.modulus w
+unfolding W.modulus
+low_small word32 x = omega
+low_small word64 x = omega
+
+-- A value that an integer type's layout takes is an integer of that type.
+pub as_int : (declarations : Declarations) (it : IntTy) (value : Value)
+    → Typed declarations (Ty.int it) value
+    → (n : ℤ) × (int it n ≡ value)
+as_int declarations it (int ty n) typed = (n, cc only (int_own declarations (Ty.int it) ty n typed))
+as_int declarations it (bool b) typed = absurd (cc only (bool_own declarations (Ty.int it) b typed))
+as_int declarations it (ptr pointer) typed =
+    absurd (elim (pointer_own declarations (Ty.int it) pointer typed) [
+      | inl e ↦ cc only e
+      | inr e ↦ cc only e
+    ])
+as_int _ _ _ typed = absurd (grind_qf only typed)
+
+-- A two-word type's bytes are two words'.
+pub long_width : (w : WordSize) (it : IntTy) → IsLongSized w it → width it / 8 ≡ 2 * word_bytes w
+unfolding W.modulus
+long_width word32 u8 sized = absurd (omega only sized)
+long_width word32 i8 sized = absurd (omega only sized)
+long_width word32 u16 sized = absurd (omega only sized)
+long_width word32 i16 sized = absurd (omega only sized)
+long_width word32 u32 sized = absurd (omega only sized)
+long_width word32 i32 sized = absurd (omega only sized)
+long_width word32 u64 _ = refl
+long_width word32 i64 _ = refl
+long_width word32 u128 sized = absurd (omega only sized)
+long_width word32 i128 sized = absurd (omega only sized)
+long_width word64 u8 sized = absurd (omega only sized)
+long_width word64 i8 sized = absurd (omega only sized)
+long_width word64 u16 sized = absurd (omega only sized)
+long_width word64 i16 sized = absurd (omega only sized)
+long_width word64 u32 sized = absurd (omega only sized)
+long_width word64 i32 sized = absurd (omega only sized)
+long_width word64 u64 sized = absurd (omega only sized)
+long_width word64 i64 sized = absurd (omega only sized)
+long_width word64 u128 _ = refl
+long_width word64 i128 _ = refl
+
+mod _ (this : Activation) (shared : Shared) where
+  -- A two-word value's bits, and the bytes that hold it.
+  pub long_holds : (w : WordSize) (low high : ℕ) (value : Value)
+      → RepresentsLong w low high value
+      → (x : ℕ) × (low ≡ W.wrap w x)
+        × (high ≡ W.wrap w (x / W.modulus w))
+        × HoldsIn this shared value (byte_of x)
+        × (type_size (the_declarations this) (type_of value) ≡ 2 * word_bytes w)
+  unfolding W.wrap
+  long_holds w low high (int it n) (is_in_range, low_is, high_is, sized) =
+      let x = to_bits it n in
+      let held : HoldsIn this shared (int it n) (byte_of x) =
+        holds_number (the_declarations this) this.plan.word (fit_of this) (DescribedIn this)
+          shared.memory x (int it n) _ refl 0 x no_provenance (eqb_IntTy it it && fits it n) refl
+          (rw (eqb_IntTy_refl it, is_in_range) refl) refl tt in
+      (x, low_is, high_is ∙ sym (high_small w x (long_bits w it n sized)), held,
+        long_width w it sized)
+  long_holds _ _ _ _ never = absurd never
+
+  pub long_concrete : (ty : Ty) (signed : Bool) (lt : LongType this.plan ty signed)
+      → concrete (the_context this) ty ≡ some (scalar (Ty.int lt.it))
+  long_concrete ty signed lt =
+      let (whole, is_concrete, describes) = this.has_shapes.shape ty lt.id lt.has_shape in
+      is_concrete
+      ∙ ap some ((this.has_shapes.scalar_kind lt.id whole (Ty.int lt.it) describes).0 lt.has_kind)
+
+  -- What the two words of a two-word value's bytes are.
+  pub held_long : (ty : Ty) (signed : Bool) (value : Value) (bytes : ℕ → ℕ) (address : ℕ)
+      → repr_of this.plan.word this.plan.shapes ty ≡ long_repr signed
+      → has_type (the_context this) value ty ≡ true
+      → HoldsIn this shared value (λ i. bytes (address + i))
+      → RepresentsLong this.plan.word
+          (W.read bytes address (word_bytes this.plan.word))
+          (W.read bytes (address + word_bytes this.plan.word) (word_bytes this.plan.word))
+          value
+  held_long ty signed value bytes address is_long typed holds =
+      let w = this.plan.word in
+      let k = word_bytes w in
+      let lt = long_type this.plan ty signed is_long in
+      let typed_int : Typed (the_declarations this) (Ty.int lt.it) value =
+        rw (long_concrete ty signed lt) at typed in
+      let (n, is_value) = as_int (the_declarations this) lt.it value typed_int in
+      let sized = long_sized w lt.it signed lt.is_long in
+      let size_is : width lt.it / 8 ≡ 2 * k = long_bytes w lt.it signed lt.is_long in
+      let held =
+        held_number (the_declarations this) (fit_of this).is_little (DescribedIn this) shared.memory
+          (int lt.it n) _
+          (subst⁻¹ (λ v. HoldsIn this shared v λ i. bytes (address + i)) is_value holds)
+          (int_layout (the_declarations this).target lt.it) (to_bits lt.it n) no_provenance
+          (eqb_IntTy lt.it lt.it && fits lt.it n) refl λ _. refl in
+      let is_in_range : fits lt.it n ≡ true = grind_qf only held.0 in
+      let x = to_bits lt.it n in
+      let small : x < W.modulus w * W.modulus w = long_bits w lt.it n sized in
+      let low : W.read bytes address k ≡ x % W.modulus w =
+        rw (← word_modulus w) (
+          read-bytes k address x bytes λ i is_inside. held.1 i (omega only (is_inside, size_is))) in
+      let high_read : W.read bytes (address + k) k ≡ x / 256 ^ k % 256 ^ k =
+        read-bytes k (address + k) (x / 256 ^ k) bytes λ i is_inside.
+          ap bytes {x = address + k + i} {y = address + (k + i)} omega
+          ∙ held.1 (k + i) (omega only (is_inside, size_is))
+          ∙ sym (byte_of-div x k i) in
+      let high : W.read bytes (address + k) k ≡ x / W.modulus w =
+        rw (← word_modulus w) (high_read ∙ rw (word_modulus w) (high_small w x small)) in
+      subst (RepresentsLong w (W.read bytes address k) (W.read bytes (address + k) k)) is_value
+        (is_in_range, low, high, sized)
+
+  -- A two-word constant's words.
+  pub long_constant : (ty : Ty) (bits : ℕ) (value : Value) (signed : Bool)
+      → scalar_value (the_context this) ty bits ≡ some value
+      → repr_of this.plan.word this.plan.shapes ty ≡ long_repr signed
+      → RepresentsLong this.plan.word
+          (W.wrap this.plan.word (W.wrap this.plan.word (W.wrap this.plan.word bits)))
+          (W.wrap this.plan.word
+            (W.wrap this.plan.word (W.wrap this.plan.word (bits / W.modulus this.plan.word))))
+          value
+  unfolding W.wrap
+  long_constant ty bits value signed found is_long =
+      let w = this.plan.word in
+      let lt = long_type this.plan ty signed is_long in
+      let own = Ty.int lt.it in
+      let is_own = long_concrete ty signed lt in
+      let Typed : Value → Bool = λ v. is_some (
+        bind (layout_of (the_declarations this) (scalar own))
+          λ (layout : Layout). layout.encode 0 v) in
+      let gives : Value → Option Value = λ v. only_if (Typed v) v in
+      let found_own : bind (constant_value own bits) gives ≡ some value = rw is_own at found in
+      let made = bind_found (constant_value own bits) gives found_own in
+      let v = made.0 in
+      let kept = only_if_found (Typed v) v made.2 in
+      let (is_small, made_int) =
+        only_if_found (ltb bits (2 ^ width lt.it)) (int lt.it (from_bits lt.it bits)) made.1 in
+      let small : bits < 2 ^ width lt.it = grind_qf only is_small in
+      let n = from_bits lt.it bits in
+      let is_value : int lt.it n ≡ value = made_int ∙ kept.1 in
+      let bits_are : to_bits lt.it n ≡ bits = to_bits-from_bits lt.it bits small in
+      let sized = long_sized w lt.it signed lt.is_long in
+      let below : bits < W.modulus w * W.modulus w = rw (← sized) small in
+      let low_is : bits % W.modulus w % W.modulus w % W.modulus w ≡ to_bits lt.it n % W.modulus w =
+        rw (low_small w bits, low_small w bits, bits_are) refl in
+      let high_is : bits / W.modulus w % W.modulus w % W.modulus w % W.modulus w
+          ≡ to_bits lt.it n / W.modulus w =
+        rw (high_small w bits below, high_small w bits below, high_small w bits below, bits_are)
+          refl in
+      subst
+        (RepresentsLong w (bits % W.modulus w % W.modulus w % W.modulus w)
+          (bits / W.modulus w % W.modulus w % W.modulus w % W.modulus w))
+        is_value (fits-from_bits lt.it bits small, low_is, high_is, sized)
+
+-- ## Registers
+
+-- The core with this view, and the same bytes.
+abbrev pub viewing : View → Core → Core
+viewing v s = record { view = v; bytes = s.bytes }
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- An op that changes only scratch registers.
+  pub run_view : (op : Op) (v : View) {pc next : ℕ} {s : Core}
+      → keeps_sp op ≡ true
+      → Is {p = this.host.plugin} op (placement_of (the_runner this) labels) pc next
+      → permits this.host.plugin (rights_of (world_at this aim.frames tree h) s.view) op s.view
+        ≡ true
+      → viewing v s ≡ after_op this.host.plugin op next s
+      → counter_after this.host.plugin op s.view s.bytes next ≡ next
+      → v fp ≡ s.view fp
+      → v sp ≡ s.view sp
+      → Ready scope at_sp locals h.shared s
+      → (Ready scope at_sp locals h.shared (viewing v s) → At aim tree h next (viewing v s))
+      → At aim tree h pc s
+  run_view op v {s = s} keeps code permitted after goes_on keeps_fp sp_is_kept ready rest =
+      let still : Ready scope at_sp locals h.shared (viewing v s) = record {
+        frame = ready.frame;
+        has_sp = (sp_is_kept ∙ ready.has_sp.0, ready.has_sp.1, ready.has_sp.2);
+        has_fp = keeps_fp ∙ ready.has_fp;
+      } in
+      record {
+        from =
+            run_is code keeps permitted
+              (forget_instruction (same_address (sym goes_on) (same_core after (rest still).from)));
+      }
+
+  -- The goal is reached from any ready core with these words in `r0` and `r1`.
+  abbrev pub WithPair : (to low high : ℕ) → Type 0
+  WithPair to low high =
+      (t : Core)
+      → t.view r0 ≡ low
+      → t.view r1 ≡ high
+      → Ready scope at_sp locals h.shared t
+      → At aim tree h to t
+
+  run_multiply : {pc next : ℕ} {s : Core}
+      → MultiplyLong {p = this.host.plugin} (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → WithPair next
+          (product_low this.host.plugin.word (s.view r0) (s.view r1) (s.view r2) (s.view r3))
+          (product_high this.host.plugin.word (s.view r0) (s.view r1) (s.view r2) (s.view r3))
+      → At aim tree h pc s
+  unfolding permits is_plain registers_after memory_after counter_after put
+  run_multiply code ready rest = run_view _ _ refl code.first refl refl refl refl refl ready λ s1.
+      run_view _ _ refl code.rest.first refl refl refl refl refl s1 λ s2.
+        run_view _ _ refl code.rest.rest.first refl refl refl refl refl s2 λ s3.
+          run_view _ _ refl code.rest.rest.rest.first refl refl refl refl refl s3 λ s4.
+            run_view _ _ refl code.rest.rest.rest.rest.first refl refl refl refl refl s4 λ s5.
+              run_view _ _ refl code.rest.rest.rest.rest.rest refl refl refl refl refl s5
+                λ s6. rest _ refl refl s6
+
+  pub run_long_operator : (operator : BinaryOp) {pc next : ℕ} {s : Core}
+      → LongOperator {p = this.host.plugin} operator (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → WithPair next
+          (long_low this.host.plugin.word operator (s.view r0) (s.view r1) (s.view r2) (s.view r3))
+          (long_high this.host.plugin.word operator (s.view r0) (s.view r1) (s.view r2) (s.view r3))
+      → At aim tree h pc s
+  unfolding permits is_plain registers_after memory_after counter_after put
+  run_long_operator (BinaryOp.add wrapping) code ready rest =
+      run_view _ _ refl code refl refl refl refl refl ready λ still. rest _ refl refl still
+  run_long_operator (BinaryOp.add strict) code ready rest =
+      run_view _ _ refl code refl refl refl refl refl ready λ still. rest _ refl refl still
+  run_long_operator (BinaryOp.sub wrapping) code ready rest =
+      run_view _ _ refl code refl refl refl refl refl ready λ still. rest _ refl refl still
+  run_long_operator (BinaryOp.sub strict) code ready rest =
+      run_view _ _ refl code refl refl refl refl refl ready λ still. rest _ refl refl still
+  run_long_operator (BinaryOp.mul wrapping) code ready rest = run_multiply code ready rest
+  run_long_operator (BinaryOp.mul strict) code ready rest = run_multiply code ready rest
+  run_long_operator bit_and code ready rest =
+      run_view _ _ refl code.first refl refl refl refl refl ready λ first.
+        run_view _ _ refl code.rest refl refl refl refl refl first λ second. rest _ refl refl second
+  run_long_operator bit_or code ready rest =
+      run_view _ _ refl code.first refl refl refl refl refl ready λ first.
+        run_view _ _ refl code.rest refl refl refl refl refl first λ second. rest _ refl refl second
+  run_long_operator bit_xor code ready rest =
+      run_view _ _ refl code.first refl refl refl refl refl ready λ first.
+        run_view _ _ refl code.rest refl refl refl refl refl first λ second. rest _ refl refl second
+  run_long_operator _ never _ _ = absurd never
+
+-- ## Loading and storing
+
+pub long_of : (repr : Repr) → is_long repr ≡ true → (signed : Bool) × (repr ≡ long_repr signed)
+long_of (long_repr signed) _ = (signed, refl)
+long_of _ never = absurd (cc only never)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- A word of a local's home, `offset` bytes in.
+  pub run_load_word :
+      (r : Register) (local : Local) (offset : ℕ) (from : Address) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → Is {p = this.host.plugin}
+          (load (word_width this.host.plugin.word) r from.base from.offset)
+          (placement_of (the_runner this) labels)
+          pc next
+      → local < length (local_types this.plan.f)
+      → effective this.host.plugin.word from s.view ≡ home_address this local + offset
+      → offset + word this ≤ place_size this local
+      → Ready scope at_sp locals h.shared s
+      → (Ready scope at_sp locals h.shared
+            (loaded r (W.read s.bytes (home_address this local + offset) (word this)) s)
+          → At aim tree h next
+              (loaded r (W.read s.bytes (home_address this local + offset) (word this)) s))
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after
+  run_load_word r local offset from {next = next} {s = s} scratch code exists address_is fits ready
+        rest =
+      record {
+        from = assume_valid λ valid.
+            let p = this.host.plugin in
+            let w = p.word in
+            let start = home_address this local + offset in
+            let size_is : width_bytes (word_width w) ≡ word this = word_width_bytes w in
+            let the_word = W.read s.bytes start (word this) in
+            let after_is : loaded r the_word s
+                ≡ after_op p (load (word_width w) r from.base from.offset) next s =
+              rw (address_is, size_is) refl in
+            let readable : (i : ℕ)
+                → i < word this
+                → (is_live {runner = the_runner this} s.view (start + i)
+                    && may_read (world_at this aim.frames tree h) (start + i))
+                  ≡ true =
+              λ i is_inside.
+                let a = start + i in
+                let inside : in_range (range (home_address this local) (place_size this local)) a
+                    ≡ true =
+                  of_in_part (range (home_address this local) (place_size this local)) a
+                    (omega only (is_inside, fits)) in
+                let is_own = (local_is_own ready.frame local a exists inside).0 in
+                let private = is_unreachable ready.frame valid.well_formed a (inl is_own) in
+                grind_qf only (private, own_is_live {this = this} ready a is_own) in
+            let fits_top =
+              fits_of_each {this = this} _ start (word this) (read_below {this = this} valid)
+                (word_is_positive w) readable in
+            run_is code (rw (scratch_is_not_sp r scratch) refl)
+              (rw (scratch_is_not_sp r scratch, address_is, size_is, fits_top)
+                (all_below_of_forall (word this) _ readable))
+              (forget_instruction
+                (same_core after_is (rest (ready_loaded r the_word scratch ready)).from));
+      }
+
+  -- The goal is reached once the two registers hold the value's words.
+  abbrev pub WithLong : (low high : Register) (to : ℕ) (value : Value) (s : Core) → Type 0
+  WithLong low high to value s =
+      (x y : ℕ)
+      → RepresentsLong this.plan.word x y value
+      → Ready scope at_sp locals h.shared (loaded high y (loaded low x s))
+      → At aim tree h to (loaded high y (loaded low x s))
+
+  pub run_load_long_home :
+      (low high : Register) (local : Local) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister low
+      → IsScratchRegister high
+      → LoadLong {p = this.host.plugin} this.plan low high
+          (copy local)
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → locals local ≡ some value
+      → WithLong low high next value s
+      → At aim tree h pc s
+  run_load_long_home low high local value {s = s} low_scratch high_scratch code ready is_value
+        rest =
+      let w = this.host.plugin.word in
+      let k = word this in
+      let home = home_address this local in
+      let from = home_of {p = this.host.plugin} this.plan local in
+      let held = ready.frame.has_values local value is_value in
+      let exists = held.can_hold.exists in
+      let (signed, is_repr) = long_of (local_repr this.plan local) code.fact in
+      let same_k : word_bytes this.plan.word ≡ k = same_word scope.prepared in
+      let place_is : place_size this local ≡ 2 * k =
+        ap (home_size this.plan.word) is_repr ∙ ap (λ n. 2 * n) same_k in
+      let at_home : effective w from s.view ≡ home =
+        home_at local exists (omega only (place_is, word_bytes_positive w)) ready in
+      let limit = frame_is_addressable ready in
+      let high_inside : in_range (range home (place_size this local)) (home + k) ≡ true =
+        of_in_part (range home (place_size this local)) (home + k)
+          (omega only (place_is, word_bytes_positive w)) in
+      let high_below = (local_is_own ready.frame local (home + k) exists high_inside).1 in
+      let x = W.read s.bytes (home + 0) k in
+      let y = W.read s.bytes (home + k) k in
+      let no_offset : home ≡ home + 0 = omega in
+      let represents : RepresentsLong this.plan.word x y value =
+        subst
+          (λ n.
+            RepresentsLong this.plan.word (W.read s.bytes (home + 0) n)
+              (W.read s.bytes (home + n) n) value)
+          same_k
+          (rw (← no_offset) (
+            held_long this h.shared (local_ty this.plan local) signed value s.bytes home is_repr
+              held.can_hold.is_typed held.holds)) in
+      run_load_word low local 0 from low_scratch code.code.first exists (at_home ∙ omega)
+        (omega only place_is) ready
+        λ ready1.
+          let at_high : effective w (plus w from k) (loaded low x s).view ≡ home + k =
+            same_effective w (plus w from k) s.view low x
+              (λ e. low_scratch.0 (sym (home_base {this = this} {scope = scope} local) ∙ e))
+            ∙ effective-plus w from s.view k (rw at_home (omega only (high_below, limit)))
+            ∙ ap (λ n. n + k) at_home in
+          run_load_word high local k (plus w from k) high_scratch code.code.rest exists at_high
+            (omega only place_is) ready1 λ ready2. rest x y represents ready2
+
+  pub run_load_long_constant :
+      (low high : Register) (ty : Ty) (bits : ℕ) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister low
+      → IsScratchRegister high
+      → LoadLong {p = this.host.plugin} this.plan low high
+          (const ty bits)
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → scalar_value (the_context this) ty bits ≡ some value
+      → WithLong low high next value s
+      → At aim tree h pc s
+  unfolding permits is_plain registers_after memory_after counter_after
+  run_load_long_constant low high ty bits value {s = s} low_scratch high_scratch code ready found
+        rest =
+      let w = this.host.plugin.word in
+      let x = W.wrap w (W.wrap w (W.wrap w bits)) in
+      let y = W.wrap w (W.wrap w (W.wrap w (bits / W.modulus w))) in
+      let (signed, is_repr) = long_of (repr_of this.plan.word this.plan.shapes ty) code.fact in
+      let represents : RepresentsLong this.plan.word x y value =
+        subst
+          (λ v.
+            RepresentsLong this.plan.word (W.wrap v (W.wrap v (W.wrap v bits)))
+              (W.wrap v (W.wrap v (W.wrap v (bits / W.modulus v)))) value)
+          this.has_word (long_constant this h.shared ty bits value signed found is_repr) in
+      let v1 = put s.view low x in
+      run_view labels (constant low (W.wrap w (W.wrap w bits))) v1
+        (rw (scratch_is_not_sp low low_scratch) refl) code.code.first
+        (rw (scratch_is_not_sp low low_scratch) refl) refl refl
+        (put-other s.view low x fp low_scratch.0) (put-other s.view low x sp low_scratch.1) ready
+        λ ready1.
+          run_view labels (constant high (W.wrap w (W.wrap w (bits / W.modulus w)))) (put v1 high y)
+            (rw (scratch_is_not_sp high high_scratch) refl) code.code.rest
+            (rw (scratch_is_not_sp high high_scratch) refl) refl refl
+            (put-other v1 high y fp high_scratch.0) (put-other v1 high y sp high_scratch.1) ready1
+            λ ready2. rest x y represents ready2
+
+  pub run_load_long :
+      (low high : Register) (source : Operand) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister low
+      → IsScratchRegister high
+      → LoadLong {p = this.host.plugin} this.plan low high source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read (the_context this) locals source ≡ some value
+      → WithLong low high next value s
+      → At aim tree h pc s
+  run_load_long low high (copy local) = run_load_long_home low high local
+  run_load_long low high (const ty bits) = run_load_long_constant low high ty bits
+
+  -- Stores `r0` and `r1` in the local's home: MIR's write of the value.
+  pub run_store_long : (local : Local) (value : Value) {pc next : ℕ} {s : Core}
+      → CanHold this local value
+      → StoreLong {p = this.host.plugin} this.plan local
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → RepresentsLong this.plan.word (s.view r0) (s.view r1) value
+      → ((t : Core)
+          → Ready scope at_sp (update locals local value) h.shared t
+          → At aim tree h next t)
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after
+  run_store_long local value {next = next} {s = s} can_hold code ready represents rest = record {
+    from = assume_valid λ valid.
+        let p = this.host.plugin in
+        let w = p.word in
+        let k = word this in
+        let home = home_address this local in
+        let to = home_of {p = p} this.plan local in
+        let exists = can_hold.exists in
+        let (signed, is_repr) = long_of (local_repr this.plan local) code.fact in
+        let same_k : word_bytes this.plan.word ≡ k = same_word scope.prepared in
+        let place_is : place_size this local ≡ 2 * k =
+          ap (home_size this.plan.word) is_repr ∙ ap (λ n. 2 * n) same_k in
+        let positive = word_bytes_positive w in
+        let at_home : effective w to s.view ≡ home =
+          home_at local exists (omega only (place_is, positive)) ready in
+        let limit = frame_is_addressable ready in
+        let inside : (a : ℕ)
+            → home ≤ a
+            → a < home + 2 * k
+            → in_range (range home (place_size this local)) a ≡ true =
+          λ a is_above is_below.
+            of_in_part (range home (place_size this local)) a
+              (omega only (place_is, is_above, is_below)) in
+        let high_below =
+          (local_is_own ready.frame local (home + k) exists
+            (inside (home + k) (omega only positive) (omega only positive))).1 in
+        let at_high : effective w (plus w to k) s.view ≡ home + k =
+          effective-plus w to s.view k (rw at_home (omega only (high_below, limit)))
+          ∙ ap (λ n. n + k) at_home in
+        let on_plugin : RepresentsLong w (s.view r0) (s.view r1) value =
+          subst (λ v. RepresentsLong v (s.view r0) (s.view r1) value) this.has_word represents in
+        let (x, low_is, high_is, held, size_is) =
+          long_holds this h.shared w (s.view r0) (s.view r1) value on_plugin in
+        let b2 = W.write s.bytes home k (s.view r0) in
+        let b4 = W.write b2 (home + k) k (s.view r1) in
+        let s2 : Core = record { view = s.view; bytes = b2 } in
+        let s4 : Core = record { view = s.view; bytes = b4 } in
+        let writable : (i : ℕ)
+            → i < 2 * k
+            → is_writable this.host.setting h.shared.memory h.touched (home + i) ≡ true =
+          λ i is_inside.
+            let a = home + i in
+            let private = is_unreachable ready.frame valid.well_formed a (
+              inl
+                (local_is_own ready.frame local a exists
+                  (inside a (omega only) (omega only is_inside))).0) in
+            grind_qf only private in
+        let bytes_are : (i : ℕ) → i < 2 * k → b4 (home + i) ≡ byte_of x i = λ i is_inside.
+          by_test (ltb i k)
+            (λ is_low.
+              let lower : i < k = grind_qf only is_low in
+              written-outside b2 (home + k) k (s.view r1) (home + i) (inl (omega only lower))
+              ∙ written-inside s.bytes home k (s.view r0) i lower
+              ∙ ap (λ n. byte_of n i) low_is
+              ∙ wrap_bytes w x i lower)
+            λ is_high.
+              let upper : k ≤ i = grind_qf only is_high in
+              let j = i - k in
+              ap b4 {x = home + i} {y = home + k + j} (omega only upper)
+              ∙ written-inside b2 (home + k) k (s.view r1) j (omega only (is_inside, upper))
+              ∙ ap (λ n. byte_of n j) high_is
+              ∙ wrap_bytes w (x / W.modulus w) j (omega only (is_inside, upper))
+              ∙ ap (λ m. byte_of (x / m) j) (sym (word_modulus w))
+              ∙ byte_of-div x k j
+              ∙ ap (byte_of x) {x = k + j} {y = i} (omega only upper) in
+        let has_value : HasValue scope h.shared b4 local value = record {
+          can_hold = can_hold;
+          fits = omega only (size_is, place_is);
+          holds = holds_moves _ held λ i is_inside. bytes_are i (omega only (is_inside, size_is));
+          is_extended = λ is_scalar. absurd (cc only (is_scalar, is_repr));
+        } in
+        let new_ready : Ready scope at_sp (update locals local value) h.shared s4 = record {
+          frame =
+              with_written ready.frame valid.well_formed local exists (update locals local value) b4
+                (λ address.
+                  by_test (in_range (range home (place_size this local)) address)
+                    (λ is_inside.
+                      inr (inr is_inside,
+                        (local_is_own ready.frame local address exists is_inside).1))
+                    λ is_outside.
+                      let apart : (address < home) ⊎ (home + 2 * k ≤ address) =
+                        by_test (ltb address home) (λ below. inl (grind_qf only below))
+                          λ above. inr (grind_qf only (is_outside, above, place_is)) in
+                      inl (
+                        written-outside b2 (home + k) k (s.view r1) address (elim apart [
+                          | inl below ↦ inl (omega only below)
+                          | inr above ↦ inr (omega only above)
+                        ])
+                        ∙ written-outside s.bytes home k (s.view r0) address (elim apart [
+                          | inl below ↦ inl below
+                          | inr above ↦ inr (omega only above)
+                        ])))
+                (λ l v found_l differ. update-other locals local value l v found_l differ)
+                λ v found_v.
+                  subst (λ it. HasValue scope h.shared b4 local it)
+                    (update-same locals local value v found_v) has_value;
+          has_sp = ready.has_sp;
+          has_fp = ready.has_fp;
+        } in
+        let after_low : s2 ≡ after_op p (store (word_width w) to.base to.offset r0) code.code.middle
+              s =
+          rw (at_home, word_width_bytes w) refl in
+        let after_high : s4 ≡ after_op p
+              (store (word_width w) (plus w to k).base (plus w to k).offset r1) next s2 =
+          rw (at_high, word_width_bytes w) refl in
+        let stored_high : At aim tree h code.code.middle s2 = record {
+          from =
+              run_is code.code.rest refl
+                (rw (at_high, word_width_bytes w,
+                    fits_of_each {this = this} _ (home + k) k (write_below {this = this} valid)
+                      (word_is_positive w)
+                      λ i is_inside.
+                        ap (is_writable this.host.setting h.shared.memory h.touched)
+                          {x = home + k + i} {y = home + (k + i)} (omega only)
+                        ∙ writable (k + i) (omega only is_inside))
+                  (all_below_of_forall k
+                    (λ i. is_writable this.host.setting h.shared.memory h.touched (home + k + i))
+                    λ i is_inside.
+                      ap (is_writable this.host.setting h.shared.memory h.touched)
+                        {x = home + k + i} {y = home + (k + i)} (omega only)
+                      ∙ writable (k + i) (omega only is_inside)))
+                (forget_instruction (same_core after_high (rest s4 new_ready).from));
+        } in
+        run_is code.code.first refl
+          (rw (at_home, word_width_bytes w,
+              fits_of_each {this = this} _ home k (write_below {this = this} valid)
+                (word_is_positive w) λ i is_inside. writable i (omega only is_inside))
+            (all_below_of_forall k
+              (λ i. is_writable this.host.setting h.shared.memory h.touched (home + i))
+              λ i is_inside. writable i (omega only is_inside)))
+          (forget_instruction (same_core after_low stored_high.from));
+  }
+
+-- ## Assignments
+
+pub long_is_binary :
+    {p : RattleCoreMachine.Plugin.Plugin} (operator : BinaryOp) {at : Placement p} {pc next : ℕ}
+    → LongOperator {p = p} operator at pc next
+    → IsLongBinary operator
+long_is_binary (BinaryOp.add wrapping) _ = tt
+long_is_binary (BinaryOp.add strict) _ = tt
+long_is_binary (BinaryOp.sub wrapping) _ = tt
+long_is_binary (BinaryOp.sub strict) _ = tt
+long_is_binary (BinaryOp.mul wrapping) _ = tt
+long_is_binary (BinaryOp.mul strict) _ = tt
+long_is_binary bit_and _ = tt
+long_is_binary bit_or _ = tt
+long_is_binary bit_xor _ = tt
+long_is_binary _ never = absurd never
+
+pub scratch : (r : Register) → ¬ (fp ≡ r) → ¬ (sp ≡ r) → IsScratchRegister r
+scratch _ not_fp not_sp = (not_fp, not_sp)
+
+mod _ {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (next : Value → Computation) where
+  -- A two-word value is no `maybe_nan`.
+  pub giving_long : (mode : Mode) (value : Value) {low high : ℕ}
+      → RepresentsLong this.plan.word low high value
+      → At aim (next value) h pc s
+      → At aim (run_action (gives_in mode value) >>= next) h pc s
+  giving_long any_nan (maybe_nan _ _) never _ = absurd never
+  giving_long any_nan _ _ _ = along (fault-bind next) at_fault
+  giving_long _ value _ rest = along (pure-bind value next) rest
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  -- MIR writes the value in `r0` and `r1` to the local, and the code stores them in its home.
+  pub finishes_long :
+      (aim : Aim this) (here : Position labels this) (local : Local) (value : Value)
+      (locals : Locals) (h : Heap) (t : Core) (rest : Flow → Computation) {pc to : ℕ}
+      → StoreLong {p = this.host.plugin} this.plan local (at labels this) pc to
+      → Ready here.scope here.scope.bottom locals h.shared t
+      → RepresentsLong this.plan.word (t.view r0) (t.view r1) value
+      → ((changed : Locals) (after : Heap) (u : Core)
+          → Ready here.scope here.scope.bottom changed after.shared u
+          → At aim (rest (normally changed)) after to u)
+      → At aim
+          (finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest)
+          h pc t
+  finishes_long aim here local value locals h t rest code ready represents after =
+      unless_fault _ λ flow gives.
+        let (changed, is_write, is_flow) =
+          bind_found (write (the_context this) (local_types this.plan.f) locals local value) _
+            gives in
+        let (ty, has_ty, is_typed) =
+          bind_found (get_elem? (local_types this.plan.f) local) _ is_write in
+        let (typed, same) =
+          only_if_found (has_type (the_context this) value ty) (update locals local value)
+            is_typed in
+        let can_hold : CanHold this local value = record {
+          exists = found_lt (local_types this.plan.f) local has_ty;
+          is_typed = rw has_ty typed;
+        } in
+        along (ap rest (sym (some-injective _ _ is_flow))) (
+          run_store_long labels local value can_hold code ready represents λ u stored_ready.
+            after changed h u
+              (subst (λ c. Ready here.scope here.scope.bottom c h.shared u) same stored_ready))
+
+  -- Both operands' words, the operator, and the store.
+  pub long_binary_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (operator : BinaryOp) (ty : Ty) (left right : Operand)
+      → (LongValue {p = this.host.plugin} this.plan operator left right
+            ▹ StoreLong {p = this.host.plugin} this.plan local)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.binary operator ty left right))
+  unfolding put
+  long_binary_performs aim here from to local operator ty left right code locals h s rest ready
+        after =
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      let first = read_as (the_context this) locals ty left in
+      let second = read (the_context this) locals right in
+      let w = this.host.plugin.word in
+      let is_long_op = long_is_binary operator code.first.rest.rest in
+      let r0_scratch = scratch r0 (λ e. cc only e) λ e. cc only e in
+      let r1_scratch = scratch r1 (λ e. cc only e) λ e. cc only e in
+      let r2_scratch = scratch r2 (λ e. cc only e) λ e. cc only e in
+      let r3_scratch = scratch r3 (λ e. cc only e) λ e. cc only e in
+      along (bind_assoc _ _ rest) (
+        along
+          (ap (λ action. run_action action >>= next)
+            (regroup first second (binary_value operator) (gives_in (binary_mode operator))))
+          (unless_undefined next (bind first λ a. bind second (binary_value operator a))
+            (gives_in (binary_mode operator))
+            λ result is_result.
+              let (a, has_a, applies_b) = bind_found first _ is_result in
+              let (b, has_b, applies) = bind_found second _ applies_b in
+              let (is_read, _) = read_typed this locals ty left a has_a in
+              run_load_long labels r0 r1 left a r0_scratch r1_scratch code.first.first ready is_read
+                λ x0 x1 a_is ready_a.
+                  run_load_long labels r2 r3 right b r2_scratch r3_scratch code.first.rest.first
+                    ready_a has_b
+                    λ y0 y1 b_is ready_b.
+                      run_long_operator labels operator code.first.rest.rest ready_b
+                        λ t has_low has_high ready_t.
+                          let agrees =
+                            subst
+                              (LongAgrees this.plan.word
+                                (long_low this.plan.word operator x0 x1 y0 y1)
+                                (long_high this.plan.word operator x0 x1 y0 y1))
+                              applies
+                              (long_agrees this.plan.word operator a b x0 x1 y0 y1 is_long_op a_is
+                                b_is) in
+                          let represents : RepresentsLong this.plan.word (t.view r0) (t.view r1)
+                              result =
+                            rw (has_low, has_high)
+                              (subst
+                                (λ v.
+                                  RepresentsLong this.plan.word (long_low v operator x0 x1 y0 y1)
+                                    (long_high v operator x0 x1 y0 y1) result)
+                                this.has_word agrees) in
+                          giving_long next (binary_mode operator) result represents (
+                            finishes_long aim here local result locals h t rest code.rest ready_t
+                              represents after)))
+
+  -- Every binary rvalue: on two-word numbers or on scalars that fit a word.
+  pub binary_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (operator : BinaryOp) (ty : Ty) (left right : Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.binary operator ty left right)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.binary operator ty left right))
+  binary_performs aim here from to local operator ty left right code =
+      let long_code =
+        LongValue {p = this.host.plugin} this.plan operator left right
+        ▹ StoreLong {p = this.host.plugin} this.plan local in
+      let word_code =
+        BinaryValue {p = this.host.plugin} this.plan operator ty left right
+        ▹ StoreScalar {p = this.host.plugin} this.plan local r0 in
+      by_test (is_long (repr_of this.plan.word this.plan.shapes ty))
+        (λ is_long_ty.
+          long_binary_performs aim here from to local operator ty left right
+            (subst (λ b. cond b long_code word_code (at labels this) from to) is_long_ty code))
+        λ not_long.
+          word_binary_performs labels this aim here from to local operator ty left right
+            (subst (λ b. cond b long_code word_code (at labels this) from to) not_long code)

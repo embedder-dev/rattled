@@ -1,0 +1,235 @@
+-- A device as a state machine, which is how chip models describe peripherals, and the device
+-- model that it gives. Each event is one step of the machine, so a free-running counter needs no
+-- closure over its internal steps. The same machine can answer both MIR's volatile accesses and an ISA's loads
+-- and stores, so a chip model never needs Rattle.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleBaremetal.Device use
+    DeviceEvent, DeviceModel, device_read, device_write, follows, follows_from
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil, append_assoc
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub has_any {ℓ} : {A : Type ℓ} → List A → Bool
+has_any [] = false
+has_any (_ ∷ _) = true
+
+pub false≢true : false ≡ true → ⊥
+false≢true p = subst (λ x. elim x [ true ↦ ⊥ | false ↦ Unit {0} ]) p tt
+
+pub has_any-append {ℓ} : {A : Type ℓ} (xs ys : List A) → has_any xs ≡ true
+    → has_any (xs ++ ys) ≡ true
+has_any-append [] ys h = absurd (false≢true h)
+has_any-append (x ∷ xs) ys h = refl
+
+pub both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b h = (refl, h)
+both_true false b h = absurd (false≢true h)
+
+pub either_false : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+either_false false b h = (refl, h)
+either_false true b h = absurd (false≢true (sym h))
+
+pub not_true : (a : Bool) → not a ≡ true → a ≡ false
+not_true false _ = refl
+not_true true h = absurd (false≢true h)
+
+pub record DeviceMachine : Type 1 where
+  pub State : Type 0
+  -- The states that it may be in after reset. There may be several, such as one for each
+  -- silicon revision that a proof covers.
+  pub reset : List State
+  pub reset_any : has_any reset ≡ true
+  pub owns : (address size : ℕ) → Bool
+  -- Each state that it may be in after one event: an access, one internal step, or one input or
+  -- output. None if it doesn't allow the event.
+  pub after : State → DeviceEvent → List State
+  -- The accesses that it refuses in a state, such as a read of a peripheral whose clock is off.
+  pub refuses : State → (address size : ℕ) → Bool
+  -- The writes that it refuses in a state because of their value, which a chip model makes
+  -- stuck, such as a configuration write while the peripheral runs.
+  pub refuses_write : State → (address size value : ℕ) → Bool
+  -- In any state, a read that it owns and doesn't refuse has an answer that fits its size.
+  pub answers : (state : State) (address size : ℕ) → owns address size ≡ true
+      → refuses state address size ≡ false
+      → (value : ℕ) × (value < 256 ^ size)
+        × (has_any (after state (device_read address size value)) ≡ true)
+  -- The interrupt lines that it raises in a state. Nothing reads them until interrupts land.
+  pub raises : State → (line : ℕ) → Bool
+
+mod _ (machine : DeviceMachine) where
+  abbrev pub step : List machine.State → DeviceEvent → List machine.State
+  step [] event = []
+  step (state ∷ rest) event = machine.after state event ++ step rest event
+
+  abbrev pub run_from : List machine.State → List DeviceEvent → List machine.State
+  run_from states [] = states
+  run_from states (event ∷ rest) = run_from (step states event) rest
+
+  -- The states that it may be in after a trace.
+  abbrev pub possible : List DeviceEvent → List machine.State
+  possible trace = run_from machine.reset trace
+
+  abbrev pub allows : List DeviceEvent → DeviceEvent → Bool
+  allows trace event = has_any (step (possible trace) event)
+
+  abbrev pub any_refuses : List machine.State → (address size : ℕ) → Bool
+  any_refuses [] _ _ = false
+  any_refuses (state ∷ rest) address size =
+      machine.refuses state address size || any_refuses rest address size
+
+  -- Faults if any state that the trace may have left it in refuses.
+  abbrev pub faults : List DeviceEvent → (address size : ℕ) → Bool
+  faults trace address size = any_refuses (possible trace) address size
+
+  abbrev pub any_refuses_write : List machine.State → (address size value : ℕ) → Bool
+  any_refuses_write [] _ _ _ = false
+  any_refuses_write (state ∷ rest) address size value =
+      machine.refuses_write state address size value || any_refuses_write rest address size value
+
+  abbrev pub faults_write : List DeviceEvent → (address size value : ℕ) → Bool
+  faults_write trace address size value = any_refuses_write (possible trace) address size value
+
+  pub run_from-snoc : (states : List machine.State) (trace : List DeviceEvent) (event : DeviceEvent)
+      → run_from states (trace ++ [ event ]) ≡ step (run_from states trace) event
+  run_from-snoc states [] event = refl
+  run_from-snoc states (first ∷ rest) event = run_from-snoc (step states first) rest event
+
+  pub possible_after : (seen rest : List DeviceEvent) → has_any (possible seen) ≡ true
+      → follows_from allows seen rest ≡ true → has_any (possible (seen ++ rest)) ≡ true
+  possible_after seen [] some _ = rw (append-nil seen) some
+  possible_after seen (event ∷ rest) _ followed =
+      let split = both_true (allows seen event) (follows_from allows (seen ++ [ event ]) rest) followed in
+      let now : has_any (possible (seen ++ [ event ])) ≡ true =
+          rw (run_from-snoc machine.reset seen event) split.0 in
+      rw (← append_assoc seen [ event ] rest) (possible_after (seen ++ [ event ]) rest now split.1)
+
+  pub possible_any : (trace : List DeviceEvent) → follows allows trace ≡ true
+      → has_any (possible trace) ≡ true
+  possible_any trace followed = possible_after [] trace machine.reset_any followed
+
+  pub answer_from : (states : List machine.State) → has_any states ≡ true
+      → (address size : ℕ) → machine.owns address size ≡ true
+      → any_refuses states address size ≡ false
+      → (value : ℕ) × (value < 256 ^ size)
+        × (has_any (step states (device_read address size value)) ≡ true)
+  answer_from [] none _ _ _ _ = absurd (false≢true none)
+  answer_from (state ∷ rest) _ address size owned refused =
+      let allowed = either_false (machine.refuses state address size)
+        (any_refuses rest address size) refused in
+      let it = machine.answers state address size owned allowed.0 in
+      (it.0, it.1,
+       has_any-append (machine.after state (device_read address size it.0))
+         (step rest (device_read address size it.0)) it.2)
+
+  abbrev pub of_machine : DeviceModel
+  of_machine = record {
+    owns = machine.owns;
+    allows = allows;
+    faults = faults;
+    faults_write = faults_write;
+    can_answer = λ trace followed address size owned refused.
+        answer_from (possible trace) (possible_any trace followed) address size owned refused;
+  }
+
+-- ---- Two machines as one
+
+-- The states of two machines, each paired with one state of the other.
+abbrev pub with_right {ℓ μ} : {A : Type ℓ} {B : Type μ} → B → List A → List (A × B)
+with_right _ [] = []
+with_right t (s ∷ rest) = (s, t) ∷ with_right t rest
+
+abbrev pub with_left {ℓ μ} : {A : Type ℓ} {B : Type μ} → A → List B → List (A × B)
+with_left _ [] = []
+with_left s (t ∷ rest) = (s, t) ∷ with_left s rest
+
+abbrev pub pairs {ℓ μ} : {A : Type ℓ} {B : Type μ} → List A → List B → List (A × B)
+pairs [] _ = []
+pairs (s ∷ rest) ts = with_left s ts ++ pairs rest ts
+
+pub has_any-with_right {ℓ μ} : {A : Type ℓ} {B : Type μ} (t : B) (xs : List A)
+    → has_any xs ≡ true → has_any (with_right t xs) ≡ true
+has_any-with_right _ [] h = absurd (false≢true h)
+has_any-with_right _ (_ ∷ _) _ = refl
+
+pub has_any-with_left {ℓ μ} : {A : Type ℓ} {B : Type μ} (s : A) (ys : List B)
+    → has_any ys ≡ true → has_any (with_left s ys) ≡ true
+has_any-with_left _ [] h = absurd (false≢true h)
+has_any-with_left _ (_ ∷ _) _ = refl
+
+pub has_any-pairs {ℓ μ} : {A : Type ℓ} {B : Type μ} (xs : List A) (ys : List B)
+    → has_any xs ≡ true → has_any ys ≡ true → has_any (pairs xs ys) ≡ true
+has_any-pairs [] _ h _ = absurd (false≢true h)
+has_any-pairs (s ∷ rest) ys _ some =
+    has_any-append (with_left s ys) (pairs rest ys) (has_any-with_left s ys some)
+
+-- Two machines whose registers don't overlap, such as a chip's peripherals and the core's NVIC, as
+-- one. An access goes to the machine that owns it, the first if both do. A tick, an input or an
+-- output is a step of either one, so each machine's internal steps interleave.
+mod _ (first second : DeviceMachine) where
+  abbrev pub JointState : Type 0
+  JointState = first.State × second.State
+
+  abbrev pub access_after : JointState → (address size : ℕ) → DeviceEvent → List JointState
+  access_after state address size event =
+      cond (first.owns address size) (with_right state.1 (first.after state.0 event))
+        (cond (second.owns address size) (with_left state.0 (second.after state.1 event)) [])
+
+  abbrev pub joint_after : JointState → DeviceEvent → List JointState
+  joint_after state (device_read address size value) =
+      access_after state address size (device_read address size value)
+  joint_after state (device_write address size value) =
+      access_after state address size (device_write address size value)
+  joint_after state event =
+      with_right state.1 (first.after state.0 event) ++ with_left state.0 (second.after state.1 event)
+
+  abbrev pub joint_refuses : JointState → (address size : ℕ) → Bool
+  joint_refuses state address size =
+      cond (first.owns address size) (first.refuses state.0 address size)
+        (second.refuses state.1 address size)
+
+  abbrev pub joint_refuses_write : JointState → (address size value : ℕ) → Bool
+  joint_refuses_write state address size value =
+      cond (first.owns address size) (first.refuses_write state.0 address size value)
+        (second.refuses_write state.1 address size value)
+
+  pub joint_answers : (state : JointState) (address size : ℕ)
+      → (first.owns address size || second.owns address size) ≡ true
+      → joint_refuses state address size ≡ false
+      → (value : ℕ) × (value < 256 ^ size)
+        × (has_any (joint_after state (device_read address size value)) ≡ true)
+  joint_answers state address size owned refused = go (first.owns address size) refl
+    where
+      go : (mine : Bool) → first.owns address size ≡ mine
+          → (value : ℕ) × (value < 256 ^ size)
+            × (has_any (joint_after state (device_read address size value)) ≡ true)
+      go true is_first =
+          let allowed = subst
+            (λ x. cond x (first.refuses state.0 address size) (second.refuses state.1 address size) ≡ false)
+            is_first refused in
+          let it = first.answers state.0 address size is_first allowed in
+          (it.0, it.1,
+           rw is_first
+             (has_any-with_right state.1 (first.after state.0 (device_read address size it.0)) it.2))
+      go false not_first =
+          let is_second = subst (λ x. (x || second.owns address size) ≡ true) not_first owned in
+          let allowed = subst
+            (λ x. cond x (first.refuses state.0 address size) (second.refuses state.1 address size) ≡ false)
+            not_first refused in
+          let it = second.answers state.1 address size is_second allowed in
+          (it.0, it.1,
+           rw (not_first, is_second)
+             (has_any-with_left state.0 (second.after state.1 (device_read address size it.0)) it.2))
+
+  abbrev pub join : DeviceMachine
+  join = record {
+    State = JointState;
+    reset = pairs first.reset second.reset;
+    reset_any = has_any-pairs first.reset second.reset first.reset_any second.reset_any;
+    owns = λ address size. first.owns address size || second.owns address size;
+    after = joint_after;
+    refuses = joint_refuses;
+    refuses_write = joint_refuses_write;
+    answers = joint_answers;
+    raises = λ state line. first.raises state.0 line || second.raises state.1 line;
+  }

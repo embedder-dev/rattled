@@ -1,0 +1,95 @@
+-- A protocol that allows only word reads of DBGMCU_IDCODE, as a check that `Protocol` can be met
+-- from the Lean model's facts: Lean's `State.load_idcode` says such a load ends at once, so it
+-- can't get stuck, and no sequence of such reads faults on the joint model.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true, ◌&&◌
+from std.HLevel use Unit-prop
+from std.Path use refl, subst, sym, ◌≡◌
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write, is_access
+from std.List use List, []
+from RattleBaremetal.Machine use both_true, false≢true, of_machine
+from RattleBaremetal.Platform use accesses_fault
+use ChipBridge.Bridge.{size_of}
+use ChipBridge.H5.{h5}
+use ChipThumb.Nvic.{xmodel}
+use ChipThumb.Protocol.{Protocol, Total, all_ok, load-free, no_faults}
+use Stm32h5.Platform.{of_size, to_word}
+from Stm32h5Lean.Chip.Machine.Device use DevTree-Total-ret
+from Stm32h5Lean.Stm32h5.Config use Choice-coded, Revision, Revision-profile-nat
+from Stm32h5Lean.Stm32h5.Platform.Platform use State-load
+from Stm32h5Lean.Stm32h5.Platform.State use Event-coded, Stm32h5-State
+from Stm32h5Lean.Stm32h5.Proofs.Access use State-load_idcode
+
+abbrev pub idcode : ℕ
+idcode = 1140998144
+
+abbrev pub reads_id : Unit {0} → DeviceEvent → Bool
+reads_id _ (device_read a z v) = eqb a idcode && eqb z 4
+reads_id _ device_tick = false
+reads_id _ (device_write a z v) = false
+reads_id _ (device_input c) = false
+reads_id _ (device_output c) = false
+
+pub only-reads : (b : Unit {0}) (e : DeviceEvent) → reads_id b e ≡ true → is_access e ≡ true
+only-reads b (device_read a z v) ok = refl
+only-reads b device_tick ok = absurd (false≢true ok)
+only-reads b (device_write a z v) ok = absurd (false≢true ok)
+only-reads b (device_input c) ok = absurd (false≢true ok)
+only-reads b (device_output c) ok = absurd (false≢true ok)
+
+-- The read's address and size, from the protocol's check.
+at-id : (a z : ℕ) → (eqb a idcode && eqb z 4) ≡ true → (a ≡ idcode) × (z ≡ 4)
+at-id a z ok =
+  let both = both_true (eqb a idcode) (eqb z 4) ok in
+  ((eqb-eq-true_iff a idcode).0 both.0, (eqb-eq-true_iff z 4).0 both.1)
+
+pub owned : (rev : Revision) (a z : ℕ) → (eqb a idcode && eqb z 4) ≡ true → (h5 rev).owns a z ≡ true
+owned rev a z ok =
+  let at = at-id a z ok in
+  subst (λ x. (h5 rev).owns x z ≡ true) (sym at.0)
+    (subst (λ y. (h5 rev).owns idcode y ≡ true) (sym at.1) refl)
+
+total : (rev : Revision) (s : Stm32h5-State)
+    → Total (Revision-profile-nat rev) (State-load s (to_word idcode) (of_size (size_of 4)))
+total rev s =
+  subst (λ t. Total (Revision-profile-nat rev) t) (sym (State-load_idcode s (to_word idcode) refl))
+    (DevTree-Total-ret ⦃cC = Choice-coded⦄ ⦃cE = Event-coded⦄)
+
+pub safe : (rev : Revision) (s : Stm32h5-State) (a z : ℕ) → (eqb a idcode && eqb z 4) ≡ true
+    → ChipBridge.Results.may_stick (Stm32h5.Platform.profile rev)
+        (Stm32h5.Platform.platform.load s a (size_of z)) ≡ false
+safe rev s a z ok =
+  let at = at-id a z ok in
+  subst (λ x. ChipBridge.Results.may_stick (Stm32h5.Platform.profile rev)
+      (Stm32h5.Platform.platform.load s x (size_of z)) ≡ false) (sym at.0)
+    (subst (λ y. ChipBridge.Results.may_stick (Stm32h5.Platform.profile rev)
+        (Stm32h5.Platform.platform.load s idcode (size_of y)) ≡ false) (sym at.1)
+      (load-free rev s idcode 4 (total rev s)))
+
+abbrev pub id_protocol : (rev : Revision) → Protocol rev
+id_protocol rev = record {
+  Bus = Unit {0};
+  start = tt;
+  ok = reads_id;
+  track = λ b _. b;
+  Inv = λ _ _. Unit {0};
+  inv_prop = λ _ _. Unit-prop;
+  inv_start = tt;
+  inv_step = λ _ _ _ _ _. tt;
+  inv_input = λ _ _ _ _ _ _. tt;
+  accesses_only = only-reads;
+  read_owned = λ b a z v ok. owned rev a z ok;
+  read_safe = λ b a z v s ok _. safe rev s a z ok;
+  read_keeps = λ _ _ _ _ _ _ _ _ _ _. tt;
+  write_owned = λ b a z v ok. absurd (false≢true ok);
+  write_safe = λ b a z v s ok _. absurd (false≢true ok);
+  write_keeps = λ b a z v s ok _ _ _. absurd (false≢true ok);
+}
+
+-- However many IDCODE reads a program makes, none faults.
+pub idcode_reads_never_fault : (rev : Revision) (events : List DeviceEvent)
+    → all_ok rev (id_protocol rev) tt events ≡ true
+    → accesses_fault (of_machine (xmodel rev)) [] events ≡ false
+idcode_reads_never_fault rev events ok = no_faults rev (id_protocol rev) events ok

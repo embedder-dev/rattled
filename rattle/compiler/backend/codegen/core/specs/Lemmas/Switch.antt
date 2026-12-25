@@ -1,0 +1,268 @@
+-- A switch's code, one arm at a time: the arms' labels, newest first, and the code that binds
+-- them in order.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.cm_backend.specs.Emits use Agrees, Codegen, Emits, Keeps, Piece, Uncounted, Writes
+from Rattle.cm_backend.specs.Labels use is_among, without
+from Rattle.cm_backend.specs.Lemmas.Bodies use lists_front
+from Rattle.cm_backend.specs.Lemmas.Emitting use emits_nothing, emits_weaker
+from Rattle.cm_backend.specs.Listing use Draft
+from Rattle.cm_backend.specs.Statements use CanJump, CountsBody, RunNesting
+from Rattle.cm_backend.specs.Switch use
+    ArmsLead, CountsArms, CountsArmsLead, arm_count, labels_down, labels_from
+from RattleCoreMachine.Plugin use Plugin
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLemmas.Results use OnOk
+from RattleCoreRefinement.Call use arms_room, body_room
+from RattleCoreRefinement.Fragments use Binds, JumpTo, Nothing, Placement, ◌▹◌
+from RattleCoreRefinement.Frame use Plan
+from RattleCoreRefinement.Statement use ArmsCode, BodyCode, Dispatch, Nesting, StatementCode
+from RattleCoreRefinement.Codegen use LoadScalar, as_scalar, operand_repr
+from RattleCoreRefinement.Frame use Repr, Scalar, scalar_repr
+from RattleCoreMachine.Ops use r0
+from Rattle.cm_backend.specs.Labels use Settles
+use RattleLanguage.Syntax as Mir
+from native.Bool use eqb
+from native.List use length
+from native.Nat use le_refl
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Writing
+
+pub writes_of : (a b : Codegen) (piece : Piece) → Emits a b piece → Writes a b piece
+writes_of a b piece emits = record { keeps = emits.keeps; grows = emits.grows; }
+
+pub writes_then : (a b c : Codegen) (first rest : Piece)
+    → Writes a b first
+    → Writes b c rest
+    → Writes a c (λ p plan. first p plan ▹ rest p plan)
+writes_then a b c first rest before after = record {
+  keeps = (
+    after.keeps.0
+      ∙ ap (λ (x : Codegen). record x {
+          listing = c.listing;
+          greatest_depth = c.greatest_depth;
+          room = c.room;
+          calls = c.calls;
+        })
+          before.keeps.0,
+    omega (before.keeps.1, after.keeps.1));
+  grows = λ plan agrees room p same at address placed.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym before.keeps.0) agrees in
+      let later = after.grows plan agrees_b room p same at address placed in
+      let earlier =
+        before.grows plan agrees (omega (after.keeps.1, room)) p same at address later.0 in
+      (earlier.0, record { middle = address (length b.listing.items); first = earlier.1; rest = later.1 });
+}
+
+pub writes_weaker : (a b : Codegen) (strong weak : Piece)
+    → Writes a b strong
+    → ((plan : Plan) → Agrees plan a → (p : Plugin) → p.word ≡ plan.word
+        → (at : Placement p) (from to : ℕ) → strong p plan at from to → weak p plan at from to)
+    → Writes a b weak
+writes_weaker a b strong weak writes weaken = record {
+  keeps = writes.keeps;
+  grows = λ plan agrees room p same at address placed.
+      let grown = writes.grows plan agrees room p same at address placed in
+      (grown.0, weaken plan agrees p same at _ _ grown.1);
+}
+
+pub writes_nothing_twice : (a b c : Codegen)
+    → Writes a b (λ _ _. Nothing) → Writes b c (λ _ _. Nothing) → Writes a c (λ _ _. Nothing)
+writes_nothing_twice a b c before after =
+    writes_weaker a c _ _ (writes_then a b c _ _ before after)
+      λ _ _ _ _ _ _ _ both. both.rest ∙ both.first
+
+pub writes_after_nothing : (a b c : Codegen) (piece : Piece)
+    → Writes a b (λ _ _. Nothing) → Writes b c piece → Writes a c piece
+writes_after_nothing a b c piece before after =
+    writes_weaker a c _ _ (writes_then a b c _ _ before after)
+      λ plan _ p _ at from to both. subst (λ x. piece p plan at x to) both.first both.rest
+
+pub writes_nothing_between : (a b c d : Codegen) (first rest : Piece)
+    → Writes a b first → Writes b c (λ _ _. Nothing) → Writes c d rest
+    → Writes a d (λ p plan. first p plan ▹ rest p plan)
+writes_nothing_between a b c d first rest before between after =
+    writes_then a b d _ _ before (writes_after_nothing b c d rest between after)
+
+pub can_jump_longer : (old new : Draft) (nesting : RunNesting)
+    → CanJump old nesting → length old.labels ≤ length new.labels → CanJump new nesting
+can_jump_longer old new nesting jumps more = λ i default inside. omega (jumps i default inside, more)
+
+-- ## The arms' labels
+
+pub oldest_is_among : (first count : ℕ) (rest : List ℕ)
+    → is_among first (labels_down first (suc count) ++ rest) ≡ true
+oldest_is_among first zero rest = grind_qf
+oldest_is_among first (suc count) rest = grind_qf (oldest_is_among first count rest)
+
+pub without_oldest : (first count : ℕ) (rest : List ℕ)
+    → without first (labels_down first (suc count) ++ rest) ≡ labels_down (suc first) count ++ rest
+without_oldest first zero rest = grind_qf
+without_oldest first (suc count) rest = grind_qf (without_oldest first count rest)
+
+-- ## The arms' code
+
+pub arms_start : (a : Codegen) (nesting : Nesting) (default finished : ℕ) (all : Mir.Arms)
+    (first : ℕ)
+    → Writes a a (ArmsLead nesting default finished all all first first)
+arms_start a nesting default finished all first =
+    writes_of a a _
+      (emits_weaker a a _ _ (emits_nothing a)
+        λ plan _ p _ at from middle same to code.
+          subst
+            (λ x.
+              ArmsCode {p = p} plan nesting default finished all
+                (labels_from first (arm_count all)) at x to)
+            same code)
+
+pub arms_step : (a b c d e : Codegen) (nesting : Nesting) (default finished : ℕ)
+    (all : Mir.Arms) (keys : List ℕ) (body : Mir.Body) (rest : Mir.Arms) (first next : ℕ)
+    → Writes a b (ArmsLead nesting default finished all (Mir.arm keys body rest) first next)
+    → Writes b c (λ _ _. Binds next)
+    → Emits c d (λ p plan. BodyCode {p = p} plan nesting body)
+    → Emits d e (λ _ _. JumpTo finished)
+    → Writes a e (ArmsLead nesting default finished all rest first (suc next))
+arms_step a b c d e nesting default finished all keys body rest first next lead binds code jump =
+    writes_weaker a e _ _
+      (writes_then a d e _ _
+        (writes_then a c d _ _ (writes_then a b c _ _ lead binds) (writes_of c d _ code))
+        (writes_of d e _ jump))
+      λ plan _ p _ at from middle step to later.
+        step.first.first.first to
+          (record {
+            middle = step.first.middle;
+            first = step.first.first.rest;
+            rest = record {
+              middle = step.middle;
+              first = step.first.rest;
+              rest = record { middle = middle; first = step.rest; rest = later };
+            };
+          })
+
+-- ## What the arms' calls take
+
+pub counts_arms_start : (a : Codegen) (whole : Mir.Arms) → CountsArmsLead a a whole whole
+counts_arms_start a whole = record {
+  room = λ _ _ _ _. refl;
+  more = ([], sym (append-nil a.calls));
+  shrinks = λ plan _ p _. le_refl (arms_room {p = p} plan whole);
+  listed = λ _ _ _ _ _ _ _ _ _ arms. arms;
+}
+
+pub counts_arms_step : (a b c d e : Codegen) (whole : Mir.Arms) (keys : List ℕ) (body : Mir.Body)
+    (rest : Mir.Arms)
+    → Keeps a b
+    → CountsArmsLead a b whole (Mir.arm keys body rest)
+    → Uncounted b c → Keeps b c
+    → CountsBody c d body
+    → Uncounted d e
+    → CountsArmsLead a e whole rest
+counts_arms_step a b c d e whole keys body rest kab lead binds kbc code jump = record {
+  room = λ plan agrees p same.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym kab.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym kbc.0) agrees_b in
+      let before = lead.room plan agrees p same in
+      let now = code.room plan agrees_c p same in
+      omega (before, now, binds.0, jump.0);
+  more =
+      (lead.more.0 ++ code.more.0,
+        rw (jump.1, code.more.1, binds.1, lead.more.1, append_assoc) refl);
+  shrinks = λ plan agrees p same.
+      let before = lead.shrinks plan agrees p same in
+      omega (before);
+  listed = λ lists Pointers all plan agrees p same bound fits arms.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym kab.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym kbc.0) agrees_b in
+      let all_d = rw jump.1 at all in
+      let all_b = lists_front lists Pointers b.calls code.more.0 (rw (code.more.1, binds.1) at all_d) in
+      let before = lead.shrinks plan agrees p same in
+      let listed = code.listed lists Pointers all_d plan agrees_c p same bound (omega (before, fits)) in
+      lead.listed lists Pointers all_b plan agrees p same bound fits (listed, arms);
+}
+
+pub counts_arms_end : (a b c d : Codegen) (whole : Mir.Arms) (body : Mir.Body)
+    → Keeps a b
+    → CountsArmsLead a b whole (Mir.otherwise body)
+    → Uncounted b c → Keeps b c
+    → CountsBody c d body
+    → CountsArms a d whole
+counts_arms_end a b c d whole body kab lead binds kbc code = record {
+  room = λ plan agrees p same.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym kab.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym kbc.0) agrees_b in
+      let before = lead.room plan agrees p same in
+      let now = code.room plan agrees_c p same in
+      omega (before, now, binds.0);
+  more =
+      (lead.more.0 ++ code.more.0, rw (code.more.1, binds.1, lead.more.1, append_assoc) refl);
+  listed = λ lists Pointers all plan agrees p same bound fits.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym kab.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym kbc.0) agrees_b in
+      let all_b = lists_front lists Pointers b.calls code.more.0 (rw (code.more.1, binds.1) at all) in
+      let before = lead.shrinks plan agrees p same in
+      let listed = code.listed lists Pointers all plan agrees_c p same bound (omega (before, fits)) in
+      lead.listed lists Pointers all_b plan agrees p same bound fits listed;
+}
+
+-- A fact that follows from what holds on success, holds on success.
+pub on_ok_then {ℓ} : {T E : Type 0} (result : Result T E) (Fact Then : Type ℓ)
+    → OnOk result Fact → (Fact → Then) → OnOk result Then
+on_ok_then (Ok _) Fact Then fact step = step fact
+on_ok_then (Err _) Fact Then fact step = tt
+
+-- ## The whole switch
+
+pub switch_code : (a b c d e f g h : Codegen) (nesting : Nesting) (source : Mir.Operand)
+    (kind : Scalar) (arms : Mir.Arms) (finished default first : ℕ)
+    → Writes a b (λ _ _. Nothing)
+    → Writes b c (λ _ _. Nothing)
+    → ((plan : Plan) → Agrees plan c
+        → (p : Plugin) → operand_repr {p = p} plan source ≡ scalar_repr kind)
+    → Emits c d (λ p plan. LoadScalar {p = p} plan r0 source)
+    → Writes d e (λ _ _. Nothing)
+    → Emits e f (λ p plan. Dispatch {p = p} kind arms (labels_from first (arm_count arms)) default)
+    → Writes f g
+        (λ p plan.
+          ArmsCode {p = p} plan nesting default finished arms (labels_from first (arm_count arms)))
+    → Writes g h (λ _ _. Binds finished)
+    → Settles a.listing h.listing
+    → Emits a h (λ p plan. StatementCode {p = p} plan nesting (Mir.switch source arms))
+switch_code a b c d e f g h nesting source kind arms finished default first
+    opening_finished opening_default is_scalar load opening dispatch bodies closing settles =
+    let opened = writes_nothing_twice a b c opening_finished opening_default in
+    let loaded = writes_after_nothing a c d _ opened (writes_of c d _ load) in
+    let dispatched = writes_nothing_between a d e f _ _ loaded opening (writes_of e f _ dispatch) in
+    let whole = writes_then a g h _ _ (writes_then a f g _ _ dispatched bodies) closing in
+    record {
+      keeps = whole.keeps;
+      settles = settles;
+      grows = λ plan agrees room p same at address placed.
+          let grown = whole.grows plan agrees room p same at address placed in
+          let agrees_c : Agrees plan c = subst (Agrees plan) (sym opened.keeps.0) agrees in
+          let is = is_scalar plan agrees_c p in
+          let code = grown.1 in
+          (grown.0, record {
+            label = finished;
+            code = record {
+              label = default;
+              code = (labels_from first (arm_count arms), record {
+                middle = code.first.middle;
+                first = record {
+                  fact = rw is refl;
+                  code =
+                      subst
+                        (λ (repr : Repr).
+                          ◌▹◌ {p = p} (LoadScalar {p = p} plan r0 source)
+                            (Dispatch {p = p} (as_scalar repr) arms
+                              (labels_from first (arm_count arms)) default)
+                            at (address (length a.listing.items)) code.first.middle)
+                        (sym is) code.first.first;
+                };
+                rest = record { middle = code.middle; first = code.first.rest; rest = code.rest };
+              });
+            };
+          });
+    }

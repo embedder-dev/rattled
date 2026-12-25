@@ -1,0 +1,164 @@
+-- `SubsetMonotone`: where the smaller machine is live, each step of the larger one is a step of
+-- the smaller one, through states equal but for the rest of the running instruction. Twin of
+-- lean/Chip/Proofs/Subset.lean.
+use Chip.Base.Lts.{Always, Reachable, Steps}
+use Chip.Machine.Device.{Platform-Extends, Yields-of_extends}
+use Chip.Machine.Machine.{
+  Config, Core-Extends, Label, Live, Pending, RunExtends, State, State-Extends, Step, fenced,
+  machine,
+}
+use Chip.Machine.Request.{CoreTree}
+use Chip.Machine.Tree.{Extends, Extends-refl, Unmodelled, ask, ret, stuck}
+use Chip.Theory.Theorems.{SubsetMonotone}
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+RunExtends-refl : {C R : Type 0} (r : Option (CoreTree C R)) → RunExtends r r
+RunExtends-refl none = RunExtends.idle
+RunExtends-refl (some t) = RunExtends.running (Extends-refl t)
+
+idle_inv : {C R : Type 0} {r : Option (CoreTree C R)} → RunExtends r none → r ≡ none
+idle_inv RunExtends.idle = refl
+
+ret_inv : {C R : Type 0} {r : Option (CoreTree C R)} {a : R}
+    → RunExtends r (some (ret a))
+    → ((w : Unmodelled) → r ≢ some (stuck w))
+    → r ≡ some (ret a)
+ret_inv (RunExtends.running (Extends.stuck {w = w})) live = absurd (live w refl)
+ret_inv (RunExtends.running Extends.ret) live = refl
+
+ask_inv : {C R : Type 0} {r : Option (CoreTree C R)} {q : _} {k' : _ → CoreTree C R}
+    → RunExtends r (some (ask q k'))
+    → ((w : Unmodelled) → r ≢ some (stuck w))
+    → (k : _ → CoreTree C R) × (r ≡ some (ask q k)) × ((a : _) → Extends (k a) (k' a))
+ask_inv (RunExtends.running (Extends.stuck {w = w})) live = absurd (live w refl)
+ask_inv (RunExtends.running (Extends.ask {k = k} h)) live = (k, refl, h)
+
+run_at : {C R S : Type 0} {sS sL : State C R S} {r : Option (CoreTree C R)}
+    → State-Extends sS sL
+    → sL.run ≡ r
+    → RunExtends sS.run r
+run_at {sS = sS} x p = subst (λ v. RunExtends sS.run v) p x.run
+
+back_step : {C E P R S : Type 0} {small large : Config C E P R S}
+    → small.profile ≡ large.profile
+    → small.lateWrite ≡ large.lateWrite
+    → Core-Extends small.core large.core
+    → Platform-Extends small.platform large.platform
+    → {sS sL tL : State C R S} {l : Label E P} → State-Extends sS sL
+    → Live small sS
+    → Step large sL l tL
+    → (tS : State C R S) × Step small sS l tS × State-Extends tS tL
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.start idle) =
+    (record sS { run = some (small.core.cycle sS.regs (small.platform.irq sS.dev)) },
+      Step.start (idle_inv (run_at x idle)),
+      record {
+        regs = x.regs;
+        dev = x.dev;
+        queue = x.queue;
+        run = RunExtends.running (
+            rw (fun_ext (plat.irq sS.dev), x.dev, ← x.regs)
+              (core sS.regs (large.platform.irq sL.dev)));
+      })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.commit {r = r} done) =
+    (record sS { regs = r; run = none }, Step.commit (ret_inv (run_at x done) live.run),
+      record { regs = refl; dev = x.dev; queue = x.queue; run = RunExtends.idle })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.any {n = n} asks le) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 n) }, Step.any i.1 le,
+      record { regs = x.regs; dev = x.dev; queue = x.queue; run = RunExtends.running (i.2 n) })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.choice {b = b} asks ok) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 b) }, Step.choice i.1 (rw prof ok),
+      record { regs = x.regs; dev = x.dev; queue = x.queue; run = RunExtends.running (i.2 b) })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.load {a = a} {z = z} {v = v} {d = d} asks clear answer) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 v); dev = d },
+      Step.load i.1 (rw (x.queue, fun_ext plat.block) clear) (
+        Yields-of_extends (plat.load sS.dev a z) (live.load a z i.0 i.1) (rw (prof, x.dev) answer)),
+      record { regs = x.regs; dev = refl; queue = x.queue; run = RunExtends.running (i.2 v) })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.store {a = a} {z = z} {v = v} {d = d} asks clear answer) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 tt); dev = d },
+      Step.store i.1 (rw (x.queue, fun_ext plat.block) clear) (
+        Yields-of_extends (plat.store sS.dev a z v) (live.store a z v i.0 i.1)
+          (rw (prof, x.dev) answer)),
+      record { regs = x.regs; dev = refl; queue = x.queue; run = RunExtends.running (i.2 tt) })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.storeLate {a = a} {z = z} {v = v} asks device lw) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 tt); queue = sS.queue ++ [ Pending.write a z v ] },
+      Step.storeLate i.1 (rw (plat.device a) device) (rw (prof, late) lw),
+      record {
+        regs = x.regs;
+        dev = x.dev;
+        queue = ap (λ q. q ++ [ Pending.write a z v ]) x.queue;
+        run = RunExtends.running (i.2 tt);
+      })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.dmb asks) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 tt); queue = fenced sS.queue }, Step.dmb i.1,
+      record {
+        regs = x.regs;
+        dev = x.dev;
+        queue = ap fenced x.queue;
+        run = RunExtends.running (i.2 tt);
+      })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.dsb asks empty) =
+    let i = ask_inv (run_at x asks) live.run in
+    (record sS { run = some (i.0 tt) }, Step.dsb i.1 (x.queue ∙ empty),
+      record { regs = x.regs; dev = x.dev; queue = x.queue; run = RunExtends.running (i.2 tt) })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.land {a = a} {z = z} {v = v} {rest = rest} {d = d} oldest answer) =
+    (record sS { dev = d; queue = rest },
+      Step.land (x.queue ∙ oldest) (
+        Yields-of_extends (plat.store sS.dev a z v) (live.land a z v rest (x.queue ∙ oldest))
+          (rw (prof, x.dev) answer)),
+      record { regs = x.regs; dev = refl; queue = refl; run = x.run })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.unfence {rest = rest} oldest) =
+    (record sS { queue = rest }, Step.unfence (x.queue ∙ oldest),
+      record { regs = x.regs; dev = x.dev; queue = refl; run = x.run })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.platform {d = d} step) =
+    (record sS { dev = d },
+      Step.platform (Yields-of_extends (plat.step sS.dev) live.platform (rw (prof, x.dev) step)),
+      record { regs = x.regs; dev = refl; queue = x.queue; run = x.run })
+back_step {small = small} {large = large} prof late core plat {sS = sS} {sL = sL} x live
+      (Step.input {x = e} {d = d} step) =
+    (record sS { dev = d },
+      Step.input (Yields-of_extends (plat.input sS.dev e) (live.input e) (rw (prof, x.dev) step)),
+      record { regs = x.regs; dev = refl; queue = x.queue; run = x.run })
+
+-- Along the larger machine's run, from a state that the smaller one reaches.
+back_steps : {C E P R S : Type 0} {small large : Config C E P R S}
+    → small.profile ≡ large.profile
+    → small.lateWrite ≡ large.lateWrite
+    → Core-Extends small.core large.core
+    → Platform-Extends small.platform large.platform
+    → {s : State C R S} → Always (machine small) s (Live small)
+    → {sL t : State C R S} {ls : List (Label E P)} (sS : State C R S)
+    → Reachable (machine small) s sS
+    → State-Extends sS sL
+    → Steps (machine large) sL ls t
+    → (t' : State C R S) × Steps (machine small) sS ls t' × State-Extends t' t
+back_steps prof late core plat always sS reach x Steps.nil = (sS, Steps.nil, x)
+back_steps prof late core plat always sS reach x (Steps.cons st rest) =
+    let b = back_step prof late core plat x (always sS reach) st in
+    let r = back_steps prof late core plat always b.0 (Reachable.step reach b.1) b.2 rest in
+    (r.0, Steps.cons b.1 r.1, r.2)
+
+pub subsetMonotone : SubsetMonotone
+subsetMonotone C E P R S small large prof late core plat s always ls t h =
+    back_steps prof late core plat always s Reachable.start
+      (record { regs = refl; dev = refl; queue = refl; run = RunExtends-refl s.run }) h

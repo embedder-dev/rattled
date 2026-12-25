@@ -1,0 +1,175 @@
+Synthetic test input. It imitates the shape of pdftotext -layout output of the Armv8-M manual,
+with pseudocode written for these tests in ASL style. It is not text from the manual.
+
+E2.1.1   Shared pseudocode
+
+      // AddWithCarry()
+      // ==============
+
+      (bits(N), bit, bit) AddWithCarry(bits(N) x, bits(N) y, bit carry_in)
+          unsigned_sum = UInt(x) + UInt(y) + UInt(carry_in);
+          signed_sum = SInt(x) + SInt(y) + UInt(carry_in);
+          result = unsigned_sum<N-1:0>; // same value as signed_sum<N-1:0>
+          carry_out = if UInt(result) == unsigned_sum then '0' else '1';
+          overflow = if SInt(result) == signed_sum then '0' else '1';
+          return (result, carry_out, overflow);
+
+      // LSL_C()
+      // =======
+
+      (bits(N), bit) LSL_C(bits(N) x, integer shift)
+          assert shift > 0;
+          extended_x = x : Zeros(shift);
+          result = extended_x<N-1:0>;
+          carry_out = extended_x<N>;
+          return (result, carry_out);
+
+      // Shift_C()
+      // =========
+
+      (bits(N), bit) Shift_C(bits(N) value, SRType srtype, integer amount, bit carry_in)
+          assert !(srtype == SRType_RRX && amount != 1);
+          if amount == 0 then
+              (result, carry_out) = (value, carry_in);
+          else
+              case srtype of
+                  when SRType_LSL
+                      (result, carry_out) = LSL_C(value, amount);
+                  otherwise
+                      UNPREDICTABLE;
+          return (result, carry_out);
+
+      // Shift()
+      // =======
+
+      bits(N) Shift(bits(N) value, SRType srtype, integer amount, bit carry_in)
+          (result, -) = Shift_C(value, srtype, amount, carry_in);
+          return result;
+
+      // DecodeImmShift()
+      // ================
+
+      (SRType, integer) DecodeImmShift(bits(2) srtype, bits(5) imm5)
+          case srtype of
+              when '00'
+                  shift_t = SRType_LSL;  shift_n = UInt(imm5);
+              when '01'
+                  shift_t = SRType_LSR;  shift_n = if imm5 == '00000' then 32 else UInt(imm5);
+              otherwise
+                  shift_t = SRType_ROR;  shift_n = UInt(imm5);
+          return (shift_t, shift_n);
+
+      // R[] - non-assignment form
+      // =========================
+
+      // R[]
+      // ===
+
+      bits(32) R[integer n]
+          assert n >= 0 && n <= 15;
+          if n == 15 then
+              result = _R[15] + 4;
+          else
+              result = _R[n];
+          return result;
+
+      // R[]
+      // ===
+
+      R[integer n] = bits(32) value
+          assert n >= 0 && n <= 14;
+          _R[n] = value;
+          return;
+
+      // ConditionPassed()
+      // =================
+
+      boolean ConditionPassed()
+          return TRUE;
+
+      // InITBlock()
+      // ===========
+
+      boolean InITBlock()
+          return ITSTATE.IT<3:0> != '0000';
+
+      // ALUWritePC()
+      // ============
+
+      ALUWritePC(bits(32) address)
+          _R[15] = address<31:1>:'0';
+
+C2.4.3   ADD (register)
+Add (register) adds a register value and an optionally-shifted register value.
+
+T1
+Armv8-M
+    15 14 13 12 11 10  9  8  7  6  5  4  3  2  1  0
+     0  0  0  1  1  0   0    Rm       Rn       Rd
+
+ADDS <Rd>, <Rn>, <Rm>
+
+Decode for this encoding
+
+      d = UInt(Rd);  n = UInt(Rn);  m = UInt(Rm);  setflags = !InITBlock();
+      (shift_t, shift_n) = (SRType_LSL, 0);
+
+T3
+Armv8-M Main Extension only
+    15 14 13 12 11 10  9  8  7  6  5  4  3  2  1  0 15 14 13 12 11 10  9  8  7  6  5  4  3  2  1  0
+     1  1  1  0  1  0   1 1   0 0   0 S      Rn     (0)  imm3        Rd      imm2  type      Rm
+
+Decode for this encoding
+
+      if Rd == '1111' && S == '1' then SEE "CMN (register)";
+      d = UInt(Rd);  n = UInt(Rn);  m = UInt(Rm);  setflags = (S == '1');
+      (shift_t, shift_n) = DecodeImmShift(type, imm3:imm2);
+      if d == 13 || (d == 15 && S == '0') || n == 15 || m IN {13,15} then UNPREDICTABLE;
+
+Assembler symbols
+<Rd>     Is the general-purpose destination register.
+
+Operation
+
+      if ConditionPassed() then
+          EncodingSpecificOperations();
+          shifted = Shift(R[m], shift_t, shift_n, APSR.C);
+          (result, carry, overflow) = AddWithCarry(R[n], shifted, '0');
+          if d == 15 then
+              ALUWritePC(result);
+          else
+              R[d] = result;
+              if setflags then
+                  APSR.N = result<31>;
+                  APSR.Z = IsZeroBit(result);
+                  APSR.C = carry;
+                  APSR.V = overflow;
+
+Exceptions
+None.
+
+C2.4.150   SDIV
+Signed Divide divides a 32-bit signed integer register value by a 32-bit signed integer register value.
+
+T1
+Armv8-M Main Extension only
+    15 14 13 12 11 10  9  8  7  6  5  4  3  2  1  0 15 14 13 12 11 10  9  8  7  6  5  4  3  2  1  0
+     1  1  1  1  1  0   1 1   1 0   0 1      Rn     (1)(1)(1)(1)     Rd       1 1   1 1      Rm
+
+Decode for this encoding
+
+      d = UInt(Rd);  n = UInt(Rn);  m = UInt(Rm);
+      if d IN {13,15} || n IN {13,15} || m IN {13,15} then UNPREDICTABLE;
+
+Operation
+
+      if ConditionPassed() then
+          EncodingSpecificOperations();
+          if SInt(R[m]) == 0 then
+              if IntegerZeroDivideTrappingEnabled() then
+                  GenerateIntegerZeroDivide();
+              else
+                  result = 0;
+          else
+              result = RoundTowardsZero(Real(SInt(R[n])) / Real(SInt(R[m])));
+          R[d] = result<31:0>;

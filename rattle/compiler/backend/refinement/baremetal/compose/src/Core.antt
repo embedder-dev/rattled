@@ -1,0 +1,212 @@
+-- What the shared core proves on bare metal (`CoreImplementsAnyway`, over the Core Machine): every
+-- function is implemented, for any amounts of stack that cover the frames that the core reported,
+-- and whatever interrupt handlers do below sp.
+--
+-- `IsCore` is what the core's generator gives for the program: room for a link and a saved `fp` in
+-- every frame, and for each call the plan that its callee's code was compiled from (`Planned`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Compose use reaches_anyway_then
+from RattleBaremetalHandlers.Reaching use ReachesAnyway, arrives, assumes
+from RattleBaremetalHandlers.Within use
+    CallsOver, CoreImplementsAnyway, HasRoomOver, ImplementsAnyway, SimulationAnyway
+from RattleBaremetalStack.Frames use Covers, Frames, contains
+from RattleCoreMachine.Machine use view
+from RattleCoreMachine.Ops use sp, word_bytes
+from RattleCoreRefinement.Activation use Activation, Host, ListsPointers, context_with, runner_of
+from RattleCoreRefinement.Call use BodyListed, body_room, frame_size
+from RattleCoreRefinement.Continuations use CallsOn
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use IsHoused, Plan, ShapeId, locals_depth
+from RattleCoreRefinement.Function use SimulationOn, simulates
+from RattleCoreRefinement.Leaves use function_leaves
+from RattleCoreRefinement.Running use placement_of, the_processor
+from RattleCoreRefinement.Shapes use AreSound
+from RattleCoreRefinement.Statement use FunctionCode
+from RattleDenotation.Denotation use can_start, context_of
+from RattleFunction.Agreement use IsWellFormedOn
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit
+from RattleFunction.Processor use Processor
+from RattleFunction.Simulation use State
+from RattleLanguage.Syntax use FunctionId, Local, local_types
+from RattleLanguage.Types use Concrete, Environment
+from native.List use length
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (host : Host) (frames : Frames) where
+  -- The stack pointer, in the core's registers.
+  abbrev pub core_sp : host.plugin.chip.Registers → ℕ
+  core_sp registers = view host.plugin registers sp
+
+  -- What the generator gives for one call of a function that it compiled: the plan, and the code
+  -- at the entry.
+  pub record Planned (site : CallSite) (start : State (the_processor (runner_of host))) : Type 1
+      where
+    pub plan : Plan
+    pub environment : Environment
+    pub labels : Label → ℕ
+    pub to : ℕ
+    pub has_word : plan.word ≡ host.plugin.word
+    pub has_function : host.setting.program.functions site.callee.id ≡ some plan.f
+    pub has_context :
+        context_of host.setting.program.declarations plan.f site.callee.generic_args
+        ≡ some (context_with host environment)
+    pub Describes : ShapeId → Concrete → Type 0
+    pub has_shapes : AreSound plan.shapes (context_with host environment) Describes
+    pub has_reprs : (local : Local) → local < length (local_types plan.f) → IsHoused plan local
+    pub has_locals : locals_depth plan ≤ plan.greatest_depth
+    pub has_temporaries : plan.room ≤ plan.greatest_depth
+    pub is_whole : plan.greatest_depth % word_bytes host.plugin.word ≡ 0
+    pub has_started : can_start (context_with host environment) plan.f ≡ true
+    -- The frame that the core reported, and the functions that it may call.
+    pub has_frame : frame_size {p = host.plugin} plan ≡ frames.frame site.callee.id
+    pub has_calls :
+        BodyListed {p = host.plugin} plan (contains (frames.calls site.callee.id))
+          (ListsPointers host.setting.image (contains (frames.calls site.callee.id)))
+          (body_room {p = host.plugin} plan plan.f.body) plan.f.body
+    pub code :
+        FunctionCode {p = host.plugin} plan (placement_of (runner_of host) labels)
+          (host.plugin.chip.program_counter start.cpu.registers) to
+
+  -- What the core's generator gives for the program.
+  pub record IsCore : Type 1 where
+    pub has_link : (id : FunctionId) → 2 * word_bytes host.plugin.word ≤ frames.frame id
+    pub planned : (site : CallSite) (start : State (the_processor (runner_of host)))
+        → IsEntry (the_processor (runner_of host)) host.setting site start
+        → Planned site start
+
+  mod _ (spare : ℕ) (need : FunctionId → ℕ) (covers : Covers frames need) (core : IsCore) where
+    abbrev P : Processor
+    P = the_processor (runner_of host)
+
+    -- A call that the caller lists, with room for the callee.
+    abbrev Allowed : FunctionId → CallSite → State P → Type 0
+    Allowed caller site now =
+        HasRoomOver P host.setting core_sp spare need site now
+        × (contains (frames.calls caller) site.callee.id ≡ true)
+
+    -- The call, as an activation of its plan, once its start is known to be well formed.
+    abbrev activation : (site : CallSite) (start : State P)
+        → IsEntry P host.setting site start
+        → HasRoomOver P host.setting core_sp spare need site start
+        → Planned site start
+        → IsWellFormedOn host.plugin.target host.setting start.memory start.cpu.bytes
+        → Activation
+    activation site start entry room planned valid = record {
+      host = host;
+      plan = planned.plan;
+      site = site;
+      start = start;
+      environment = planned.environment;
+      is_entry = entry;
+      is_valid = valid;
+      has_word = planned.has_word;
+      has_function = planned.has_function;
+      has_context = planned.has_context;
+      Describes = planned.Describes;
+      has_shapes = planned.has_shapes;
+      need = need site.callee.id;
+      spare = spare;
+      has_room = room.0;
+      has_spare = room.1;
+      lists = contains (frames.calls site.callee.id);
+      needs = need;
+      has_calls = planned.has_calls;
+      frame_fits = rw planned.has_frame (covers site.callee.id).0;
+      covers = λ callee listed. rw planned.has_frame ((covers site.callee.id).1 callee listed);
+      needs_frame = λ callee _. omega only (core.has_link callee, (covers callee).0);
+      has_reprs = planned.has_reprs;
+      has_locals = planned.has_locals;
+      has_temporaries = planned.has_temporaries;
+      is_whole = planned.is_whole;
+      has_started = planned.has_started;
+      sp_is_whole = entry.is_call.passes.is_aligned;
+    }
+
+    -- The activation's code simulates its MIR, with every call allowed.
+    simulation : (site : CallSite) (start : State P)
+        (entry : IsEntry P host.setting site start)
+        (room : HasRoomOver P host.setting core_sp spare need site start)
+        (planned : Planned site start)
+        (valid : IsWellFormedOn host.plugin.target host.setting start.memory start.cpu.bytes)
+        → SimulationOn planned.labels (activation site start entry room planned valid)
+            (Allowed site.callee.id) start (IsExit P host.setting site start)
+    simulation site start entry room planned valid =
+        let this = activation site start entry room planned valid in
+        simulates planned.labels this (Allowed site.callee.id)
+          (function_leaves planned.labels this (Allowed site.callee.id)
+            λ _ _ room below listed. ((room, below), listed))
+          planned.to planned.code
+
+    mod _ (site : CallSite) (start : State P) (entry : IsEntry P host.setting site start)
+        (room : HasRoomOver P host.setting core_sp spare need site start) (planned : Planned site start) where
+      abbrev Valid : Type 0
+      Valid = IsWellFormedOn host.plugin.target host.setting start.memory start.cpu.bytes
+
+      abbrev Inside : Valid → State P → Type 0
+      Inside valid = (simulation site start entry room planned valid).Invariant
+
+      abbrev Invariant : State P → Type 0
+      Invariant now = (start ≡ now) ⊎ ((valid : Valid) × Inside valid now)
+
+      abbrev Goal : State P → State P → Type 0
+      Goal now next =
+          IsExit P host.setting site start next
+          ⊎ (BothMoved P host.setting now next
+              × (Invariant next
+                ⊎ CallsOver P host.setting core_sp spare frames need site.callee.id Invariant next))
+
+      lifts : (valid : Valid) (now : State P)
+          → ReachesAnyway P host.setting core_sp spare
+              (λ next.
+                IsExit P host.setting site start next
+                ⊎ (BothMoved P host.setting now next
+                    × (Inside valid next
+                      ⊎ CallsOn planned.labels (activation site start entry room planned valid)
+                          (Allowed site.callee.id) (Inside valid) next)))
+              now
+          → ReachesAnyway P host.setting core_sp spare (Goal now) now
+      lifts valid now reaches =
+          reaches_anyway_then 0 0
+            (λ next _ _ goal. arrives (elim goal [
+              | inl exits ↦ inl exits
+              | inr (moved, inl inside) ↦ inr (moved, inl (inr (valid, inside)))
+              | inr (moved, inr (callee, is_entry, allowed, returns)) ↦
+                  inr (moved, inr (callee, is_entry, allowed.0, allowed.1,
+                    λ after exits. inr (valid, returns after exits)))
+            ]))
+            reaches (omega only) (omega only)
+
+      planned_within :
+          SimulationAnyway P host.setting core_sp spare frames need site.callee.id start
+            (IsExit P host.setting site start)
+      planned_within = record {
+        Invariant = Invariant;
+        at_start = inl refl;
+        is_kept = λ now. elim [
+          | inl is_start ↦
+              subst (λ it. ReachesAnyway P host.setting core_sp spare (Goal it) it) is_start
+                (assumes λ valid.
+                  lifts valid.0 start
+                    ((simulation site start entry room planned valid.0).is_kept start
+                      (simulation site start entry room planned valid.0).at_start))
+          | inr (valid, inside) ↦
+              lifts valid now ((simulation site start entry room planned valid).is_kept now inside)
+        ];
+      }
+
+    within : (id : FunctionId) → ImplementsAnyway P host.setting core_sp spare frames need id
+    within id site start same entry room =
+        subst
+          (λ it. SimulationAnyway P host.setting core_sp spare frames need it start (IsExit P host.setting site start))
+          same
+          (planned_within site start entry room (core.planned site start entry))
+
+  -- The shared core's statement on bare metal.
+  pub core_implements :
+      IsCore
+      → CoreImplementsAnyway (the_processor (runner_of host)) host.setting core_sp frames
+  core_implements core spare need covers = within spare need covers core

@@ -1,0 +1,542 @@
+//! Places, fields, elements and tags: the core's `Place.antt`.
+//!
+//! Every type has a shape on bare metal, so each offset is known when the code is written. The
+//! generator carries the shape of the place so far, as its layouts know it.
+
+ghost { from Rattle.cm_backend.specs.Emits use Agrees, Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Listing use register_of, width_of };
+ghost { from Rattle.cm_backend.specs.Meaning use code_of };
+ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent, answers_of };
+ghost { from std.Option use some };
+ghost { from RattleCoreRefinement.Codegen use home_of };
+ghost { from RattleCoreRefinement.Frame use home, local_repr };
+ghost { from RattleCoreRefinement.Fragments use Placement };
+ghost { from RattleCoreRefinement.Place use described, known_shape };
+ghost { from RattleCoreRefinement.Codegen use at_home };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from RattleCoreRefinement.Codegen use Load, LoadWord, Store };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from std.List use map };
+ghost { use RattleCoreMachine.Ops as Ops };
+ghost { from RattleCoreRefinement.Fragments use ◌▹◌ };
+ghost { from Rattle.layout.specs.Errors use to_maybe };
+ghost { from Rattle.cm_backend.specs.Places use IsCurrentKnown, ProjectionCode, known_from, step_place };
+ghost { from Rattle.cm_backend.specs.Values use address_from };
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of };
+ghost { use RattleCoreRefinement.Place as spec };
+ghost { from RattleCoreRefinement.Frame use Plan };
+ghost { from RattleCoreMachine.Plugin use Plugin };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { from Rattle.mir.specs.Meaning use project };
+ghost { from RattleCoreRefinement.Statement use AssignCode };
+
+use crate::codegen::Codegen;
+use crate::listing::{AluOp, Condition, Op, Register, Width};
+use crate::frame::Repr;
+use crate::refusal::Refusal;
+use crate::value::Address;
+use layout::{Kind, Shape, ShapeId};
+use mir::{List, Local, Operand, Place, Projection, Ty};
+
+impl<'a> Codegen<'a> {
+    /// `base += count * size`.
+    fn step_by<level l>(&mut self, base: Register, count: Operand, size: u64) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.StepBy {p = p} plan (register_of base) (operand_of count) size))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.load_scalar(Register::R1, count)?;
+        self.op(Op::Constant(Register::R2, self.word.wrap(size)));
+        self.op(Op::Alu(AluOp::Mul, Register::R1, Register::R2));
+        self.op(Op::Alu(AluOp::Add, base, Register::R1));
+        Ok(())
+    }
+
+    /// One projection more, from a place at `address` whose shape is `known`.
+    fn project<level l>(
+        &mut self,
+        base: Register,
+        address: Address,
+        known: Option<ShapeId>,
+        projection: Projection,
+    ) -> Result<(Address, Option<ShapeId>), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { IsCurrentKnown self.old.layouts.now known }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. ProjectionCode {p = p} plan (register_of base) (known_from known) projection))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+        ensures moves {
+            IfOk result λ it.
+              ((plan : Plan) → Agrees plan self.old → (p : Plugin) → p.word ≡ plan.word
+                → (place : Written.Place)
+                → address_from address ≡ spec.place_address {p = p} plan (register_of base) place
+                → known_from known ≡ spec.place_known {p = p} plan place
+                → (address_from it.0
+                    ≡ spec.place_address {p = p} plan (register_of base) (step_place place projection))
+                  × (known_from it.1 ≡ spec.place_known {p = p} plan (step_place place projection)))
+              × IsCurrentKnown self.old.layouts.now it.1
+        }
+    {
+        match projection {
+            Projection::Unaligned => Ok((address, known)),
+            Projection::Further(count) => {
+                let Some(id) = known else {
+                    return Err(Refusal::Unsupported);
+                };
+                let size = self.layouts.layout(id).size();
+                self.step_by(base, count, size)?;
+                Ok((address, known))
+            }
+            Projection::Element(index) => {
+                let Some(id) = known else {
+                    return Err(Refusal::Unsupported);
+                };
+                let count = match self.layouts.kind(id) {
+                    Kind::Array(count) | Kind::Simd(count) => count,
+                    _ => return Err(Refusal::IllTyped),
+                };
+                let stride = self.layouts.layout(id).size() / if count == 0 { 1 } else { count };
+                self.step_by(base, index, stride)?;
+                Ok((address, self.layouts.element(id)))
+            }
+            Projection::Field(variant, index) => {
+                let Some(id) = known else {
+                    return Err(Refusal::Unsupported);
+                };
+                let Some(shape) = self.layouts.find_shape(id) else {
+                    return Err(Refusal::IllTyped);
+                };
+                let Some(offset) = shape.offset(variant, index as u64) else {
+                    return Err(Refusal::IllTyped);
+                };
+                let field = self.layouts.field(id, variant, index as u64);
+                Ok((address.plus(self.word, offset), field))
+            }
+        }
+    }
+
+    /// Puts the place's address in `base`, and gives it as an address from `base`, with what the
+    /// code knows of the place's type.
+    pub fn place<level l>(
+        &mut self,
+        base: Register,
+        place: &Place<'_>,
+    ) -> Result<(Address, Option<ShapeId>), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.PlaceCode {p = p} plan (register_of base) (place_of place.now)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+        ensures at {
+            IfOk result λ it.
+              ((plan : Plan) → Agrees plan self.old → (p : Plugin) → p.word ≡ plan.word
+                → (address_from it.0
+                    ≡ spec.place_address {p = p} plan (register_of base) (place_of place.now))
+                  × (known_from it.1 ≡ spec.place_known {p = p} plan (place_of place.now)))
+              × IsCurrentKnown self.old.layouts.now it.1
+        }
+    {
+        self.load_scalar(base, place.pointer)?;
+        let mut address = Address { base, offset: 0 };
+        let mut known = self.layouts.shape(place.ty);
+        for projection in place.projections.clone() {
+            let (next, shape) = self.project(base, address, known, projection)?;
+            address = next;
+            known = shape;
+        }
+        Ok((address, known))
+    }
+
+    /// Loads the value at a place into the local's home.
+    pub fn load<level l>(&mut self, local: Local, place: &Place<'_>) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local (Written.load (place_of place.now))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (address, known) = self.place(Register::R3, place)?;
+        let Some(_) = known else {
+            return Err(Refusal::Unsupported);
+        };
+        self.read(local, address)
+    }
+
+    /// Stores an operand's value at a place.
+    pub fn store<level l>(&mut self, place: &Place<'_>, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.StorePlace {p = p} plan (place_of place.now) (operand_of source)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (address, known) = self.place(Register::R4, place)?;
+        let Some(_) = known else {
+            return Err(Refusal::Unsupported);
+        };
+        self.write(address, source)
+    }
+
+    /// The place's address, in the local's home.
+    pub fn address_of<level l>(&mut self, local: Local, place: &Place<'_>) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local (Written.address_of (place_of place.now))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (address, _) = self.place(Register::R3, place)?;
+        self.op(Op::Address(Register::R0, address.base, address.offset));
+        self.store_scalar(local, Register::R0)
+    }
+
+    /// `to = word`.
+    fn load_word<level l>(&mut self, to: Register, word: u64)
+    where
+        l >= 1,
+        logic l
+        ensures emits { Emits self.old self.new (λ p plan. LoadWord {p = p} (register_of to) word) }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Constant(to, self.word.wrap(word)));
+    }
+
+    /// Loads the tag at `from` into `r3`, and puts `untagged` in `r0`.
+    fn load_tag<level l>(&mut self, width: Width, from: Address, untagged: u64)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan.
+                Load {p = p} (width_of width) Ops.r3 (address_from from)
+                ▹ LoadWord {p = p} Ops.r0 untagged)
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Load(width, Register::R3, from.base, from.offset));
+        self.load_word(Register::R0, untagged);
+    }
+
+    /// With the tag in `r3`, `r0` becomes `variant` if the tag is `number`.
+    fn test_tag<level l>(&mut self, variant: u32, number: u64)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new (λ p plan. spec.TestTag {p = p} plan variant (some number))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Constant(Register::R2, self.word.wrap(variant as u64)));
+        self.op(Op::Constant(Register::R1, self.word.wrap(number)));
+        self.op(Op::Select(Condition::Eq, Register::R0, Register::R2, Register::R3, Register::R1));
+    }
+
+    /// Loads the tag at `from` into `r3`, and puts the variant whose tag it is in `r0`.
+    fn compare_tags<level l>(&mut self, id: ShapeId, shape: &Shape, width: Width, from: Address)
+    where
+        l >= 1,
+        logic l
+        requires current { IsCurrent self.old.layouts.now id }
+        requires found { (answers_of self.old.layouts.now).get id ≡ some shape.now }
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. spec.CompareTags {p = p} plan (code_of id) (width_of width) (address_from from))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.load_tag(width, from, or_zero(shape.untagged()));
+        let mut variant: u32 = 0;
+        while variant < shape.variant_count() {
+            if let Some(number) = shape.tag_of_variant(variant) {
+                self.test_tag(variant, number);
+            }
+            variant += 1;
+        }
+    }
+
+    /// Puts the variant of the value at `start`, whose shape is `known`, in `r0`.
+    fn read_variant<level l>(&mut self, start: Address, known: Option<ShapeId>) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { IsCurrentKnown self.old.layouts.now known }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.ReadVariant {p = p} plan (address_from start) (known_from known)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let Some(id) = known else {
+            return Err(Refusal::Unsupported);
+        };
+        let layouts = self.layouts;
+        // Every shape that the layouts answer for has its own entry, so this refuses nothing that
+        // the spec allows.
+        let Some(shape) = layouts.find_shape(id) else {
+            return Err(Refusal::IllTyped);
+        };
+        let tag = shape.tag();
+        let size = tag.size();
+        if size == 0 {
+            self.load_word(Register::R0, or_zero(shape.variant_of_tag(0)));
+            return Ok(());
+        }
+        let width = tag_width(size);
+        if width.bytes() != size || size > self.word.bytes() {
+            return Err(Refusal::Unsupported);
+        }
+        self.compare_tags(id, shape, width, start.plus(self.word, tag.offset()));
+        Ok(())
+    }
+
+    /// The variant of the value at a place.
+    pub fn variant_at<level l>(&mut self, local: Local, place: &Place<'_>) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local (Written.variant_at (place_of place.now))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (address, known) = self.place(Register::R3, place)?;
+        self.read_variant(address, known)?;
+        self.store_scalar(local, Register::R0)
+    }
+
+    /// A local's home, with the shape of its type, which the layouts answer for.
+    fn local_shape(&self, local: Local) -> Result<(Address, ShapeId), Refusal>
+        ensures {
+            IfOk result λ it.
+              ((plan : Plan) → Agrees plan self.now
+                → (address_from it.0 ≡ at_home plan.word (home plan local))
+                  × (known_shape (code_of it.1) ≡ described (local_repr plan local)))
+              × IsCurrent self.now.layouts.now it.1
+        }
+    {
+        let (home, repr) = self.home(local)?;
+        let Repr::Fixed(_, id) = repr else {
+            return Err(Refusal::IllTyped);
+        };
+        // The frame took the shape from the layouts, for the local's type; asking again shows that
+        // the layouts answer for it, and refuses nothing.
+        let ty = self.local_type(local)?;
+        let Some(shape) = self.layouts.shape(ty) else {
+            return Err(Refusal::IllTyped);
+        };
+        if shape != id {
+            return Err(Refusal::IllTyped);
+        }
+        Ok((home, id))
+    }
+
+    /// The variant of a local's value.
+    pub fn variant_of<level l>(&mut self, local: Local, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local (Written.variant_of (operand_of source))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let Operand::Copy(whole) = source else {
+            return Err(Refusal::IllTyped);
+        };
+        let (home, id) = self.local_shape(whole)?;
+        self.read_variant(home, Some(id))?;
+        self.store_scalar(local, Register::R0)
+    }
+
+    /// Where a field of a local's value is.
+    fn field_of<level l>(&self, whole: Local, variant: u32, index: u64) -> Result<Address, Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures {
+            IfOk result λ at.
+              (plan : Plan) → Agrees plan self.now → (p : Plugin) → p.word ≡ plan.word
+              → ((placed : Placement p) (from : ℕ)
+                  → spec.FieldCode {p = p} plan (described (local_repr plan whole)) variant index
+                      placed from from)
+                × (address_from at
+                  ≡ spec.field_address {p = p} plan (home_of {p = p} plan whole)
+                      (described (local_repr plan whole)) variant index)
+        }
+    {
+        let (home, id) = self.local_shape(whole)?;
+        let layouts = self.layouts;
+        let Some(shape) = layouts.find_shape(id) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(offset) = shape.offset(variant, index) else {
+            return Err(Refusal::IllTyped);
+        };
+        Ok(home.plus(self.word, offset))
+    }
+
+    /// A field of a local's value.
+    pub fn extract<level l>(
+        &mut self,
+        local: Local,
+        source: Operand,
+        variant: u32,
+        index: u32,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local
+                  (Written.extract (operand_of source) variant index)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let Operand::Copy(whole) = source else {
+            return Err(Refusal::IllTyped);
+        };
+        let at = self.field_of(whole, variant, index as u64)?;
+        self.read(local, at)
+    }
+
+    /// `*to = number`, `width` wide, through `r0`.
+    fn store_word<level l>(&mut self, width: Width, to: Address, number: u64)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan.
+                LoadWord {p = p} Ops.r0 number ▹ Store {p = p} (width_of width) (address_from to) Ops.r0)
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.load_word(Register::R0, number);
+        self.op(Op::Store(width, to.base, to.offset, Register::R0));
+    }
+
+    /// Writes the variant's tag into the local's home, if it has one.
+    fn write_variant<level l>(&mut self, local: Local, variant: u32) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. spec.WriteVariant {p = p} plan local variant))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (home, id) = self.local_shape(local)?;
+        let layouts = self.layouts;
+        let Some(shape) = layouts.find_shape(id) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(number) = shape.tag_of_variant(variant) else {
+            return Ok(());
+        };
+        let tag = shape.tag();
+        let size = tag.size();
+        if size == 0 {
+            return Ok(());
+        }
+        let width = tag_width(size);
+        if width.bytes() != size || size > self.word.bytes() {
+            return Err(Refusal::Unsupported);
+        }
+        self.store_word(width, home.plus(self.word, tag.offset()), number);
+        Ok(())
+    }
+
+    /// A variant, from its fields, in the local's home.
+    pub fn construct<level l>(
+        &mut self,
+        local: Local,
+        ty: Ty,
+        variant: u32,
+        fields: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local
+                  (Written.construct (ty_of ty) variant (map operand_of fields))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let mut index: u64 = 0;
+        for value in fields {
+            let to = self.field_of(local, variant, index)?;
+            self.write(to, value)?;
+            let Some(next) = index.checked_add(1) else {
+                return Err(Refusal::LargeType);
+            };
+            index = next;
+        }
+        self.write_variant(local, variant)
+    }
+}
+
+/// The width of a tag of `size` bytes.
+fn tag_width(size: u64) -> Width
+    ensures { width_of result ≡ spec.tag_width size }
+{
+    if size == 1 {
+        Width::Bits8
+    } else if size == 2 {
+        Width::Bits16
+    } else if size == 4 {
+        Width::Bits32
+    } else {
+        Width::Bits64
+    }
+}
+
+/// The number, or zero.
+fn or_zero(number: Option<u32>) -> u64
+    ensures { result ≡ spec.or_zero (to_maybe number) }
+{
+    match number {
+        Some(number) => number as u64,
+        None => 0,
+    }
+}

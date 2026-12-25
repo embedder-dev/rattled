@@ -12,6 +12,7 @@ from RattleAssertions.Shares use whole
 from RattleDenotation.Operations use Call as Calls, Op, abort, await_reply, system_call
 from RattleDenotation.Platform use
     Event, Exchange, Footprint, SystemCall, SystemRequest, replied, requested
+from RattleGuarantees.Handlers use IsHandled
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Syntax use u8, user_abort
@@ -31,7 +32,8 @@ pub from RattleSep.State.Calls {𝓁} use
     Callable, HasFootprint, HoldsList, Logs, MayGive, buffers_after, buffers_before, call_made,
     includes_by, includes_first, includes_within, no_loads, request_made, setback_bound,
     setback_bound_after
-from RattleSep.State.Trace {𝓁} use log_freely, log_reply, log_request, logged_objective, trace_is
+from RattleSep.State.Trace {𝓁} use
+    PartIs, log_freely, log_handled, log_reply, log_request, logged_objective, trace_is
 from RattleSep.Triple {𝓁} use trigger_rule
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
     add_emp, alone, along, applied, assoc, assoc', assuming, comm, first, forget, itself, mono,
@@ -53,7 +55,7 @@ from RattleTriples.Outside use ExitsAs, exited
 from RattleTriples.Permissions use Permissions
 from RattleTriples.Rule {𝓁} use Claim, Code, Logic, acts, performs, rests_in_call
 from RattleTriples.State {𝓁} use machine_state
-from RattleTriples.State.Trace {𝓁} use log_state, trace_state
+from RattleTriples.State.Trace {𝓁} use EndsAs, log_state, trace_state
 from RattleTriples.Triple {𝓁} use Triple
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
@@ -91,27 +93,30 @@ pub data Permit : Type (𝓁 + 1) where
   by_protocol : Protocol → (so_far : List Exchange) → Permit
   -- The program claims nothing about it.
   with_no_spec : Permit
+  -- The thread runs a handler, which may access the register.
+  in_handler : Permit
 
 mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
-  abbrev pub MayAsk : Permit → SystemRequest → Type 0
-  MayAsk (by_protocol P _) call = P.covers call ≡ true
-  MayAsk with_no_spec call = M.is_free call ≡ true
+  abbrev pub MayAsk : Permit → (thread : ℕ) → SystemRequest → Type 0
+  MayAsk (by_protocol P _) _ call = P.covers call ≡ true
+  MayAsk with_no_spec _ call = M.is_free call ≡ true
+  MayAsk in_handler thread call = IsHandled M.outside.registers thread call
 
   abbrev pub MayHear : Permit → Exchange → Type 𝓁
   MayHear (by_protocol P so_far) call = P.Allowed (so_far ++ [ call ])
-  MayHear with_no_spec _ = Unit {𝓁}
+  MayHear _ _ = Unit {𝓁}
 
   abbrev pub permit : Permit → Assertion
   permit (by_protocol P so_far) = trace P so_far
-  permit with_no_spec = emp
+  permit _ = emp
 
   abbrev pub permit_after : Permit → Exchange → Assertion
   permit_after (by_protocol P so_far) call = trace P (so_far ++ [ call ])
-  permit_after with_no_spec _ = emp
+  permit_after _ _ = emp
 
   pub logs_request :
       {W : Assertion} (why : Permit) (thread : ℕ) (call : SystemRequest) (events : List Event)
-      → MayAsk why call
+      → MayAsk why thread call
       → Update W
           (log_state events ∗ permit why)
           (log_state (events ++ [ requested thread call ]) ∗ permit why)
@@ -119,10 +124,12 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
       log_request P thread call events so_far may
   logs_request with_no_spec thread call events may =
       entailed (mono (log_freely (requested thread call) events (ap not may)) itself)
+  logs_request in_handler thread call events may =
+      entailed (mono (log_handled (requested thread call) events may) itself)
 
   pub logs_reply :
       {W : Assertion} (why : Permit) (thread : ℕ) (call : Exchange) (events : List Event)
-      → MayAsk why call.request
+      → MayAsk why thread call.request
       → MayHear why call
       → Update W
           (log_state events ∗ permit why)
@@ -131,6 +138,8 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
       log_reply P thread call events so_far may allowed
   logs_reply with_no_spec thread call events may _ =
       entailed (mono (log_freely (replied thread call) events (ap not may)) itself)
+  logs_reply in_handler thread call events may _ =
+      entailed (mono (log_handled (replied thread call) events may) itself)
 
   pub trace_objective : (P : Protocol) (so_far : List Exchange) → Objective (trace P so_far)
   unfolding trace
@@ -138,28 +147,32 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
 
   -- This is how a claim about the final trace is proved.
   pub trace_agrees : (w : World) (n : ℕ) (P : Protocol) (so_far : List Exchange)
-      → machine_state w n ∗ trace P so_far ⊢ truth (only_calls P.covers (calls_of w.trace) ≡ so_far)
+      → machine_state w n ∗ trace P so_far
+        ⊢ truth (PartIs (λ kept. only_calls P.covers (calls_of kept) ≡ so_far) w.trace)
   unfolding machine_state trace_state
   trace_agrees w _ P so_far =
       mono (second _ ⨾ second _ ⨾ first _) itself ⨾ trace_is P so_far w.trace
 
   abbrev pub exits : (status : ℕ) → Assertion
-  exits status =
-      for_any λ events. log_state events -∗ truth (M.Final (exited status) (calls_of events))
+  exits status = for_any λ events. log_state events -∗ truth (EndsAs (exited status) events)
 
   pub exits_after : (status : ℕ) (P : Protocol) (so_far : List Exchange)
       → ((calls : List Exchange)
           → only_calls P.covers calls ≡ so_far
           → M.Final (exited status) calls)
       → trace P so_far ⊢ exits status
-  exits_after status P so_far final = for_all λ events.
-      assuming _ _ _
-        (comm _ _ ⨾ trace_is P so_far events ⨾ for_each λ e. give (final (calls_of events) e))
+  exits_after status P so_far final = for_all λ events. assuming _ _ _ (
+      comm _ _
+      ⨾ trace_is P so_far events
+      ⨾ for_each
+          λ (kept, is_kept, (allowed, e)). give (kept, is_kept, (allowed, final (calls_of kept) e)))
 
   pub exits_freely :
       {P : Assertion} {p : Permissions} (status : ℕ) → Granted p → p.exits ≡ true → P ⊢ exits status
-  exits_freely status granted may =
-      for_all λ events. assuming _ _ _ (forget ⨾ give (granted.exits may status (calls_of events)))
+  exits_freely status granted may = for_all λ events. assuming _ _ _ (
+      second _
+      ⨾ for_each λ (kept, is_kept, allowed).
+        forget ⨾ give (kept, is_kept, (allowed, granted.exits may status (calls_of kept))))
 
   abbrev pub CanCall : ⦃D : Declarations⦄ (name : String) → CallSignature → Type 0
   CanCall ⦃D⦄ = HasCall D.target M.system_calls
@@ -317,21 +330,21 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
                             waits
                             ⨾ along
                                 (λ b.
-                                  cond b (truth (ExitsAs M.Final after.trace))
+                                  cond b (truth (ExitsAs EndsAs after.trace))
                                     (performs c (await_reply call) Φ))
                                 (sym may.returns)));
         }
 
     -- Every reply has to be permitted beforehand.
-    pub record MayMake (why : Permit) : Type 𝓁 where
+    pub record MayMake (thread : ℕ) (why : Permit) : Type 𝓁 where
       pub returns : callable.row.exits ≡ false
-      pub request : MayAsk why (request_made callable sent)
+      pub request : MayAsk why thread (request_made callable sent)
       pub reply : (earlier : List Event) (received : List (List ℕ)) (code : ℤ)
           → MayGive callable sent earlier received code
           → MayHear why (call_made callable sent received code)
 
     pub by_permit : (thread : ℕ) (why : Permit)
-        → MayMake why
+        → MayMake thread why
         → MayRecord thread (permit why) (permit why) (permit_after why)
     by_permit thread why may = record {
       returns = may.returns;
@@ -382,7 +395,7 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
         → M.outside.may_hang (request_made callable sent) ≡ false
         → AllSpelled it.sent sent
         → callable.row.accepts (all_sent it.sent sent) ≡ true
-        → MayMake callable sent why
+        → MayMake callable sent c.thread why
         → Triple c
             (buffers_before it sent old ∗ permit why ∗ setback_bound bound)
             (asking name operands)
@@ -397,14 +410,14 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
       → CanCall name stops_program
       → (status : ℕ) ⦃allowed : Allows c.fold (system_call name [ int u8 (pos status) ])⦄
         (why : Permit)
-      → MayAsk why (record { name = name; arguments = [ status ]; sent = [] })
+      → MayAsk why c.thread (record { name = name; arguments = [ status ]; sent = [] })
       → P ⊢ permit why
       → P ⊢ exits status
       → Triple c P (asking name [ int u8 (pos status) ]) λ _. never
   exit_rule {c} {name} {P} can status ⦃allowed⦄ why may permitted ends =
       let it = called_with can [ with_u8 status ] refl tt refl in
       let call = request_made it nothing_sent in
-      let Final = λ (earlier : List Event). truth (M.Final (exited status) (calls_of earlier)) in
+      let Final = λ (earlier : List Event). truth (EndsAs (exited status) earlier) in
       trigger_rule (inl (system_call name [ int u8 (pos status) ]))
         ⦃may = as_any_other c.fold _ can.kind allowed⦄ (λ _. never)
         (for_all λ _.
@@ -421,7 +434,7 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
               λ earlier after traced.
                 second _
                 ⨾ for_each λ final.
-                  let stopped : emp ⊢ truth (ExitsAs M.Final after.trace) = give (earlier,
+                  let stopped : emp ⊢ truth (ExitsAs EndsAs after.trace) = give (earlier,
                     requested c.thread call, status, traced,
                     record {
                       thread = c.thread;
@@ -435,6 +448,6 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
                   ⨾ stopped
                   ⨾ along
                       (λ b.
-                        cond b (truth (ExitsAs M.Final after.trace))
+                        cond b (truth (ExitsAs EndsAs after.trace))
                           (performs c (await_reply (open_call it nothing_sent)) λ _. never))
                       (sym can.stops))

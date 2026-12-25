@@ -1,0 +1,179 @@
+-- The plan of a thread that serves interrupts. It runs a handler until that returns, and is then
+-- at rest: it has what the next handler at its depth needs.
+mod Resting {𝓁} where
+from Prim.Native.Nat use ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, exists₁, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists, given
+from RattleAssertions.Views use no_accesses
+from RattleDenotation.Operations use Invocation
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use ThreadId
+from RattleTriples.Fold use partial_fold
+from RattleSep.Adequate.Books {𝓁} use Seat
+from RattleSep.Adequate.Machine use Thread, at_node, new_thread
+from RattleSep.Adequate.Plans {𝓁} use
+    AtStep, Move, Plan, Thought, and_then, arrived, first_thought, moved, round_ends, stand
+from RattleSep.Adequate.Thread {𝓁} use
+    Allowed, Bodies, Entry, Mode, at_answer, at_root, solution, steps_in, thread_game, thread_system
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    applied, assoc, assoc', assuming, choosing₁, comm, for_each₁, forget, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each, give, picking
+from RattleSpecs.Proofs.SepDerived {𝓁} use either
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, obtain₁, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepLeads {𝓁} use at_once, implies
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use op, pure, ret
+from RattleTriples.Leading {𝓁} use
+    Leads, by_cases, by_ghost, by_jumping, by_repeating, by_step, by_waiting, by_way_of
+from RattleTriples.Memory {𝓁} use Machine, enrolled, has_stake, thread_start, vacant
+from RattleTriples.Rule {𝓁} use Logic, meets_row, shift
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- Handlers run only total code, so one can't stay in a loop or wait for a reply that may never come.
+abbrev pub serving : Mode
+serving = record { strict = true; limit = partial_fold }
+
+abbrev pub HasReturned : Thread → Type 0
+HasReturned thread = (value : Value) × (at_node (ret value) [] ≡ thread)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- What the proofs of the handlers give. `IsHandler` tells which calls are to handlers.
+  pub record Service (IsHandler : Invocation → Type 0) : Type (𝓁 + 2) where
+    -- What every thread may start with, such as the statics.
+    pub Shared : Assertion
+    pub twice : Shared ⊢ Shared ∗ Shared
+    -- What a thread has between two handlers.
+    pub Idle : ThreadId → Assertion
+    pub begins : (me : ThreadId)
+        → 0 < me
+        → Shared ∗ thread_start me ∗ has_stake me vacant ⊢ shift (enrolled me ∗ Idle me)
+    pub serves : (i : Invocation) (me : ThreadId)
+        → IsHandler i
+        → 0 < me
+        → Idle me
+          ⊢ shift (
+              exists₁ λ (z : L.Ghost i).
+                given (Allowed serving (L.fold i z)) (meets_row me i z λ _. Idle me))
+
+  mod _ {IsHandler : Invocation → Type 0} (S : Service IsHandler) where
+    abbrev pub kept : ThreadId → Assertion
+    kept me = S.Idle me ∗ (S.Shared at no_accesses)
+
+    abbrev pub at_rest : ThreadId → Thread → Assertion
+    at_rest me thread = exists λ (returned : HasReturned thread). kept me
+
+    -- A call that a handler's thread may make first.
+    abbrev pub taking : ThreadId → Invocation → Assertion
+    taking me i =
+        exists₁
+          λ (z : L.Ghost i). given (Allowed serving (L.fold i z)) (meets_row me i z λ _. kept me)
+
+    pub may_take : (i : Invocation) (me : ThreadId)
+        → (exists₁ λ (z : L.Ghost i).
+              given (Allowed serving (L.fold i z)) (meets_row me i z λ _. S.Idle me))
+            ∗ (S.Shared at no_accesses)
+          ⊢ taking me i
+    may_take i me = by do
+      from [ "rows", "shared" ]
+      z ← obtain₁ "rows" itself
+      may ← obtain "rows" itself
+      have [ "rows" ] [ "pre", "post" ] itself
+      have [ "post", "shared" ] [ "post" ] (
+          for_all λ v.
+            mono (picking _ v) itself
+            ⨾ assuming _ _ _
+                (assoc _ _ _ ⨾ mono itself (comm _ _) ⨾ assoc' _ _ _ ⨾ mono (applied _) itself))
+      exact [ "pre", "post" ] (choosing₁ _ z (give may))
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃B : Bodies⦄
+    {IsHandler : Invocation → Type 0} (S : Service IsHandler) where
+  -- It ends with what the next handler needs.
+  mod _ {me : ThreadId} {mode : Mode} where
+    abbrev pub EndsAtRest :
+        {I : Thread → Assertion} → Plan me (thread_game me mode) I → Type (𝓁 + 1)
+    EndsAtRest (arrived O _) = (thread : Thread) → O thread ⊢ at_rest S me thread
+    EndsAtRest (and_then _ _ _ rest) = EndsAtRest rest
+    EndsAtRest (round_ends _ _ _ _ _ rest) = EndsAtRest rest
+
+    abbrev pub HasArrived : {I : Thread → Assertion} → Plan me (thread_game me mode) I → Type 0
+    HasArrived (arrived _ _) = Unit {0}
+    HasArrived _ = ⊥
+
+    pub moves_to_rest : {I : Thread → Assertion} (p : Plan me (thread_game me mode) I) (m : Move p)
+        → EndsAtRest p
+        → EndsAtRest (moved p m).plan
+    moves_to_rest (arrived _ _) m _ = absurd m.lower
+    moves_to_rest (and_then _ _ (by_ghost _ _ _) _) _ ends = ends
+    moves_to_rest (and_then _ _ (by_step _ _ _) _) _ ends = ends
+    moves_to_rest (and_then _ _ (by_way_of _ _ _ _ _) _) _ ends = ends
+    moves_to_rest (and_then _ _ (by_cases _ _ _ _ _ _) _) _ ends = ends
+    moves_to_rest (and_then _ _ (by_waiting _ _ _ _ _ _ _) _) _ ends = ends
+    moves_to_rest (and_then _ _ (by_repeating _ _ _ _ _ _) _) _ ends = ends
+    moves_to_rest (and_then _ _ (by_jumping _ _ _ _ _ _) _) _ ends = ends
+    moves_to_rest (round_ends _ _ _ _ _ _) (inl _) ends = ends
+    moves_to_rest (round_ends _ _ _ _ _ _) (inr _) ends = ends
+
+    pub goes_or_rests : {I : Thread → Assertion} (p : Plan me (thread_game me mode) I)
+        → (AtStep p ⊎ Thought p) ⊎ HasArrived p
+    goes_or_rests (arrived _ _) = inr tt
+    goes_or_rests (and_then _ _ d rest) = inl (first_thought d rest)
+    goes_or_rests (round_ends _ _ _ _ _ _) =
+        inl (inr λ s. either (choosing₁ _ (inl tt) itself) (choosing₁ _ (inr tt) itself) ⨾ at_once)
+
+    pub rests_there : {I : Thread → Assertion} (p : Plan me (thread_game me mode) I)
+        → HasArrived p
+        → EndsAtRest p
+        → (thread : Thread) → I thread ⊢ at_rest S me thread
+    rests_there (arrived _ _) _ ends = ends
+    rests_there (and_then _ _ _ _) never _ = absurd never
+    rests_there (round_ends _ _ _ _ _ _) never _ = absurd never
+
+  -- ---- The two seats
+
+  mod _ (me : ThreadId) (aim : (thread : Thread) → HasReturned thread → B.Goal me thread) where
+    abbrev resting_plan : Plan me (thread_game me serving) (at_rest S me)
+    resting_plan = arrived _ λ thread. for_each λ returned. forget ⨾ give (aim thread returned)
+
+    abbrev pub resting_seat : Seat me
+    resting_seat = record { mode = serving; stands = stand resting_plan }
+
+    abbrev its_entry :
+        (i : Invocation) → ((z : L.Ghost i) × Allowed serving (L.fold i z)) → Entry serving
+    its_entry i c = record {
+      callee = i;
+      row = c.0;
+      allowed = c.1;
+      next = pure;
+      callers = [];
+      after = λ _. kept S me;
+    }
+
+    pub handles : (i : Invocation)
+        → Leads me
+            (thread_system me serving)
+            (λ thread. given (new_thread i ≡ thread) (taking S me i))
+            (at_answer me serving pure [] λ _. kept S me)
+    handles i =
+        by_cases _ _ ((z : L.Ghost i) × Allowed serving (L.fold i z))
+          (λ c. at_root me serving (op (inr i) pure) [] (meets_row me i c.0 λ _. kept S me))
+          (λ thread. for_each λ is. for_each₁ λ z. for_each λ it. choosing₁ _ (z, it) (give is))
+          λ c.
+            by_way_of _ _ _ (by_step _ _ (steps_in me serving (its_entry i c)))
+              (solution me serving (its_entry i c))
+
+    abbrev pub serving_seat : Invocation → Seat me
+    serving_seat i = record {
+      mode = serving;
+      stands = stand (
+          and_then _ _ (handles i) (
+            and_then _ _
+              (implies _ _ λ thread. for_each λ v.
+                for_each λ is.
+                  choosing _ (v, ap (λ n. at_node n []) (sym (root-node (ret v))) ∙ is) itself)
+              resting_plan));
+    }

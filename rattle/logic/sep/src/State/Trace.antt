@@ -7,21 +7,24 @@ from Prim.Native.Nat use ℕ
 from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use Update
 from RattleAssertions.Ghost {𝓁} use named, variable
-from RattleAssertions.Quantifiers use given, truth
+from RattleAssertions.Quantifiers use truth
 from RattleAssertions.Shares use Piece, Splits, to_first, to_second, whole
 from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleGuarantees.Handlers use Apart, IsHandledEvent
 from RattleLanguage.Options use all
 from RattleSep.Ghost {𝓁} use agree, halve, reset
 from RattleSep.Obtaining use learn
 from RattleSep.Outside use calls_of, only_calls
+from RattleSep.Proofs.Handlers use keeps_last, leaves_last
 from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, itself, mono, ◌⨾◌
 from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use choosing, exists_objective, for_each, give
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, exists_objective, for_each, for_each_beside, give
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, update, ◌>>=◌, ◌>>◌
 from RattleTriples.Memory {𝓁} use Machine, Protocol, logged, trace
 from RattleTriples.Outside use is_of, only_events
-from RattleTriples.State.Trace {𝓁} use IsAllowed, is_logged, log_state, logged_part, trace_state
+from RattleTriples.State.Trace {𝓁} use is_logged, log_state, logged_part, trace_state
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
@@ -160,21 +163,37 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
       ⨾ first _
 
   pub trace_begin :
-      IsAllowed [] → M.log.owns (λ _ _ _. some (whole, [])) ⊢ trace_state [] ∗ first_log
+      M.Allowed [] → M.log.owns (λ _ _ _. some (whole, [])) ⊢ trace_state [] ∗ first_log
   unfolding trace_state logged
-  trace_begin allowed = first_name ⨾ halve _ _ _ _ ⨾ mono (give allowed) itself
+  trace_begin allowed =
+      first_name ⨾ halve _ _ _ _ ⨾ mono (choosing _ ([], refl, allowed) itself) itself
 
   pub log_freely : (entry : Event) (events : List Event)
       → is_of is_logged entry ≡ false
       → log_state events ⊢ log_state (events ++ [ entry ])
-  log_freely entry events is_free =
-      along (λ part. given (M.Allowed part) (logged part))
-        (fails_last is_logged entry is_free events)
+  log_freely entry events is_free = for_each λ (kept, is_kept, allowed).
+      let same = fails_last is_logged entry is_free kept in
+      choosing _ (kept ++ [ entry ], keeps_last M.outside.registers entry events kept is_kept,
+          subst M.Allowed same allowed)
+        (along logged same)
+
+  -- An access by a handler, of a register that it may access.
+  pub log_handled : (entry : Event) (events : List Event)
+      → IsHandledEvent M.outside.registers entry
+      → log_state events ⊢ log_state (events ++ [ entry ])
+  log_handled entry events handled = for_each λ (kept, is_kept, allowed).
+      choosing _ (kept, leaves_last M.outside.registers entry handled events kept is_kept, allowed)
+        itself
+
+  -- The log is that of some part of the trace.
+  abbrev pub PartIs {κ} : (Holds : List Event → Type κ) (events : List Event) → Type (𝓁 ⊔ κ)
+  PartIs Holds = Apart M.outside.registers λ kept. M.Allowed (logged_part kept) × Holds kept
 
   pub log_agrees : (events so_far : List Event)
-      → log_state events ∗ logged so_far ⊢ truth (logged_part events ≡ so_far)
+      → log_state events ∗ logged so_far ⊢ truth (PartIs (λ kept. logged_part kept ≡ so_far) events)
   unfolding logged
-  log_agrees _ _ = mono (for_each λ _. itself) itself ⨾ agree _ _ _ _ _ _
+  log_agrees _ _ = for_each_beside _ _ λ (kept, is_kept, allowed).
+      agree _ _ _ _ _ _ ⨾ for_each λ e. give (kept, is_kept, (allowed, e))
 
   pub log_next : {W : Assertion} (entry : Event) (events so_far : List Event)
       → is_of is_logged entry ≡ true
@@ -185,16 +204,19 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
   unfolding logged
   log_next entry events so_far counts allowed = by do
     begin [ "state", "mine" ]
-    agreed ← learn [ "state", "mine" ] (log_agrees events so_far)
     before ← obtain "state" itself
+    agreed ← learn [ "state", "mine" ] (agree _ _ _ _ _ _)
     update [ "state", "mine" ] [ "state", "mine" ]
-        (reset M.log 0 (logged_part events) so_far (so_far ++ [ entry ]))
+        (reset M.log 0 (logged_part before.0) so_far (so_far ++ [ entry ]))
+    let same =
+        ap (λ (part : List Event). part ++ [ entry ]) (sym agreed)
+        ∙ passes_last is_logged entry counts before.0
     finish [ "state", "mine" ] (
         mono
-          (give (allowed (subst M.Allowed agreed before))
-            ⨾ along (λ part. given (M.Allowed part) (logged part))
-                (ap (λ (part : List Event). part ++ [ entry ]) (sym agreed)
-                  ∙ passes_last is_logged entry counts events))
+          (choosing _ (before.0 ++ [ entry ],
+              keeps_last M.outside.registers entry events before.0 before.1,
+              subst M.Allowed same (allowed (subst M.Allowed agreed before.2)))
+            (along logged same))
           itself)
 
   -- ---- Protocols
@@ -245,14 +267,18 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
             itself))
 
   pub trace_is : (P : Protocol) (so_far : List Exchange) (events : List Event)
-      → log_state events ∗ trace P so_far ⊢ truth (only_calls P.covers (calls_of events) ≡ so_far)
+      → log_state events ∗ trace P so_far
+        ⊢ truth (PartIs (λ kept. only_calls P.covers (calls_of kept) ≡ so_far) events)
   unfolding trace
   trace_is P so_far events = by do
     from [ "state", "mine" ]
     z ← obtain "mine" itself
     agreed ← learn [ "state", "mine" ] (log_agrees events z.0)
+    let kept = agreed.0
     let same =
-        picks_alike P.covers is_logged (λ it covered. ap not (z.2.is_logged it covered)) events
-          (ap (all (is_of P.covers)) agreed ∙ z.3)
-        ∙ agreed
-    exact [] (give (sym (same_calls P.covers events) ∙ ap calls_of same ∙ z.1))
+        picks_alike P.covers is_logged (λ it covered. ap not (z.2.is_logged it covered)) kept
+          (ap (all (is_of P.covers)) agreed.2.1 ∙ z.3)
+        ∙ agreed.2.1
+    exact [] (
+        give
+          (kept, agreed.1, (agreed.2.0, sym (same_calls P.covers kept) ∙ ap calls_of same ∙ z.1)))

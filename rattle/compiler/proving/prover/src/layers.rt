@@ -13,6 +13,7 @@ mod stacking;
 
 use crate::link::items::{UsesByItem, used_by_each};
 use crate::select::Selected;
+use crate::theorem::Handled;
 use crate::{Contracts, Error, Theorem};
 use antt::Term;
 use base::{IdVec, ItemId, ItemPath, Name, checked};
@@ -20,8 +21,9 @@ use codegen::Unit;
 pub use gathering::Gathering;
 use goals::{Library, Plan};
 pub use stacking::{Chain, stack};
+use statements::Summary;
 use std::collections::{BTreeMap, BTreeSet};
-use types::Items;
+use types::{ItemKind, Items};
 
 /// A crate's lower layers, each after those that it imports from, and its upper layer.
 pub type Layers = (IdVec<(), Theorem>, Theorem);
@@ -126,6 +128,67 @@ pub fn move_linked_types(
         }
     }
     Ok(Unit::new(compiled.functions().to_vec(), declarations))
+}
+
+/// The crate's interrupt handlers.
+#[never_panics]
+fn handlers_of(plan: &Plan<'_>) -> Vec<Handled> {
+    let mut handlers = Vec::new();
+    for item in plan.items().all() {
+        if item.krate() == plan.krate()
+            && let ItemKind::Function(signature) = item.kind()
+            && let Some(line) = signature.interrupt()
+        {
+            let path = Name::new(item.path().as_str());
+            let is_plain = plan
+                .summaries()
+                .required(item.id())
+                .is_ok_and(serves_plainly);
+            let registers = IdVec::from_vec(signature.registers().to_vec());
+            handlers.push((item.id(), (line, (path, (is_plain, registers)))));
+        }
+    }
+    handlers
+}
+
+#[never_panics]
+fn has_total_main(plan: &Plan<'_>) -> bool {
+    plan.items().all().iter().any(|item| {
+        item.krate() == plan.krate()
+            && statements::is_main(item)
+            && plan
+                .summaries()
+                .required(item.id())
+                .is_ok_and(|summary| summary.may_be_total)
+    })
+}
+
+/// A plain handler is total, asks for nothing but the registers that its attribute lists, and does no IO. Its
+/// contract then has no ghosts, and the defaults of `total_if`, `panics_only_if` and `allows`, which is how the
+/// verdict cites it.
+#[never_panics]
+fn serves_plainly(summary: &Summary) -> bool {
+    for wording in &summary.wordings {
+        let part = wording.part.as_str();
+        let is_default = !["requires", "total_if", "panics_only_if"]
+            .iter()
+            .any(|keyword| part.starts_with(keyword));
+        if !is_default {
+            return false;
+        }
+    }
+    summary.is_marked_total
+        && summary.is_plain
+        && !summary.is_locking
+        && !summary.acquires
+        && !summary.has_rows
+        && !summary.has_guarantees
+        && !summary.has_starred
+        && !summary.has_limit
+        && !summary.has_io
+        && !summary.is_unconfined
+        && summary.ghosts.is_empty()
+        && !statements::allowance_of(summary).restricts()
 }
 
 #[never_panics]

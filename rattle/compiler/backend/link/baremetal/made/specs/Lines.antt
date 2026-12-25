@@ -1,0 +1,79 @@
+-- The lines that have a handler, as `assemble` places them: each one's veneer, the vector table and
+-- the stack that the handlers take.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.cm_program.specs.Stack use index_of
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.cm_program_thumb.specs use entry_at
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.link_baremetal_made.types use lines-Line as Line
+from RattleArmv8m.Expand use far_offset
+from RattleBaremetalBuilt.Lines use veneer_bytes
+from RattleBaremetalInterrupted.Build use entry_bytes
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The first of the lines that is for `line`.
+unfoldable pub on_line : List Line → (line : ℕ) → Option Line
+on_line [] _ = none
+on_line (l ∷ rest) line = cond (eqb l.line line) (some l) (on_line rest line)
+
+-- The line and its handler, as the program lists them.
+abbrev pub pair_of : Line → ℕ × ℕ
+pair_of l = (l.line, l.handler)
+
+unfoldable pub veneers_of : List Line → List ℕ
+veneers_of [] = []
+veneers_of (l ∷ rest) = veneer_bytes l.at l.offset ++ veneers_of rest
+
+-- What the lines take of the stack, if each function needs what `need` says.
+unfoldable pub taken : (need : ℕ → ℕ) → List Line → ℕ
+taken _ [] = 0
+taken need (l ∷ rest) = entry_bytes + need l.handler + taken need rest
+
+-- ## The vector table
+
+-- The table of `n` words, each little-endian: word `k` is `entry k`.
+unfoldable pub table : (n : ℕ) (entry : ℕ → ℕ) → List ℕ
+table zero _ = []
+table (suc n) entry = table n entry ++ little_endian 4 (entry n)
+
+abbrev pub vector_in : (other : ℕ) → Option Line → ℕ
+vector_in other none = other
+vector_in _ (some l) = l.at + 1
+
+-- The table's word `k`, which is for exception `k + 1`. Line `n` is exception `n + 16`, and its
+-- vector names its veneer, with the Thumb bit. The word before it is for the initial stack pointer.
+unfoldable pub vector_of : (reset other : ℕ) → List Line → (k : ℕ) → ℕ
+vector_of reset other lines k =
+    cond (eqb k 0) reset (cond (ltb k 15) other (vector_in other (on_line lines (k - 15))))
+
+-- ## Where the lines are
+
+-- What fits the veneer's fields and the vector.
+abbrev pub AreSmall : List Line → Type 0
+AreSmall lines =
+    (j : ℕ) (l : Line) → get_elem? lines j ≡ some l → (l.at < 4294967264) × (l.offset < 16777216)
+
+-- The `j`th line, for a vector table of `count` words, with the veneers from `first`.
+pub record IsLine (count : ℕ) (entries : List Entry) (starts : List ℕ) (first : ℕ)
+    (lines : List Line) (j : ℕ) (l : Line) : Type 0 where
+  pub at_is : l.at ≡ first + 32 * j
+  pub even : l.at % 2 ≡ 0
+  pub small : l.at < 4294967264
+  pub in_table : l.line + 15 < count
+  pub alone : on_line lines l.line ≡ some l
+  pub known : (i : ℕ) × (index_of entries l.handler ≡ some i)
+  pub entry_is : l.entry ≡ entry_at entries starts l.handler
+  pub reaches : far_offset (l.at + 20) l.entry ≡ some l.offset
+  pub near : l.offset < 16777216
+
+pub record AreLines (count : ℕ) (entries : List Entry) (starts : List ℕ) (handlers : List (ℕ × ℕ))
+    (first : ℕ) (lines : List Line) : Type 0 where
+  pub handlers_are : map pair_of lines ≡ handlers
+  pub each :
+      (j : ℕ) (l : Line) → get_elem? lines j ≡ some l → IsLine count entries starts first lines j l

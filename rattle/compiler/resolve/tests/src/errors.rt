@@ -1,9 +1,11 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::fixture::{accepted, core, resolve};
+use crate::fixture::{accepted, core, core_under, id, resolve};
 use limits::Limit;
 use resolve::{BuildTarget, Error, ImplError, Interface};
+use expecting::ExpectInItems;
+use types::ItemKind;
 
 fn assert_refused(text: &str, expected: Error) {
     let (_definitions, errors) = resolve("app", text, &[core()]);
@@ -361,6 +363,17 @@ fn intrinsics() {
 }
 
 #[test]
+fn only_device_asks_a_chip() {
+    let text = "#[system_call = \"device_read\"] unsafe fn f(address: usize, size: usize) -> isize;";
+    assert_refused(text, Error::OnlyInLibrary);
+    accepted("device", text, &[core()]);
+
+    let close = "#[system_call = \"close\"] unsafe fn f(file: u32) -> isize;";
+    let (_definitions, errors) = resolve("device", close, &[core()]);
+    assert_eq!(errors.first().map(|it| it.error), Some(Error::OnlyInLibrary));
+}
+
+#[test]
 fn only_core_reports() {
     let text = "#[system_call = \"report\"] unsafe fn f(text: *const u8, size: usize) -> isize;";
     assert_refused(text, Error::OnlyInCore);
@@ -392,6 +405,102 @@ fn editions_and_targets() {
             Some(Error::DependencyLacksTarget(BuildTarget::X64Linux))
         );
     }
+
+    let bare = "#![targets(\"thumbv8m.main-none\")]";
+    let both = "#![targets(\"thumbv8m.main-none\", \"x86_64-linux\")]";
+    assert!(resolve("app", both, &[core_under(both)]).1.is_empty());
+    let chip = accepted("chip", bare, &[core_under(both)]);
+    let on_chip = [core_under(both), Interface::new(&chip, &pool::Pool::new(1))];
+    assert!(resolve("app", bare, &on_chip).1.is_empty());
+    for text in [linux, "", both] {
+        let (_definitions, errors) = resolve("app", text, &on_chip);
+        assert_eq!(
+            errors.first().map(|it| it.error),
+            Some(Error::DependencyLacksTarget(BuildTarget::X64Linux))
+        );
+    }
+    let (_definitions, errors) = resolve("app", bare, &below);
+    assert_eq!(
+        errors.first().map(|it| it.error),
+        Some(Error::DependencyLacksTarget(BuildTarget::ThumbV8mMainNone))
+    );
+}
+
+#[test]
+fn interrupt_handlers() {
+    let bare = "#![targets(\"thumbv8m.main-none\")]";
+    let both = "#![targets(\"thumbv8m.main-none\", \"x86_64-linux\")]";
+    let on_chip = |text: &str| resolve("app", &format!("{bare} {text}"), &[core_under(both)]).1;
+    let refused = |text: &str| on_chip(text).first().map(|it| it.error);
+
+    let text = format!("{bare} #[interrupt(line = 45)] fn tim2() {{}} #[interrupt(line = 0)] fn wwdg<level l>() {{}} fn f() {{}}");
+    let definitions = accepted("app", &text, &[core_under(both)]);
+    for (path, line) in [("app::tim2", Some(45)), ("app::wwdg", Some(0)), ("app::f", None)] {
+        let ItemKind::Function(signature) = definitions.items().get(id(path)).kind() else {
+            panic!("{path} isn't a function");
+        };
+        assert_eq!(signature.interrupt(), line);
+    }
+    assert!(on_chip("#[interrupt(line = 479)] #[partial] fn f() {}").is_empty());
+
+    let text = format!("{bare} #[interrupt(line = 45, registers = [(0x4000_0010, 4), (0xE000_E101, 1)])] fn tim2() {{}}");
+    let definitions = accepted("app", &text, &[core_under(both)]);
+    let ItemKind::Function(signature) = definitions.items().get(id("app::tim2")).kind() else {
+        panic!("tim2 isn't a function");
+    };
+    assert_eq!(signature.interrupt(), Some(45));
+    assert_eq!(signature.registers(), &[(0x4000_0010, 4), (0xE000_E101, 1)]);
+    assert!(resolve("app", &format!("{both} #[interrupt(line = 3)] fn f() {{}}"), &[core_under(both)]).1.is_empty());
+
+    for text in [
+        "#[interrupt] fn f() {}",
+        "#[interrupt = 3] fn f() {}",
+        "#[interrupt(3)] fn f() {}",
+        "#[interrupt(number = 3)] fn f() {}",
+        "#[interrupt(line = 3, line = 4)] fn f() {}",
+        "#[interrupt(registers = [], line = 4)] fn f() {}",
+    ] {
+        assert_eq!(refused(text), Some(Error::MalformedAttribute), "{text}");
+    }
+    for text in ["#[interrupt(line = 480)] fn f() {}", "#[interrupt(line = -1)] fn f() {}", "#[interrupt(line = x)] fn f() {}"] {
+        assert_eq!(refused(text), Some(Error::InterruptLine), "{text}");
+    }
+    for list in [
+        "3",
+        "[3]",
+        "[(0x4000_0000, 3)]",
+        "[(0x4000_0000, 4, 4)]",
+        "[(0x4000_0002, 4)]",
+        "[(0x2000_0000, 4)]",
+        "[(0x6000_0000, 4)]",
+        "[(0x1_0000_0000, 4)]",
+        "[(x, 4)]",
+    ] {
+        let text = format!("#[interrupt(line = 1, registers = {list})] fn f() {{}}");
+        assert_eq!(refused(&text), Some(Error::InterruptRegisters), "{text}");
+    }
+    assert_eq!(refused("#[interrupt(line = 1)] #[interrupt(line = 2)] fn f() {}"), Some(Error::RepeatedAttribute));
+    for text in [
+        "#[interrupt(line = 1)] fn f(x: u32) {}",
+        "#[interrupt(line = 1)] fn f() -> u32 { 0 }",
+        "#[interrupt(line = 1)] fn f<T>() {}",
+        "#[interrupt(line = 1)] async fn f() {}",
+        "#[interrupt(line = 1)] const fn f() {}",
+        "#[interrupt(line = 1)] unsafe fn f() {}",
+        "#[interrupt(line = 1)] extern \"C\" fn f() {}",
+        "#[interrupt(line = 1)] fn main() {}",
+        "struct S; impl S { #[interrupt(line = 1)] fn f() {} }",
+        "trait T { #[interrupt(line = 1)] fn f() {} }",
+    ] {
+        assert_eq!(refused(text), Some(Error::InterruptSignature), "{text}");
+    }
+    for text in ["#[interrupt(line = 1)] struct S;", "#[interrupt(line = 1)] static S: u32 = 0;"] {
+        assert_eq!(refused(text), Some(Error::MisplacedAttribute), "{text}");
+    }
+
+    let linux = "#![targets(\"x86_64-linux\")] #[interrupt(line = 1)] fn f() {}";
+    assert_refused(linux, Error::InterruptTarget);
+    assert_refused("#[interrupt(line = 1)] fn f() {}", Error::InterruptTarget);
 }
 
 fn assert_invalid_intrinsic(text: &str) {

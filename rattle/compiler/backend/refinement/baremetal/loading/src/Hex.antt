@@ -1,0 +1,79 @@
+-- How a flasher reads an Intel HEX file. Each record is `:` and then hex digits, two to a byte: the
+-- data's length, a 16-bit address, the type, the data and a checksum, which makes the record's bytes
+-- add up to 0 mod 256. Records end at a line break. Data records (type 0) place their bytes at the
+-- current base plus their address; type 2 and type 4 set the base; types 3 and 5 give a start
+-- address, which flashing ignores; type 1 ends the file.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌%◌
+from native.Bool use eqb, leb
+from RattleBaremetalLoading.Runs use Run, count, drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- A hex digit's value, upper or lower case.
+unfoldable pub digit : ℕ → Option ℕ
+digit c =
+    cond (leb 48 c && leb c 57) (some (c - 48))
+      (cond (leb 65 c && leb c 70) (some (c - 55))
+         (cond (leb 97 c && leb c 102) (some (c - 87)) none))
+
+unfoldable pub is_line_break : ℕ → Bool
+is_line_break c = eqb c 10 || eqb c 13
+
+unfoldable pub reverse_onto : List ℕ → List ℕ → List ℕ
+reverse_onto [] ys = ys
+reverse_onto (x ∷ xs) ys = reverse_onto xs (x ∷ ys)
+
+-- The records' bytes. `inside` is whether a record is open, `got` its bytes so far, last first, and
+-- `high` the first digit of a byte whose second hasn't come yet.
+unfoldable pub scan : List ℕ → (inside : Bool) → (got : List ℕ) → (high : Option ℕ) → Option (List (List ℕ))
+scan [] false got high = some []
+scan [] true got high = elim high [ some _ ↦ none | none ↦ some (reverse_onto got [] ∷ []) ]
+scan (c ∷ cs) false got high =
+    cond (eqb c 58) (scan cs true [] none) (cond (is_line_break c) (scan cs false [] none) none)
+scan (c ∷ cs) true got high =
+    cond (is_line_break c)
+      (elim high [
+         some _ ↦ none
+       | none ↦ elim (scan cs false [] none) [ none ↦ none | some rs ↦ some (reverse_onto got [] ∷ rs) ] ])
+      (elim (digit c) [
+         none ↦ none
+       | some d ↦ elim high [ none ↦ scan cs true got (some d) | some h ↦ scan cs true ((h * 16 + d) ∷ got) none ] ])
+
+unfoldable pub total : List ℕ → ℕ
+total [] = 0
+total (b ∷ bs) = b + total bs
+
+unfoldable pub u8_at : List ℕ → ℕ → ℕ
+u8_at bytes at = elim (drop at bytes) [ [] ↦ 0 | b ∷ _ ↦ b ]
+
+-- The record's bytes add up to 0 mod 256, and it holds as many data bytes as it says.
+unfoldable pub is_whole : List ℕ → Bool
+is_whole bytes = eqb (total bytes % 256) 0 && eqb (count bytes) (u8_at bytes 0 + 5)
+
+-- The runs of the records, from the base `base`. The last record must be type 1, and a data record
+-- may not run past its 64 KiB window.
+unfoldable pub runs : (base : ℕ) → List (List ℕ) → Option (List Run)
+runs base [] = none
+runs base (line ∷ rest) =
+    let size = u8_at line 0 in
+    let address = u8_at line 1 * 256 + u8_at line 2 in
+    let type = u8_at line 3 in
+    let payload = take size (drop 4 line) in
+    let upper = u8_at payload 0 * 256 + u8_at payload 1 in
+    cond (not (is_whole line)) none
+      (cond (eqb type 0)
+         (cond (leb (address + size) 65536)
+            (elim (runs base rest) [
+               none ↦ none
+             | some later ↦ some (record { address = base + address; bytes = payload } ∷ later) ])
+            none)
+         (cond (eqb type 1) (elim rest [ [] ↦ some [] | _ ∷ _ ↦ none ])
+            (cond (eqb type 2 && eqb size 2) (runs (upper * 16) rest)
+               (cond (eqb type 4 && eqb size 2) (runs (upper * 65536) rest)
+                  (cond (eqb type 3 || eqb type 5) (runs base rest) none)))))
+
+-- What flashing the file writes, or `none` if a flasher can't read it.
+unfoldable pub runs_of_hex : List ℕ → Option (List Run)
+runs_of_hex text = elim (scan text false [] none) [ none ↦ none | some records ↦ runs 0 records ]

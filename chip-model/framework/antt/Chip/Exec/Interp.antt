@@ -1,0 +1,95 @@
+-- An interpreter that takes exactly the steps of the machine. Twin of
+-- lean/Chip/Exec/Interp.lean; `next` is split into helpers by what it looks at.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from std.Bool use cond, not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+use Chip.Config.Profile.{Policy-admits, Profile, allows}
+use Chip.Machine.Machine.{Config, Label, Pending, Pending-clear, State, fenced, shows, silent}
+use Chip.Machine.Request.{Barrier, CoreReq, CoreTree, DevReq, DevTree}
+use Chip.Machine.Tree.{ask, ret, stuck}
+
+-- Run a tree on the answers `o`, refusing an answer that the bound or the profile forbids.
+unfoldable pub run : {C E α : Type 0} (p : Profile C) → DevTree C E α → List ℕ → Option (List E × α)
+run p (ret a) o = some ([], a)
+run p (stuck _) o = none
+run p (ask (DevReq.any bound) k) [] = none
+run p (ask (DevReq.any bound) k) (n ∷ o) = cond (leb n bound) (run p (k n) o) none
+run p (ask (DevReq.choice c) k) [] = none
+run p (ask (DevReq.choice c) k) (n ∷ o) =
+  cond (Policy-admits (p c) (not (eqb n 0))) (run p (k (not (eqb n 0))) o) none
+run p (ask (DevReq.emit e) k) o = elim (run p (k tt) o) [ none ↦ none | some r ↦ some (e ∷ r.0, r.1) ]
+
+-- Which rule to apply, with the answers it needs.
+pub data Action (P : Type 0) : Type 0 where
+  start commit : Action P
+  answer : (o : List ℕ) → Action P
+  storeLate : Action P
+  land : (o : List ℕ) → Action P
+  unfence : Action P
+  platform : (o : List ℕ) → Action P
+  input : (x : P) (o : List ℕ) → Action P
+
+-- The platform's answer, as the next state.
+unfoldable pub settle : {E P S X : Type 0} → Option (List E × X) → (List E → X → Label E P × S)
+    → Option (Label E P × S)
+settle none f = none
+settle (some r) f = some (f r.0 r.1)
+
+unfoldable pub answerRun : {C E P R S : Type 0} (cfg : Config C E P R S) (s : State C R S)
+    → CoreTree C R → List ℕ → Option (Label E P × State C R S)
+answerRun cfg s (ask (CoreReq.any bound) k) (n ∷ _) =
+  cond (leb n bound) (some (silent, record s { run = some (k n) })) none
+answerRun cfg s (ask (CoreReq.choice c) k) (n ∷ _) =
+  cond (Policy-admits (cfg.profile c) (not (eqb n 0)))
+    (some (silent, record s { run = some (k (not (eqb n 0))) })) none
+answerRun cfg s (ask (CoreReq.load a z) k) o =
+  cond (Pending-clear cfg.platform.block s.queue a)
+    (settle (run cfg.profile (cfg.platform.load s.dev a z) o)
+      λ es vd. (shows es, record s { run = some (k vd.0); dev = vd.1 })) none
+answerRun cfg s (ask (CoreReq.store a z v) k) o =
+  cond (Pending-clear cfg.platform.block s.queue a)
+    (settle (run cfg.profile (cfg.platform.store s.dev a z v) o)
+      λ es d. (shows es, record s { run = some (k tt); dev = d })) none
+answerRun cfg s (ask (CoreReq.barrier Barrier.memory) k) o =
+  some (silent, record s { run = some (k tt); queue = fenced s.queue })
+answerRun cfg s (ask (CoreReq.barrier Barrier.sync) k) o =
+  elim (s.queue) [ [] ↦ some (silent, record s { run = some (k tt) }) | _ ∷ _ ↦ none ]
+answerRun cfg s _ _ = none
+
+unfoldable pub lateRun : {C E P R S : Type 0} (cfg : Config C E P R S) (s : State C R S)
+    → CoreTree C R → Option (Label E P × State C R S)
+lateRun cfg s (ask (CoreReq.store a z v) k) =
+  cond (cfg.platform.device a && allows cfg.profile cfg.lateWrite)
+    (some (silent, record s { run = some (k tt); queue = s.queue ++ [ Pending.write a z v ] })) none
+lateRun cfg s _ = none
+
+-- The step that the action names, if the machine can take it.
+unfoldable pub next : {C E P R S : Type 0} (cfg : Config C E P R S) (s : State C R S) → Action P
+    → Option (Label E P × State C R S)
+next cfg s Action.start = elim (s.run) [
+  none ↦ some (silent, record s { run = some (cfg.core.cycle s.regs (cfg.platform.irq s.dev)) })
+  | some _ ↦ none ]
+next cfg s Action.commit = elim (s.run) [
+  some t ↦ elim t [ ret r ↦ some (silent, record s { regs = r; run = none }) | stuck _ ↦ none | ask _ _ ↦ none ]
+  | none ↦ none ]
+next cfg s (Action.answer o) = elim (s.run) [ some t ↦ answerRun cfg s t o | none ↦ none ]
+next cfg s Action.storeLate = elim (s.run) [ some t ↦ lateRun cfg s t | none ↦ none ]
+next cfg s (Action.land o) = elim (s.queue) [
+  Pending.write a z v ∷ rest ↦ settle (run cfg.profile (cfg.platform.store s.dev a z v) o)
+      λ es d. (shows es, record s { dev = d; queue = rest })
+  | _ ↦ none ]
+next cfg s Action.unfence = elim (s.queue) [
+  Pending.fence ∷ rest ↦ some (silent, record s { queue = rest }) | _ ↦ none ]
+next cfg s (Action.platform o) = settle (run cfg.profile (cfg.platform.step s.dev) o)
+  λ es d. (shows es, record s { dev = d })
+next cfg s (Action.input x o) = settle (run cfg.profile (cfg.platform.input s.dev x) o)
+  λ es d. (record { input = some x; out = es }, record s { dev = d })
+
+-- Take the actions in order, as long as the machine can.
+unfoldable pub runAll : {C E P R S : Type 0} (cfg : Config C E P R S) → State C R S
+    → List (Action P) → Option (State C R S)
+runAll cfg s [] = some s
+runAll cfg s (a ∷ rest) = elim (next cfg s a) [ none ↦ none | some r ↦ runAll cfg r.1 rest ]

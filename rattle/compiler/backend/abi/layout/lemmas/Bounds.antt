@@ -35,18 +35,19 @@ from RattleLanguage.Proofs.Usable.Numbers use
     round_up_is_multiple, small_power, tag_size_is_power, tag_size_is_small
 from RattleLanguage.Proofs.Usable.TagInNiche use tag_in_niche_works
 from RattleLanguage.Syntax use IntTy, Repr
-from RattleLanguage.Target use max_align, max_type_size, x86_64
+from RattleLanguage.Target use Target, max_align, max_type_size, thumbv8m_main, x86_64
 from RattleLanguage.Value use width
 from RattleLemmas.Options use IfSome
 from RattleUsable.Conditions use
-    Each, In, IsPowerOfTwo, IsProper, IsProperNiche, IsTagSize, is_supported_repr
+    Each, In, IsPowerOfTwo, IsProper, IsProperNiche, IsTagSize, is_supported_repr,
+    is_supported_repr_on
 from native.Bool use eqb, leb
 from native.Decide use dec_le, ℕ_discrete
 from native.List use get_elem?, length, length-map
 from native.Nat use dvd-mul_left_of_dvd, dvd_of_mod-eq-zero, le_of_dvd, mod-lt, pow-le-pow_right
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 use std.Option as maybe
 from std.Option use Option, map as option_map, none, none as None, none-ne-some, some, some as Some
 from std.Path use ap, refl, subst, sym, ◌≡◌
@@ -109,24 +110,48 @@ mod _ (repr : Repr) (extents : List (List Extent)) (least : repr.align ≤ max_a
         ]
       ]
 
-  by_tag : (tag : maybe.Option IntTy) → (plan_by_tag all_cases tag).align ≤ max_align x86_64
-  by_tag (some _) = omega only all_are_aligned
-  by_tag none =
-      let plain = with_tag_in_front x86_64 all_cases (tag_size x86_64 all_cases) in
+  by_tag : (target : Target)
+      → target.int_max_align ≤ 16
+      → (tag : maybe.Option IntTy) → (plan_by_tag target all_cases tag).align ≤ max_align x86_64
+  by_tag _ small (some _) = omega only (all_are_aligned, small)
+  by_tag target small none =
+      let plain = with_tag_in_front target all_cases (tag_size target all_cases) in
       let wins = λ (other : Rules.Plan). beats other plain in
-      let best = better (with_tag_in_niche x86_64 all_cases) plain wins in
+      let best = better (with_tag_in_niche target all_cases) plain wins in
       elim (leb (length (present all_cases)) 1)
-        as (λ it. (cond it (with_no_tag x86_64 all_cases) best).align ≤ max_align x86_64) [
+        as (λ it. (cond it (with_no_tag target all_cases) best).align ≤ max_align x86_64) [
           | true ↦ all_are_aligned
-          | false ↦ in_niche_is_aligned _ plain wins refl (omega only all_are_aligned)
+          | false ↦ in_niche_is_aligned _ plain wins refl (omega only (all_are_aligned, small))
         ]
 
-pub plan_is_aligned : (repr : Repr) (extents : List (List Extent))
-    → is_supported_repr repr ≡ true
+abbrev Bounded : Target → Type 0
+Bounded target =
+    (target.int_max_align ≤ 16) × (0 < max_align target) × (max_align target ≤ max_align x86_64)
+
+bounded : {target : Target} → (target ≡ x86_64) ⊎ (target ≡ thumbv8m_main) → Bounded target
+bounded (inl is) = rw is (omega, omega, omega)
+bounded (inr is) = rw is (omega, omega, omega)
+
+pub least_is_aligned_on : (target : Target) (repr : Repr)
+    → (target ≡ x86_64) ⊎ (target ≡ thumbv8m_main)
+    → is_supported_repr_on target repr ≡ true
+    → repr.align ≤ max_align x86_64
+least_is_aligned_on target repr known supported =
+    let (_, positive, below) = bounded known in
+    let divides : max_align target % repr.align ≡ 0 = grind_qf only supported in
+    omega only (below, le_of_dvd positive (dvd_of_mod-eq-zero repr.align divides))
+
+pub plan_is_aligned : (target : Target) (repr : Repr) (extents : List (List Extent))
+    → (target ≡ x86_64) ⊎ (target ≡ thumbv8m_main)
+    → is_supported_repr_on target repr ≡ true
     → Each (Each IsAligned) extents
-    → (plan_by_tag (cases_from repr 0 extents) repr.tag).align ≤ max_align x86_64
-plan_is_aligned repr extents supported aligned =
-    by_tag repr extents (least_is_aligned repr supported) aligned repr.tag
+    → (plan_by_tag target (cases_from repr 0 extents) repr.tag).align ≤ max_align x86_64
+plan_is_aligned target repr extents known supported aligned =
+    let (small, positive, below) = bounded known in
+    let divides : max_align target % repr.align ≡ 0 = grind_qf only supported in
+    let least : repr.align ≤ max_align x86_64 =
+      omega only (below, le_of_dvd positive (dvd_of_mod-eq-zero repr.align divides)) in
+    by_tag repr extents least aligned target small repr.tag
 
 -- More than any variant needs with a tag in front, and a multiple of each alignment.
 abbrev most : ℕ

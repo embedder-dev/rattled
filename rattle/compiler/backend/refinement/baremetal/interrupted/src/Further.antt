@@ -1,0 +1,155 @@
+-- One thing after another that the innermost context does (`Goes`).
+
+use ChipThumb.Exceptions.{XState}
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local
+from RattleBaremetalInterrupted.Build use Build
+from RattleBaremetalInterrupted.Scene use Activity, Contexts, Goes, Pictures, Scene
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleInterrupts.Core use Core
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again, assigned_at, assigned_off
+from RattleThumbMachine.State use Registers
+from native.List use length
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub assigned_twice : {A : Type 0} (f : ThreadId → A) (id : ThreadId) (one two : A)
+    → assigned (assigned f id one) id two ≡ assigned f id two
+assigned_twice f id one two = fun_ext λ other.
+    by_equality other id
+      (λ same. assigned_at (assigned f id one) two same ∙ sym (assigned_at f two same))
+      λ differs.
+        assigned_off (assigned f id one) two differs
+        ∙ assigned_off f one differs
+        ∙ sym (assigned_off f two differs)
+
+mod _ {b : Build} {core : Core} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+    {s t : XState b.rev} where
+  abbrev me : ThreadId
+  me = length core.active
+
+  -- What the first left, a second takes up, and the chip has moved from `s` to `t`.
+  pub goes_further : {Doing Next : Activity} (first : Goes b core contexts locals own Doing s)
+      → Goes b first.core'
+          (assigned contexts me first.thread)
+          (assigned locals me (some first.own'))
+          first.own' Next t
+      → Goes b core contexts locals own Next t
+  goes_further first then = record {
+    core' = then.core';
+    g' = then.g';
+    thread = then.thread;
+    own' = then.own';
+    same_active = then.same_active ∙ first.same_active;
+    same_stack = then.same_stack ∙ first.same_stack;
+    scene =
+        subst
+          (λ contexts'.
+            Scene b t then.core' then.g' contexts' (assigned locals me (some then.own')))
+          (assigned_twice contexts me first.thread then.thread)
+          (subst
+            (λ locals'.
+              Scene b t then.core' then.g'
+                (assigned (assigned contexts me first.thread) me then.thread) locals')
+            (assigned_twice locals me (some first.own') (some then.own'))
+            (subst
+              (λ id.
+                Scene b t then.core' then.g'
+                  (assigned (assigned contexts me first.thread) id then.thread)
+                  (assigned (assigned locals me (some first.own')) id (some then.own')))
+              (ap length first.same_active) then.scene));
+    doing = then.doing;
+  }
+
+  pub goes_so : {Doing Next : Activity}
+      → ((thread : Thread) (own : Local) (registers : Registers)
+          → Doing thread own registers
+          → Next thread own registers)
+      → Goes b core contexts locals own Doing s
+      → Goes b core contexts locals own Next s
+  goes_so so it = record {
+    core' = it.core';
+    g' = it.g';
+    thread = it.thread;
+    own' = it.own';
+    same_active = it.same_active;
+    same_stack = it.same_stack;
+    scene = it.scene;
+    doing = so _ _ _ it.doing;
+  }
+
+  -- What a context does as the core stands is something else too (`goes_so`, where that is known).
+  pub goes_by : {Doing Next : Activity} (went : Goes b core contexts locals own Doing s)
+      → ((contexts' : Contexts b) (locals' : Pictures b)
+          → Scene b s went.core' went.g' contexts' locals'
+          → locals' (length went.core'.active) ≡ some went.own'
+          → Doing (contexts' (length went.core'.active)) went.own' s.core.cpu.registers
+          → Next (contexts' (length went.core'.active)) went.own' s.core.cpu.registers)
+      → Goes b core contexts locals own Next s
+  goes_by {Doing = Doing} {Next} went by =
+      let here : assigned contexts me went.thread (length went.core'.active) ≡ went.thread =
+        assigned_at contexts went.thread (ap length went.same_active) in
+      record {
+        core' = went.core';
+        g' = went.g';
+        thread = went.thread;
+        own' = went.own';
+        same_active = went.same_active;
+        same_stack = went.same_stack;
+        scene = went.scene;
+        doing =
+            subst (λ thread. Next thread went.own' s.core.cpu.registers) here
+              (by _ _ went.scene (assigned_at locals (some went.own') (ap length went.same_active))
+                (subst (λ thread. Doing thread went.own' s.core.cpu.registers) (sym here)
+                  went.doing));
+      }
+
+mod _ {b : Build} {core : Core} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+    {t : XState b.rev} where
+  -- It stays as it is.
+  pub goes_nowhere : {Doing : Activity} {g : Global}
+      → Scene b t core g contexts locals
+      → locals (length core.active) ≡ some own
+      → Doing (contexts (length core.active)) own t.core.cpu.registers
+      → Goes b core contexts locals own Doing t
+  goes_nowhere {g = g} scene is_own doing = record {
+    core' = core;
+    g' = g;
+    thread = contexts (length core.active);
+    own' = own;
+    same_active = refl;
+    same_stack = refl;
+    scene =
+        subst
+          (λ contexts'.
+            Scene b t core g contexts' (assigned locals (length core.active) (some own)))
+          (fun_ext (assigned_again contexts (length core.active)))
+          (subst (Scene b t core g contexts)
+            (fun_ext λ id.
+              assigned_again locals (length core.active) id
+              ∙ ap (λ own'. assigned locals (length core.active) own' id) is_own)
+            scene);
+    doing = doing;
+  }
+
+  -- And it may go on, as MIR does.
+  pub goes_then : {Doing Next : Activity} (went : Goes b core contexts locals own Doing t)
+      → (Scene b t went.core' went.g'
+            (assigned contexts (length core.active) went.thread)
+            (assigned locals (length core.active) (some went.own'))
+          → assigned locals (length core.active) (some went.own') (length went.core'.active)
+            ≡ some went.own'
+          → Doing
+              (assigned contexts (length core.active) went.thread (length went.core'.active))
+              went.own' t.core.cpu.registers
+          → Goes b went.core'
+              (assigned contexts (length core.active) went.thread)
+              (assigned locals (length core.active) (some went.own'))
+              went.own' Next t)
+      → Goes b core contexts locals own Next t
+  goes_then {Doing = Doing} {Next} went then = goes_further {s = t} {t = t} went (
+      then went.scene (assigned_at locals (some went.own') (ap length went.same_active)) (
+        subst (λ thread. Doing thread went.own' t.core.cpu.registers)
+          (sym (assigned_at contexts went.thread (ap length went.same_active))) went.doing))

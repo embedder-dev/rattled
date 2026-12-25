@@ -1,0 +1,199 @@
+-- Storing a register into a scalar local's home: the worked example of a proof over the Core
+-- Machine, for the leaf families to follow. The code is `StoreScalar`; the frame invariant goes from
+-- `locals` to `others`, which differ only at that local.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from RattleCoreMachine.Machine use
+    counter_after, memory_after, permits, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    Register, WordSize, fp, store, width_bytes, word32, word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, Shared, frame_base, the_runner, word
+from RattleCoreRefinement.Addresses use above_address, below_address
+from RattleCoreRefinement.Changes use
+    arguments_in_stack, is_unreachable, local_is_own, of_in_part, scope_order, with_written
+from RattleCoreRefinement.Codegen use IsScalar, StoreScalar, home_of, word_width
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use
+    depth_after, is_parameter, local_repr, parameter_offset
+from RattleCoreRefinement.Homes use
+    parameter_home, place_facts, place_size, scalar_size, same_word, variable_home
+from RattleCoreRefinement.Invariant use
+    HasValue, IsScratch, Ready, Scope, arguments_top, home_address
+from RattleCoreRefinement.Top use fits_of_each, write_below
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, placement_of, run_is, same_core
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from native.Bool use all_below_of_forall
+from native.List use length
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub word_width_bytes : (w : WordSize) → width_bytes (word_width w) ≡ word_bytes w
+word_width_bytes word32 = refl
+word_width_bytes word64 = refl
+
+pub word_is_positive : (w : WordSize) → 0 < word_bytes w
+word_is_positive word32 = omega
+word_is_positive word64 = omega
+
+-- The core after the store.
+abbrev pub stored : {this : Activation} → Local → Register → Core → Core
+stored {this = this} local r s = record {
+  view = s.view;
+  bytes = W.write s.bytes (home_address this local) (word this) (s.view r);
+}
+
+mod _ {this : Activation} {scope : Scope this} where
+  -- The frame is within the stack, and so within the word.
+  pub frame_is_addressable : {at_sp : ℕ} {locals : Locals} {shared : Shared} {s : Core}
+      → Ready scope at_sp locals shared s
+      → arguments_top this < W.modulus this.host.plugin.word
+  frame_is_addressable ready =
+      let order = scope_order ready.frame in
+      let last = arguments_top this - 1 in
+      let on_stack : in_range this.host.setting.stack last ≡ true =
+        of_in_part this.host.setting.stack last
+          (omega only (order, arguments_in_stack this, same_word scope.prepared,
+            word_is_positive this.host.plugin.word)) in
+      let mapped = this.is_valid.is_mapped last (grind_qf only on_stack) in
+      omega only (mapped, this.host.fits_word, this.host.has_pages, order, same_word scope.prepared)
+
+  -- Where the code stores a scalar local is its home.
+  pub home_is_at : (local : Local) {at_sp : ℕ} {locals : Locals} {shared : Shared} {s : Core}
+      → local < length (local_types this.plan.f)
+      → IsScalar (local_repr this.plan local)
+      → Ready scope at_sp locals shared s
+      → W.wrap this.host.plugin.word
+          (s.view fp + (home_of {p = this.host.plugin} this.plan local).offset)
+        ≡ home_address this local
+  home_is_at local exists is_scalar ready =
+      let limit = frame_is_addressable ready in
+      let size = scalar_size this local is_scalar in
+      let order = scope_order ready.frame in
+      ap (λ base. W.wrap this.host.plugin.word
+          (base + (home_of {p = this.host.plugin} this.plan local).offset)) ready.has_fp
+      ∙ elim (place_facts scope.prepared local exists) [
+        | inl variable ↦
+            let depth = depth_after this.plan (suc local) in
+            let offset_is :
+                (home_of {p = this.host.plugin} this.plan local).offset
+                ≡ W.negate this.host.plugin.word depth =
+              rw variable.0 refl in
+            ap (λ o. W.wrap this.host.plugin.word (frame_base this + o)) offset_is
+            ∙ below_address this.host.plugin.word (frame_base this) depth
+                (omega only variable)
+                (omega only (variable, limit, order, word_is_positive this.host.plugin.word))
+            ∙ sym (variable_home scope.prepared local variable.0)
+        | inr parameter ↦
+            let offset = 2 * word_bytes this.plan.word + parameter_offset this.plan local in
+            let offset_is :
+                (home_of {p = this.host.plugin} this.plan local).offset
+                ≡ W.wrap this.host.plugin.word offset =
+              rw parameter.0 refl in
+            ap (λ o. W.wrap this.host.plugin.word (frame_base this + o)) offset_is
+            ∙ above_address this.host.plugin.word (frame_base this) offset
+                (omega only (parameter, size, limit, order, same_word scope.prepared,
+                  word_is_positive this.host.plugin.word))
+            ∙ sym (parameter_home scope.prepared local parameter.0)
+      ]
+
+  pub home_base : (local : Local) → (home_of {p = this.host.plugin} this.plan local).base ≡ fp
+  home_base local =
+      by_test (is_parameter this.plan local) (λ is_param. rw is_param refl)
+        λ is_variable. rw is_variable refl
+
+  -- The store writes the home's bytes and no other.
+  pub stored_changes : (local : Local) (r : Register) {at_sp : ℕ} {locals : Locals}
+      {shared : Shared} {s : Core}
+      → local < length (local_types this.plan.f)
+      → IsScalar (local_repr this.plan local)
+      → Ready scope at_sp locals shared s
+      → (address : ℕ)
+      → ((stored {this = this} local r s).bytes address ≡ s.bytes address)
+        ⊎ ((IsScratch scope address
+            ⊎ (in_range (range (home_address this local) (place_size this local)) address
+                ≡ true))
+          × (address < arguments_top this))
+  unfolding W.write
+  stored_changes local r exists is_scalar ready address =
+      let size = scalar_size this local is_scalar in
+      by_test (in_range (range (home_address this local) (place_size this local)) address)
+        (λ inside. inr (inr inside, (local_is_own ready.frame local address exists inside).1))
+        λ outside. inl (grind_qf only (outside, size))
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} where
+  pub run_store_scalar : (labels : Label → ℕ) (local : Local) (r : Register) {pc next : ℕ}
+      {s : Core}
+      → local < length (local_types this.plan.f)
+      → StoreScalar {p = this.host.plugin} this.plan local r
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → (others : Locals)
+      → ((l : Local) (v : Value) → others l ≡ some v → ¬ (l ≡ local) → locals l ≡ some v)
+      → ((value : Value)
+          → others local ≡ some value
+          → HasValue scope h.shared (stored {this = this} local r s).bytes local value)
+      → (Ready scope at_sp others h.shared (stored {this = this} local r s)
+          → At aim tree h next (stored {this = this} local r s))
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after
+  run_store_scalar labels local r {next = next} {s = s} exists code ready others kept written rest =
+      record {
+        from = assume_valid λ valid.
+            let p = this.host.plugin in
+            let w = this.host.plugin.word in
+            let to = home_of {p = p} this.plan local in
+            let address_is : W.wrap w (s.view to.base + to.offset) ≡ home_address this local =
+              ap (λ b. W.wrap w (s.view b + to.offset))
+                (home_base {this = this} {scope = scope} local)
+              ∙ home_is_at local exists code.fact ready in
+            let size_is : width_bytes (word_width w) ≡ word this = word_width_bytes w in
+            let after_is : stored {this = this} local r s
+                ≡ after_op p (store (word_width w) to.base to.offset r) next s =
+              rw (address_is, size_is) refl in
+            let new_ready : Ready scope at_sp others h.shared (stored {this = this} local r s) =
+              record {
+                frame =
+                    with_written ready.frame valid.well_formed local exists others _
+                      (stored_changes local r exists code.fact ready) kept written;
+                has_sp = ready.has_sp;
+                has_fp = ready.has_fp;
+              } in
+            let writable : (i : ℕ)
+                → i < word this
+                → is_writable this.host.setting h.shared.memory h.touched
+                    (home_address this local + i)
+                  ≡ true =
+              λ i is_inside.
+                let a = home_address this local + i in
+                let inside : in_range (range (home_address this local) (place_size this local)) a
+                    ≡ true =
+                  of_in_part (range (home_address this local) (place_size this local)) a
+                    (omega only (is_inside, scalar_size this local code.fact)) in
+                let private =
+                  is_unreachable ready.frame valid.well_formed a
+                    (inl (local_is_own ready.frame local a exists inside).0) in
+                grind_qf only private in
+            let fits =
+              fits_of_each {this = this} _ (home_address this local) (word this)
+                (write_below {this = this} valid) (word_is_positive w) writable in
+            run_is code.code refl
+              (rw (address_is, size_is, fits)
+                (all_below_of_forall (word this)
+                  (λ i.
+                    is_writable this.host.setting h.shared.memory h.touched
+                      (home_address this local + i))
+                  writable))
+              (forget_instruction (same_core after_is (rest new_ready).from));
+      }

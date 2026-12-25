@@ -1,5 +1,6 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: generic over the target, for the shared core (WS2 M5).
 
 -- How each of MIR's operations is matched with code.
 
@@ -22,7 +23,7 @@ from RattleLanguage.MemoryOp use
 from RattleLanguage.Options use any, is_some, repeat
 from RattleLanguage.Syntax use
     IntTy, Ordering, StaticId, Ty, acquire_release, i64, u32, u64, user_abort
-from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Target use Target, little_endian, signed_word, x86_64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use
     BlockId, Callee, Pointer, Value, bool, int, ptr, to_function, uninit, unit
@@ -101,12 +102,17 @@ mod _ (setting : Setting) (memory : Memory) where
   IsLocal _ _ = ⊥
 
 -- A new block's id comes after those of the blocks that other threads have made meanwhile.
+abbrev pub perform_local_on :
+    Target → Memory → (o : MemoryOp) → MemoryChoice o → (skipped : ℕ)
+    → Result (MemoryAnswer o × Memory)
+perform_local_on target memory (allocate_stack size align) address skipped =
+    let unknown = record (new_block pages (range 0 0) λ _. uninit) { live = false } in
+    perform_memory target (allocate_stack size align) address (memory ++ repeat skipped unknown)
+perform_local_on target memory o choice _ = perform_memory target o choice memory
+
 abbrev pub perform_local :
     Memory → (o : MemoryOp) → MemoryChoice o → (skipped : ℕ) → Result (MemoryAnswer o × Memory)
-perform_local memory (allocate_stack size align) address skipped =
-    let unknown = record (new_block pages (range 0 0) λ _. uninit) { live = false } in
-    perform_memory x86_64 (allocate_stack size align) address (memory ++ repeat skipped unknown)
-perform_local memory o choice _ = perform_memory x86_64 o choice memory
+perform_local = perform_local_on x86_64
 
 abbrev pub touched_after : Option History.Access → List History.Access → List History.Access
 touched_after (some new) touched = new ∷ touched
@@ -195,14 +201,18 @@ pub data IsRoutine : Builtin → Routine → (arguments : List Value) → Type 0
   calls_system_with_six : {name : String} {operands : List Value}
       → IsRoutine (system_call name operands) (system_call name) (take 6 operands)
 
+-- A system call answers with a signed word: an `i64` on x86-64, an `i32` on a 32-bit target.
+abbrev pub routine_result_on : Target → (o : Builtin) → BuiltinAnswer o → Value
+routine_result_on _ (on_world (plain (map_pages _))) (some pointer) = ptr pointer
+routine_result_on _ (on_world (plain (map_pages _))) none = ptr null
+routine_result_on _ (on_world (remap_pages _ _ _)) (some pointer) = ptr pointer
+routine_result_on _ (on_world (remap_pages _ _ _)) none = ptr null
+routine_result_on _ (spawn _ _) started = bool started
+routine_result_on target (system_call _ _) result = int (signed_word target) result
+routine_result_on _ _ _ = unit
+
 abbrev pub routine_result : (o : Builtin) → BuiltinAnswer o → Value
-routine_result (on_world (plain (map_pages _))) (some pointer) = ptr pointer
-routine_result (on_world (plain (map_pages _))) none = ptr null
-routine_result (on_world (remap_pages _ _ _)) (some pointer) = ptr pointer
-routine_result (on_world (remap_pages _ _ _)) none = ptr null
-routine_result (spawn _ _) started = bool started
-routine_result (system_call _ _) result = int i64 result
-routine_result _ _ = unit
+routine_result = routine_result_on x86_64
 
 -- MIR's side of an atomic instruction. Memory already holds the value that it is going to read.
 abbrev pub perform_atomic : Thread → Memory → Result (Thread × Memory)

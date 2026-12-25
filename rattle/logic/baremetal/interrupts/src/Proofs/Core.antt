@@ -1,0 +1,116 @@
+-- The core adds nothing to a run in which no handler starts: such a run is a run of the machine,
+-- with the same states, so every trace and ending it has is one the machine has, and every claim
+-- proved of the machine's runs holds of it.
+
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, Exchange
+from RattleDenotation.Program use Program
+from RattleInterrupts.Core use
+    Chip, Core, CoreSteps, StartsOnCore, Vectors, after_step, enters, enters_unhandled, exits,
+    first_core_step, no_core_steps, pauses, pends, reply_after, runs
+from RattleInterrupts.Runs use entry
+from RattleLanguage.Options use is_some
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Outcome, State, Steps, first_step, halted, no_steps, pauses as stays,
+    schedules, trace_of
+from RattleMemory.Memory use ThreadId
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], cons≢nil
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub false≢true : false ≡ true → ⊥
+false≢true p = subst (λ x. elim x [ true ↦ ⊥ | false ↦ Unit {0} ]) p tt
+
+pub cond-same : {A : Type 0} (b : Bool) (x : A) → cond b x x ≡ x
+cond-same true x = refl
+cond-same false x = refl
+
+mod _ (chip : Chip) where
+  pub after_step-state : (core : Core) (me : ThreadId) (reply : Option Exchange) (after : State)
+      → core.completed ≡ []
+      → (after_step chip core me reply after).state ≡ after
+  after_step-state core me none after _ = refl
+  after_step-state core me (some it) after none_done = rw none_done (cond-same _ after)
+
+  pub after_step-active : (core : Core) (me : ThreadId) (reply : Option Exchange) (after : State)
+      → (after_step chip core me reply after).active ≡ core.active
+  after_step-active core me none after = refl
+  after_step-active core me (some it) after = refl
+
+  pub after_step-completed : (core : Core) (me : ThreadId) (reply : Option Exchange) (after : State)
+      → (after_step chip core me reply after).completed ≡ core.completed
+  after_step-completed core me none after = refl
+  after_step-completed core me (some it) after = refl
+
+mod _ {program : Program} {chip : Chip} {vectors : Vectors} where
+  abbrev pub enters_nothing : {a b : Core} → CoreSteps program chip vectors a b → Bool
+  enters_nothing (no_core_steps _) = true
+  enters_nothing (first_core_step step rest) =
+      not (is_some (entry program chip vectors step)) && enters_nothing rest
+
+  -- Each step with no handler active, and none started, is a step of the machine or a pause.
+  pub machine_steps : {a b : Core} (path : CoreSteps program chip vectors a b)
+      → a.active ≡ []
+      → a.completed ≡ []
+      → enters_nothing path ≡ true
+      → Steps program a.state b.state
+  machine_steps (no_core_steps a) _ _ _ = no_steps a.state
+  machine_steps
+        (first_core_step (runs core threads world thread after is_running found awake moved) rest)
+        idle none_done nothing =
+      let me = length core.active in
+      first_step
+        (rw (is_running,
+            after_step-state chip core me (reply_after world.trace after me) after none_done)
+          (schedules threads world me thread found awake moved))
+        (machine_steps rest
+          (after_step-active chip core me (reply_after world.trace after me) after ∙ idle)
+          (after_step-completed chip core me (reply_after world.trace after me) after ∙ none_done)
+          nothing)
+  machine_steps (first_core_step (pends core threads world line is_running raised) rest) idle
+        none_done nothing =
+      first_step (stays core.state) (machine_steps rest idle none_done nothing)
+  machine_steps
+        (first_core_step (enters core threads world line handler is_running may handled) rest) _ _
+        nothing =
+      absurd (false≢true nothing)
+  machine_steps
+        (first_core_step (enters_unhandled core threads world line is_running may unhandled) rest) _
+        _ nothing =
+      absurd (false≢true nothing)
+  machine_steps
+        (first_core_step (exits core threads world frame others value is_running nested found) rest)
+        idle _ _ =
+      absurd (cons≢nil (sym nested ∙ idle))
+  machine_steps (first_core_step (pauses core) rest) idle none_done nothing =
+      first_step (stays core.state) (machine_steps rest idle none_done nothing)
+
+  -- A trace that the core may have with no handler started is one that the machine may have.
+  pub machine_trace : (main : Invocation) (first last : Core)
+      → StartsOnCore program chip vectors main first
+      → (path : CoreSteps program chip vectors first last) → enters_nothing path ≡ true
+      → MayHaveTrace program main (trace_of last.state)
+  machine_trace main first last starts path nothing =
+      let is_first = starts.2 in
+      (starts.0, last.state, starts.1,
+        subst (λ (c : Core). Steps program c.state last.state) (sym is_first)
+          (machine_steps path (sym (ap (λ (c : Core). c.active) is_first))
+            (sym (ap (λ (c : Core). c.completed) is_first)) nothing),
+        refl)
+
+  -- And so is an ending.
+  pub machine_ending :
+      (main : Invocation) (outcome : Outcome) (trace : List Event) (first last : Core)
+      → StartsOnCore program chip vectors main first
+      → (path : CoreSteps program chip vectors first last) → enters_nothing path ≡ true
+      → last.state ≡ halted outcome trace
+      → MayEnd program main outcome trace
+  machine_ending main outcome trace first last starts path nothing ended =
+      let is_first = starts.2 in
+      (starts.0, starts.1,
+        rw (← ended) (
+          subst (λ (c : Core). Steps program c.state last.state) (sym is_first)
+            (machine_steps path (sym (ap (λ (c : Core). c.active) is_first))
+              (sym (ap (λ (c : Core). c.completed) is_first)) nothing)))

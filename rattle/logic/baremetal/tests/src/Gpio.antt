@@ -1,0 +1,96 @@
+-- A made-up GPIO with one 32-bit output register, as a state machine and as the device model it
+-- gives. It holds 16 bits, and a write that sets a higher bit is reserved, so it faults. Two
+-- made-up silicon revisions reset it to 0 or to 1.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleBaremetal.Device use
+    DeviceEvent, DeviceModel, device_input, device_output, device_read, device_tick, device_write,
+    follows
+from RattleBaremetal.Machine use DeviceMachine, both_true, has_any, of_machine
+from native.Bool use
+    eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, or-true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub odr : ℕ
+odr = 1207959572
+
+abbrev pub is_odr : (address size : ℕ) → Bool
+is_odr address size = eqb address odr && eqb size 4
+
+abbrev pub after : ℕ → DeviceEvent → List ℕ
+after now (device_read address size value) =
+    cond (is_odr address size && (eqb value now || leb 65536 now)) [ now ] []
+after now (device_write address size value) =
+    cond (is_odr address size && ltb value 65536) [ value ] []
+after now device_tick = [ now ]
+after now (device_input _) = []
+after now (device_output _) = []
+
+-- A state no run reaches, above 16 bits, answers anything.
+pub answers : (now address size : ℕ) → is_odr address size ≡ true → false ≡ false
+    → (value : ℕ) × (value < 256 ^ size)
+      × (has_any (after now (device_read address size value)) ≡ true)
+answers now address size owned _ = go (ltb now 65536) refl
+  where
+    go : (small : Bool) → ltb now 65536 ≡ small
+        → (value : ℕ) × (value < 256 ^ size)
+          × (has_any (after now (device_read address size value)) ≡ true)
+    go true small =
+        let parts = both_true (eqb address odr) (eqb size 4) owned in
+        let four : size ≡ 4 = (eqb-eq-true_iff size 4).0 parts.1 in
+        (now, rw four (omega ((ltb-eq-true_iff now 65536).0 small)),
+         rw (owned, (eqb-eq-true_iff now now).1 refl) refl)
+    go false large =
+        let parts = both_true (eqb address odr) (eqb size 4) owned in
+        let four : size ≡ 4 = (eqb-eq-true_iff size 4).0 parts.1 in
+        let above : leb 65536 now ≡ true =
+            (leb-eq-true_iff 65536 now).1 ((ltb-eq-false_iff now 65536).0 large) in
+        (0, rw four omega, rw (owned, above, or-true (eqb 0 now)) refl)
+
+abbrev pub gpio : DeviceMachine
+gpio = record {
+  State = ℕ;
+  reset = [ 0, 1 ];
+  reset_any = refl;
+  owns = is_odr;
+  after = after;
+  refuses = λ _ _ _. false;
+  refuses_write = λ _ _ _ _. false;
+  answers = answers;
+  raises = λ _ _. false;
+}
+
+abbrev pub model : DeviceModel
+model = of_machine gpio
+
+write_then_read : follows model.allows [ device_write odr 4 5, device_read odr 4 5 ] ≡ true
+write_then_read = refl
+
+-- It has nothing of its own to do, so a step keeps its state, and it has no pins to the outside.
+idle : follows model.allows [ device_write odr 4 5, device_tick, device_read odr 4 5 ] ≡ true
+idle = refl
+
+no_pins : model.allows [] (device_input 0) ≡ false
+no_pins = refl
+
+-- Either revision's reset value may be read, but a run stays on one revision.
+either_reset : (model.allows [] (device_read odr 4 0) ≡ true)
+    × (model.allows [] (device_read odr 4 1) ≡ true)
+either_reset = (refl, refl)
+
+one_revision : model.allows [ device_read odr 4 1 ] (device_read odr 4 0) ≡ false
+one_revision = refl
+
+stale_read : model.allows [ device_write odr 4 5 ] (device_read odr 4 0) ≡ false
+stale_read = refl
+
+reserved_bits : model.allows [] (device_write odr 4 65536) ≡ false
+reserved_bits = refl
+
+half_word : model.owns odr 2 ≡ false
+half_word = refl
+
+other_address : model.owns 0 4 ≡ false
+other_address = refl

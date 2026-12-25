@@ -1,0 +1,290 @@
+-- What the chip with exceptions may do at an instruction that reads and writes only memory: run it,
+-- as the processor does and with no access of a device, or first pend a line that a device raises,
+-- or first start the handler of a pending line. It can't be an exception's return, and it is no
+-- access of the NVIC.
+
+use ChipBridge.Bridge.{known_size}
+use ChipBridge.H5.{h5}
+use ChipThumb.Chip.{Core, State, load, memory, store}
+use ChipThumb.Exceptions.{
+  Branch, Entry, XState, XStep, branch_of, enters, exc_return, is_thread, nvic, pends, returns,
+  runs,
+}
+use ChipThumb.Memory.{readable-of-writable, readable_mem, writable_mem}
+use ChipThumb.Nvic.{NvicCore, nvic_load, nvic_store}
+use ChipThumb.View.{InMemory, all-mono, cpu_of, memory-not-device, ran, same-effect}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use false≢true
+from RattleBaremetalH5.Steps use first-of, known-positive, owned-size, wrap-below
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleInterrupts.Nvic use nvic_owns
+from RattleThumb.Encode use decode
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst, bx, pop, sp
+from RattleThumbMachine.Execute use
+    Effect, addresses, execute, general, interworks, length_of, listed, load_all, only, words_from
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use MayRun, all, code_bytes, step
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bits use test_bit
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The NVIC's registers aren't memory
+
+nvic-size : (a z : ℕ) → nvic_owns a z ≡ true → known_size z ≡ true
+nvic-size a z owned = grind_qf owned
+
+nvic-apart : (a z : ℕ) → nvic_owns a z ≡ true → readable_mem a ≡ false
+nvic-apart a z owned = grind owned
+
+-- ## No exception's return
+
+return-even : (to_thread : Bool) → exc_return to_thread % 2 ≡ 0
+return-even true = refl
+return-even false = refl
+
+odd-not-return : (n : ℕ) (to_thread : Bool) → eqb (n % 2) 1 ≡ true → n ≡ exc_return to_thread → ⊥
+odd-not-return n to_thread odd is =
+    let even : n % 2 ≡ 0 = ap (λ x. x % 2) is ∙ return-even to_thread in
+    absurd (grind only (odd, even))
+
+-- An instruction that the core runs doesn't branch to an exception's return: that has an even
+-- address, which the core can't branch to.
+abbrev NoReturn : Option Effect → Option Branch → Type 0
+NoReturn x y =
+    (e : Effect) (branch : Branch) (to_thread : Bool)
+    → x ≡ some e
+    → y ≡ some branch
+    → branch.target ≡ exc_return to_thread
+    → ⊥
+
+no-branch : (x : Option Effect) → NoReturn x none
+no-branch x e branch to_thread ran is names = absurd (none-ne-some branch is)
+
+no-return-bx : (m : T.Reg) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → NoReturn (execute (bx m) size regs bytes) (branch_of (bx m) size regs bytes)
+unfolding execute interworks
+no-return-bx m size regs bytes = go (general m) (eqb (value regs m % 2) 1) refl
+  where
+    go : (g odd : Bool)
+        → eqb (value regs m % 2) 1 ≡ odd
+        → NoReturn
+            (cond g
+              ((elim (cond odd (some (with_pc regs (value regs m - 1))) none)
+                  as (λ x. (ℕ → ℕ) → Option Effect) [
+                    | none ↦ λ bytes. none
+                    | some r ↦ λ bytes. only r bytes
+                  ])
+                bytes)
+              none)
+            (cond g (some (record { registers = regs; target = value regs m; reads = [] })) none)
+    go false odd is e branch to_thread ran b names = none-ne-some branch b
+    go true false is e branch to_thread ran b names = none-ne-some e ran
+    go true true is e branch to_thread ran b names =
+        odd-not-return (value regs m) to_thread is
+          (ap (λ x. x.target) (some-injective _ _ b) ∙ names)
+
+no-return-pop : (mask size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → NoReturn (execute (pop mask) size regs bytes) (branch_of (pop mask) size regs bytes)
+unfolding execute interworks
+no-return-pop mask size regs bytes =
+    go (leb 2 (length_of rs)) (test_bit mask 13) (test_bit mask 14) (test_bit mask 15)
+      (eqb (value regs sp % 4) 0) (eqb (loaded.pc % 2) 1) refl
+  where
+    rs : List ℕ
+    rs = listed 16 0 mask
+
+    loaded : Registers
+    loaded =
+        load_all (assign (with_pc regs (regs.pc + size)) sp (value regs sp + 4 * length_of rs))
+          bytes (value regs sp) rs
+
+    go : (two b13 b14 b15 aligned odd : Bool)
+        → eqb (loaded.pc % 2) 1 ≡ odd
+        → NoReturn
+            (cond
+              (two && not b13 && not (b14 && b15) && aligned)
+              (cond b15
+                ((elim (cond odd (some (with_pc loaded (loaded.pc - 1))) none)
+                    as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+                      | none ↦ λ bytes reads. none
+                      | some r ↦ λ bytes reads.
+                          some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+                    ])
+                  bytes
+                  (words_from (value regs sp) rs))
+                (some (record {
+                  registers = loaded;
+                  bytes = bytes;
+                  reads = words_from (value regs sp) rs;
+                  writes = [];
+                })))
+              none)
+            (cond
+              (two && not b13 && not b14 && b15 && aligned)
+              (some (record {
+                registers = loaded;
+                target = loaded.pc;
+                reads = words_from (value regs sp) rs;
+              }))
+              none)
+    go true false false true true true is e branch to_thread ran b names =
+        odd-not-return loaded.pc to_thread is (ap (λ x. x.target) (some-injective _ _ b) ∙ names)
+    go true false false true true false is e branch to_thread ran b names = none-ne-some e ran
+    go false b13 b14 b15 aligned odd is e branch to_thread ran b names = none-ne-some branch b
+    go true true b14 b15 aligned odd is e branch to_thread ran b names = none-ne-some branch b
+    go true false true b15 aligned odd is e branch to_thread ran b names = none-ne-some branch b
+    go true false false false aligned odd is e branch to_thread ran b names = none-ne-some branch b
+    go true false false true false odd is e branch to_thread ran b names = none-ne-some branch b
+
+pub no-return : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → NoReturn (execute i size regs bytes) (branch_of i size regs bytes)
+no-return (bx m) size regs bytes = no-return-bx m size regs bytes
+no-return (pop mask) size regs bytes = no-return-pop mask size regs bytes
+no-return _ size regs bytes = no-branch _
+
+-- ## One instruction of memory only
+
+mod _ {rev : Revision} (c : Cpu Registers) (d : (h5 rev).State) (found : Inst × ℕ) (e : Effect)
+    (decodes : decode c.bytes c.registers.pc ≡ some found)
+    (ran : execute found.0 found.1 c.registers c.bytes ≡ some e)
+    (reads : all readable_mem e.reads ≡ true) (writes : all writable_mem e.writes ≡ true) where
+  fetched : (g : Inst × ℕ) → decode c.bytes c.registers.pc ≡ some g → found ≡ g
+  fetched g it = some-injective _ _ (sym decodes ∙ it)
+
+  effect-is : (g : Inst × ℕ) (e' : Effect)
+      → decode c.bytes c.registers.pc ≡ some g
+      → execute g.0 g.1 c.registers c.bytes ≡ some e'
+      → e ≡ e'
+  effect-is g e' it ran' = same-effect c.registers c.bytes found g e e' (fetched g it) ran ran'
+
+  -- An access that the instruction makes begins in memory.
+  accesses-memory : (p : ℕ → Bool) (xs : List ℕ) (a z : ℕ)
+      → all p xs ≡ true
+      → xs ≡ addresses a z
+      → a < 4294967296
+      → known_size z ≡ true
+      → p a ≡ true
+  accesses-memory p xs a z ok is below size =
+      let n = known-positive z size in
+      subst (λ x. p x ≡ true) (wrap-below a below)
+        (first-of p a n.0
+          (subst (λ k. all p (addresses a k) ≡ true) n.1 (subst (λ xs. all p xs ≡ true) is ok)))
+
+  pub core-does : (accesses : List DeviceEvent) (t : State rev)
+      → Core rev (record { cpu = c; dev = d }) accesses t
+      → (accesses ≡ []) × (t.cpu ≡ after_effect e)
+  core-does accesses t (memory m _ made) =
+      (made, m.then ∙ ap cpu_of (sym (effect-is m.fetch.found m.effect m.fetch.decodes m.runs)))
+  core-does accesses t (load a z v l _) =
+      let same = effect-is l.fetch.found l.probe l.fetch.decodes l.probes in
+      absurd (
+        memory-not-device rev a z
+          (accesses-memory readable_mem e.reads a z reads (ap (λ f. f.reads) same ∙ l.reads) l.below
+            (owned-size rev a z l.owned))
+          l.owned)
+  core-does accesses t (store a z v l _) =
+      let same = effect-is l.fetch.found l.effect l.fetch.decodes l.runs in
+      absurd (
+        memory-not-device rev a z
+          (readable-of-writable a (
+            accesses-memory writable_mem e.writes a z writes (ap (λ f. f.writes) same ∙ l.writes)
+              l.below (owned-size rev a z l.owned)))
+          l.owned)
+
+  no-nvic : (accesses : List DeviceEvent) (t : State rev)
+      → NvicCore rev (record { cpu = c; dev = d }) accesses t
+      → ⊥
+  no-nvic accesses t (nvic_load a z v l _) =
+      let same = effect-is l.fetch.found l.probe l.fetch.decodes l.probes in
+      false≢true (
+        sym (nvic-apart a z l.owned)
+        ∙ accesses-memory readable_mem e.reads a z reads (ap (λ f. f.reads) same ∙ l.reads) l.below
+            (nvic-size a z l.owned))
+  no-nvic accesses t (nvic_store a z v l _) =
+      let same = effect-is l.fetch.found l.effect l.fetch.decodes l.runs in
+      false≢true (
+        sym (nvic-apart a z l.owned)
+        ∙ readable-of-writable a (
+            accesses-memory writable_mem e.writes a z writes (ap (λ f. f.writes) same ∙ l.writes)
+              l.below (nvic-size a z l.owned)))
+
+-- What a step does at an instruction with the effect `e`.
+pub data Goes {rev : Revision} (s : XState rev) (e : Effect) (t : XState rev) : Type 0 where
+  does : t.core.cpu ≡ after_effect e → t.exc ≡ s.exc → Goes s e t
+  raised : (line : ℕ)
+      → (h5 rev).raises s.core.dev line ≡ true
+      → t.core ≡ s.core
+      → t.exc ≡ record s.exc { pending = λ other. cond (eqb other line) true (s.exc.pending other) }
+      → Goes s e t
+  taken : (line : ℕ) → Entry rev s line t → Goes s e t
+
+pub goes : {rev : Revision} (s : XState rev) (found : Inst × ℕ) (e : Effect)
+    → decode s.core.cpu.bytes s.core.cpu.registers.pc ≡ some found
+    → execute found.0 found.1 s.core.cpu.registers s.core.cpu.bytes ≡ some e
+    → all readable_mem e.reads ≡ true
+    → all writable_mem e.writes ≡ true
+    → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+    → (accesses ≡ []) × Goes s e t
+goes s found e decodes done reads writes accesses t (runs st exc) =
+    let r =
+      core-does s.core.cpu st.settled found e decodes done reads writes accesses t.core st.core in
+    (r.0,
+      does r.1 (
+        exc
+        ∙ ap (λ xs. record s.exc { accesses = xs })
+            (ap (λ ys. s.exc.accesses ++ ys) r.0 ∙ append-nil s.exc.accesses)))
+goes s found e decodes done reads writes accesses t (pends line raises same exc empty) =
+    (empty, raised line raises same exc)
+goes s found e decodes done reads writes accesses t (enters line en empty) = (empty, taken line en)
+goes s found e decodes done reads writes accesses t (returns frame rest re empty) =
+    let regs = s.core.cpu.registers in
+    let bytes = s.core.cpu.bytes in
+    let is : re.fetch.found ≡ found = some-injective _ _ (sym re.fetch.decodes ∙ decodes) in
+    absurd (
+      no-return found.0 found.1 regs bytes e re.branch (is_thread rest) done
+        (ap (λ f. branch_of f.0 f.1 regs bytes) (sym is) ∙ re.branches) re.names)
+goes s found e decodes done reads writes accesses t (nvic st exc) =
+    absurd (no-nvic s.core.cpu st.settled found e decodes done reads writes accesses t.core st.core)
+
+-- The same, where the processor may run the instruction with rights that cover only memory:
+-- `ChipThumb.View.as_processor` for the chip with exceptions.
+pub data GoesAs {rev : Revision} (image : Image) (readable writable : ℕ → Bool) (s t : XState rev)
+    : Type 0 where
+  processor_does :
+      step image (plain readable writable) s.core.cpu ≡ some t.core.cpu
+      → t.exc ≡ s.exc
+      → GoesAs image readable writable s t
+  processor_waits : (line : ℕ)
+      → (h5 rev).raises s.core.dev line ≡ true
+      → t.core ≡ s.core
+      → t.exc ≡ record s.exc { pending = λ other. cond (eqb other line) true (s.exc.pending other) }
+      → GoesAs image readable writable s t
+  processor_leaves : (line : ℕ) → Entry rev s line t → GoesAs image readable writable s t
+
+pub goes-as : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → (s : XState rev)
+    → decode (code_bytes image) s.core.cpu.registers.pc
+      ≡ decode s.core.cpu.bytes s.core.cpu.registers.pc
+    → MayRun image (plain readable writable) s.core.cpu
+    → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+    → (accesses ≡ []) × GoesAs image readable writable s t
+goes-as image readable writable rights s same may accesses t st =
+    let r = ran image readable writable s.core.cpu may.0 may.1 in
+    let g =
+      goes s r.found r.effect (sym same ∙ r.decodes) r.runs
+        (all-mono readable readable_mem rights.reads r.effect.reads r.reads)
+        (all-mono writable writable_mem rights.writes r.effect.writes r.writes) accesses t st in
+    (g.0,
+      elim (g.1) [
+        | does is exc ↦ processor_does (may.1 ∙ ap some (r.then ∙ sym is)) exc
+        | raised line raises core exc ↦ processor_waits line raises core exc
+        | taken line en ↦ processor_leaves line en
+      ])

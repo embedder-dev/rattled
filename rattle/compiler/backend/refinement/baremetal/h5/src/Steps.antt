@@ -1,0 +1,428 @@
+-- One instruction on the H5 chip. Where its bytes lie at the program counter, an instruction that
+-- reads only memory and writes only SRAM makes no access and does what the processor does
+-- (`by-memory`). A load or a store through ip at an address that isn't memory makes exactly that
+-- access of a device (`by-load`, `by-store`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Machine use both_true, false≢true
+from RattleBaremetalH5.Leads use Leads, steps
+from RattleCoreMachine.Machine use count_bytes
+from RattleThumb.Encode use decode, encode, entry_of
+from RattleThumb.Inst use Inst
+use RattleThumb.Inst as T
+from RattleThumb.RoundTrip use encodable, lies_at, round_trip
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+from RattleArmv8m.Straight use value-small
+from RattleFunction.Processor use Cpu
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, head-eq_of_cons-eq, nil≢cons, ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipBridge.Bridge.{known_size}
+use ChipBridge.H5.{h5}
+use ChipThumb.Chip.{Core, Fetch, State, chip, load, memory, store}
+use ChipThumb.Memory.{readable-of-writable, readable_mem, writable_mem}
+use ChipThumb.View.{cpu_of, known-of, memory-not-device, same-effect}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+-- ## Addresses
+
+pub wrap-below : (a : ℕ) → a < 4294967296 → E.wrap a ≡ a
+unfolding E.wrap
+wrap-below a h = omega
+
+-- A size that a device owns is not zero.
+pub owned-size : (rev : Revision) (a z : ℕ) → (h5 rev).owns a z ≡ true → known_size z ≡ true
+owned-size = known-of
+
+pub known-positive : (z : ℕ) → known_size z ≡ true → (y : ℕ) × (z ≡ suc y)
+known-positive zero k = absurd (false≢true k)
+known-positive (suc y) k = (y, refl)
+
+pub first-of : (p : ℕ → Bool) (a y : ℕ) → all p (E.addresses a (suc y)) ≡ true → p (E.wrap a) ≡ true
+unfolding all E.addresses
+first-of p a y h = (both_true (p (E.wrap a)) (all p (E.addresses (a + 1) y)) h).0
+
+pub addresses-nil : (a y : ℕ) → [] ≡ E.addresses a (suc y) → ⊥
+unfolding E.addresses
+addresses-nil a y h = nil≢cons h
+
+pub addresses-length : (a z : ℕ) → count_bytes (E.addresses a z) ≡ z
+unfolding E.addresses count_bytes
+addresses-length a zero = refl
+addresses-length a (suc z) = ap suc (addresses-length (a + 1) z)
+
+-- The same addresses: the same first one, and as many.
+pub addresses-same :
+    (a b z y : ℕ) → a < 4294967296 → b < 4294967296 → E.addresses a (suc z) ≡ E.addresses b y
+    → (a ≡ b) × (suc z ≡ y)
+unfolding E.addresses
+addresses-same a b z zero ha hb h = absurd (nil≢cons (sym h))
+addresses-same a b z (suc y) ha hb h =
+    let lengths = sym (addresses-length a (suc z)) ∙ ap count_bytes h ∙ addresses-length b (suc y) in
+    (sym (wrap-below a ha) ∙ head-eq_of_cons-eq h ∙ wrap-below b hb, lengths)
+
+-- ## Instructions of memory only
+
+-- Such an instruction's step makes no access and does what the processor does.
+pub memory-only :
+    {rev : Revision} (c : Cpu Registers) (d : (h5 rev).State) (i : Inst) (e : Effect)
+    → decode c.bytes c.registers.pc ≡ some (i, (entry_of i).size)
+    → execute i (entry_of i).size c.registers c.bytes ≡ some e
+    → all readable_mem e.reads ≡ true → all writable_mem e.writes ≡ true
+    → (accesses : List DeviceEvent) (t : State rev) → Core rev (record { cpu = c; dev = d }) accesses t
+    → (accesses ≡ []) × (t.cpu ≡ after_effect e)
+memory-only {rev} c d i e found ran reads writes accesses t (memory m _ made) =
+    let same = same-effect c.registers c.bytes (i, (entry_of i).size) m.fetch.found e m.effect
+        (some-injective _ _ (sym found ∙ m.fetch.decodes)) ran m.runs in
+    (made, m.then ∙ ap cpu_of (sym same))
+memory-only {rev} c d i e found ran reads writes accesses t (load a z v l _) =
+    let same = same-effect c.registers c.bytes (i, (entry_of i).size) l.fetch.found e l.probe
+        (some-injective _ _ (sym found ∙ l.fetch.decodes)) ran l.probes in
+    let n = known-positive z (owned-size rev a z l.owned) in
+    let rs : all readable_mem (E.addresses a (suc n.0)) ≡ true =
+        subst (λ k. all readable_mem (E.addresses a k) ≡ true) n.1
+          (subst (λ xs. all readable_mem xs ≡ true) l.reads
+             (subst (λ f. all readable_mem f.reads ≡ true) same reads)) in
+    let mem : readable_mem a ≡ true =
+        subst (λ x. readable_mem x ≡ true) (wrap-below a l.below) (first-of readable_mem a n.0 rs) in
+    absurd (memory-not-device rev a z mem l.owned)
+memory-only {rev} c d i e found ran reads writes accesses t (store a z v l _) =
+    let same = same-effect c.registers c.bytes (i, (entry_of i).size) l.fetch.found e l.effect
+        (some-injective _ _ (sym found ∙ l.fetch.decodes)) ran l.runs in
+    let n = known-positive z (owned-size rev a z l.owned) in
+    let ws : all writable_mem (E.addresses a (suc n.0)) ≡ true =
+        subst (λ k. all writable_mem (E.addresses a k) ≡ true) n.1
+          (subst (λ xs. all writable_mem xs ≡ true) l.writes
+             (subst (λ f. all writable_mem f.writes ≡ true) same writes)) in
+    let mem : writable_mem a ≡ true =
+        subst (λ x. writable_mem x ≡ true) (wrap-below a l.below) (first-of writable_mem a n.0 ws) in
+    absurd (memory-not-device rev a z (readable-of-writable a mem) l.owned)
+
+pub by-memory :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (i : Inst) (e : Effect)
+    → encodable i ≡ true
+    → lies_at s.cpu.bytes s.cpu.registers.pc (encode i)
+    → execute i (entry_of i).size s.cpu.registers s.cpu.bytes ≡ some e
+    → all readable_mem e.reads ≡ true → all writable_mem e.writes ≡ true
+    → Along made s
+    → ((t : State rev) → t.cpu ≡ after_effect e → Leads (chip rev) Along Goal made t)
+    → Leads (chip rev) Along Goal made s
+by-memory {rev} {Along} {Goal} made s i e ok here ran reads writes along go =
+    steps along (λ accesses t st.
+      let r = memory-only s.cpu st.settled i e (round_trip i ok s.cpu.bytes s.cpu.registers.pc here)
+          ran reads writes accesses t st.core in
+      subst (λ xs. Leads (chip rev) Along Goal (made ++ xs) t) (sym r.0)
+        (subst (λ xs. Leads (chip rev) Along Goal xs t) (sym (append-nil made)) (go t r.1)))
+
+-- ## Loads and stores through ip
+
+pub width-positive : (w : T.Width) → (y : ℕ) × (E.width_size w ≡ suc y)
+unfolding E.width_size
+width-positive T.byte = (0, refl)
+width-positive T.half = (1, refl)
+width-positive T.word = (3, refl)
+
+-- A load reads back what a store of as many bytes there put.
+pub read-write :
+    (bytes : ℕ → ℕ) (a : ℕ) (w : T.Width) (v : ℕ) → v < 256 ^ E.width_size w
+    → E.read (E.write bytes a (E.width_size w) v) a (E.width_size w) ≡ v
+unfolding E.read E.write E.wrap E.width_size
+read-write bytes a T.byte v small = grind (small)
+read-write bytes a T.half v small = grind (small)
+read-write bytes a T.word v small = grind (small)
+
+pub load-encodable : (w : T.Width) → encodable (T.load w T.r12 T.r12 0) ≡ true
+unfolding encodable
+load-encodable T.byte = refl
+load-encodable T.half = refl
+load-encodable T.word = refl
+
+pub store-encodable : (w : T.Width) → encodable (T.store w T.r0 T.r12 0) ≡ true
+unfolding encodable
+store-encodable T.byte = refl
+store-encodable T.half = refl
+store-encodable T.word = refl
+
+pub exec-load-through :
+    (w : T.Width) (regs : Registers) (bytes : ℕ → ℕ)
+    → execute (T.load w T.r12 T.r12 0) (entry_of (T.load w T.r12 T.r12 0)).size regs bytes
+      ≡ some (record {
+           registers =
+             assign (with_pc regs (regs.pc + 4)) T.r12 (E.read bytes (value regs T.r12) (E.width_size w));
+           bytes = bytes; reads = E.addresses (value regs T.r12) (E.width_size w); writes = [] })
+unfolding execute E.general E.general_or_sp RattleThumb.Encode.reg_number entry_of RattleThumb.Encode.memory_entry
+exec-load-through w regs bytes =
+    let low : E.wrap (value regs T.r12 + 0) ≡ value regs T.r12 =
+        let z : value regs T.r12 + 0 ≡ value regs T.r12 = omega in
+        wrap-below (value regs T.r12 + 0) (omega (value-small regs T.r12)) ∙ z in
+    rw (low) refl
+
+pub exec-store-through :
+    (w : T.Width) (regs : Registers) (bytes : ℕ → ℕ)
+    → execute (T.store w T.r0 T.r12 0) (entry_of (T.store w T.r0 T.r12 0)).size regs bytes
+      ≡ some (record {
+           registers = with_pc regs (regs.pc + 4);
+           bytes = E.write bytes (value regs T.r12) (E.width_size w) (value regs T.r0);
+           reads = []; writes = E.addresses (value regs T.r12) (E.width_size w) })
+unfolding execute E.general E.general_or_sp RattleThumb.Encode.reg_number entry_of RattleThumb.Encode.memory_entry
+exec-store-through w regs bytes =
+    let low : E.wrap (value regs T.r12 + 0) ≡ value regs T.r12 =
+        let z : value regs T.r12 + 0 ≡ value regs T.r12 = omega in
+        wrap-below (value regs T.r12 + 0) (omega (value-small regs T.r12)) ∙ z in
+    rw (low) refl
+
+-- A load through ip whose one access is of a device, the chip's or the core's own (its NVIC),
+-- which answers `v`.
+pub load-done :
+    (c t : Cpu Registers) (w : T.Width) (f : Fetch c) (a z v : ℕ) (probe effect : Effect)
+    (accesses : List DeviceEvent)
+    → decode c.bytes c.registers.pc ≡ some (T.load w T.r12 T.r12 0, (entry_of (T.load w T.r12 T.r12 0)).size)
+    → execute f.found.0 f.found.1 c.registers c.bytes ≡ some probe
+    → probe.reads ≡ E.addresses a z
+    → execute f.found.0 f.found.1 c.registers (E.write c.bytes a z v) ≡ some effect
+    → a < 4294967296
+    → v < 256 ^ z
+    → accesses ≡ [ device_read a z v ]
+    → t ≡ record { registers = effect.registers; bytes = c.bytes }
+    → (u : ℕ) × (u < 256 ^ E.width_size w)
+      × (accesses ≡ [ device_read (value c.registers T.r12) (E.width_size w) u ])
+      × (t ≡ record {
+           registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 u; bytes = c.bytes })
+load-done c t w f a z v probe effect accesses found probes reads runs below small made then =
+    let i : Inst × ℕ = (T.load w T.r12 T.r12 0, (entry_of (T.load w T.r12 T.r12 0)).size) in
+    let A = value c.registers T.r12 in
+    let n = width-positive w in
+    let fg : i ≡ f.found = some-injective _ _ (sym found ∙ f.decodes) in
+    let probed = same-effect c.registers c.bytes i f.found _ probe fg
+        (exec-load-through w c.registers c.bytes) probes in
+    let given : E.addresses A (suc n.0) ≡ E.addresses a z =
+        subst (λ k. E.addresses A k ≡ E.addresses a z) n.1
+          (ap (λ f. f.reads) probed ∙ reads) in
+    let at = addresses-same A a n.0 z (value-small c.registers T.r12) below given in
+    let size : E.width_size w ≡ z = n.1 ∙ at.1 in
+    let written = E.write c.bytes a z v in
+    let done_is = same-effect c.registers written i f.found _ effect fg
+        (exec-load-through w c.registers written) runs in
+    let fits : v < 256 ^ E.width_size w = rw (size) small in
+    let answer : E.read written A (E.width_size w) ≡ v =
+        subst (λ k. E.read (E.write c.bytes a k v) A (E.width_size w) ≡ v) size
+          (subst (λ x. E.read (E.write c.bytes a (E.width_size w) v) x (E.width_size w) ≡ v) (sym at.0)
+             (read-write c.bytes a w v fits)) in
+    (v, fits, rw (at.0, size) made,
+     then ∙ rw (sym done_is, answer) refl)
+
+-- What the chip may do at `ldr ip, [ip]` (or `ldrb`, `ldrh`) when ip isn't memory: read the device
+-- there, and take its answer into ip.
+pub load-cases :
+    {rev : Revision} (c : Cpu Registers) (d : (h5 rev).State) (w : T.Width)
+    → decode c.bytes c.registers.pc ≡ some (T.load w T.r12 T.r12 0, (entry_of (T.load w T.r12 T.r12 0)).size)
+    → readable_mem (value c.registers T.r12) ≡ false
+    → (accesses : List DeviceEvent) (t : State rev) → Core rev (record { cpu = c; dev = d }) accesses t
+    → (v : ℕ) × (v < 256 ^ E.width_size w)
+      × (accesses ≡ [ device_read (value c.registers T.r12) (E.width_size w) v ])
+      × (t.cpu ≡ record {
+           registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v; bytes = c.bytes })
+load-cases {rev} c d w found away accesses t (memory m _ _) =
+    let i : Inst × ℕ = (T.load w T.r12 T.r12 0, (entry_of (T.load w T.r12 T.r12 0)).size) in
+    let same = same-effect c.registers c.bytes i m.fetch.found _ m.effect
+        (some-injective _ _ (sym found ∙ m.fetch.decodes)) (exec-load-through w c.registers c.bytes) m.runs in
+    let n = width-positive w in
+    let A = value c.registers T.r12 in
+    let rs : all readable_mem (E.addresses A (suc n.0)) ≡ true =
+        subst (λ k. all readable_mem (E.addresses A k) ≡ true) n.1
+          (subst (λ f. all readable_mem f.reads ≡ true) (sym same) m.reads) in
+    let mem : readable_mem A ≡ true =
+        subst (λ x. readable_mem x ≡ true) (wrap-below A (value-small c.registers T.r12))
+          (first-of readable_mem A n.0 rs) in
+    absurd (false≢true (sym away ∙ mem))
+load-cases {rev} c d w found away accesses t (load a z v l made) =
+    load-done c t.cpu w l.fetch a z v l.probe l.effect accesses found l.probes l.reads l.runs l.below l.fits made
+      l.then
+load-cases {rev} c d w found away accesses t (store a z v l _) =
+    let i : Inst × ℕ = (T.load w T.r12 T.r12 0, (entry_of (T.load w T.r12 T.r12 0)).size) in
+    let same = same-effect c.registers c.bytes i l.fetch.found _ l.effect
+        (some-injective _ _ (sym found ∙ l.fetch.decodes)) (exec-load-through w c.registers c.bytes) l.runs in
+    let k = known-positive z (owned-size rev a z l.owned) in
+    let none : [] ≡ E.addresses a (suc k.0) =
+        subst (λ y. [] ≡ E.addresses a y) k.1 (ap (λ f. f.writes) same ∙ l.writes) in
+    absurd (addresses-nil a k.0 none)
+
+pub by-load :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (w : T.Width)
+    → lies_at s.cpu.bytes s.cpu.registers.pc (encode (T.load w T.r12 T.r12 0))
+    → readable_mem (value s.cpu.registers T.r12) ≡ false
+    → Along made s
+    → ((v : ℕ) (t : State rev) → v < 256 ^ E.width_size w
+        → t.cpu ≡ record {
+            registers = assign (with_pc s.cpu.registers (s.cpu.registers.pc + 4)) T.r12 v;
+            bytes = s.cpu.bytes }
+        → Leads (chip rev) Along Goal
+            (made ++ [ device_read (value s.cpu.registers T.r12) (E.width_size w) v ]) t)
+    → Leads (chip rev) Along Goal made s
+by-load {rev} {Along} {Goal} made s w here away along go =
+    steps along (λ accesses t st.
+      let found = round_trip (T.load w T.r12 T.r12 0) (load-encodable w) s.cpu.bytes s.cpu.registers.pc here in
+      let r = load-cases s.cpu st.settled w found away accesses t st.core in
+      subst (λ xs. Leads (chip rev) Along Goal (made ++ xs) t) (sym r.2) (go r.0 t r.1 r.3))
+
+-- A store of r0 through ip whose one access is of a device, the chip's or the core's own.
+pub store-done :
+    (c t : Cpu Registers) (w : T.Width) (f : Fetch c) (a z v : ℕ) (effect : Effect)
+    (accesses : List DeviceEvent)
+    → decode c.bytes c.registers.pc ≡ some (T.store w T.r0 T.r12 0, (entry_of (T.store w T.r0 T.r12 0)).size)
+    → value c.registers T.r0 < 256 ^ E.width_size w
+    → execute f.found.0 f.found.1 c.registers c.bytes ≡ some effect
+    → effect.writes ≡ E.addresses a z
+    → a < 4294967296
+    → v ≡ E.read effect.bytes a z
+    → accesses ≡ [ device_write a z v ]
+    → t ≡ record { registers = effect.registers; bytes = c.bytes }
+    → (accesses ≡ [ device_write (value c.registers T.r12) (E.width_size w) (value c.registers T.r0) ])
+      × (t ≡ record { registers = with_pc c.registers (c.registers.pc + 4); bytes = c.bytes })
+store-done c t w f a z v effect accesses found fits runs writes below kept made then =
+    let i : Inst × ℕ = (T.store w T.r0 T.r12 0, (entry_of (T.store w T.r0 T.r12 0)).size) in
+    let A = value c.registers T.r12 in
+    let V = value c.registers T.r0 in
+    let n = width-positive w in
+    let done_is = same-effect c.registers c.bytes i f.found _ effect
+        (some-injective _ _ (sym found ∙ f.decodes)) (exec-store-through w c.registers c.bytes) runs in
+    let given : E.addresses A (suc n.0) ≡ E.addresses a z =
+        subst (λ k. E.addresses A k ≡ E.addresses a z) n.1 (ap (λ f. f.writes) done_is ∙ writes) in
+    let at = addresses-same A a n.0 z (value-small c.registers T.r12) below given in
+    let size : E.width_size w ≡ z = n.1 ∙ at.1 in
+    let stored : v ≡ V =
+        kept
+          ∙ ap (λ f. E.read f.bytes a z) (sym done_is)
+          ∙ subst (λ k. E.read (E.write c.bytes A (E.width_size w) V) a k ≡ V) size
+              (subst (λ x. E.read (E.write c.bytes A (E.width_size w) V) x (E.width_size w) ≡ V) at.0
+                 (read-write c.bytes A w V fits)) in
+    (made ∙ rw (at.0, size, stored) refl, then ∙ rw (sym done_is) refl)
+
+-- What the chip may do at `str r0, [ip]` (or `strb`, `strh`) when ip isn't memory and r0 fits: write
+-- r0 to the device there. Memory keeps its bytes.
+pub store-cases :
+    {rev : Revision} (c : Cpu Registers) (d : (h5 rev).State) (w : T.Width)
+    → decode c.bytes c.registers.pc ≡ some (T.store w T.r0 T.r12 0, (entry_of (T.store w T.r0 T.r12 0)).size)
+    → readable_mem (value c.registers T.r12) ≡ false
+    → value c.registers T.r0 < 256 ^ E.width_size w
+    → (accesses : List DeviceEvent) (t : State rev) → Core rev (record { cpu = c; dev = d }) accesses t
+    → (accesses ≡ [ device_write (value c.registers T.r12) (E.width_size w) (value c.registers T.r0) ])
+      × (t.cpu ≡ record { registers = with_pc c.registers (c.registers.pc + 4); bytes = c.bytes })
+store-cases {rev} c d w found away fits accesses t (memory m _ _) =
+    let i : Inst × ℕ = (T.store w T.r0 T.r12 0, (entry_of (T.store w T.r0 T.r12 0)).size) in
+    let same = same-effect c.registers c.bytes i m.fetch.found _ m.effect
+        (some-injective _ _ (sym found ∙ m.fetch.decodes)) (exec-store-through w c.registers c.bytes) m.runs in
+    let n = width-positive w in
+    let A = value c.registers T.r12 in
+    let ws : all writable_mem (E.addresses A (suc n.0)) ≡ true =
+        subst (λ k. all writable_mem (E.addresses A k) ≡ true) n.1
+          (subst (λ f. all writable_mem f.writes ≡ true) (sym same) m.writes) in
+    let mem : writable_mem A ≡ true =
+        subst (λ x. writable_mem x ≡ true) (wrap-below A (value-small c.registers T.r12))
+          (first-of writable_mem A n.0 ws) in
+    absurd (false≢true (sym away ∙ readable-of-writable A mem))
+store-cases {rev} c d w found away fits accesses t (load a z v l _) =
+    let i : Inst × ℕ = (T.store w T.r0 T.r12 0, (entry_of (T.store w T.r0 T.r12 0)).size) in
+    let probe = same-effect c.registers c.bytes i l.fetch.found _ l.probe
+        (some-injective _ _ (sym found ∙ l.fetch.decodes)) (exec-store-through w c.registers c.bytes) l.probes in
+    let k = known-positive z (owned-size rev a z l.owned) in
+    let none : [] ≡ E.addresses a (suc k.0) =
+        subst (λ y. [] ≡ E.addresses a y) k.1 (ap (λ f. f.reads) probe ∙ l.reads) in
+    absurd (addresses-nil a k.0 none)
+store-cases {rev} c d w found away fits accesses t (store a z v l made) =
+    store-done c t.cpu w l.fetch a z v l.effect accesses found fits l.runs l.writes l.below l.stored made l.then
+
+pub by-store :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (w : T.Width)
+    → lies_at s.cpu.bytes s.cpu.registers.pc (encode (T.store w T.r0 T.r12 0))
+    → readable_mem (value s.cpu.registers T.r12) ≡ false
+    → value s.cpu.registers T.r0 < 256 ^ E.width_size w
+    → Along made s
+    → ((t : State rev)
+        → t.cpu ≡ record {
+            registers = with_pc s.cpu.registers (s.cpu.registers.pc + 4); bytes = s.cpu.bytes }
+        → Leads (chip rev) Along Goal
+            (made ++ [ device_write (value s.cpu.registers T.r12) (E.width_size w) (value s.cpu.registers T.r0) ])
+            t)
+    → Leads (chip rev) Along Goal made s
+by-store {rev} {Along} {Goal} made s w here away fits along go =
+    steps along (λ accesses t st.
+      let found = round_trip (T.store w T.r0 T.r12 0) (store-encodable w) s.cpu.bytes s.cpu.registers.pc here in
+      let r = store-cases s.cpu st.settled w found away fits accesses t st.core in
+      subst (λ xs. Leads (chip rev) Along Goal (made ++ xs) t) (sym r.0) (go t r.1))
+
+-- ## The same, from a state whose core is known only up to a path
+
+pub by-memory-at :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (i : Inst) (e : Effect)
+    → s.cpu ≡ c
+    → encodable i ≡ true
+    → lies_at c.bytes c.registers.pc (encode i)
+    → execute i (entry_of i).size c.registers c.bytes ≡ some e
+    → all readable_mem e.reads ≡ true → all writable_mem e.writes ≡ true
+    → Along made s
+    → ((t : State rev) → t.cpu ≡ after_effect e → Leads (chip rev) Along Goal made t)
+    → Leads (chip rev) Along Goal made s
+by-memory-at made s c i e is ok here ran reads writes along go =
+    by-memory made s i e ok
+      (subst (λ d. lies_at d.bytes d.registers.pc (encode i)) (sym is) here)
+      (subst (λ d. execute i (entry_of i).size d.registers d.bytes ≡ some e) (sym is) ran)
+      reads writes along go
+
+pub by-load-at :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (w : T.Width)
+    → s.cpu ≡ c
+    → lies_at c.bytes c.registers.pc (encode (T.load w T.r12 T.r12 0))
+    → readable_mem (value c.registers T.r12) ≡ false
+    → Along made s
+    → ((v : ℕ) (t : State rev) → v < 256 ^ E.width_size w
+        → t.cpu ≡ record { registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v; bytes = c.bytes }
+        → Leads (chip rev) Along Goal (made ++ [ device_read (value c.registers T.r12) (E.width_size w) v ]) t)
+    → Leads (chip rev) Along Goal made s
+by-load-at {rev} {Along} {Goal} made s c w is here away along go =
+    subst
+      (λ d. s.cpu ≡ d
+        → lies_at d.bytes d.registers.pc (encode (T.load w T.r12 T.r12 0))
+        → readable_mem (value d.registers T.r12) ≡ false
+        → ((v : ℕ) (t : State rev) → v < 256 ^ E.width_size w
+            → t.cpu ≡ record { registers = assign (with_pc d.registers (d.registers.pc + 4)) T.r12 v; bytes = d.bytes }
+            → Leads (chip rev) Along Goal (made ++ [ device_read (value d.registers T.r12) (E.width_size w) v ]) t)
+        → Leads (chip rev) Along Goal made s)
+      is (λ _ h a g. by-load made s w h a along g) is here away go
+
+pub by-store-at :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (w : T.Width)
+    → s.cpu ≡ c
+    → lies_at c.bytes c.registers.pc (encode (T.store w T.r0 T.r12 0))
+    → readable_mem (value c.registers T.r12) ≡ false
+    → value c.registers T.r0 < 256 ^ E.width_size w
+    → Along made s
+    → ((t : State rev)
+        → t.cpu ≡ record { registers = with_pc c.registers (c.registers.pc + 4); bytes = c.bytes }
+        → Leads (chip rev) Along Goal
+            (made ++ [ device_write (value c.registers T.r12) (E.width_size w) (value c.registers T.r0) ]) t)
+    → Leads (chip rev) Along Goal made s
+by-store-at {rev} {Along} {Goal} made s c w is here away fits along go =
+    subst
+      (λ d. s.cpu ≡ d
+        → lies_at d.bytes d.registers.pc (encode (T.store w T.r0 T.r12 0))
+        → readable_mem (value d.registers T.r12) ≡ false
+        → value d.registers T.r0 < 256 ^ E.width_size w
+        → ((t : State rev)
+            → t.cpu ≡ record { registers = with_pc d.registers (d.registers.pc + 4); bytes = d.bytes }
+            → Leads (chip rev) Along Goal
+                (made ++ [ device_write (value d.registers T.r12) (E.width_size w) (value d.registers T.r0) ]) t)
+        → Leads (chip rev) Along Goal made s)
+      is (λ _ h a f g. by-store made s w h a f along g) is here away fits go

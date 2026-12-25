@@ -5,6 +5,7 @@
 
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.layout.specs.Errors use Relates, to_maybe
+from Rattle.layout.specs.Arch use target_of
 from Rattle.layout.specs.Handles use Meaning, value_of
 from Rattle.layout.specs.Internal.Composite use
     IsInstanceOfShape, extents_in, field_extents, instance_layout
@@ -54,22 +55,23 @@ from RattleLanguage.Proofs.Usable.Lists use
 from RattleLanguage.Proofs.Usable.Numbers use one_is_power
 from RattleLanguage.Proofs.Usable.Sound use Fits
 use RattleLanguage.Syntax
-from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Target use Target, max_type_size, thumbv8m_main, x86_64
 use RattleLanguage.Types
 from RattleLanguage.Types use a_const
 from RattleLanguage.Value use width
 from RattleLists.Elements use is_below
 from RattleUsable.Conditions use
-    Each, In, IsPowerOfTwo, IsProper, IsProperNiche, Suits, is_order, is_supported_repr, widest_tag
-from RattleUsable.Proofs.Repr use align_is_power
+    Each, In, IsPowerOfTwo, IsProper, IsProperNiche, SuitsOn, is_order, is_supported_repr_on,
+    widest_tag
+from RattleUsable.Proofs.Repr use align_is_power_on
 from RattleUsable.Proofs.Theorems use
-    arrange_succeeds, arrangement_is_proper, case_fits, distinct_tags
+    arrange_succeeds_on, arrangement_is_proper_on, case_fits_on, distinct_tags
 from native.Bool use eqb, leb
 from native.List use drop, get_elem?, get_or, get_or-drop, length, length-map
 from native.Nat use add-zero, lt_of_lt_of_le, zero-add
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 use std.Option as maybe
 from std.Option use Option, none, none as None, some
 from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
@@ -307,46 +309,55 @@ same_field_counts m (first ∷ rest) =
       ∙ sym (extent_count first.fields) in
     λ i. own i ∷ same_field_counts m rest i
 
-if_small_on_x86_64 : (m : Meaning) (shape : Shapes.Shape)
-    → if_small m.program shape ≡ only_if (leb shape.size (max_type_size x86_64)) shape
-if_small_on_x86_64 m shape =
-    ap (λ target. only_if (leb shape.size (max_type_size target)) shape) m.is_x86_64
+if_small_on : (m : Meaning) (shape : Shapes.Shape)
+    → if_small m.program shape ≡ only_if (leb shape.size (max_type_size (target_of m.arch))) shape
+if_small_on m shape =
+    ap (λ target. only_if (leb shape.size (max_type_size target)) shape) m.on_arch
 
 refused_if_large : (m : Meaning) (passes : Bool) (shape : Shapes.Shape)
-    → max_type_size x86_64 < shape.size
+    → max_type_size (target_of m.arch) < shape.size
     → bind (only_if passes shape) (if_small m.program) ≡ none
 refused_if_large _ false _ _ = refl
 refused_if_large m true shape large =
-    let no : leb shape.size (max_type_size x86_64) ≡ false = grind_qf only large in
-    if_small_on_x86_64 m shape ∙ ap (λ b. only_if b shape) no
+    let no : leb shape.size (max_type_size (target_of m.arch)) ≡ false = grind_qf only large in
+    if_small_on m shape ∙ ap (λ b. only_if b shape) no
 
 kept_if_small : (m : Meaning) (shape : Shapes.Shape)
-    → shape.size ≤ max_type_size x86_64
+    → shape.size ≤ max_type_size (target_of m.arch)
     → if_small m.program shape ≡ some shape
 kept_if_small m shape small =
-    let fits : leb shape.size (max_type_size x86_64) ≡ true = grind_qf only small in
-    if_small_on_x86_64 m shape ∙ ap (λ b. only_if b shape) fits
+    let fits : leb shape.size (max_type_size (target_of m.arch)) ≡ true = grind_qf only small in
+    if_small_on m shape ∙ ap (λ b. only_if b shape) fits
 
 pub too_large_has_no_shape :
     (m : Meaning) (repr : Syntax.Repr) (types : List (List Types.Concrete))
     (layouts : List (List Scalars.Layout)) (extents : List (List Extent))
     → map (map extent_of) layouts ≡ extents
-    → max_type_size x86_64 < (arrangement_of x86_64 repr extents).extent.size
+    → max_type_size (target_of m.arch) < (arrangement_of (target_of m.arch) repr extents).extent.size
     → bind (arrange m.program repr types layouts) (if_small m.program) ≡ none
 too_large_has_no_shape m repr types layouts extents same large =
-    let shape = shape_on repr layouts x86_64 in
-    ap (λ target. bind (accepted_on repr layouts types target) (if_small m.program)) m.is_x86_64
-    ∙ refused_if_large m (tags_differ shape.tags && is_supported x86_64 repr types shape) shape (
-        subst (λ it. max_type_size x86_64 < (arrangement_of x86_64 repr it).extent.size) (sym same)
+    let target = target_of m.arch in
+    let shape = shape_on repr layouts target in
+    ap (λ target. bind (accepted_on repr layouts types target) (if_small m.program)) m.on_arch
+    ∙ refused_if_large m (tags_differ shape.tags && is_supported target repr types shape) shape (
+        subst (λ it. max_type_size target < (arrangement_of target repr it).extent.size) (sym same)
           large)
 
-pub large_case_is_too_large : (repr : Syntax.Repr) (extents : List (List Extent))
-    → is_supported_repr repr ≡ true
-    → ((case : Case) × In case (cases_from repr 0 extents) × (max_type_size x86_64 < case.size))
-    → IsTooLarge repr extents
-large_case_is_too_large repr extents supported large proper =
+pub large_case_is_too_large : (target : Target) (repr : Syntax.Repr) (extents : List (List Extent))
+    → (target ≡ x86_64) ⊎ (target ≡ thumbv8m_main)
+    → is_supported_repr_on target repr ≡ true
+    → ((case : Case) × In case (cases_from repr 0 extents) × (max_type_size target < case.size))
+    → IsTooLarge target repr extents
+large_case_is_too_large target repr extents known supported large proper =
     lt_of_lt_of_le large.2
-      (case_fits repr extents proper (align_is_power repr supported) large.0 large.1)
+      (case_fits_on target repr extents proper (align_is_power_on target repr known supported)
+        large.0 large.1)
+
+largest_of : {target : Target}
+    → (target ≡ x86_64) ⊎ (target ≡ thumbv8m_main)
+    → max_type_size target ≤ max_type_size x86_64
+largest_of (inl is) = rw is omega
+largest_of (inr is) = rw is omega
 
 abbrev finished : Syntax.TypeDefinition → (plain : Extent) → Scalars.Niche → Extent
 finished definition plain gap = record plain { niche = cond definition.hides_niche no_niche gap }
@@ -355,18 +366,23 @@ abbrev restricted_niche : (valid : maybe.Option (ℕ × ℕ)) → Extent → Sca
 restricted_niche valid plain =
     (restricted x86_64 valid (record unit_layout { size = plain.size; niche = plain.niche })).niche
 
-restricted_extent : (valid : maybe.Option (ℕ × ℕ)) (layout : Scalars.Layout)
-    → extent_of (restricted x86_64 valid layout)
+restricted_extent : (target : Target) (valid : maybe.Option (ℕ × ℕ)) (layout : Scalars.Layout)
+    → extent_of (restricted target valid layout)
       ≡ record (extent_of layout) { niche = restricted_niche valid (extent_of layout) }
-restricted_extent none _ = refl
-restricted_extent (some _) _ = refl
+restricted_extent _ none _ = refl
+restricted_extent _ (some _) _ = refl
 
-mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
-    (is : IsPlanFor repr old new plan) where
+restricted_niche_is : (target : Target) (valid : maybe.Option (ℕ × ℕ)) (layout : Scalars.Layout)
+    → (restricted target valid layout).niche ≡ (restricted x86_64 valid layout).niche
+restricted_niche_is _ none _ = refl
+restricted_niche_is _ (some _) _ = refl
+
+mod _ {target : Target} {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
+    (is : IsPlanFor target repr old new plan) where
   abbrev wanted : List Case
   wanted = cases_from repr 0 (extents_in old)
 
-  plan_suits : Suits repr (extents_in old)
+  plan_suits : SuitsOn target repr (extents_in old)
   plan_suits = record {
     orders = λ index extents found.
         let own = map_found as_case new index (case_of repr index extents) (
@@ -375,14 +391,14 @@ mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
         subst (λ (case : Case). is_order (length case.extents) case.order ≡ true) own.2
           (ap (λ count. is_order count own.0.order) (extent_count own.0.fields)
             ∙ (is.arranged.prepared own.0 (index, own.1)).order);
-    align = align_is_power repr is.supported;
+    align = is.power;
     given_tag = λ ty given.
         let size : widest_tag repr ≡ width ty / 8 = rw given in
         (grind_qf only (is.supported, size),
-          distinct_tags wanted (width ty / 8) (subst (HasOwnTags wanted) given is.tags));
+          distinct_tags wanted (width ty / 8) (subst (HasOwnTags target wanted) given is.tags));
     chosen_tag = λ absent several.
-        distinct_tags wanted (tag_size x86_64 wanted)
-          (subst (HasOwnTags wanted) absent is.tags several);
+        distinct_tags wanted (tag_size target wanted)
+          (subst (HasOwnTags target wanted) absent is.tags several);
   }
 
   pub plan_has_room :
@@ -390,7 +406,7 @@ mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
       → (end_of (bytes_by plan.tagging) ≤ plan.size) × (largest end_of_variant new ≤ plan.size)
   plan_has_room proper =
       let fits : Fits wanted (as_plan plan) = subst (Fits wanted) (sym is.is) (
-        chosen_plan_fits x86_64 repr (extents_in old)
+        chosen_plan_fits target repr (extents_in old)
           (are_cases repr (extents_in old) proper plan_suits.align)) in
       (fits.tag,
         rw (ends_agree plan.tagging new is.arranged.placed, is.arranged.cases)
@@ -407,13 +423,13 @@ mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
   mod _ (layouts : List (List Scalars.Layout))
       (same : map (map extent_of) layouts ≡ extents_in old) where
     abbrev shape : Shapes.Shape
-    shape = shape_on repr layouts x86_64
+    shape = shape_on repr layouts target
 
     same_cases : cases_in new ≡ cases_from repr 0 (map (map extent_of) layouts)
     same_cases = is.arranged.cases ∙ ap (cases_from repr 0) (sym same)
 
-    same_plan : as_plan plan ≡ chosen_plan x86_64 repr (map (map extent_of) layouts)
-    same_plan = is.is ∙ ap (chosen_plan x86_64 repr) (sym same)
+    same_plan : as_plan plan ≡ chosen_plan target repr (map (map extent_of) layouts)
+    same_plan = is.is ∙ ap (chosen_plan target repr) (sym same)
 
     pub plan_matches : (own : Shape)
         → own.parts ≡ Parts-variants.Variants new
@@ -426,7 +442,7 @@ mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
           ∙ offsets_agree plan.tagging new is.arranged.placed
           ∙ ap₂ (λ it. map (planned_offsets it)) same_plan same_cases
           ∙ sym (
-              shape_offsets repr (chosen_plan x86_64 repr (map (map extent_of) layouts)) 0 layouts);
+              shape_offsets repr (chosen_plan target repr (map (map extent_of) layouts)) 0 layouts);
       tag = tag ∙ ap (λ (it : Rules.Plan). it.tag) same_plan;
       tags =
           ap tags_in parts
@@ -450,33 +466,36 @@ mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
     mod _ (proper : Each (Each IsProper) (extents_in old)) where
       pub plan_is_proper : IsProper (shape_extent shape)
       plan_is_proper =
-          subst (λ it. IsProper (arrangement_of x86_64 repr it).extent) (sym same)
-            (arrangement_is_proper repr (extents_in old) proper plan_suits)
+          subst (λ it. IsProper (arrangement_of target repr it).extent) (sym same)
+            (arrangement_is_proper_on target repr (extents_in old) proper plan_suits)
 
       pub plan_is_accepted : (m : Meaning)
+          → m.program.target ≡ target
           → let types = map (map (value_of m)) (types_in (Parts-variants.Variants old)) in
             can_restrict types shape.size repr.valid ≡ true
             → arrange m.program repr types layouts ≡ some shape
-      plan_is_accepted m allowed =
-          arrange_succeeds repr (map (map (value_of m)) (types_in (Parts-variants.Variants old)))
+      plan_is_accepted m on allowed =
+          arrange_succeeds_on target repr
+            (map (map (value_of m)) (types_in (Parts-variants.Variants old)))
             layouts (same_field_counts m old ∙ ap (map length) (sym same))
             (subst (Each (Each IsProper)) (sym same) proper)
-            (subst (Suits repr) (sym same) plan_suits) is.supported m.program m.is_x86_64
+            (subst (SuitsOn target repr) (sym same) plan_suits) is.supported m.program on
           ∙ ap (λ b. only_if b shape) allowed
 
 -- This needs no meaning of the handles.
 pub plan_gives_proper :
-    (definition : Syntax.TypeDefinition) {old new : List Variant} {plan : Plan}
-    (is : IsPlanFor definition.repr old new plan)
-    → plan.size ≤ max_type_size x86_64
+    (definition : Syntax.TypeDefinition) {target : Target} {old new : List Variant} {plan : Plan}
+    (is : IsPlanFor target definition.repr old new plan)
+    → plan.size ≤ max_type_size target
     → (inhabited : Bool) (gap shown : Niche)
     → IsRestricted new (planned_layout is inhabited) definition.repr.valid gap
     → niche_of shown ≡ cond definition.hides_niche no_niche (niche_of gap)
     → Each (Each IsProper) (extents_in old)
     → IsProper (as_extent (record (planned_layout is inhabited) { niche = shown }))
-plan_gives_proper definition {old} {plan} is small inhabited gap shown limits hides proper =
+plan_gives_proper definition {target} {old} {plan} is small inhabited gap shown limits hides proper =
     let valid = definition.repr.valid in
-    let whole = arrangement_is_proper definition.repr (extents_in old) proper (plan_suits is) in
+    let whole =
+      arrangement_is_proper_on target definition.repr (extents_in old) proper (plan_suits is) in
     let plain : Scalars.Layout = record unit_layout {
       size = plan.size;
       niche = niche_of plan.niche;
@@ -484,20 +503,24 @@ plan_gives_proper definition {old} {plan} is small inhabited gap shown limits hi
     let inside =
       subst (λ (it : Rules.Plan). IsProperNiche it.size it.niche) (sym is.is) whole.niche in
     let narrowed =
-      restricted_is_proper x86_64 valid plain limits.fits
-        (record { align = one_is_power; niche = inside }, small) in
-    let hidden = hidden_is_proper definition.hides_niche (restricted x86_64 valid plain) narrowed in
+      restricted_is_proper target valid plain limits.fits
+        (record { align = one_is_power; niche = inside }, omega only (small, largest_of is.known)) in
+    let hidden = hidden_is_proper definition.hides_niche (restricted target valid plain) narrowed in
     record {
       align = subst (λ (it : Rules.Plan). IsPowerOfTwo it.align) (sym is.is) whole.align;
       niche =
-          subst₂ IsProperNiche (ap (λ (it : Extent). it.size) (restricted_extent valid plain))
-            (sym (hides ∙ ap (cond definition.hides_niche no_niche) limits.is)) hidden.0.niche;
+          subst₂ IsProperNiche (ap (λ (it : Extent). it.size) (restricted_extent target valid plain))
+            (sym
+              (hides
+                ∙ ap (cond definition.hides_niche no_niche)
+                    (limits.is ∙ sym (restricted_niche_is target valid _))))
+            hidden.0.niche;
     }
 
 pub plan_gives_the_shape :
-    (definition : Syntax.TypeDefinition) {old new : List Variant} {plan : Plan}
-    (is : IsPlanFor definition.repr old new plan)
-    → plan.size ≤ max_type_size x86_64
+    (definition : Syntax.TypeDefinition) {target : Target} {old new : List Variant} {plan : Plan}
+    (is : IsPlanFor target definition.repr old new plan)
+    → plan.size ≤ max_type_size target
     → (inhabited : Bool) → inhabited ≡ not (all has_no_values (cases_in new))
     → (gap shown : Niche) → IsRestricted new (planned_layout is inhabited) definition.repr.valid gap
     → niche_of shown ≡ cond definition.hides_niche no_niche (niche_of gap)
@@ -505,53 +528,56 @@ pub plan_gives_the_shape :
     → bytes_of own.tag ≡ bytes_by plan.tagging
     → to_maybe own.untagged ≡ untagged_by plan.tagging
     → (m : Meaning) (layouts : List (List Scalars.Layout))
+    → target_of m.arch ≡ target
     → map (map extent_of) layouts ≡ extents_in old
     → Each (Each IsProper) (extents_in old)
     → Relates
         (Ok (record (planned_layout is inhabited) { niche = shown }, own))
-        (IsInstanceOfShape definition)
+        (IsInstanceOfShape target definition)
         (bind
           (arrange m.program definition.repr
             (map (map (value_of m)) (types_in (Parts-variants.Variants old)))
             layouts)
           (if_small m.program))
-plan_gives_the_shape definition {old} is small inhabited values gap shown limits hides own parts tag
-      untagged m layouts same proper =
+plan_gives_the_shape definition {target} {old} is small inhabited values gap shown limits hides own
+      parts tag untagged m layouts on same proper =
     let valid = definition.repr.valid in
-    let whole = shape_on definition.repr layouts x86_64 in
+    let whole = shape_on definition.repr layouts target in
     let types = map (map (value_of m)) (types_in (Parts-variants.Variants old)) in
     let extent = plan_extent is layouts same inhabited values in
     let size = ap (λ (it : Extent). it.size) extent in
-    let fits : whole.size ≤ max_type_size x86_64 =
-      subst (λ it. it ≤ max_type_size x86_64) size small in
+    let fits : whole.size ≤ max_type_size target =
+      subst (λ it. it ≤ max_type_size target) size small in
     let allowed : can_restrict types whole.size valid ≡ true =
       subst₂ (λ handles it. can_restrict (map (map (value_of m)) handles) it valid ≡ true)
         is.arranged.types size (limits.allowed m) in
     let final : (ty : Types.Concrete)
-        → extent_of (instance_layout definition ty whole)
+        → extent_of (instance_layout target definition ty whole)
           ≡ as_extent (record (planned_layout is inhabited) { niche = shown }) =
       λ ty.
         ap (λ (it : Extent). finished definition it it.niche)
-          (restricted_extent valid (aggregate_layout x86_64 ty whole))
+          (restricted_extent target valid (aggregate_layout target ty whole))
         ∙ ap (λ it. finished definition it (restricted_niche valid it)) (sym extent)
         ∙ ap {B = Extent} (λ it. record (as_extent (planned_layout is inhabited)) { niche = it })
             (sym (hides ∙ ap (cond definition.hides_niche no_niche) limits.is)) in
-    let plain = aggregate_layout x86_64 (a_const 0) whole in
-    let is_proper = hidden_is_proper definition.hides_niche (restricted x86_64 valid plain) (
-      restricted_is_proper x86_64 valid plain (restriction_fits types whole.size valid allowed)
-        (plan_is_proper is layouts same proper, fits)) in
+    let plain = aggregate_layout target (a_const 0) whole in
+    let fits_any : whole.size ≤ max_type_size x86_64 = omega only (fits, largest_of is.known) in
+    let is_proper = hidden_is_proper definition.hides_niche (restricted target valid plain) (
+      restricted_is_proper target valid plain (restriction_fits types whole.size valid allowed)
+        (plan_is_proper is layouts same proper, fits_any)) in
     (whole,
-      ap (λ it. bind it (if_small m.program)) (plan_is_accepted is layouts same proper m allowed)
-        ∙ kept_if_small m whole fits,
+      ap (λ it. bind it (if_small m.program))
+          (plan_is_accepted is layouts same proper m (m.on_arch ∙ on) allowed)
+        ∙ kept_if_small m whole (subst (λ t. whole.size ≤ max_type_size t) (sym on) fits),
       record {
         matches = plan_matches is layouts same own parts tag untagged;
         is_proper = subst IsProper (final (a_const 0)) is_proper.0;
         extent = final;
       })
 
-mod _ (cases : List Case) where
+mod _ (target : Target) (cases : List Case) where
   abbrev pub plain_plan : Rules.Plan
-  plain_plan = with_tag_in_front x86_64 cases (tag_size x86_64 cases)
+  plain_plan = with_tag_in_front target cases (tag_size target cases)
 
   abbrev pub better_plan : maybe.Option Rules.Plan → Rules.Plan
   better_plan found = elim found [
@@ -560,27 +586,27 @@ mod _ (cases : List Case) where
   ]
 
   abbrev best_if : (few : Bool) → maybe.Option Rules.Plan → Rules.Plan
-  best_if few other = cond few (with_no_tag x86_64 cases) (better_plan other)
+  best_if few other = cond few (with_no_tag target cases) (better_plan other)
 
-  pub best_of_few : length (present cases) ≤ 1 → best_plan x86_64 cases ≡ with_no_tag x86_64 cases
+  pub best_of_few : length (present cases) ≤ 1 → best_plan target cases ≡ with_no_tag target cases
   best_of_few few =
       let test : leb (length (present cases)) 1 ≡ true = grind_qf only few in
-      ap (λ b. best_if b (with_tag_in_niche x86_64 cases)) test
+      ap (λ b. best_if b (with_tag_in_niche target cases)) test
 
   pub best_of_several : (other : maybe.Option Rules.Plan)
       → 1 < length (present cases)
-      → with_tag_in_niche x86_64 cases ≡ other
-      → best_plan x86_64 cases ≡ better_plan other
+      → with_tag_in_niche target cases ≡ other
+      → best_plan target cases ≡ better_plan other
   best_of_several _ several found =
       let test : leb (length (present cases)) 1 ≡ false = grind_qf only several in
       ap₂ best_if test found
 
   pub best_of_two : (other plain : Rules.Plan) (wins : Bool)
       → 1 < length (present cases)
-      → with_tag_in_niche x86_64 cases ≡ some other
+      → with_tag_in_niche target cases ≡ some other
       → plain ≡ plain_plan
       → beats other plain ≡ wins
-      → best_plan x86_64 cases ≡ cond wins other plain
+      → best_plan target cases ≡ cond wins other plain
   best_of_two other plain _ several found is test =
       best_of_several (some other) several found
       ∙ ap (λ it. cond (beats other it) other it) (sym is)
@@ -613,18 +639,21 @@ arranged_again before after = record {
   placed = after.placed;
 }
 
-pub is_plan_for : (repr : Syntax.Repr) (plan : Plan) {old middle new : List Variant}
-    → is_supported_repr repr ≡ true
+pub is_plan_for : (target : Target) (repr : Syntax.Repr) (plan : Plan) {old middle new : List Variant}
+    → (target ≡ x86_64) ⊎ (target ≡ thumbv8m_main)
+    → is_supported_repr_on target repr ≡ true
     → AreArranged (Tagging-variants.Absent None) (cases_from repr 0 (extents_in old)) old middle
     → AreArranged plan.tagging (cases_in middle) middle new
-    → as_plan plan ≡ plan_by_tag (cases_in middle) repr.tag
-    → HasOwnTags (cases_in middle) repr.tag
-    → IsPlanFor repr old new plan
-is_plan_for repr _ supported before after is tags = record {
+    → as_plan plan ≡ plan_by_tag target (cases_in middle) repr.tag
+    → HasOwnTags target (cases_in middle) repr.tag
+    → IsPlanFor target repr old new plan
+is_plan_for target repr _ known supported before after is tags = record {
   supported = supported;
+  power = align_is_power_on target repr known supported;
+  known = known;
   arranged = arranged_again before after;
-  is = is ∙ ap (λ it. plan_by_tag it repr.tag) before.cases;
-  tags = subst (λ it. HasOwnTags it repr.tag) before.cases tags;
+  is = is ∙ ap (λ it. plan_by_tag target it repr.tag) before.cases;
+  tags = subst (λ it. HasOwnTags target it repr.tag) before.cases tags;
 }
 
 pub case_by_parts :
@@ -652,15 +681,15 @@ extents_of_wanted : (repr : Syntax.Repr) (first : ℕ) (variants : List (List Ex
 extents_of_wanted _ _ [] = refl
 extents_of_wanted repr first (_ ∷ rest) = rw (extents_of_wanted repr (first + 1) rest)
 
-pub plan_keeps_extents : {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
-    → IsPlanFor repr old new plan
+pub plan_keeps_extents : {target : Target} {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
+    → IsPlanFor target repr old new plan
     → extents_in new ≡ extents_in old
 plan_keeps_extents {repr} {old} {new} is =
     sym (extents_of_cases new)
     ∙ ap (map λ (it : Case). it.extents) is.arranged.cases
     ∙ extents_of_wanted repr 0 (extents_in old)
 
-mod _ (repr : Syntax.Repr) (variants : List (List Extent)) where
+mod _ (target : Target) (repr : Syntax.Repr) (variants : List (List Extent)) where
   abbrev all_cases : List Case
   all_cases = cases_from repr 0 variants
 
@@ -670,15 +699,15 @@ mod _ (repr : Syntax.Repr) (variants : List (List Extent)) where
       rw (← ap (λ (it : Case). it.index) is) (is_below all_cases index found)
 
   untagged_is_below : (variant : ℕ)
-      → (chosen_plan x86_64 repr variants).untagged ≡ some variant
+      → (chosen_plan target repr variants).untagged ≡ some variant
       → variant < length all_cases
   untagged_is_below variant =
-      of_chosen x86_64 repr variants
+      of_chosen target repr variants
         (λ plan. plan.untagged ≡ some variant → variant < length all_cases)
         (λ is.
           let (sole, found, same) = bind_found (get_elem? (present all_cases) 0) _ is in
           rw (← maybe.some-injective _ _ same)
-            (case_is_below sole (present_at x86_64 all_cases 0 sole found)))
+            (case_is_below sole (present_at target all_cases 0 sole found)))
         (λ other found is.
           let (host, is_host, chosen) =
             bind_found (last_best (λ (case : Case). case.size) all_cases) _ found in
@@ -687,13 +716,13 @@ mod _ (repr : Syntax.Repr) (variants : List (List Extent)) where
             (case_is_below host (last_best_is_member _ all_cases host is_host)))
         (λ _ _ never. absurd (cc only never)) λ _ _ never. absurd (cc only never)
 
-pub plan_has_untagged : {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
-    → IsPlanFor repr old new plan
+pub plan_has_untagged : {target : Target} {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
+    → IsPlanFor target repr old new plan
     → (variant : ℕ) → untagged_by plan.tagging ≡ some variant
     → variant < length (offsets_in (Parts-variants.Variants new))
-plan_has_untagged {repr} {old} {new} is variant found =
+plan_has_untagged {target} {repr} {old} {new} is variant found =
     omega only
-      (untagged_is_below repr (extents_in old) variant
+      (untagged_is_below target repr (extents_in old) variant
           (sym (ap (λ (it : Rules.Plan). it.untagged) is.is) ∙ found),
         ap length is.arranged.cases, length-map new as_case,
         length-map new λ (it : Variant). map (λ (field : Field). field.offset) it.fields)

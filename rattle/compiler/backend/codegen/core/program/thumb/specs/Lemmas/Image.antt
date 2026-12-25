@@ -1,0 +1,352 @@
+-- Where the laid-out program is once the image holds its bytes: each listing placed as `Lays`
+-- asks (`IsPlaced`), and the image entering each function at its start.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Compiled use Compiled, pointed_in
+from Rattle.cm_backend.specs.Listing use IsPlaced, machine_op, op_code, register_of, routine_of, service_name
+from Rattle.cm_backend.types use listing-Op as Op, listing-Register as Register, listing-Routine as Routine, listing-Service as Service
+from Rattle.cm_program_thumb.specs use
+    OpLands, ProgramLands, entry_at, label_at, op_in, routine_at, service_at, static_at
+from Rattle.cm_program_thumb.types use ops-Routines as Routines, ops-StaticPlace as StaticPlace
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from Rattle.cm_program_thumb.specs.Lemmas.Lands use found-below, get-below, get_or-found
+from RattleArmv8m.Plugin use thumb
+use RattleArmv8m.Expand as X
+from RattleBaremetalStack.Frames use contains
+from RattleCoreMachine.Machine use At, Holds, append, bytes_of, count_bytes
+use RattleCoreMachine.Ops as Ops
+from RattleCoreMachine.Machine use Listing
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Host, runner_of
+from RattleCoreRefinement.Fragments use IsWith
+from RattleCoreRefinement.Running use placement_of
+from RattleDenotation.Context use Context, concrete
+from Rattle.cm_program.specs.Image use Lays, context_at, item_context
+from Rattle.cm_program.specs.Lemmas.Results use call_result
+from Rattle.cm_program.specs.Program use Driven
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.cm_backend.specs.Meaning use word_of
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.mir.specs.Items use function_of
+from RattleFunction.Processor use Image, function, overflow, panic, system_call
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from native.Bool use all_below, all_below_of_forall
+from native.List use get_elem?, get_or, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub append-is : (xs ys : List ℕ) → append xs ys ≡ X.append_bytes xs ys
+unfolding append X.append_bytes
+append-is [] ys = refl
+append-is (x ∷ xs) ys = ap (λ rest. x ∷ rest) (append-is xs ys)
+
+pub bytes-is : (insts : List thumb.Inst) → bytes_of thumb insts ≡ X.concat_bytes insts
+unfolding bytes_of X.concat_bytes
+bytes-is [] = refl
+bytes-is (i ∷ is) = rw (bytes-is is) (append-is _ (X.concat_bytes is))
+
+pub count-is : (bytes : List ℕ) → count_bytes bytes ≡ length bytes
+unfolding count_bytes length
+count-is [] = refl
+count-is (_ ∷ rest) = ap suc (count-is rest)
+
+pub holds-of : (image : ℕ → Option ℕ) (at : ℕ) (piece : List ℕ)
+    → ((j : ℕ) → j < length piece → image (at + j) ≡ get_elem? piece j)
+    → Holds image at piece
+unfolding Holds get_elem? length
+holds-of image at [] _ = grind
+holds-of image at (b ∷ rest) each =
+    (rw (let z : at + 0 ≡ at = omega in z) at (each 0 omega),
+      holds-of image (suc at) rest λ j below.
+        rw (let step : at + suc j ≡ suc at + j = omega in step) at (each (suc j) omega))
+
+pub expansion-of : (at : ℕ) (op : Ops.Op) (bytes : List ℕ) → X.expansion_bytes at op ≡ some bytes
+    → (insts : List thumb.Inst) × (X.expand at op ≡ some insts) × (X.concat_bytes insts ≡ bytes)
+unfolding X.expansion_bytes
+expansion-of at op bytes found = go (X.expand at op) refl
+  where
+    go : (expanded : Option (List thumb.Inst)) → X.expand at op ≡ expanded
+        → (insts : List thumb.Inst) × (X.expand at op ≡ some insts) × (X.concat_bytes insts ≡ bytes)
+    go none is = absurd (cc only (rw is at found))
+    go (some insts) is = (insts, is, cc only (rw is at found))
+
+-- The image holds `bytes` from `base`, as code.
+pub record Loads (image : Image) (base : ℕ) (bytes : List ℕ) : Type 0 where
+  pub holds : (j : ℕ) → j < length bytes → image.bytes (base + j) ≡ get_elem? bytes j
+  pub covers : (j : ℕ) → j < length bytes → in_range image.code (base + j) ≡ true
+
+-- An op that lands in the bytes is the plug-in's expansion in the image.
+pub at-of-lands : (image : Image) (base : ℕ) (bytes : List ℕ) (row : List ℕ) (k : ℕ) (op : Ops.Op)
+    → Loads image base bytes
+    → OpLands bytes base row k op
+    → get_or row (suc k) 0 ≤ base + length bytes
+    → At thumb image (get_or row k 0) op (get_or row (suc k) 0)
+at-of-lands image base bytes row k op loads lands within =
+    let here = get_or row k 0 in
+    let (insts, expands, concat) = expansion-of here op lands.expansion lands.expands in
+    let same : bytes_of thumb insts ≡ lands.expansion = bytes-is insts ∙ concat in
+    let counted : count_bytes (bytes_of thumb insts) ≡ length lands.expansion =
+      ap count_bytes same ∙ count-is lands.expansion in
+    let shifted : (j : ℕ) → base + (here - base + j) ≡ here + j = λ j. omega only (lands.above) in
+    let inside : (j : ℕ) → j < length lands.expansion → here - base + j < length bytes =
+      λ j below. omega only (lands.ends, lands.above, within, below) in
+    (insts, expands,
+      subst (λ piece. Holds image.bytes here piece) (sym same) (holds-of image.bytes here lands.expansion λ j below.
+          rw (shifted j) at (loads.holds (here - base + j) (inside j below)) ∙ lands.held j below),
+      omega only (lands.ends, counted),
+      subst (λ n. all_below n (λ i. in_range image.code (here + i)) ≡ true) (sym counted) (all_below_of_forall (length lands.expansion) (λ i. in_range image.code (here + i))
+          λ i below. rw (shifted i) at (loads.covers (here - base + i) (inside i below))))
+
+mod _ (host : Host) (is_thumb : host.plugin ≡ thumb)
+    (functions : List Compiled) (at : List (List ℕ)) (entries : List Entry) (starts : List ℕ)
+    (statics : List StaticPlace) (routines : Routines) (base : ℕ) (bytes : List ℕ) (contexts : ℕ → Context) where
+  abbrev image : Image
+  image = host.setting.image
+
+  -- What the image and the host's listing hold of the laid-out program, besides where the image
+  -- enters it.
+  pub record IsLoaded : Type 0 where
+    pub loads : Loads image base bytes
+    -- The listing has each op where it was laid.
+    pub lists : (i k : ℕ) (code : Compiled) (row : List ℕ) (op : Op)
+        → get_elem? functions i ≡ some code
+        → get_elem? at i ≡ some row
+        → get_elem? code.listing.items k ≡ some op
+        → host.listing (get_or row k 0) ≡ some (op_in code row entries starts statics routines op)
+    -- The image enters each callee at its start, for the call's result type in the caller's context.
+    pub calls : (i k : ℕ) (code : Compiled) (callee : ℕ) (ty : MirTy) (result : Concrete)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.Call callee ty)
+        → concrete (contexts i) (ty_of ty) ≡ some result
+        → image.entry (function (record { id = callee; generic_args = [] }) result 0)
+          ≡ some (entry_at entries starts callee)
+    -- Each static that the code names is where the code has it.
+    pub finds : (i k : ℕ) (code : Compiled) (d : Register) (id : ℕ)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.StaticAddress d id)
+        → W.wrap host.plugin.word (image.static_address id) ≡ static_at statics id
+    -- A pointer to a function holds the function's start, where the image enters it.
+    pub pointers : (i k : ℕ) (code : Compiled) (d : Register) (id : ℕ) (result : Concrete)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.FunctionAddress d id)
+        → image.entry (function (record { id = id; generic_args = [] }) result 1)
+          ≡ some (entry_at entries starts id)
+    pub panics : image.entry panic ≡ some routines.panic
+    -- Where some listing jumps to the overflow routine, the image enters it where `routines` says.
+    -- An image whose code never does may have no overflow routine.
+    pub overflows : (i k : ℕ) (code : Compiled)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.JumpTo Routine.Overflow)
+        → image.entry overflow ≡ some routines.overflow
+    -- The image enters the routine of each system call that some listing makes where `routines`
+    -- says.
+    pub services : (i k : ℕ) (code : Compiled) (service : Service)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.CallService service)
+        → image.entry (system_call (service_name service)) ≡ some (service_at routines service)
+
+  -- Each call's result has a type in the caller's context. The driver's results give this
+  -- (`call_result`).
+  abbrev pub HasTypes : Type 0
+  HasTypes =
+      (i k : ℕ) (code : Compiled) (callee : ℕ) (ty : MirTy)
+      → get_elem? functions i ≡ some code
+      → get_elem? code.listing.items k ≡ some (Op.Call callee ty)
+      → (result : Concrete) × (concrete (contexts i) (ty_of ty) ≡ some result)
+
+  routine-enters : (loaded : IsLoaded) (i k : ℕ) (code : Compiled)
+      → get_elem? functions i ≡ some code
+      → (r : Routine) → get_elem? code.listing.items k ≡ some (Op.JumpTo r)
+      → image.entry (routine_of r) ≡ some (routine_at routines r)
+  routine-enters loaded _ _ _ _ Routine.Panic _ = loaded.panics
+  routine-enters loaded i k code found_code Routine.Overflow found = loaded.overflows i k code found_code found
+
+  -- One op, where it was laid.
+  op-placed : (loaded : IsLoaded) (context : Context) (code : Compiled) (row : List ℕ) (k : ℕ) (op : Op)
+      → At host.plugin image (get_or row k 0) (op_in code row entries starts statics routines op)
+          (get_or row (suc k) 0)
+      → host.listing (get_or row k 0) ≡ some (op_in code row entries starts statics routines op)
+      → ((callee : ℕ) (ty : MirTy) → op ≡ Op.Call callee ty
+          → (result : Concrete) × (concrete context (ty_of ty) ≡ some result)
+            × (image.entry (function (record { id = callee; generic_args = [] }) result 0)
+                ≡ some (entry_at entries starts callee)))
+      → ((d : Register) (id : ℕ) → op ≡ Op.StaticAddress d id
+          → W.wrap host.plugin.word (image.static_address id) ≡ static_at statics id)
+      → ((d : Register) (id : ℕ) (result : Concrete) → op ≡ Op.FunctionAddress d id
+          → image.entry (function (record { id = id; generic_args = [] }) result 1)
+            ≡ some (entry_at entries starts id))
+      → ((r : Routine) → op ≡ Op.JumpTo r → image.entry (routine_of r) ≡ some (routine_at routines r))
+      → ((service : Service) → op ≡ Op.CallService service
+          → image.entry (system_call (service_name service)) ≡ some (service_at routines service))
+      → op_code (concrete context) op
+          (placement_of (runner_of host) (label_at code.listing.labels row))
+          (get_or row k 0) (get_or row (suc k) 0)
+  op-placed loaded context code row k (Op.Call callee ty) landed listed calls _ _ _ _ =
+      let (result, typed, enters) = calls callee ty refl in
+      (result, typed, (entry_at entries starts callee, enters,
+        record { is_listed = listed; is_expanded = landed }))
+  op-placed loaded context code row k (Op.StaticAddress d id) landed listed _ finds _ _ _ =
+      let same = ap (Ops.constant (register_of d)) (sym (finds d id refl)) in
+      record {
+        is_listed = listed ∙ ap some same;
+        is_expanded =
+            subst (λ op. At host.plugin image (get_or row k 0) op (get_or row (suc k) 0)) same
+              landed;
+      }
+  op-placed loaded context code row k (Op.FunctionAddress d id) landed listed _ _ points _ _ =
+      (entry_at entries starts id, λ result. points d id result refl,
+        record { is_listed = listed; is_expanded = landed })
+  op-placed loaded context code row k (Op.JumpTo r) landed listed _ _ _ jumps _ =
+      (routine_at routines r, jumps r refl, record { is_listed = listed; is_expanded = landed })
+  op-placed loaded context code row k (Op.CallService service) landed listed _ _ _ _ serves =
+      (service_at routines service, serves service refl,
+        record { is_listed = listed; is_expanded = landed })
+  op-placed loaded context code row k op landed listed _ _ _ _ _ =
+      record { is_listed = listed; is_expanded = landed }
+
+  -- A function's listing, where it was laid.
+  placed-at : (lands : ProgramLands bytes base functions at entries starts statics routines) (loaded : IsLoaded)
+      (typed : HasTypes) (i : ℕ) (code : Compiled) (row : List ℕ)
+      → get_elem? functions i ≡ some code
+      → get_elem? at i ≡ some row
+      → IsPlaced (concrete (contexts i))
+          (placement_of (runner_of host) (label_at code.listing.labels row)) (λ k. get_or row k 0)
+          code.listing
+  placed-at lands loaded typed i code row found_code found_row =
+      let (function_lands, _) = lands i code row found_code found_row in
+      record {
+        each = λ k op found_op.
+            let op_in_row = op_in code row entries starts statics routines op in
+            let (op_lands, within) = function_lands k op found_op in
+            op-placed loaded (contexts i) code row k op
+              (subst (λ q. At q image (get_or row k 0) op_in_row (get_or row (suc k) 0)) (sym is_thumb)
+                (at-of-lands image base bytes row k op_in_row loaded.loads op_lands within))
+              (loaded.lists i k code row op found_code found_row found_op)
+              (λ callee ty same.
+                  let called = found_op ∙ ap some same in
+                  let (result, is_result) = typed i k code callee ty found_code called in
+                  (result, is_result, loaded.calls i k code callee ty result found_code called is_result))
+              (λ d id same. loaded.finds i k code d id found_code (found_op ∙ ap some same))
+              (λ d id result same.
+                  loaded.pointers i k code d id result found_code (found_op ∙ ap some same))
+              (λ r same. routine-enters loaded i k code found_code r (found_op ∙ ap some same))
+              (λ service same.
+                  loaded.services i k code service found_code (found_op ∙ ap some same));
+        labels = λ label index found. rw found refl;
+      }
+
+  -- Each function's ops, and its labels.
+  abbrev pub row_of : ℕ → List ℕ
+  row_of i = get_or at i []
+
+  abbrev pub labels_in : ℕ → List (Option ℕ)
+  labels_in i = elim (get_elem? functions i) [ some code ↦ code.listing.labels | none ↦ [] ]
+
+  abbrev pub labels_of : ℕ → ℕ → ℕ
+  labels_of i = label_at (labels_in i) (row_of i)
+
+  abbrev pub address_of : ℕ → ℕ → ℕ
+  address_of i k = get_or (row_of i) k 0
+
+  pub placed : (lands : ProgramLands bytes base functions at entries starts statics routines)
+      → length at ≡ length functions
+      → IsLoaded
+      → HasTypes
+      → (i : ℕ) (code : Compiled)
+      → get_elem? functions i ≡ some code
+      → IsPlaced (concrete (contexts i)) (placement_of (runner_of host) (labels_of i))
+          (address_of i) code.listing
+  placed lands rows loaded typed i code found_code =
+      let (row, found_row) = get-below at i (omega only (rows, found-below functions i code found_code)) in
+      let row_is : row_of i ≡ row = get_or-found at i row [] found_row in
+      let labels_is : labels_in i ≡ code.listing.labels = rw found_code refl in
+      subst (λ r. IsPlaced (concrete (contexts i))
+          (placement_of (runner_of host) (label_at (labels_in i) r)) (λ k. get_or r k 0) code.listing)
+        (sym row_is)
+        (subst (λ labels. IsPlaced (concrete (contexts i))
+            (placement_of (runner_of host) (label_at labels row)) (λ k. get_or row k 0) code.listing)
+          (sym labels_is)
+          (placed-at lands loaded typed i code row found_code found_row))
+
+  -- The image enters only the listed functions, with no generic arguments, at their starts.
+  abbrev pub EntersOnly : Type 0
+  EntersOnly =
+      (callee : Callee) (result : Concrete) (way pc : ℕ)
+      → image.entry (function callee result way) ≡ some pc
+      → (callee.generic_args ≡ []) × (j : ℕ) × (e : Entry) × (get_elem? entries j ≡ some e)
+        × (e.id ≡ callee.id) × (get_or starts j 0 ≡ pc)
+
+  -- It enters a function through a pointer only if the program makes a pointer to it.
+  abbrev pub PointsOnly : Type 0
+  PointsOnly =
+      (callee : Callee) (result : Concrete) (pc : ℕ)
+      → image.entry (function callee result 1) ≡ some pc
+      → contains (pointed_in functions) callee.id ≡ true
+
+  mod _ (word : Word) (items : List Item)
+      (driven : Driven word items functions entries)
+      (lands : ProgramLands bytes base functions at entries starts statics routines)
+      (rows : length at ≡ length functions) where
+    pub enters : EntersOnly
+        → (callee : Callee) (result : Concrete) (way pc : ℕ)
+        → image.entry (function callee result way) ≡ some pc
+        → (callee.generic_args ≡ []) × (i : ℕ) × (item : Item) × (get_elem? items i ≡ some item)
+          × (item.id ≡ callee.id) × (address_of i 0 ≡ pc)
+    enters only callee result way pc found =
+        let (plain, j, e, found_e, same_id, start) = only callee result way pc found in
+        let below = found-below entries j e found_e in
+        let (item, found_item) = get-below items j (omega only (below, driven.has_entries)) in
+        let (code, found_code) =
+          get-below functions j (omega only (below, driven.has_entries, driven.has_functions)) in
+        let (row, found_row) = get-below at j
+          (omega only (below, driven.has_entries, driven.has_functions, rows)) in
+        let (_, entry_is) = driven.compiled j item code found_item found_code in
+        let (_, starts_at) = lands j code row found_code found_row in
+        let row_is : row_of j ≡ row = get_or-found at j row [] found_row in
+        (plain, j, item, found_item, cc only (found_e, entry_is, same_id),
+          ap (λ r. get_or r 0 0) row_is ∙ sym starts_at ∙ start)
+
+    has_types : ((i : ℕ) (item : Item) → get_elem? items i ≡ some item
+          → IsForOn host.setting.program.declarations.target item.layouts.now
+              host.setting.program.declarations (function_of item.function.now).generics)
+        → ((i : ℕ) → contexts i ≡ context_at host items i)
+        → HasTypes
+    has_types are_sound has_contexts i k code callee ty found_code called =
+        let below = found-below functions i code found_code in
+        let (item, found_item) = get-below items i (omega only (below, driven.has_functions)) in
+        let (compiled, _) = driven.compiled i item code found_item found_code in
+        let context_is : contexts i ≡ item_context host item = has_contexts i ∙ rw found_item refl in
+        rw context_is
+          (call_result host word item (driven.plain i item found_item) (are_sound i item found_item)
+            code compiled k callee ty called)
+
+    -- `Lays`, for the laid-out program in the image.
+    pub lays : IsLoaded → EntersOnly → PointsOnly
+        → host.plugin.word ≡ word_of word
+        → ((i : ℕ) (item : Item) → get_elem? items i ≡ some item
+            → host.setting.program.functions item.id ≡ some (function_of item.function.now))
+        → ((i : ℕ) (item : Item) → get_elem? items i ≡ some item
+            → IsForOn host.setting.program.declarations.target item.layouts.now
+                host.setting.program.declarations (function_of item.function.now).generics)
+        → ((i : ℕ) → contexts i ≡ context_at host items i)
+        → Lays host word items functions
+    lays loaded only points has_word has_functions are_sound has_contexts = record {
+      has_word = has_word;
+      has_functions = has_functions;
+      are_sound = are_sound;
+      labels = labels_of;
+      address = address_of;
+      placed = λ i code found.
+          subst (λ c. IsPlaced (concrete c) (placement_of (runner_of host) (labels_of i)) (address_of i)
+              code.listing)
+            (has_contexts i) (placed lands rows loaded (has_types are_sound has_contexts) i code found);
+      enters = enters only;
+      points = points;
+    }

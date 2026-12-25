@@ -1,0 +1,68 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::programs::{describe, h563, image, parts};
+use link_baremetal::{Misfit, lay_out};
+
+#[test]
+fn each_part_follows_the_last() {
+    let image = image(10, 3, 5, 7);
+    assert_eq!(image.flash, 0x0800_0000);
+    assert_eq!(image.text, 0x0800_0000 + 4 + 4 * 146);
+    assert_eq!(image.rodata, 0x0800_0258);
+    assert_eq!(image.load, 0x0800_0260);
+    assert_eq!(image.data, 0x2000_0000);
+    assert_eq!(image.bss, 0x2000_0008);
+    assert_eq!(image.stack_top, 0x2004_0000);
+}
+
+#[test]
+fn flash_starts_with_the_stack_top_and_the_vectors() {
+    let image = image(10, 3, 5, 7);
+    let flash = image.read_only();
+    assert_eq!(flash.len() as u32, image.load - image.flash);
+    assert_eq!(&flash[..4], &0x2004_0000u32.to_le_bytes());
+    assert_eq!(&flash[4..4 + 4 * 146], &image.parts.vectors[..]);
+    let text = (image.text - image.flash) as usize;
+    assert_eq!(&flash[text..text + 10], &image.parts.text[..]);
+    let rodata = (image.rodata - image.flash) as usize;
+    assert_eq!(&flash[rodata..rodata + 3], &image.parts.rodata[..]);
+    assert!(flash[text + 10..rodata].iter().all(|&byte| byte == 0));
+    assert!(flash[rodata + 3..].iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn empty_parts_take_only_padding() {
+    let image = image(0, 0, 0, 0);
+    assert_eq!(image.text % 8, 4);
+    assert_eq!(image.rodata, image.text + 4);
+    assert_eq!(image.load, image.rodata);
+    assert_eq!(image.bss, image.data);
+}
+
+#[test]
+fn the_vector_table_has_the_chip_s_size() {
+    let chip = h563();
+    let mut parts = parts(&chip, 10, 0, 0, 0);
+    parts.vectors.pop();
+    assert!(matches!(lay_out(chip, parts), Err(Misfit::Vectors)));
+}
+
+#[test]
+fn flash_holds_the_data_s_initial_values_too() {
+    let chip = h563();
+    let room = (chip.flash.size - 4 * (1 + chip.vectors)) as usize;
+    let fits = parts(&chip, room - 16, 0, 16, 0);
+    assert!(lay_out(chip, fits).is_ok());
+    let over = parts(&chip, room - 16, 0, 17, 0);
+    assert_eq!(lay_out(chip, over).err().map(describe), Some("flash"));
+}
+
+#[test]
+fn ram_holds_data_bss_and_the_stack() {
+    let chip = h563();
+    let fits = parts(&chip, 0, 0, 0x1000, 0x4_0000 - 0x1000 - 0x2000);
+    assert!(lay_out(chip, fits).is_ok());
+    let over = parts(&chip, 0, 0, 0x1000, 0x4_0000 - 0x1000 - 0x2000 + 1);
+    assert_eq!(lay_out(chip, over).err().map(describe), Some("ram"));
+}

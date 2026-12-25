@@ -1,0 +1,161 @@
+-- A step of the machine as adequacy sees it. With no thread asleep, the threads are the same.
+from Prim.Native.Nat use suc, zero, ◌<◌
+from RattleDenotation.Operations use
+    Request, RequestAnswer, await_reply, on_memory, on_world, system_call, wait
+from RattleDenotation.Program use Program
+from RattleLanguage.Value use Value
+use RattleMachine.Machine as Real
+from RattleMachine.Machine use
+    calls_platform, cleans_up, ending, exhausts, halts, misuses_platform, moves, performs, returned,
+    running, runs_out, spawn_fails, spawns, stopped, violates
+from RattleMachine.Thread use
+    Computation, Thread as RealThread, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattlePreemption.Alone use AsksForNone, IsAlone
+from RattlePreemption.Locals use HasNoCopies, cleans_nothing
+use RattleSep.Adequate.Machine as Inner
+from RattleSep.Adequate.Machine use
+    State, StepBy, after_request, as_real, awake, halted, live, sets_back
+from RattleSep.Conclusion use own_setback
+from RattleTrees.Tree use op, pure, ret, root
+from RattleTriples.Outside use Outside, is_setback
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub mirror : Real.State → State
+mirror (running threads w) = live (map awake threads) w
+mirror (Real.halted outcome trace) = halted outcome trace
+
+pub map-set : (threads : List RealThread) (me : ThreadId) (new : RealThread)
+    → map awake (set threads me new) ≡ set (map awake threads) me (awake new)
+map-set [] _ _ = refl
+map-set (_ ∷ _) zero _ = refl
+map-set (x ∷ rest) (suc me) new = ap (λ all. awake x ∷ all) (map-set rest me new)
+
+pub map-append : (a b : List RealThread) → map awake (a ++ b) ≡ map awake a ++ map awake b
+map-append [] _ = refl
+map-append (x ∷ rest) b = ap (λ all. awake x ∷ all) (map-append rest b)
+
+pub map-length : (threads : List RealThread) → length (map awake threads) ≡ length threads
+map-length [] = refl
+map-length (_ ∷ rest) = ap suc (map-length rest)
+
+pub map-get : (threads : List RealThread) (t : ThreadId) (thread : RealThread)
+    → get_elem? threads t ≡ some thread
+    → get_elem? (map awake threads) t ≡ some (awake thread)
+map-get [] _ thread found = absurd (none-ne-some thread found)
+map-get (x ∷ _) zero thread found = ap awake_too found
+  where
+    awake_too : Option RealThread → Option Inner.Thread
+    awake_too (some it) = some (awake it)
+    awake_too none = none
+map-get (_ ∷ rest) (suc t) thread found = map-get rest t thread found
+
+pub as_it_was : (thread : RealThread) (value : Value)
+    → Inner.at_node (ret value) [] ≡ awake thread
+    → at_node (ret value) [] ≡ thread
+as_it_was (at_node _ _) _ is = ap as_real is
+
+no_end : (me : ThreadId) (value : Value) → 0 < me → ending me (at_node (ret value) []) ≡ none
+no_end me value child =
+    let other : false ≡ eqb me 0 = grind only child in
+    ap (λ b. cond b (some (returned value)) none) (sym other)
+
+stays_awake : (request : Request) (next : RequestAnswer request → Computation)
+    → AsksForNone (op (inl (on_world request)) next)
+    → after_request request ≡ Inner.at_node
+stays_awake (wait _ _ _) _ never = absurd never
+stays_awake _ _ _ = refl
+
+mod _ {program : Program} {threads : List RealThread} {w : World} {me : ThreadId}
+    (outside : Outside) where
+  -- It spends a setback exactly if the machine's step does.
+  abbrev pub InnerStep : RealThread → State → Bool → Type 0
+  InnerStep thread after backs =
+      (step : StepBy program (map awake threads) w me (awake thread) after) × (sets_back outside
+          step
+        ≡ backs)
+
+  setting : (thread new : RealThread) (later : World) (backs : Bool)
+      → InnerStep thread (live (set (map awake threads) me (awake new)) later) backs
+      → InnerStep thread (mirror (running (set threads me new) later)) backs
+  setting thread new later backs =
+      subst (λ all. InnerStep thread (live all later) backs) (sym (map-set threads me new))
+
+  pub inner_step :
+      {thread : RealThread} {after : Real.State}
+      (step : Real.StepBy program threads w me thread after)
+      → IsAlone thread
+      → InnerStep thread (mirror after) (own_setback outside step)
+  inner_step (moves {before} {after} step) _ = setting before after w false (Inner.moves step, refl)
+  inner_step (halts thread outcome e) _ = (Inner.halts thread outcome e, refl)
+  inner_step (performs request next callers choice answer after e) (_, _, asks) =
+      let before = at_node (op (inl (on_world request)) next) callers in
+      let backs = is_setback outside request choice in
+      setting before (at_node (root (next answer)) callers) after backs (
+        subst
+          (λ becomes.
+            InnerStep before
+              (live (set (map awake threads) me (becomes (root (next answer)) callers)) after)
+              backs)
+          (stays_awake request next asks)
+          (Inner.performs_request request next callers choice answer after e, refl))
+  inner_step (violates request next callers choice e) _ =
+      (Inner.violates request next callers choice e, refl)
+  inner_step (calls_platform name operands next callers junk it after e) _ =
+      by_exit it.row.exits refl
+    where
+      by_exit : (exits : Bool)
+          → it.row.exits ≡ exits
+          → InnerStep
+              (at_node (op (inl (system_call name operands)) next) callers)
+              (mirror (
+                cond exits (Real.halted stopped after.trace) (
+                  running
+                    (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+                    after)))
+              false
+      by_exit true is = (Inner.is_stopped name operands next callers junk it after e is, refl)
+      by_exit false is =
+          setting (at_node (op (inl (system_call name operands)) next) callers)
+            (at_node (op (inl (on_world (await_reply it))) next) callers) after false
+            (Inner.calls_platform name operands next callers junk it after e is, refl)
+  inner_step (misuses_platform name operands next callers junk e) _ =
+      (Inner.misuses_platform name operands next callers junk e, refl)
+  inner_step (exhausts thread may) _ = (Inner.exhausts thread may, refl)
+  inner_step (cleans_up value id o e) _ =
+      setting (at_node (ret value) []) (at_node (op (inl (on_memory o)) λ _. pure value) []) w false
+        (Inner.cleans_up value id o e, refl)
+  inner_step (spawns _ _ _) (_, _, never) = absurd never
+  inner_step (spawn_fails _ _ _) (_, _, never) = absurd never
+
+mod _ {program : Program} {threads : List RealThread} {w : World} {me : ThreadId} where
+  -- A handler that has returned waits for the core to leave it.
+  pub returned_is_done : {thread : RealThread} {after : Real.State}
+      → Real.StepBy program threads w me thread after
+      → 0 < me
+      → HasNoCopies w.memory
+      → (value : Value) → ¬ (Inner.at_node (ret value) [] ≡ awake thread)
+  returned_is_done (moves (chooses _ _ _ _)) _ _ _ is = absurd cc
+  returned_is_done (moves (reserves _ _ _)) _ _ _ is = absurd cc
+  returned_is_done (moves (calls _ _ _)) _ _ _ is = absurd cc
+  returned_is_done (moves (returns _ _ _)) _ _ _ is = absurd cc
+  returned_is_done (halts thread outcome e) child _ value is =
+      none-ne-some outcome
+        (sym (no_end me value child) ∙ ap (ending me) (as_it_was thread value is) ∙ e)
+  returned_is_done (performs _ _ _ _ _ _ _) _ _ _ is = absurd cc
+  returned_is_done (violates _ _ _ _ _) _ _ _ is = absurd cc
+  returned_is_done (calls_platform _ _ _ _ _ _ _ _) _ _ _ is = absurd cc
+  returned_is_done (misuses_platform _ _ _ _ _ _) _ _ _ is = absurd cc
+  returned_is_done (exhausts {kind} thread may) _ _ value is =
+      none-ne-some kind (ap runs_out (as_it_was thread value is) ∙ may)
+  returned_is_done (cleans_up _ id o e) _ common _ _ =
+      none-ne-some o (sym (cleans_nothing w.memory me id id common) ∙ e)
+  returned_is_done (spawns _ _ _) _ _ _ is = absurd cc
+  returned_is_done (spawn_fails _ _ _) _ _ _ is = absurd cc

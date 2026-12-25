@@ -1,0 +1,228 @@
+-- The shapes of a `Layouts`, at the number of a shape that it can answer for, and the shapes that
+-- its fields and elements have.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cm_backend.specs.Emits use Agrees, Codegen, Emits
+from Rattle.cm_backend.specs.Lemmas.Emitting use emits_nothing, emits_then, emits_weaker
+from Rattle.cm_backend.specs.Places use FieldsLead, TagsSoFar
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Fragments use Placement
+from RattleCoreRefinement.Frame use local_repr
+from RattleCoreRefinement.Codegen use Write, home_of as local_home
+from RattleCoreRefinement.Place use
+    FieldCode, WriteFields, WriteTag, WriteVariant, described, field_address, known_shape
+from std.List use List, [], ◌∷◌
+from std.Path use subst
+from RattleCoreMachine.Ops use Width, r0, r3
+from RattleCoreRefinement.Codegen use Address, Load, LoadWord
+from RattleCoreRefinement.Fragments use ◌▹◌
+from RattleCoreRefinement.Frame use Plan
+from RattleCoreRefinement.Place use TestTag, or_zero
+from Rattle.cm_backend.specs.Lemmas.Meaning use id_of-code, is_at
+from Rattle.cm_backend.specs.Meaning use code_of, coded, kind_of, shapes_of
+from Rattle.cm_backend.specs.Places use IsCurrentKnown, known_from
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use
+    IsCurrent, answers_of, entry_at, extent_of_id, home_of, id_for, id_of_element, id_of_field,
+    kind_of_id, shape_at
+from Rattle.layout.specs.Internal.Lookups use elements_within
+from Rattle.layout.specs.Types.MemoEntry use Entry
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.specs.Types.ShapeElements use Elements
+from Rattle.layout.types use concrete-Concrete as Handle
+from Rattle.layout.specs.Shape use at_field, bytes_of, offsets_in, tags_in, types_in
+from native.List use get_elem?, length
+use RattleLanguage.Layout.Shapes as Semantics
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId as LayoutId
+from RattleCoreRefinement.Place use Known, known_of
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Syntax
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Options use and_then
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What the generator knows of a field or an element is what the spec's shapes give.
+pub known_coded : (layouts : Layouts) (it : Option LayoutId)
+    → known_from it ≡ known_of (coded layouts (to_maybe it))
+known_coded _ None = refl
+known_coded _ (Some _) = refl
+
+pub and_then_some : {X Y : Type 0} (f : X → Option Y) (o : Option X) (y : Y)
+    → and_then f o ≡ Some y → (x : X) × (f x ≡ Some y)
+and_then_some f None y found = absurd (cc only found)
+and_then_some f (Some x) y found = (x, found)
+
+mod _ (layouts : Layouts) (concrete : Syntax.Ty → Option Concrete) (id : LayoutId)
+    (current : IsCurrent layouts id) where
+  pub size_at : (shapes_of layouts concrete).size (code_of id) ≡ ((answers_of layouts).layout id).size
+  size_at = rw (id_of-code layouts id current) refl
+
+  pub kind_at : (shapes_of layouts concrete).kind (code_of id) ≡ kind_of ((answers_of layouts).kind id)
+  kind_at = rw (id_of-code layouts id current) refl
+
+  pub offset_at : (variant index : ℕ)
+      → (shapes_of layouts concrete).offset (code_of id) variant index
+        ≡ bind (to_maybe ((answers_of layouts).get id)) λ own. at_field (offsets_in own.parts) variant index
+  offset_at _ _ = rw (id_of-code layouts id current) refl
+
+  pub field_at : (variant index : ℕ)
+      → (shapes_of layouts concrete).field (code_of id) variant index
+        ≡ coded layouts (to_maybe ((answers_of layouts).field id variant index))
+  field_at _ _ = rw (id_of-code layouts id current) refl
+
+  pub element_at : (shapes_of layouts concrete).element (code_of id) ≡ coded layouts (to_maybe ((answers_of layouts).element id))
+  element_at = rw (id_of-code layouts id current) refl
+
+  pub tag_at : (own : Shape) → (answers_of layouts).get id ≡ some own
+      → (shapes_of layouts concrete).tag (code_of id) ≡ bytes_of own.tag
+  tag_at own found = rw (id_of-code layouts id current, found) refl
+
+  pub variant_count_at : (own : Shape) → (answers_of layouts).get id ≡ some own
+      → (shapes_of layouts concrete).variant_count (code_of id) ≡ length (offsets_in own.parts)
+  variant_count_at own found = rw (id_of-code layouts id current, found) refl
+
+  pub tag_of_variant_at : (own : Shape) → (answers_of layouts).get id ≡ some own → (variant : ℕ)
+      → (shapes_of layouts concrete).tag_of_variant (code_of id) variant
+        ≡ bind (get_elem? (tags_in own.parts) variant) λ tag. tag
+  tag_of_variant_at own found _ = rw (id_of-code layouts id current, found) refl
+
+  pub untagged_at : (own : Shape) → (answers_of layouts).get id ≡ some own
+      → (shapes_of layouts concrete).untagged (code_of id) ≡ to_maybe own.untagged
+  untagged_at own found = rw (id_of-code layouts id current, found) refl
+
+  pub variant_of_tag_at : (own : Shape) → (answers_of layouts).get id ≡ some own → (number : ℕ)
+      → (shapes_of layouts concrete).variant_of_tag (code_of id) number
+        ≡ Semantics.index_of_tag number 0 (tags_in own.parts) (to_maybe own.untagged)
+  variant_of_tag_at own found _ = rw (id_of-code layouts id current, found) refl
+
+mod _ (layouts : Layouts) where
+  by_type : (owner : Option ℕ) (t : Option Handle) (field : LayoutId)
+      → elim t [ | Some ty ↦ id_for layouts owner ty | None ↦ None ] ≡ Some field
+      → IsCurrent layouts field
+  unfolding id_for
+  by_type owner None field found = absurd (cc only found)
+  by_type owner (Some ty) field found = is_at layouts field (home_of layouts (record { owner = owner; ty = ty })) found
+
+  by_shape : (owner : Option ℕ) (s : Option Shape) (variant index : ℕ) (field : LayoutId)
+      → elim s [
+          | Some shape ↦ elim (at_field (types_in shape.parts) variant index) [
+            | some ty ↦ id_for layouts owner ty
+            | none ↦ None
+          ]
+          | None ↦ None
+        ] ≡ Some field
+      → IsCurrent layouts field
+  by_shape owner None _ _ field found = absurd (cc only found)
+  by_shape owner (Some shape) variant index field found =
+      by_type owner (at_field (types_in shape.parts) variant index) field found
+
+mod _ (layouts : Layouts) (id : LayoutId) where
+  -- A field's shape is one that the layouts answer for.
+  pub field_current : (variant index : ℕ) (field : LayoutId)
+      → (answers_of layouts).field id variant index ≡ Some field
+      → IsCurrent layouts field
+  unfolding id_of_field id_for
+  field_current variant index field found =
+      by_shape layouts id.home.owner (shape_at layouts id.home) variant index field found
+
+  pub element_current : (element : LayoutId)
+      → (answers_of layouts).element id ≡ Some element
+      → IsCurrent layouts element
+  unfolding id_of_element id_for
+  element_current element found =
+      let opened :
+          and_then (λ (it : Elements). id_for layouts id.home.owner it.ty)
+            (and_then (λ (entry : Entry). elements_within entry.contents) (entry_at layouts id.home))
+          ≡ Some element = found in
+      let outer = and_then_some (λ (it : Elements). id_for layouts id.home.owner it.ty) _ element opened in
+      is_at layouts element (home_of layouts (record { owner = id.home.owner; ty = outer.0.ty })) outer.1
+
+pub current_known : (layouts : Layouts) (it : Option LayoutId)
+    → ((shape : LayoutId) → it ≡ Some shape → IsCurrent layouts shape)
+    → IsCurrentKnown layouts it
+current_known _ None _ = tt
+current_known _ (Some shape) each = each shape refl
+
+-- One variant's test more.
+pub tags_step : (a b c : Codegen) (id : ℕ) (width : Width) (from : Address) (variant : ℕ)
+    (tag : Option ℕ)
+    → ((plan : Plan) → Agrees plan a → plan.shapes.tag_of_variant id variant ≡ tag)
+    → Emits a b (λ p plan. TagsSoFar {p = p} plan id width from variant)
+    → Emits b c (λ p plan. TestTag {p = p} plan variant tag)
+    → Emits a c (λ p plan. TagsSoFar {p = p} plan id width from (suc variant))
+tags_step a b c id width from variant tag is before after =
+    emits_weaker _ _ _ _ (emits_then a b c _ _ before after)
+      λ plan agrees p same at start end code. record {
+        middle = code.first.middle;
+        first = code.first.first;
+        rest = record {
+          middle = code.first.rest.middle;
+          first = code.first.rest.first;
+          rest = record {
+            middle = code.middle;
+            first = code.first.rest.rest;
+            rest = rw (is plan agrees) code.rest;
+          };
+        };
+      }
+
+-- The tag loaded, and no variant's test yet.
+pub tags_start : (a b : Codegen) (id : ℕ) (width : Width) (from : Address) (untagged : ℕ)
+    → ((plan : Plan) → Agrees plan a → or_zero (plan.shapes.untagged id) ≡ untagged)
+    → Emits a b (λ p plan. Load {p = p} width r3 from ▹ LoadWord {p = p} r0 untagged)
+    → Emits a b (λ p plan. TagsSoFar {p = p} plan id width from 0)
+tags_start a b id width from untagged is emits =
+    emits_weaker _ _ _ _ emits λ plan agrees p same at start end code. record {
+      middle = code.middle;
+      first = code.first;
+      rest = record { middle = end; first = rw (is plan agrees) code.rest; rest = refl };
+    }
+
+pub fields_start : (a : Codegen) (local : Syntax.Local) (variant : ℕ) (all : List Syntax.Operand)
+    → Emits a a (FieldsLead local variant all all 0)
+fields_start a local variant all =
+    emits_weaker a a _ _ (emits_nothing a) λ plan _ p _ placed start middle nothing end later.
+      subst (λ m. WriteFields {p = p} plan local variant all 0 placed m end) nothing later
+
+-- One field more, written where the spec puts it.
+pub fields_step : (a b c : Codegen) (local : Syntax.Local) (variant : ℕ)
+    (all rest : List Syntax.Operand) (value : Syntax.Operand) (index : ℕ) (to : Address)
+    → Emits a b (FieldsLead local variant all (value ∷ rest) index)
+    → Emits b c (λ p plan. Write {p = p} plan to value)
+    → ((plan : Plan) → Agrees plan a → (p : Plugin) → p.word ≡ plan.word
+        → ((placed : Placement p) (from : ℕ)
+            → FieldCode {p = p} plan (described (local_repr plan local)) variant index placed from from)
+          × (to ≡ field_address {p = p} plan (local_home {p = p} plan local)
+              (described (local_repr plan local)) variant index))
+    → Emits a c (FieldsLead local variant all rest (suc index))
+fields_step a b c local variant all rest value index to lead write facts =
+    emits_weaker a c _ _ (emits_then a b c _ _ lead write)
+      λ plan agrees p same placed start finish both end later.
+        let fact = facts plan agrees p same in
+        both.first end (record {
+          middle = finish;
+          first = record {
+            middle = both.middle;
+            first = fact.0 placed both.middle;
+            rest = subst (λ (x : Address). Write {p = p} plan x value placed both.middle finish) fact.1 both.rest;
+          };
+          rest = later;
+        })
+
+pub fields_end : (a b : Codegen) (local : Syntax.Local) (variant : ℕ) (all : List Syntax.Operand)
+    (index : ℕ)
+    → Emits a b (FieldsLead local variant all [] index)
+    → Emits a b (λ p plan. WriteFields {p = p} plan local variant all 0)
+fields_end a b local variant all index lead =
+    emits_weaker a b _ _ lead λ plan _ p _ placed start finish so_far. so_far finish refl
+
+-- A local whose shape is known writes that shape's tag.
+pub write_variant_at : {p : Plugin} (plan : Plan) (local : Syntax.Local) (variant shape : ℕ)
+    (placed : Placement p) (from to : ℕ)
+    → known_shape shape ≡ described (local_repr plan local)
+    → WriteTag {p = p} plan (local_home {p = p} plan local) shape
+        (plan.shapes.tag_of_variant shape variant) placed from to
+    → WriteVariant {p = p} plan local variant placed from to
+write_variant_at plan local variant shape placed from to is code = rw (← is) code

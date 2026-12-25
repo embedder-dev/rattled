@@ -1,0 +1,156 @@
+-- Functions whose code an interrupt may preempt compose as `RattleBaremetalStack.Compose` composes
+-- the others: from a call with room for what its callee needs, the code follows the whole context,
+-- `main`'s or a handler's, with no call left assumed.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBaremetalHandlers.Compose use reaches_anyway_then
+from RattleBaremetalHandlers.Reaching use ReachesAnyway, arrives
+from RattleBaremetalHandlers.Within use
+    CoreImplementsAnyway, HasRoomOver, ImplementsAnyway, SimulationAnyway, WholeAnyway
+from RattleBaremetalStack.Frames use Frames, ListsCallers, fits, fits-sound, need
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit, routine_of
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use State
+from RattleLanguage.Syntax use FunctionId
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- `WholeAnyway`, where each point of the thread lies inside a call that began with room for what
+-- its callee needs.
+pub record AnywayInRoom (processor : Processor) (setting : Setting)
+    (sp_of : processor.Registers → ℕ) (spare : ℕ) (frames : Frames) (need : FunctionId → ℕ)
+    (start : State processor) (Done : State processor → Type 0)
+    : Type 1 where
+  pub whole : WholeAnyway processor setting sp_of spare start Done
+  pub in_room : (now : State processor)
+      → whole.Invariant now
+      → (site : CallSite) × (entered : State processor) × IsEntry processor setting site entered
+        × HasRoomOver processor setting sp_of spare need site entered
+
+mod _ {processor : Processor} {setting : Setting} {sp_of : processor.Registers → ℕ}
+    {spare : ℕ} {frames : Frames} {need : FunctionId → ℕ}
+    (each : (id : FunctionId) → ImplementsAnyway processor setting sp_of spare frames need id) where
+  record Activation : Type 0 where
+    site : CallSite
+    start : State processor
+    is_entry : IsEntry processor setting site start
+    has_room : HasRoomOver processor setting sp_of spare need site start
+
+  abbrev Exits : Activation → State processor → Type 0
+  Exits it = IsExit processor setting it.site it.start
+
+  abbrev proof_of : (it : Activation)
+      → SimulationAnyway processor setting sp_of spare frames need it.site.callee.id it.start (Exits it)
+  proof_of it = each _ it.site it.start refl it.is_entry it.has_room
+
+  mod _ (Done : State processor → Type 0) where
+    -- The calls under way, each waiting for the one inside it.
+    data CallStack : (innermost : Activation) → Type 0 where
+      outermost :
+          {it : Activation} → ((now : State processor) → Exits it now → Done now) → CallStack it
+      called_by : {it : Activation} (caller : Activation)
+          → CallStack caller
+          → ((now : State processor) → Exits it now → (proof_of caller).Invariant now)
+          → CallStack it
+
+    abbrev InSomeCall : State processor → Type 0
+    InSomeCall now = (it : Activation) × CallStack it × (proof_of it).Invariant now
+
+    mod _ (origin : State processor) where
+      abbrev GoesOn : State processor → Type 0
+      GoesOn now =
+          origin.steps ≤ now.steps
+          → origin.instructions ≤ now.instructions
+          → ReachesAnyway processor setting sp_of spare
+              (λ next. Done next ⊎ (BothMoved processor setting origin next × InSomeCall next)) now
+
+      within_call : (it : Activation)
+          → CallStack it
+          → (on_exit : (now : State processor) → Exits it now → GoesOn now) (now : State processor)
+          → (proof_of it).Invariant now
+          → GoesOn now
+      within_call it waiting on_exit now holds a b =
+          reaches_anyway_then now.steps now.instructions
+            (λ middle c d. elim [
+              | inl exits ↦ on_exit middle exits omega omega
+              | inr (moved, inl again) ↦
+                  arrives (inr ((omega moved.0, omega moved.1), (it, waiting, again)))
+              | inr (moved, inr (site, is_entry, has_room, listed, resumes)) ↦
+                  let inner : Activation = record {
+                    site = site;
+                    start = middle;
+                    is_entry = is_entry;
+                    has_room = has_room;
+                  } in
+                  arrives (
+                    inr ((omega moved.0, omega moved.1), (inner, called_by it waiting resumes,
+                      (proof_of inner).at_start)))
+            ])
+            ((proof_of it).is_kept now holds) omega omega
+
+      goes_on : (it : Activation)
+          → CallStack it
+          → (now : State processor) → (proof_of it).Invariant now
+          → GoesOn now
+      goes_on it (outermost finishes) =
+          within_call it (outermost finishes) λ now exits _ _. arrives (inl (finishes now exits))
+      goes_on it (called_by caller waiting resumes) =
+          within_call it (called_by caller waiting resumes)
+            λ now exits. goes_on caller waiting now (resumes now exits)
+
+  -- A call with room for its callee runs as a whole thread, every call under it within its frames.
+  pub functions_compose_anyway : (site : CallSite) (start : State processor)
+      → IsEntry processor setting site start
+      → HasRoomOver processor setting sp_of spare need site start
+      → WholeAnyway processor setting sp_of spare start (IsExit processor setting site start)
+  functions_compose_anyway site start is_entry has_room =
+      let first : Activation = record {
+        site = site;
+        start = start;
+        is_entry = is_entry;
+        has_room = has_room;
+      } in
+      record {
+        Invariant = InSomeCall (Exits first);
+        at_start = (first, outermost λ _ exits. exits, (proof_of first).at_start);
+        is_kept =
+            λ now inside. goes_on (Exits first) now inside.0 inside.1 now inside.2 omega omega;
+      }
+
+  -- The same, with the call that each point lies inside.
+  pub anyway_compose_in_room :
+      (site : CallSite) (start : State processor) (is_entry : IsEntry processor setting site start)
+      (has_room : HasRoomOver processor setting sp_of spare need site start)
+      → AnywayInRoom processor setting sp_of spare frames need start (IsExit processor setting site start)
+  unfolding functions_compose_anyway
+  anyway_compose_in_room site start is_entry has_room = record {
+    whole = functions_compose_anyway site start is_entry has_room;
+    in_room = λ now inside. (inside.0.site, inside.0.start, inside.0.is_entry, inside.0.has_room);
+  }
+
+-- The stack bound for such code (`RattleBaremetalStack.Bound`): with the compiler's check passed for
+-- `stack_size`, a call of `main` with that many bytes below its `frame_top`, and `spare` more for
+-- handlers, runs as a whole context.
+mod _ {processor : Processor} {setting : Setting} {sp_of : processor.Registers → ℕ}
+    {frames : Frames} (core : CoreImplementsAnyway processor setting sp_of frames) where
+  pub stack-bound-anyway : (spare : ℕ) (rank : ℕ → ℕ) (functions : List ℕ) (main stack_size : ℕ)
+      → ListsCallers frames functions
+      → fits frames rank functions main stack_size ≡ true
+      → (site : CallSite) (start : State processor)
+      → site.callee.id ≡ main
+      → IsEntry processor setting site start
+      → setting.stack.start + spare + stack_size
+        ≤ processor.frame_top setting (routine_of site) site.arguments start.cpu
+      → setting.stack.start + spare ≤ sp_of start.cpu.registers
+      → AnywayInRoom processor setting sp_of spare frames
+          (need frames rank)
+          start
+          (IsExit processor setting site start)
+  stack-bound-anyway spare rank functions main stack_size lists checked site start is_main entry room below =
+      let sound = fits-sound frames rank functions main stack_size lists checked in
+      let enough : need frames rank site.callee.id ≤ stack_size = rw is_main sound.2 in
+      let has_room : HasRoomOver processor setting sp_of spare (need frames rank) site start =
+        (omega (enough, room), below) in
+      anyway_compose_in_room (core spare (need frames rank) sound.1) site start entry has_room

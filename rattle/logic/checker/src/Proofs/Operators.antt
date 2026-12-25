@@ -7,7 +7,8 @@ from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
 from RattleAssertions.Assertion {𝓁} use Resources
 from RattleChecker.Operators {𝓁} use
     are_keys_of, cast_code, has_arithmetic, has_cast, has_comparison, has_shift, has_unary,
-    is_a_char, is_literal, is_portable, is_wide_word, model_of_bits, same_mir, same_scalar
+    is_a_char, is_literal, is_narrow_word, is_portable, is_wide_word, model_of_bits,
+    narrow_model_of_bits, same_mir, same_scalar
 from RattleChecker.Proofs.Tests {𝓁} use by_truth, is_less, never_both, same_number
 from RattleIeee.Float use Format, binary32, binary64
 from RattleIntegers.Integer use pos
@@ -194,12 +195,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
         model = refl;
       }
 
-  mod _ (is_wide : S.declarations.target.pointer_size ≡ bits64) where
-    abbrev words_at : PointerSize → Mir.IntTy × Mir.IntTy
-    words_at size =
-        let it = record S.declarations.target { pointer_size = size } in
-        (unsigned_word it, signed_word it)
+  abbrev words_at : PointerSize → Mir.IntTy × Mir.IntTy
+  words_at size =
+      let it = record S.declarations.target { pointer_size = size } in
+      (unsigned_word it, signed_word it)
 
+  mod _ (is_wide : S.declarations.target.pointer_size ≡ bits64) where
     abbrev pub wide_sort : sort_for Mir.isize ≡ int_sort Mir.i64
     wide_sort i = integers (words_at (is_wide i)).1
 
@@ -242,6 +243,47 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
               cond (sym large i) (number bits) (scalar_model (Value.int u (from_bits u bits)));
         }
     wide_is _ _ _ e = never_both refl e
+
+  pub record IsNarrowLiteral (bits : ℕ) : Type 0 where
+    pub value : Value
+    pub found : constant_in Mir.isize bits ≡ some (scalar_concrete Mir.isize, value)
+    pub model : scalar_model value ≡ narrow_model_of_bits bits
+
+  mod _ (is_narrow : S.declarations.target.pointer_size ≡ bits32) where
+    abbrev pub narrow_sort : sort_for Mir.isize ≡ int_sort Mir.i32
+    narrow_sort i = integers (words_at (is_narrow i)).1
+
+    pub as_narrow :
+        (m : Model) → decode_scalar (sort_for Mir.isize) m ≡ decode_scalar (int_sort Mir.i32) m
+    as_narrow m i = decode_scalar (narrow_sort i) m
+
+    pub narrow_is : (bits : ℕ) → is_narrow_word bits ≡ true → IsNarrowLiteral bits
+    narrow_is bits =
+        by_truth (ltb bits (2 ^ 31))
+          (λ b. cond b false (ltb bits (2 ^ 32)) ≡ true → IsNarrowLiteral bits)
+          (λ _ e. never_both refl e)
+          λ large fitting.
+            let t = signed_word S.declarations.target in
+            let r = Value.int t (from_bits t bits) in
+            let in_range =
+              ap (λ size. ltb bits (2 ^ width (words_at size).1)) is_narrow ∙ fitting in
+            record {
+              value = r;
+              found = λ i.
+                  cond (large i) (some (scalar_concrete Mir.isize, Value.int t (pos bits)))
+                    (only_if {A = Typed} (in_range i) (scalar_concrete Mir.isize, r));
+              model = λ i.
+                  let u = (words_at (is_narrow i)).1 in
+                  scalar_model (Value.int u (from_bits u bits));
+            }
+
+  pub narrow_literal_is : {has_narrow_words : Bool}
+      → (has_narrow_words ≡ true → S.declarations.target.pointer_size ≡ bits32)
+      → (bits : ℕ) → (has_narrow_words && is_narrow_word bits) ≡ true
+      → IsNarrowLiteral bits
+  narrow_literal_is {has_narrow_words} is_narrow bits e =
+      let both = each_of has_narrow_words (is_narrow_word bits) e in
+      narrow_is (is_narrow both.0) bits both.1
 
   pub literal_is : {has_wide_words : Bool}
       → (has_wide_words ≡ true → S.declarations.target.pointer_size ≡ bits64)

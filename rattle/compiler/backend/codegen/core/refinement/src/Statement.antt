@@ -1,0 +1,189 @@
+-- The code that the core emits for a function's body: the core's counterpart of baseline's
+-- `specs/Internal/Statement.antt`, `Assign.antt` and `Nesting.antt`.
+--
+-- On bare metal it is smaller. Every function is specialized and no type is open (D2), so there
+-- are no witnesses, tables or blocks below `sp`: a `with_storage` takes room in the fixed part of
+-- the frame. Coroutines, vectors and bulk operations are refused for now, as are the rvalues that
+-- no leaf has specified yet.
+
+from Prim.Native.Nat use max, ℕ, ◌<◌, ◌^◌, ◌%◌
+from RattleCoreMachine.Ops use
+    Condition, Register, address, branch_if, eq, fp, jump, r0, r1, trap, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Atomic use AtomicLoad, AtomicStore
+from RattleCoreRefinement.Call use CallCode, PrologueCode, ReturnValue, SystemCallCode
+from RattleCoreRefinement.Codegen use
+    FunctionAddress, IsScalar, LoadScalar, LoadWord, StaticAddress, StoreScalar, Using, Write, as_scalar, extended,
+    home_of, operand_repr, scalar_bits
+from RattleCoreRefinement.Fragments use
+    Binds, Fragment, Given, Is, IsWith, JumpTo, Label, Never, Nothing, When, WithLabel, ◌▹◌
+from RattleCoreRefinement.Frame use
+    IsHoused, Plan, Repr, Scalar, ShapeId, Shapes, deeper, homes_depth, local_repr, scalar_repr
+from RattleCoreRefinement.Number use BinaryAssign, CastValue, TruncatedValue, UnaryValue
+from RattleCoreRefinement.Place use
+    AddressOfPlace, Construct, Extract, LoadPlace, StorePlace, VariantAt, VariantOf
+from RattleFunction.Processor use Routine, overflow, panic
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Rvalue, Statement, unreachable, with_storage, ◌⨾◌
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- What the statements around this one have set up.
+pub record Nesting : Type 0 where
+  pub depth : ℕ  -- of the fixed part that they have taken
+  pub targets : List Label  -- of the enclosing blocks and loops, the innermost first
+
+abbrev pub with_target : Label → Nesting → Nesting
+with_target label nesting = record nesting { targets = label ∷ nesting.targets }
+
+abbrev pub has_statements : Body → Bool
+has_statements Mir.skip = false
+has_statements _ = true
+
+abbrev pub storage_align : Shapes → ShapeId → ℕ
+storage_align shapes shape = max (shapes.align shape) 1
+
+abbrev pub trap_for : Mir.AbortKind → Routine
+trap_for Mir.user_abort = panic
+trap_for _ = overflow
+
+mod _ {p : Plugin} where
+  -- The shape of the type.
+  abbrev pub WithShape : Shapes → Mir.Ty → (ShapeId → Fragment p) → Fragment p
+  WithShape shapes ty fragment at from to =
+      (shape : ShapeId) × (shapes.shape ty ≡ some shape) × fragment shape at from to
+
+  abbrev pub BranchTo : Condition → (a b : Register) → Label → Fragment p
+  BranchTo condition a b label = IsWith λ at. branch_if condition a b (at.address_of label)
+
+  -- Goes to the runtime's routine, which doesn't come back.
+  abbrev pub TrapTo : Routine → Fragment p
+  TrapTo routine at from to =
+      (address : ℕ) × (at.image.entry routine ≡ some address) × Is (jump address) at from to
+
+  abbrev pub ExitCode : Nesting → (count : ℕ) → Fragment p
+  ExitCode nesting count at from to =
+      (target : Label) × (get_elem? nesting.targets count ≡ some target) × JumpTo target at from to
+
+  -- Goes to the label if `r0` is one of the keys.
+  abbrev pub KeyBranches : Scalar → List ℕ → Label → Fragment p
+  KeyBranches _ [] _ = Nothing
+  KeyBranches kind (key ∷ rest) label =
+      Given (key < 2 ^ scalar_bits kind)
+        (LoadWord r1 (extended p.word kind key) ▹ BranchTo eq r0 r1 label)
+      ▹ KeyBranches kind rest label
+
+  abbrev pub Dispatch : Scalar → Arms → List Label → (default : Label) → Fragment p
+  Dispatch kind (Mir.arm keys _ rest) (label ∷ later) default =
+      KeyBranches kind keys label ▹ Dispatch kind rest later default
+  Dispatch _ (Mir.arm _ _ _) [] _ = Never
+  Dispatch _ (Mir.otherwise _) _ default = JumpTo default
+
+  mod _ (plan : Plan) where
+    -- A scalar's home holds its whole extended word, so a scalar target takes the operand's word;
+    -- any other home takes the operand's bytes.
+    abbrev pub CopyOperand : Repr → Local → Operand → Fragment p
+    CopyOperand (scalar_repr _) local source = LoadScalar plan r0 source ▹ StoreScalar plan local r0
+    CopyOperand _ local source = Write plan (home_of {p = p} plan local) source
+
+    abbrev pub AssignCode : Local → Rvalue → Fragment p
+    AssignCode local (Mir.operand source) = CopyOperand (local_repr plan local) local source
+    AssignCode local (Mir.load place) = LoadPlace plan local place
+    AssignCode local (Mir.extract source variant index) = Extract plan local source variant index
+    AssignCode local (Mir.construct _ variant sources) = Construct plan local variant sources
+    AssignCode local (Mir.unary operator ty source) =
+        UnaryValue plan operator ty source ▹ StoreScalar plan local r0
+    AssignCode local (Mir.binary operator ty left right) =
+        BinaryAssign plan local operator ty left right
+    AssignCode local (Mir.cast from to source) =
+        CastValue plan from to source ▹ StoreScalar plan local r0
+    AssignCode local (Mir.truncating_cast from to source) =
+        TruncatedValue plan from to source ▹ StoreScalar plan local r0
+    AssignCode local (Mir.address_of place) = AddressOfPlace plan place ▹ StoreScalar plan local r0
+    AssignCode local (Mir.variant_of source) = VariantOf plan source ▹ StoreScalar plan local r0
+    AssignCode local (Mir.variant_at place) = VariantAt plan place ▹ StoreScalar plan local r0
+    AssignCode local (Mir.static_pointer id) = StaticAddress r0 id ▹ StoreScalar plan local r0
+    -- On bare metal every function is specialized, so a pointer to one names no generics.
+    AssignCode local (Mir.function_pointer (Mir.function id [])) =
+        FunctionAddress r0 (record { id = id; generic_args = [] }) ▹ StoreScalar plan local r0
+    AssignCode local (Mir.intrinsic (Mir.system_call name) arguments) =
+        SystemCallCode plan local name arguments
+    AssignCode local (Mir.intrinsic (Mir.atomic_load _ ty) sources) = AtomicLoad plan local ty sources
+    AssignCode local (Mir.intrinsic (Mir.atomic_store _ ty) sources) =
+        AtomicStore plan local ty sources
+    AssignCode _ _ = Never
+
+    -- A `with_storage` block's room, below what the nesting has taken, with its type's size and
+    -- align.
+    abbrev pub storage_depth : (depth : ℕ) → ShapeId → ℕ
+    storage_depth depth shape =
+        deeper depth (plan.shapes.size shape) (storage_align plan.shapes shape)
+
+    abbrev mutual
+      pub StatementCode : Nesting → Statement → Fragment p
+      StatementCode nesting (Mir.assign local rvalue) = AssignCode local rvalue
+      StatementCode _ (Mir.store place source) = StorePlace plan place source
+      StatementCode _ (Mir.call local callee arguments) = CallCode plan local callee arguments
+      -- `fp` is only word-aligned, so a type aligned above the word is refused for now.
+      StatementCode nesting (with_storage pointer ty body) = WithShape plan.shapes ty λ shape.
+          let depth = storage_depth nesting.depth shape in
+          Given (IsHoused plan pointer × (word_bytes p.word % storage_align plan.shapes shape ≡ 0))
+            (Using plan depth (Is (address r0 fp (W.negate p.word depth)))
+              ▹ StoreScalar plan pointer r0
+              ▹ BodyCode (record nesting { depth = depth }) body)
+      StatementCode nesting (Mir.cond condition on_true on_false) = WithLabel λ other.
+          WithLabel λ finished.
+            LoadScalar plan r0 condition
+            ▹ LoadWord r1 0
+            ▹ BranchTo eq r0 r1 other
+            ▹ BodyCode nesting on_true
+            ▹ When (has_statements on_false) (JumpTo finished)
+            ▹ Binds other
+            ▹ BodyCode nesting on_false
+            ▹ Binds finished
+      StatementCode nesting (Mir.switch source arms) = WithLabel λ finished.
+          WithLabel λ default at from to.
+            let repr = operand_repr {p = p} plan source in
+            (labels : List Label)
+            × (Given (IsScalar repr)
+                  (LoadScalar plan r0 source ▹ Dispatch (as_scalar repr) arms labels default)
+                ▹ ArmsCode nesting default finished arms labels
+                ▹ Binds finished)
+              at from to
+      StatementCode nesting (Mir.block body) =
+          WithLabel λ finished. BodyCode (with_target finished nesting) body ▹ Binds finished
+      StatementCode nesting (Mir.loop body) = WithLabel λ start.
+          Binds start ▹ BodyCode (with_target start nesting) body ▹ JumpTo start
+      StatementCode nesting (Mir.exit count) = ExitCode nesting count
+      StatementCode _ (Mir.return source) = ReturnValue plan source
+      StatementCode _ (Mir.label _) = Nothing
+      StatementCode _ (Mir.abort kind) = TrapTo (trap_for kind)
+      StatementCode _ unreachable = Is trap
+      StatementCode _ _ = Never
+
+      pub BodyCode : Nesting → Body → Fragment p
+      BodyCode _ Mir.skip = Nothing
+      BodyCode nesting (first ⨾ rest) = StatementCode nesting first ▹ BodyCode nesting rest
+
+      pub ArmsCode : Nesting → (default finished : Label) → Arms → List Label → Fragment p
+      ArmsCode nesting default finished (Mir.arm _ body rest) (label ∷ later) =
+          Binds label
+          ▹ BodyCode nesting body
+          ▹ JumpTo finished
+          ▹ ArmsCode nesting default finished rest later
+      ArmsCode _ _ _ (Mir.arm _ _ _) [] = Never
+      ArmsCode nesting default _ (Mir.otherwise body) _ = Binds default ▹ BodyCode nesting body
+
+    abbrev pub function_nesting : Nesting
+    function_nesting = record { depth = homes_depth plan; targets = [] }
+
+    -- A function's code. A coroutine is refused for now.
+    abbrev pub FunctionCode : Fragment p
+    FunctionCode =
+        Given (plan.coroutine ≡ none)
+          (PrologueCode plan ▹ BodyCode function_nesting plan.f.body ▹ Is trap)

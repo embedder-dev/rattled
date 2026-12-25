@@ -1,0 +1,263 @@
+-- A plain access enters the history, and its context holds it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleBaremetalHandlers.Picture use Misses, covers, touches, writes_to
+from RattleBaremetalHandlers.Sharing.Scene use Core, Global, IsLatest, Latest
+from RattleBaremetalHandlers.Sharing.Secrets use
+    Keeps, Known, Origin, Steps, StillHeld, had, held_before, is_new, just_made, keeps_after,
+    not_touched, not_written, of_completed, of_context, of_fence, of_message, of_released, view_from
+from RattleFunction.Processor use Setting
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Access, History, collide, learn, record_access
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use
+    assigned_at, assigned_off, both_true, covers_parts, either_true, found_after, found_in_longer,
+    is_false, learned, never_both, not_both, same_or_not
+from RattleThreads.Proofs.Sharing.Blocks use block_at
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub longer_by_one : (list : List Access) (new : Access) → length (list ++ [ new ]) ≡ length list + 1
+longer_by_one [] _ = refl
+longer_by_one (_ ∷ rest) new = omega (longer_by_one rest new)
+
+-- What an access of context `me` does to the history.
+abbrev pub after_access : ThreadId → Access → History → History
+after_access me new before = learn me (eqb (length before.accesses)) (record before {
+  accesses = before.accesses ++ [ new ];
+  messages = λ other. cond (new.writes && collide other new.location) [] (before.messages other);
+})
+
+pub access_grows : (me : ThreadId) (new : Access) (before : History) (number : ℕ)
+    → number < length before.accesses
+    → number < length (after_access me new before).accesses
+access_grows me new before number less = omega only (less, longer_by_one before.accesses new)
+
+mod _ (me : ThreadId) (new : Access) (before : History) (block : BlockId) (address : ℕ) where
+  -- An older write that a context hasn't seen stays so, and the others haven't seen the new one.
+  pub still_missed : (id : ThreadId)
+      → Misses before id block address
+      → Misses (after_access me new before) id block address
+  still_missed id (number, old, found, is_write, covering, unseen) = (number, old,
+      found_in_longer before.accesses [ new ] number found, is_write, covering,
+      is_false _ λ seen. elim (learned me (eqb (length before.accesses)) before id number seen) [
+        | inl earlier ↦ never_both earlier unseen
+        | inr fresh ↦ absurd (
+            omega only ((eqb-eq-true_iff (length before.accesses) number).0 fresh.1,
+              index_in_bounds before.accesses number old found))
+      ])
+
+  pub now_missed : (id : ThreadId)
+      → ¬ (id ≡ me)
+      → before.views id (length before.accesses) ≡ false
+      → new.writes ≡ true
+      → covers new.location block address ≡ true
+      → Misses (after_access me new before) id block address
+  now_missed id differs unseen is_write covering = (length before.accesses, new,
+      found_after before.accesses new [], is_write, covering,
+      is_false _ λ seen. elim (learned me (eqb (length before.accesses)) before id _ seen) [
+        | inl earlier ↦ never_both earlier unseen
+        | inr (same, _) ↦ differs same
+      ])
+
+abbrev pub with_history : Known → History → Known
+with_history known history = record known { history = history }
+
+mod _ (known : Known) (me : ThreadId) (new : Access) (MayTell : Type 0) where
+  abbrev after : Known
+  after = with_history known (after_access me new known.history)
+
+  access_origins : (source : _) (number : ℕ)
+      → view_from after source number ≡ true
+      → Origin known after me MayTell source number
+  access_origins (of_context id) number sees =
+      elim (learned me (eqb (length known.history.accesses)) known.history id number sees) [
+        | inl before ↦ had before
+        | inr (same, fresh) ↦
+            is_new (sym ((eqb-eq-true_iff (length known.history.accesses) number).0 fresh))
+              (omega only (longer_by_one known.history.accesses new)) (inl (ap of_context same))
+      ]
+  access_origins of_fence _ sees = had sees
+  access_origins (of_released _) _ sees = had sees
+  access_origins (of_completed _) _ sees = had sees
+  access_origins (of_message location index) number sees =
+      by_clash (new.writes && collide location new.location) sees
+    where
+      by_clash : (clash : Bool)
+          → view_from
+              (record known {
+                history = record known.history {
+                  messages = λ _. cond clash [] (known.history.messages location);
+                };
+              })
+              (of_message location index)
+              number
+            ≡ true
+          → Origin known after me MayTell (of_message location index) number
+      by_clash true never = absurd (false≢true never)
+      by_clash false seen = had seen
+
+  pub access_steps : Steps known after me MayTell
+  access_steps = record {
+    grows = λ number it found. found_in_longer known.history.accesses [ new ] number found;
+    longer = access_grows me new known.history;
+    origins = access_origins;
+  }
+
+  -- Its context holds a plain access.
+  pub keeps_held : {held : ThreadId → List Access}
+      → Keeps known held
+      → new.is_atomic ≡ false
+      → ¬ MayTell
+      → Keeps after (assigned held me (new ∷ held me))
+  keeps_held {held} keeps is_plain quiet = keeps_after keeps access_steps from
+    where
+      at_index : (id : ThreadId) (it : Access)
+          → id ≡ me
+          → (index : ℕ) → get_elem? (new ∷ held me) index ≡ some it
+          → StillHeld known after me MayTell held id it
+      at_index id it same zero found =
+          just_made same quiet (found_after known.history.accesses new [] ∙ found)
+            (ap (λ (one : Access). one.is_atomic) (sym (some-injective new it found)) ∙ is_plain)
+      at_index _ it same (suc index) found =
+          held_before index (ap (λ one. get_elem? (held one) index) same ∙ found) λ _. quiet
+
+      from : (id : ThreadId) (index : ℕ) (it : Access)
+          → get_elem? (assigned held me (new ∷ held me) id) index ≡ some it
+          → StillHeld known after me MayTell held id it
+      from id index it found = elim (same_or_not id me) [
+        | inl same ↦ at_index id it same index (
+            ap (λ list. get_elem? list index) (sym (assigned_at held (new ∷ held me) same)) ∙ found)
+        | inr differs ↦
+            held_before index
+              (ap (λ list. get_elem? list index) (sym (assigned_off held (new ∷ held me) differs))
+                ∙ found)
+              λ _. quiet
+      ]
+
+  -- Or it is atomic, and its context holds nothing.
+  pub keeps_unheld :
+      {held : ThreadId → List Access} → Keeps known held → held me ≡ [] → Keeps after held
+  keeps_unheld {held} keeps nothing = keeps_after keeps access_steps λ id index it found.
+      held_before index found λ same _. not_both refl (
+        ap (λ list. get_elem? list index) (sym nothing)
+        ∙ ap (λ one. get_elem? (held one) index) (sym same)
+        ∙ found)
+
+pub latest_accessed : (me : ThreadId) (new : Access) (history : History) (memory : Memory)
+    → Latest history memory
+    → Latest (after_access me new history) memory
+latest_accessed me new history memory latest location first found =
+    by_clash (new.writes && collide location new.location) found
+  where
+    by_clash : (clash : Bool)
+        → get_elem? (cond clash [] (history.messages location)) 0 ≡ some first
+        → IsLatest memory location first
+    by_clash true never = absurd (not_both refl never)
+    by_clash false seen = latest location first seen
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  abbrev pub recorded_by : Global → ThreadId → Access → Global
+  recorded_by g me new = record g {
+    known = with_history g.known (after_access me new g.known.history);
+    held = assigned g.held me (new ∷ g.held me);
+  }
+
+  mod _ (g : Global) (me : ThreadId) (new : Access) where
+    pub writes_more : (id : ThreadId) (block : BlockId) (address : ℕ)
+        → writes_to (g.held id) block address ≡ true
+        → writes_to ((recorded_by g me new).held id) block address ≡ true
+    writes_more id block address wrote = elim (same_or_not id me) [
+      | inl same ↦
+          ap (λ list. writes_to list block address) (assigned_at g.held (new ∷ g.held me) same)
+          ∙ grind_qf only (ap (λ one. writes_to (g.held one) block address) (sym same) ∙ wrote)
+      | inr differs ↦
+          ap (λ list. writes_to list block address) (assigned_off g.held (new ∷ g.held me) differs)
+          ∙ wrote
+    ]
+
+    pub core_recorded : {history : History}
+        → Core target setting Describes g
+        → record_access me new g.known.history ≡ done history
+        → new.is_atomic ≡ false
+        → ((address : ℕ)
+            → new.writes ≡ true
+            → in_range new.location.addresses address ≡ true
+            → (block_at g.memory new.location.block).writable ≡ true)
+        → (g.stacks me ≡ none → ⊥)
+        → Core target setting Describes (recorded_by g me new)
+    core_recorded core went is_plain may_write is_born = record {
+      layout = core.layout;
+      encodes = λ block address has. elim (core.encodes block address has) [
+        | inl (id, wrote) ↦ inl (id, writes_more id block address wrote)
+        | inr clean ↦ inr clean
+      ];
+      has_bytes = core.has_bytes;
+      has_image = core.has_image;
+      keeps = keeps_held g.known me new ⊥ core.keeps is_plain λ never. never;
+      latest = latest_accessed me new g.known.history g.memory core.latest;
+      held_writable = λ id block address wrote. elim (which_wrote id block address wrote) [
+        | inl before ↦ core.held_writable id block address before
+        | inr (_, writes, covering) ↦
+            let place = covers_parts new.location block address covering in
+            ap (λ one. (block_at g.memory one).writable) (sym place.0)
+            ∙ may_write address writes place.1
+      ];
+      apart = λ id other block address differs wrote. elim (which_wrote id block address wrote) [
+        | inr (same, writes, covering) ↦
+            let apart_from : ¬ (other ≡ me) = λ it. differs (it ∙ sym same) in
+            ap (λ list. touches list block address)
+              (assigned_off g.held (new ∷ g.held me) apart_from)
+            ∙ not_touched core.keeps went block address covering other apart_from writes
+        | inl before ↦
+            let old = core.apart id other block address differs before in
+            elim (same_or_not other me) [
+              | inr apart_from ↦
+                  ap (λ list. touches list block address)
+                    (assigned_off g.held (new ∷ g.held me) apart_from)
+                  ∙ old
+              | inl same ↦
+                  ap (λ list. touches list block address)
+                    (assigned_at g.held (new ∷ g.held me) same)
+                  ∙ ap₂ ◌||◌
+                      (is_false _ λ covering. never_both before (
+                        not_written core.keeps went block address covering id
+                          λ it. differs (same ∙ sym it)))
+                      (ap (λ one. touches (g.held one) block address) (sym same) ∙ old)
+            ]
+      ];
+      unborn = λ id unborn.
+          let differs : ¬ (id ≡ me) = λ same. is_born (ap g.stacks (sym same) ∙ unborn) in
+          assigned_off g.held (new ∷ g.held me) differs ∙ core.unborn id unborn;
+    }
+      where
+        which_wrote : (id : ThreadId) (block : BlockId) (address : ℕ)
+            → writes_to ((recorded_by g me new).held id) block address ≡ true
+            → (writes_to (g.held id) block address ≡ true)
+              ⊎ ((id ≡ me) × (new.writes ≡ true) × (covers new.location block address ≡ true))
+        which_wrote id block address wrote = elim (same_or_not id me) [
+          | inr differs ↦ inl (
+              ap (λ list. writes_to list block address)
+                (sym (assigned_off g.held (new ∷ g.held me) differs))
+              ∙ wrote)
+          | inl same ↦
+              elim (either_true (new.writes && covers new.location block address) _ (
+                ap (λ list. writes_to list block address)
+                  (sym (assigned_at g.held (new ∷ g.held me) same))
+                ∙ wrote)) [
+                  | inl here ↦
+                      let parts = both_true new.writes _ here in inr (same, parts.0, parts.1)
+                  | inr before ↦
+                      inl (ap (λ one. writes_to (g.held one) block address) same ∙ before)
+                ]
+        ]

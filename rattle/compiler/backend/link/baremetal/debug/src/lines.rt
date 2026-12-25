@@ -1,0 +1,108 @@
+//! `.debug_line`, as DWARF 4: one sequence for each function. A row starts at each op whose position
+//! differs from the row before, and an op without one stays in that row. A second row at the end of
+//! the prologue is marked `prologue_end`, so that a debugger stops there, with the frame set up.
+
+use crate::bytes::Out;
+use crate::{Conventions, Debug, Effect, Function, Position};
+
+const VERSION: u64 = 4;
+const LINE_BASE: i8 = -5;
+const LINE_RANGE: u8 = 14;
+
+/// How many operands each standard opcode of a line program has.
+const OPERAND_COUNTS: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
+
+const DW_LNS_COPY: u8 = 0x01;
+const DW_LNS_ADVANCE_PC: u8 = 0x02;
+const DW_LNS_ADVANCE_LINE: u8 = 0x03;
+const DW_LNS_SET_FILE: u8 = 0x04;
+const DW_LNS_SET_COLUMN: u8 = 0x05;
+const DW_LNS_SET_PROLOGUE_END: u8 = 0x0a;
+const DW_LNE_END_SEQUENCE: u8 = 0x01;
+const DW_LNE_SET_ADDRESS: u8 = 0x02;
+
+pub fn write(debug: &Debug, conventions: &Conventions) -> Out {
+    let mut out = Out::default();
+    let start = out.open();
+    out.number(2, VERSION);
+    let header = out.open();
+    out.raw(&[conventions.instruction as u8, 1, 1, LINE_BASE as u8, LINE_RANGE, OPERAND_COUNTS.len() as u8 + 1]);
+    out.raw(&OPERAND_COUNTS);
+    // No folders besides the unit's own, which is folder 0.
+    out.raw(&[0]);
+    for file in &debug.files {
+        out.string(file);
+        out.raw(&[0, 0, 0]);
+    }
+    out.raw(&[0]);
+    out.close(header);
+
+    for function in &debug.functions {
+        sequence(&mut out, function, conventions);
+    }
+    out.close(start);
+    out
+}
+
+/// The registers of the line program's state machine that a row changes.
+struct State {
+    address: u32,
+    file: u32,
+    line: u32,
+    column: u32,
+}
+
+fn sequence(out: &mut Out, function: &Function, conventions: &Conventions) {
+    out.raw(&[0, 5, DW_LNE_SET_ADDRESS]);
+    out.number(4, function.address as u64);
+    let mut state = State { address: function.address, file: 1, line: 1, column: 0 };
+
+    let first = function.ops.first().and_then(|op| op.position).unwrap_or(function.position);
+    row(out, &mut state, function.address, first, conventions, false);
+    let end = function.ops.last().map_or(function.address, |op| op.end);
+    let mut current = first;
+    let mut prologue = true;
+    for (k, op) in function.ops.iter().enumerate() {
+        if k > 0 {
+            if let Some(position) = op.position.filter(|it| *it != current) {
+                row(out, &mut state, op.start, position, conventions, false);
+                current = position;
+            }
+        }
+        if prologue && op.effect == Effect::FpIsSp && op.end < end {
+            prologue = false;
+            let next = function.ops.get(k + 1).and_then(|next| next.position).unwrap_or(current);
+            row(out, &mut state, op.end, next, conventions, true);
+            current = next;
+        }
+    }
+
+    out.raw(&[DW_LNS_ADVANCE_PC]);
+    out.unsigned(((end - state.address) / conventions.instruction) as u64);
+    out.raw(&[0, 1, DW_LNE_END_SEQUENCE]);
+}
+
+fn row(out: &mut Out, state: &mut State, address: u32, position: Position, c: &Conventions, prologue_end: bool) {
+    let file = position.file + 1;
+    if file != state.file {
+        out.raw(&[DW_LNS_SET_FILE]);
+        out.unsigned(file as u64);
+    }
+    if position.line != state.line {
+        out.raw(&[DW_LNS_ADVANCE_LINE]);
+        out.signed(position.line as i64 - state.line as i64);
+    }
+    if position.column != state.column {
+        out.raw(&[DW_LNS_SET_COLUMN]);
+        out.unsigned(position.column as u64);
+    }
+    if address != state.address {
+        out.raw(&[DW_LNS_ADVANCE_PC]);
+        out.unsigned(((address - state.address) / c.instruction) as u64);
+    }
+    if prologue_end {
+        out.raw(&[DW_LNS_SET_PROLOGUE_END]);
+    }
+    out.raw(&[DW_LNS_COPY]);
+    *state = State { address, file, line: position.line, column: position.column };
+}

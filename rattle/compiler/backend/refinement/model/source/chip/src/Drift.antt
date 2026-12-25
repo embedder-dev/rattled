@@ -1,0 +1,288 @@
+-- A device machine as a core sees it. Between two accesses a device may take any number of its own
+-- steps, inputs and outputs, and the core sees none of them. So this machine's state is the set of
+-- states that the device may have been left in by the last access, and before each access the
+-- device may have idled from any of them: a read answers any value that one of those idled states
+-- may give, and an access is refused when one of them refuses it. The device's own events are
+-- no-ops here, since the core's view never shows them. The sets are decided by excluded middle.
+from Prim.Axiom use lem
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from native.Nat use eq-or-lt_of_le, le-suc, le_of_suc-le-suc, le_refl, le_step, not-suc-le-zero,
+    one-le-pow, suc-le-suc_iff, zero-lt-suc
+from std.Bool use Bool, Bool-set, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map, ◌⊎◌
+from std.Path use refl, subst, ◌≡◌
+from RattleBaremetal.Device use DeviceEvent, device_read, is_access
+from RattleBaremetal.Machine use
+    DeviceMachine, any_refuses, any_refuses_write, either_false, false≢true, has_any, step
+
+abbrev pub Among : {A : Type 0} → A → List A → Type 0
+Among x [] = ⊥
+Among x (y ∷ ys) = (y ≡ x) ⊎ Among x ys
+
+pub among-of-any : {A : Type 0} (xs : List A) → has_any xs ≡ true → (x : A) × Among x xs
+among-of-any [] h = absurd (false≢true h)
+among-of-any (x ∷ xs) h = (x, inl refl)
+
+pub among-left : {A : Type 0} {x : A} (xs ys : List A) → Among x xs → Among x (xs ++ ys)
+among-left [] ys h = absurd h
+among-left (y ∷ xs) ys (inl e) = inl e
+among-left (y ∷ xs) ys (inr h) = inr (among-left xs ys h)
+
+pub among-right : {A : Type 0} {x : A} (xs ys : List A) → Among x ys → Among x (xs ++ ys)
+among-right [] ys h = h
+among-right (y ∷ xs) ys h = inr (among-right xs ys h)
+
+abbrev pub decided : {A : Type 0} → Dec A → Bool
+decided (yes _) = true
+decided (no _) = false
+
+-- Whether `A` has an element, by excluded middle.
+abbrev pub holds : Type 0 → Bool
+holds A = decided (lem ∥ A ∥₁ squash₁)
+
+decided-yes : {A : Type 0} (d : Dec A) → A → decided d ≡ true
+decided-yes (yes _) a = refl
+decided-yes (no f) a = absurd (f a)
+
+decided-of : {A : Type 0} (d : Dec A) → decided d ≡ true → A
+decided-of (yes a) h = a
+decided-of (no f) h = absurd (false≢true h)
+
+pub holds-intro : {A : Type 0} → A → holds A ≡ true
+holds-intro {A} a = decided-yes (lem ∥ A ∥₁ squash₁) ∣ a ∣₁
+
+pub holds-elim : {A : Type 0} → holds A ≡ true → ∥ A ∥₁
+holds-elim {A} h = decided-of (lem ∥ A ∥₁ squash₁) h
+
+pub false_of : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+false_of false _ = refl
+false_of true nope = absurd (nope refl)
+
+pub true_of_not : (b : Bool) → not b ≡ false → b ≡ true
+true_of_not true _ = refl
+true_of_not false h = absurd (false≢true (subst (λ x. x ≡ true) h refl))
+
+back : {A : Type 0} {p q : A} → p ≡ q → q ≡ p
+back {p = p} e = subst (λ c. c ≡ p) e refl
+
+pub or-left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or-left true b h = refl
+or-left false b h = absurd (false≢true h)
+
+pub or-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-right true b h = refl
+or-right false b h = h
+
+-- The first `i` below `n` with `f i`, if there is one.
+abbrev pub seek : (ℕ → Bool) → ℕ → ℕ
+seek f zero = zero
+seek f (suc n) = cond (f (seek f n)) (seek f n) n
+
+cond-le : (b : Bool) {x y k : ℕ} → x ≤ k → y ≤ k → cond b x y ≤ k
+cond-le true hx hy = hx
+cond-le false hx hy = hy
+
+seek-le : (f : ℕ → Bool) (n : ℕ) → seek f n ≤ n
+seek-le f zero = le_refl zero
+seek-le f (suc n) = cond-le (f (seek f n)) (le_step (seek-le f n)) (le-suc n)
+
+pub seek-lt : (f : ℕ → Bool) (n : ℕ) → zero < n → seek f n < n
+seek-lt f zero h = absurd (not-suc-le-zero h)
+seek-lt f (suc n) h =
+  (suc-le-suc_iff).1 (cond-le (f (seek f n)) (seek-le f n) (le_refl n))
+
+finds-step : (f : ℕ → Bool) (n : ℕ) (b : Bool) → f (seek f n) ≡ b → (b ≡ false → f n ≡ true)
+    → f (cond b (seek f n) n) ≡ true
+finds-step f n true e k = e
+finds-step f n false e k = k refl
+
+pub seek-finds : (f : ℕ → Bool) (n i : ℕ) → i < n → f i ≡ true → f (seek f n) ≡ true
+seek-finds f zero i lt fi = absurd (not-suc-le-zero lt)
+seek-finds f (suc n) i lt fi =
+  finds-step f n (f (seek f n)) refl λ no.
+    elim (eq-or-lt_of_le (le_of_suc-le-suc lt)) [
+      | inl e ↦ subst (λ x. f x ≡ true) e fi
+      | inr below ↦
+          absurd (false≢true (subst (λ b. b ≡ true) no (seek-finds f n i below fi)))
+    ]
+
+-- The device's own steps, inputs and outputs, any number of them.
+pub data Drifts (M : DeviceMachine) : M.State → M.State → Type 0 where
+  done : {d : M.State} → Drifts M d d
+  event : {d mid last : M.State} (e : DeviceEvent) → is_access e ≡ false
+      → Among mid (M.after d e) → Drifts M mid last → Drifts M d last
+
+pub drifts-append : {M : DeviceMachine} {a b c : M.State} → Drifts M a b → Drifts M b c
+    → Drifts M a c
+drifts-append done later = later
+drifts-append (event e quiet among rest) later = event e quiet among (drifts-append rest later)
+
+abbrev pub Cloud : DeviceMachine → Type 0
+Cloud M = M.State → Bool
+
+-- A state that the device may be in now, idled from one that the cloud holds.
+abbrev pub Near : (M : DeviceMachine) → Cloud M → M.State → Type 0
+Near M X d = (s : M.State) × (X s ≡ true) × Drifts M s d
+
+-- A state that an event may leave the device in, from a state near the cloud.
+abbrev pub Next : (M : DeviceMachine) → Cloud M → DeviceEvent → M.State → Type 0
+Next M X e t = (d : M.State) × Near M X d × Among t (M.after d e)
+
+abbrev pub moved : (M : DeviceMachine) → Cloud M → DeviceEvent → Cloud M
+moved M X e = λ t. holds (Next M X e t)
+
+abbrev pub after : (M : DeviceMachine) → Cloud M → DeviceEvent → List (Cloud M)
+after M X e =
+  cond (is_access e) (cond (holds ((t : M.State) × Next M X e t)) [ moved M X e ] []) [ X ]
+
+abbrev pub refuses : (M : DeviceMachine) → Cloud M → (address size : ℕ) → Bool
+refuses M X a z =
+  not (holds ((d : M.State) × Near M X d))
+    || holds ((d : M.State) × Near M X d × (M.refuses d a z ≡ true))
+
+abbrev pub refuses_write : (M : DeviceMachine) → Cloud M → (address size value : ℕ) → Bool
+refuses_write M X a z v = holds ((d : M.State) × Near M X d × (M.refuses_write d a z v ≡ true))
+
+abbrev pub raises : (M : DeviceMachine) → Cloud M → (line : ℕ) → Bool
+raises M X line = holds ((d : M.State) × Near M X d × (M.raises d line ≡ true))
+
+among-moved : (M : DeviceMachine) (X : Cloud M) (e : DeviceEvent) (a b : Bool)
+    → is_access e ≡ a → a ≡ true → b ≡ true
+    → Among (moved M X e) (cond a (cond b [ moved M X e ] []) [ X ])
+among-moved M X e true true _ _ _ = inl refl
+among-moved M X e false b _ h _ = absurd (false≢true h)
+among-moved M X e true false _ _ h = absurd (false≢true h)
+
+-- After an access that a state near the cloud may take, the machine moves to the states that it
+-- may take it to.
+pub moves : (M : DeviceMachine) (X : Cloud M) (e : DeviceEvent) (d t : M.State)
+    → is_access e ≡ true → Near M X d → Among t (M.after d e)
+    → Among (moved M X e) (after M X e) × Near M (moved M X e) t
+moves M X e d t access near among =
+  let next : Next M X e t = (d, near, among) in
+  (among-moved M X e (is_access e) (holds ((t : M.State) × Next M X e t)) refl access
+     (holds-intro (t, next)),
+   (t, holds-intro next, done))
+
+answer-fits : (M : DeviceMachine) (X : Cloud M) (a z : ℕ) → M.owns a z ≡ true
+    → holds ((d : M.State) × Near M X d × (M.refuses d a z ≡ true)) ≡ false
+    → (d : M.State) × Near M X d
+    → (v : ℕ) × (v < 256 ^ z) × (has_any (after M X (device_read a z v)) ≡ true)
+answer-fits M X a z owned none dn =
+  let fine : M.refuses dn.0 a z ≡ false = false_of (M.refuses dn.0 a z) λ r.
+    false≢true (subst (λ b. b ≡ true) none (holds-intro (dn.0, dn.1, r))) in
+  let it = M.answers dn.0 a z owned fine in
+  let t = among-of-any (M.after dn.0 (device_read a z it.0)) it.2 in
+  (it.0, it.1,
+   subst (λ l. has_any l ≡ true) refl
+     (among-any (after M X (device_read a z it.0))
+       (moves M X (device_read a z it.0) dn.0 t.0 refl dn.1 t.1).0))
+  where
+    among-any : {A : Type 0} {x : A} (xs : List A) → Among x xs → has_any xs ≡ true
+    among-any [] h = absurd h
+    among-any (y ∷ ys) h = refl
+
+pub answers : (M : DeviceMachine) (X : Cloud M) (a z : ℕ) → M.owns a z ≡ true
+    → refuses M X a z ≡ false
+    → (v : ℕ) × (v < 256 ^ z) × (has_any (after M X (device_read a z v)) ≡ true)
+answers M X a z owned fine =
+  let split = either_false (not (holds ((d : M.State) × Near M X d)))
+    (holds ((d : M.State) × Near M X d × (M.refuses d a z ≡ true))) fine in
+  let some = holds-elim (true_of_not (holds ((d : M.State) × Near M X d)) split.0) in
+  let f : ℕ → Bool = λ v. has_any (after M X (device_read a z v)) in
+  let n = 256 ^ z in
+  (seek f n, seek-lt f n (one-le-pow z 256 (zero-lt-suc 255)),
+   ∥∥₁_rec (Bool-set (f (seek f n)) true)
+     (λ w. seek-finds f n w.0 w.1 w.2)
+     (∥∥₁_map some (answer-fits M X a z owned split.1)))
+
+-- The machine that a program on the chip sees: its state is the set of states that the device
+-- may be in at the last access.
+abbrev pub drifting : DeviceMachine → DeviceMachine
+drifting M = record {
+  State = Cloud M;
+  reset = [ λ d. holds (Among d M.reset) ];
+  reset_any = refl;
+  owns = M.owns;
+  after = after M;
+  refuses = refuses M;
+  refuses_write = refuses_write M;
+  answers = answers M;
+  raises = raises M;
+}
+
+-- A list of clouds tracks the device when one of them holds a state that the device has idled
+-- from.
+abbrev pub Tracks : (M : DeviceMachine) → List (Cloud M) → M.State → Type 0
+Tracks M xs d = (X : Cloud M) × Among X xs × Near M X d
+
+pub tracks-reset : (M : DeviceMachine) (d : M.State) → Among d M.reset
+    → Tracks M (drifting M).reset d
+tracks-reset M d among = (λ d. holds (Among d M.reset), inl refl, (d, holds-intro among, done))
+
+pub tracks-drift : (M : DeviceMachine) (xs : List (Cloud M)) (d d' : M.State) → Tracks M xs d
+    → Drifts M d d' → Tracks M xs d'
+tracks-drift M xs d d' t drift = (t.0, t.1, (t.2.0, t.2.1, drifts-append t.2.2 drift))
+
+among-step : (M : DeviceMachine) (xs : List (Cloud M)) (e : DeviceEvent) (X Y : Cloud M)
+    → Among X xs → Among Y (after M X e) → Among Y (step (drifting M) xs e)
+among-step M [] e X Y h _ = absurd h
+among-step M (x ∷ rest) e X Y (inl same) y =
+  among-left (after M x e) (step (drifting M) rest e)
+    (subst (λ c. Among Y (after M c e)) (sym-path same) y)
+  where
+    sym-path : {A : Type 0} {a b : A} → a ≡ b → b ≡ a
+    sym-path {a = a} p = subst (λ c. c ≡ a) p refl
+among-step M (x ∷ rest) e X Y (inr h) y =
+  among-right (after M x e) (step (drifting M) rest e) (among-step M rest e X Y h y)
+
+-- An access that the device takes from a tracked state leaves it in a state that the next list
+-- of clouds tracks.
+pub tracks-access : (M : DeviceMachine) (xs : List (Cloud M)) (e : DeviceEvent) (d t : M.State)
+    → Tracks M xs d → is_access e ≡ true → Among t (M.after d e)
+    → Tracks M (step (drifting M) xs e) t
+tracks-access M xs e d t tr access among =
+  let m = moves M tr.0 e d t access tr.2 among in
+  (moved M tr.0 e, among-step M xs e tr.0 (moved M tr.0 e) tr.1 m.0, m.1)
+
+any-refuses : (M : DeviceMachine) (xs : List (Cloud M)) (X : Cloud M) (a z : ℕ) → Among X xs
+    → refuses M X a z ≡ true → any_refuses (drifting M) xs a z ≡ true
+any-refuses M [] X a z h r = absurd h
+any-refuses M (x ∷ rest) X a z (inl same) r =
+  or-left (refuses M x a z) (any_refuses (drifting M) rest a z)
+    (subst (λ c. refuses M c a z ≡ true) (back same) r)
+any-refuses M (x ∷ rest) X a z (inr h) r =
+  or-right (refuses M x a z) (any_refuses (drifting M) rest a z) (any-refuses M rest X a z h r)
+
+-- A read or write that the device refuses in a tracked state is one that the machine faults on,
+-- so a program that never faults never makes the device refuse.
+pub refused-tracked : (M : DeviceMachine) (xs : List (Cloud M)) (d : M.State) (a z : ℕ)
+    → Tracks M xs d → M.refuses d a z ≡ true → any_refuses (drifting M) xs a z ≡ true
+refused-tracked M xs d a z tr r =
+  any-refuses M xs tr.0 a z tr.1
+    (or-right (not (holds ((d : M.State) × Near M tr.0 d))) _ (holds-intro (d, tr.2, r)))
+
+any-refuses_write : (M : DeviceMachine) (xs : List (Cloud M)) (X : Cloud M) (a z v : ℕ)
+    → Among X xs → refuses_write M X a z v ≡ true
+    → any_refuses_write (drifting M) xs a z v ≡ true
+any-refuses_write M [] X a z v h r = absurd h
+any-refuses_write M (x ∷ rest) X a z v (inl same) r =
+  or-left (refuses_write M x a z v) (any_refuses_write (drifting M) rest a z v)
+    (subst (λ c. refuses_write M c a z v ≡ true) (back same) r)
+any-refuses_write M (x ∷ rest) X a z v (inr h) r =
+  or-right (refuses_write M x a z v) (any_refuses_write (drifting M) rest a z v)
+    (any-refuses_write M rest X a z v h r)
+
+pub refused_write-tracked : (M : DeviceMachine) (xs : List (Cloud M)) (d : M.State)
+    (a z v : ℕ) → Tracks M xs d → M.refuses_write d a z v ≡ true
+    → any_refuses_write (drifting M) xs a z v ≡ true
+refused_write-tracked M xs d a z v tr r =
+  any-refuses_write M xs tr.0 a z v tr.1 (holds-intro (d, tr.2, r))
+
+-- A line that the device raises in a tracked state is one that a tracking cloud raises: idling
+-- that may raise a line shows in the machine.
+pub raised-tracked : (M : DeviceMachine) (xs : List (Cloud M)) (d : M.State) (line : ℕ)
+    → Tracks M xs d → M.raises d line ≡ true
+    → (X : Cloud M) × Among X xs × (raises M X line ≡ true)
+raised-tracked M xs d line tr r = (tr.0, tr.1, holds-intro (d, tr.2, r))

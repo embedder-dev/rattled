@@ -1,0 +1,244 @@
+-- The chip theorem's `Build` for what the build makes (`build_of`), and its `Facts` in four parts,
+-- which `facts` puts together. Each part is what one layer proves of what the build makes:
+--
+-- 1. `CodeFacts`: the generated code, the routines and where the image enters it, from the core's
+--    driver and the laid-out `.text`.
+-- 2. `StartFacts`: the layout and the start code, from the linker.
+-- 3. `VerdictFacts`: MIR's program and its chip, and what MIR may do, from the verdict.
+-- 4. `LineFacts`: the vector table, the veneers and the stack left for handlers.
+--
+-- `built_explained` is the chip theorem for what the build makes, from the four parts.
+
+from ChipBridge.H5 use h5
+use ChipThumb.Exceptions.{XState, xchip}
+use ChipThumb.Nvic.{XTracks, h5_nvic, xmodel}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Machine use of_machine, possible
+from RattleBaremetal.Verified use chip_calls
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalChip.Routine use ReadArgs, RoutineCode, WriteArgs
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalHandlers.Sharing.OnCore use MayFault
+from RattleBaremetalHandlers.Sharing.Scene use on_stack
+from RattleBaremetalHandlers.Within use CoreImplementsAnyway
+from RattleBaremetalInterrupted.Build use
+    Asks, Build, Facts, IsKnown, LineCode, P, Reached, RestoreArgs, StartCode, Veneer, entry_bytes,
+    program, spare_of, vectors
+from RattleBaremetalInterrupted.Parts use IsExplainedAwake
+from RattleBaremetalInterrupted.Theorem use explained
+from RattleBaremetalMade.Made use CodeGiven, Known, Lies, Line, Made, line_of, setting_of
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use mask_insts, restore_insts
+from RattleBaremetalStack.Frames use Covers
+from RattleBaremetalThumb.Core use thumb-implements-anyway, thumb_sp
+from RattleCoreMachine.Machine use bytes_of
+from RattleFunction.Processor use Routine, function, overflow, panic, program_in, system_call
+from RattleInstances.Declaring use plain
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Core use Core, Frame, may_take_in
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use is_asleep, running
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleTrees.Node use ret
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use subst, ◌≡◌
+
+abbrev pub veneer_of : Option Line → Veneer
+veneer_of none = record { at = 0; offset = 0; entry = 0 }
+veneer_of (some l) = record { at = l.at; offset = l.offset; entry = l.entry }
+
+abbrev pub handler_of : Option Line → Option FunctionId
+handler_of none = none
+handler_of (some l) = some l.handler
+
+-- The chip theorem's `Build`, for a revision of the chip and MIR's chip.
+abbrev pub build_of : Revision → Mir.Chip → Made → Build
+build_of rev chip m = record {
+  rev = rev;
+  setting = setting_of m;
+  chip = chip;
+  main = m.main;
+  handlers = λ line. handler_of (line_of m.lines line);
+  veneers = λ line. veneer_of (line_of m.lines line);
+  frames = m.frames;
+  need = m.need;
+  spare_main = m.spare_main;
+  hook = m.settings.hook;
+  listing = m.start;
+  at = m.at;
+  settings = m.settings;
+  flash = m.flash;
+  statics = m.statics;
+}
+
+mod _ (rev : Revision) (chip : Mir.Chip) (m : Made) where
+  abbrev pub b : Build
+  b = build_of rev chip m
+
+  -- ## 1. The generated code and the routines
+  pub record CodeFacts : Type 1 where
+    pub covers : Covers b.frames b.need
+    pub code : (stack : _) → CoreImplementsAnyway P (on_stack b.setting stack) thumb_sp b.frames
+    pub only : (routine : Routine) (entry : ℕ)
+        → b.setting.image.entry routine ≡ some entry
+        → IsKnown b routine
+    pub mask_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "mask_interrupts") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb mask_insts) 24
+    pub restore_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "restore_interrupts") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb restore_insts) 30
+    pub read_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "device_read") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb read_insts) 70
+    pub write_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "device_write") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb write_insts) 86
+    pub no_overflow : b.setting.image.entry overflow ≡ none
+    pub hook_off_code : in_range b.setting.image.code b.hook ≡ false
+
+  routine-code :
+      {at : ℕ} {xs : List ℕ} {size : ℕ} → Lies m at xs size → RoutineCode b.setting at xs size
+  routine-code lies = record {
+    in_code = lies.in_code;
+    lies = lies.lies;
+    length_is = lies.length_is;
+    apart = record { fits = lies.fits; apart = lies.apart };
+  }
+
+  known : (routine : Routine) → Known routine → IsKnown b routine
+  known (function _ _ _) k = k
+  known panic k = k
+  known (system_call _) k = k
+  known overflow k = k
+  known _ k = k
+
+  -- What the core's driver and the laid-out `.text` give.
+  pub code_facts : CodeGiven m → CodeFacts
+  code_facts given = record {
+    covers = given.covers;
+    code = λ stack.
+        let (host, setting_is, plugin_is, core) = given.hosts stack in
+        subst (λ setting. CoreImplementsAnyway P setting thumb_sp b.frames) setting_is
+          (thumb-implements-anyway host m.frames core plugin_is);
+    only = λ routine entry found. known routine (given.only routine entry found);
+    mask_code = λ entry found. routine-code (given.mask_code entry found);
+    restore_code = λ entry found. routine-code (given.restore_code entry found);
+    read_code = λ entry found. routine-code (given.read_code entry found);
+    write_code = λ entry found. routine-code (given.write_code entry found);
+    no_overflow = given.no_overflow;
+    hook_off_code = given.hook_off_code;
+  }
+
+  -- ## 2. The layout and the start code
+  pub record StartFacts : Type 0 where
+    pub layout : Layout b.setting
+    pub start_code : StartCode b
+
+  -- ## 3. MIR's program, its chip, and what MIR may do
+  pub record VerdictFacts : Type 1 where
+    pub plain_program : program_in b.setting ≡ plain (program b)
+    pub on_target : (program b).declarations.target ≡ thumbv8m_main
+    pub on_nvic : b.chip.nvic ≡ h5_nvic
+    pub raises : (accesses : List DeviceEvent) (d : (h5 b.rev).State) (line : ℕ)
+        → XTracks b.rev (possible (xmodel b.rev) accesses) d
+        → (h5 b.rev).raises d line ≡ true
+        → b.chip.raises accesses line ≡ true
+    pub never_faults :
+        (core : Core) → Reached b core → ¬ MayFault (program b) b.chip (vectors b) core
+    pub no_nmi : (core : Core) → Reached b core → core.pending h5_nvic.nmi ≡ false
+    pub row : (name : String)
+        → IsKnown b (system_call name)
+        → (program b).system_calls name ≡ chip_calls (of_machine (xmodel b.rev)) name
+    pub mask_args : (operands : List Value) → Asks b "mask_interrupts" operands → operands ≡ []
+    pub restore_args :
+        (operands : List Value) → Asks b "restore_interrupts" operands → RestoreArgs b operands
+    pub read_args : (operands : List Value) → Asks b "device_read" operands → ReadArgs operands
+    pub write_args : (operands : List Value) → Asks b "device_write" operands → WriteArgs operands
+    -- A handler returns with interrupts unmasked, as it found them: what its MIR does.
+    pub unmasks :
+        (core : Core) (threads : List Thread) (world : World) (frame : Frame) (rest : List Frame)
+        (value : Value)
+        → Reached b core
+        → core.state ≡ running threads world
+        → core.active ≡ frame ∷ rest
+        → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+        → is_asleep world (length core.active) ≡ false
+        → is_masked world.trace ≡ false
+
+  -- ## 4. The vector table, the veneers and the stack left for handlers
+  pub record LineFacts : Type 0 where
+    pub has_lines :
+        (line : ℕ) (handler : FunctionId) → b.handlers line ≡ some handler → LineCode b line handler
+    pub hook_off_veneers : (line : ℕ) (handler : FunctionId)
+        → b.handlers line ≡ some handler
+        → (b.hook < (b.veneers line).at) ⊎ ((b.veneers line).at + 32 ≤ b.hook)
+    pub has_room :
+        (core : Core) (threads : List Thread) (world : World) (line : ℕ) (handler : FunctionId)
+        → Reached b core
+        → core.state ≡ running threads world
+        → may_take_in b.chip world core line ≡ true
+        → b.handlers line ≡ some handler
+        → 8 + entry_bytes + b.need handler ≤ spare_of b core.active
+
+  -- All that the chip theorem takes, for what the build makes.
+  pub facts : CodeFacts → StartFacts → VerdictFacts → LineFacts → Facts b
+  facts c s v l = record {
+    layout = s.layout;
+    has_lines = l.has_lines;
+    routines = record {
+      only = c.only;
+      row = v.row;
+      mask_code = c.mask_code;
+      restore_code = c.restore_code;
+      read_code = c.read_code;
+      write_code = c.write_code;
+      mask_args = v.mask_args;
+      restore_args = v.restore_args;
+      read_args = v.read_args;
+      write_args = v.write_args;
+    };
+    start_code = s.start_code;
+    no_overflow = c.no_overflow;
+    hook_off_code = c.hook_off_code;
+    hook_off_veneers = l.hook_off_veneers;
+    covers = c.covers;
+    code = c.code;
+    plain_program = v.plain_program;
+    on_target = v.on_target;
+    on_nvic = v.on_nvic;
+    raises = v.raises;
+    never_faults = v.never_faults;
+    no_nmi = v.no_nmi;
+    has_room = l.has_room;
+    unmasks = v.unmasks;
+  }
+
+  -- The chip theorem for what the build makes: from reset, the image does only what MIR's core
+  -- allows, whichever lines the devices raise and whenever their handlers start.
+  pub built_explained :
+      CodeFacts
+      → StartFacts
+      → VerdictFacts
+      → LineFacts
+      → (now : XState rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip rev) m.flash m.settings.hook now accesses
+      → ∥ IsExplainedAwake m.program chip
+          (vectors b)
+          m.main accesses
+          (eqb ((xchip rev).program_counter now) m.settings.hook) ∥₁
+  built_explained c s v l = explained b (facts c s v l)

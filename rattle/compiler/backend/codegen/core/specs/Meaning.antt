@@ -1,0 +1,153 @@
+-- What the generator's values stand for in the core's spec, and the shapes of a real `Layouts`.
+--
+-- The core numbers shapes, and a layout's shape id is the type's home: which memo keeps it, and the
+-- type's handle there. So a shape's number is the pair of those, and a number gives back the home
+-- and, through the `Layouts`, the id.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.cm_backend.specs.Pairs use first, pair, second
+from Rattle.cm_backend.types use
+    frame-Home as Home, frame-Repr as Repr, frame-Scalar as Scalar, frame-Word as Word
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use answers_of, id_at
+from Rattle.layout.specs.Shape use at_field, bytes_of, offsets_in, tags_in
+from Rattle.layout.specs.Soundness use Answers
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId as LayoutId
+from Rattle.layout.types use layouts-Home as Kept, layouts-Kind as Declared-Kind
+from Rattle.limits.specs.TheConstants use MAX_FIXED_VALUE_BYTES
+from Rattle.mir.specs.Meaning use int_ty_of, ty_of
+from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
+from RattleCoreMachine.Ops use WordSize, word32, word64
+use RattleCoreRefinement.Frame as Core
+from RattleCoreRefinement.Frame use Kind, Shapes, array_kind, other_kind, scalar_kind
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Bytes use Range, range
+use RattleLanguage.Layout.Shapes as Semantics
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax
+from RattleLanguage.Types use Concrete
+from native.List use get_elem?, length
+from std.Option use Option, map as option_map, none, some
+
+-- ## Words, reprs and homes
+
+abbrev pub word_of : Word → WordSize
+word_of Word.W32 = word32
+word_of Word.W64 = word64
+
+abbrev pub scalar_from : Scalar → Core.Scalar
+scalar_from Scalar.Bool = Core.a_bool
+scalar_from (Scalar.Int ty) = Core.an_int (int_ty_of ty)
+
+-- ## Shape numbers
+
+abbrev pub owner_code : Option ℕ → ℕ
+owner_code none = 0
+owner_code (some owner) = suc owner
+
+abbrev pub owner_at : ℕ → Option ℕ
+owner_at zero = none
+owner_at (suc owner) = some owner
+
+abbrev pub kept_code : Kept → ℕ
+kept_code kept = pair (owner_code kept.owner) kept.ty.index
+
+abbrev pub kept_at : ℕ → Kept
+kept_at n = record { owner = owner_at (first n); ty = record { index = second n } }
+
+abbrev pub code_of : LayoutId → ℕ
+code_of id = kept_code id.home
+
+abbrev pub repr_from : Repr → Core.Repr
+repr_from Repr.Unit = Core.unit_repr
+repr_from (Repr.Scalar scalar) = Core.scalar_repr (scalar_from scalar)
+repr_from (Repr.Long signed) = Core.long_repr signed
+repr_from (Repr.Fixed size id) = Core.fixed_repr size (code_of id)
+repr_from Repr.Nothing = Core.no_repr
+
+-- A fixed repr's size is at most `MAX_FIXED_VALUE_BYTES`.
+abbrev pub IsSmall : Repr → Type 0
+IsSmall (Repr.Fixed size _) = size ≤ MAX_FIXED_VALUE_BYTES
+IsSmall _ = Unit {0}
+
+abbrev pub home_from : Home → Core.Home
+home_from (Home.Above offset) = Core.above offset
+home_from (Home.Below offset) = Core.below offset
+
+-- ## The shapes of a `Layouts`
+
+abbrev pub written_int : Syntax.IntTy → IntTy
+written_int Syntax.u8 = IntTy.U8
+written_int Syntax.u16 = IntTy.U16
+written_int Syntax.u32 = IntTy.U32
+written_int Syntax.u64 = IntTy.U64
+written_int Syntax.u128 = IntTy.U128
+written_int Syntax.i8 = IntTy.I8
+written_int Syntax.i16 = IntTy.I16
+written_int Syntax.i32 = IntTy.I32
+written_int Syntax.i64 = IntTy.I64
+written_int Syntax.i128 = IntTy.I128
+
+-- The inverse of `ty_of`.
+abbrev pub written : Syntax.Ty → Option Ty
+written Syntax.unit = some Ty.Unit
+written Syntax.bool = some Ty.Bool
+written Syntax.usize = some Ty.Usize
+written Syntax.isize = some Ty.Isize
+written Syntax.raw_pointer = some Ty.RawPointer
+written Syntax.non_null = some Ty.NonNull
+written (Syntax.int ty) = some (Ty.Int (written_int ty))
+written (Syntax.float binary32) = some (Ty.Float Format.Binary32)
+written (Syntax.float binary64) = some (Ty.Float Format.Binary64)
+written (Syntax.maybe_nan binary32) = some (Ty.MaybeNan Format.Binary32)
+written (Syntax.maybe_nan binary64) = some (Ty.MaybeNan Format.Binary64)
+written (Syntax.generic index) = some (Ty.Term index)
+written _ = none
+
+abbrev pub kind_of : Declared-Kind → Kind
+kind_of (Declared-Kind.Scalar ty) = scalar_kind (ty_of ty)
+kind_of (Declared-Kind.Array count) = array_kind count
+kind_of (Declared-Kind.Simd count) = array_kind count
+kind_of _ = other_kind
+
+mod _ (layouts : Layouts) where
+  -- The id that a number stands for.
+  unfoldable pub id_of : ℕ → Option LayoutId
+  id_of n = id_at layouts (kept_at n)
+
+  abbrev pub answers : Answers
+  answers = answers_of layouts
+
+  abbrev pub coded : Option LayoutId → Option ℕ
+  coded id = option_map code_of id
+
+  abbrev pub shapes_of : (Syntax.Ty → Option Concrete) → Shapes
+  shapes_of concrete = record {
+    shape = λ ty. bind (written ty) λ it. coded (to_maybe (answers.shape it));
+    concrete = concrete;
+    size = λ n. elim (id_of n) [ some id ↦ (answers.layout id).size | none ↦ 0 ];
+    align = λ n. elim (id_of n) [ some id ↦ (answers.layout id).align | none ↦ 1 ];
+    kind = λ n. elim (id_of n) [ some id ↦ kind_of (answers.kind id) | none ↦ other_kind ];
+    offset = λ n variant index. bind (id_of n) λ id.
+        bind (to_maybe (answers.get id)) λ own. at_field (offsets_in own.parts) variant index;
+    field = λ n variant index. bind (id_of n) λ id.
+        coded (to_maybe (answers.field id variant index));
+    element = λ n. bind (id_of n) λ id. coded (to_maybe (answers.element id));
+    variant_count = λ n. elim (bind (id_of n) λ id. to_maybe (answers.get id)) [
+      | some own ↦ length (offsets_in own.parts)
+      | none ↦ 0
+    ];
+    tag = λ n. elim (bind (id_of n) λ id. to_maybe (answers.get id)) [
+      | some own ↦ bytes_of own.tag
+      | none ↦ range 0 0
+    ];
+    tag_of_variant = λ n variant.
+        bind (bind (id_of n) λ id. to_maybe (answers.get id))
+          λ own. bind (get_elem? (tags_in own.parts) variant) λ tag. tag;
+    variant_of_tag = λ n number.
+        bind (bind (id_of n) λ id. to_maybe (answers.get id))
+          λ own. Semantics.index_of_tag number 0 (tags_in own.parts) (to_maybe own.untagged);
+    untagged = λ n.
+        bind (bind (id_of n) λ id. to_maybe (answers.get id)) λ own. to_maybe own.untagged;
+  }

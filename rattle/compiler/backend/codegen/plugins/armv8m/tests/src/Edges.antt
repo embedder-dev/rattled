@@ -1,0 +1,150 @@
+-- The cases that QEMU doesn't reach: branches beyond `b<c>.w`'s 1 MiB, targets out of reach, and
+-- ops that the plug-in refuses.
+
+from RattleArmv8m.Expand use
+    T_number, adjusts, alu_inst, append, branch_to, condition, constant_into, distance, expand, far_offset, is_sp, map_b,
+    long_jump, near_offset, opposite, push_link, reg, same, then_one, thumb_width, when, with_offset
+from RattleCoreMachine.Ops use
+    address, alu_imm, alu_pair, add_pair, and, sub, bits64, branch_if, call, count, eq, jump, load, mov, multiply_wide,
+    popcount, r0, r1, r2, r3, select, set, sp, ult
+use RattleThumb.Inst as T
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- 2 MiB ahead: `cmp`, `bne` over the next instruction, `b.w` from 8 bytes on.
+far_branch :
+    expand 268439616 (branch_if eq r0 r1 270536768)
+      ≡ some (T.cmp_reg T.r0 T.r1 ∷ T.b_cond T.ne 2 ∷ T.b 1048570 ∷ [])
+unfolding expand branch_to near_offset far_offset distance reg condition opposite is_sp when
+far_branch = refl
+
+-- 2 MiB back.
+far_branch_back :
+    expand 270536768 (branch_if ult r0 r1 268439616)
+      ≡ some (T.cmp_reg T.r0 T.r1 ∷ T.b_cond T.cs 2 ∷ T.b 15728634 ∷ [])
+unfolding expand branch_to near_offset far_offset distance reg condition opposite is_sp when
+far_branch_back = refl
+
+-- 1 MiB less 2 ahead of `b<c>.w`'s own address plus 4 still fits.
+near_edge :
+    expand 0 (branch_if eq r0 r1 1048582)
+      ≡ some (T.cmp_reg T.r0 T.r1 ∷ T.b_cond T.eq 524287 ∷ [])
+unfolding expand branch_to near_offset far_offset distance reg condition opposite is_sp
+near_edge = refl
+
+-- 32 MiB is out of `b.w`'s reach, and so is an odd target.
+jump_too_far : expand 0 (jump 33554432) ≡ none
+unfolding expand then_one map_b far_offset distance
+jump_too_far = refl
+
+odd_call : expand 0 (call 4097) ≡ none
+unfolding expand then_one map_b far_offset distance when
+odd_call = refl
+
+-- From flash at 0x0800_0000 to SRAM at 0x2000_0100, out of `b.w`'s reach: the link pushed, then
+-- `movw`, `movt`, `orr` and `bx` through ip.
+call_from_flash_to_sram :
+    expand 134217728 (call 536871168)
+      ≡ some (T.dp_imm T.sub_op false T.sp T.sp 4 ∷ T.movw T.r12 31 ∷ T.movt T.r12 2048
+        ∷ T.store T.word T.r12 T.sp 0 ∷ T.movw T.r12 256 ∷ T.movt T.r12 8192
+        ∷ T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ [])
+unfolding expand far_offset distance when append push_link long_jump
+call_from_flash_to_sram = refl
+
+-- And back, from SRAM to flash.
+call_from_sram_to_flash :
+    expand 536871168 (call 134217728)
+      ≡ some (T.dp_imm T.sub_op false T.sp T.sp 4 ∷ T.movw T.r12 287 ∷ T.movt T.r12 8192
+        ∷ T.store T.word T.r12 T.sp 0 ∷ T.movw T.r12 0 ∷ T.movt T.r12 2048
+        ∷ T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ [])
+unfolding expand far_offset distance when append push_link long_jump
+call_from_sram_to_flash = refl
+
+-- A far target still has to be even and below 2^32.
+odd_far_call : expand 0 (call 536871169) ≡ none
+unfolding expand far_offset distance when
+odd_far_call = refl
+
+call_past_the_top : expand 0 (call 4294967296) ≡ none
+unfolding expand far_offset distance when
+call_past_the_top = refl
+
+-- Targets are addresses, below 2^32, even where the distance would wrap to one in reach.
+jump_past_the_top : expand 4294967200 (jump 4294967400) ≡ none
+unfolding expand then_one map_b far_offset distance
+jump_past_the_top = refl
+
+-- A conditional branch over an instruction wraps its target, so code that would end at 2^32 or past
+-- it is refused where one skips another.
+far_branch_at_the_top : expand 4294967284 (branch_if eq r0 r1 4292870132) ≡ none
+unfolding expand branch_to near_offset far_offset distance reg condition opposite is_sp when
+far_branch_at_the_top = refl
+
+set_at_the_top : expand 4294967280 (set eq r0 r1 r2) ≡ none
+unfolding expand is_sp when
+set_at_the_top = refl
+
+set_below_the_top : expand 4294967276 (set eq r0 r1 r2) ≡ some (T.cmp_reg T.r1 T.r2 ∷ T.mov_imm T.r0 0 ∷ T.b_cond T.ne 2 ∷ T.mov_imm T.r0 1 ∷ [])
+unfolding expand is_sp when reg opposite
+set_below_the_top = refl
+
+select_at_the_top : expand 4294967284 (select eq r0 r1 r2 r3) ≡ none
+unfolding expand is_sp when
+select_at_the_top = refl
+
+-- Arm calls these UNPREDICTABLE, a 64-bit load needs two words, and popcount is left to a routine.
+pair_into_one : expand 0 (alu_pair add_pair r0 r0 r1 r2) ≡ none
+unfolding expand when is_sp same T_number reg
+pair_into_one = refl
+
+wide_into_one : expand 0 (multiply_wide true r1 r1 r2) ≡ none
+unfolding expand when is_sp same T_number reg
+wide_into_one = refl
+
+sp_from_other : expand 0 (address sp r0 8) ≡ none
+unfolding expand when is_sp
+sp_from_other = refl
+
+load_wide : expand 0 (load bits64 r0 r1 0) ≡ none
+unfolding expand thumb_width
+load_wide = refl
+
+no_popcount : expand 0 (count popcount r0) ≡ none
+unfolding expand
+no_popcount = refl
+
+-- `mov` of a register to itself is a `nop.w`, since Arm refuses `mov.w sp, sp`.
+same_mov : expand 0 (mov sp sp) ≡ some (T.nop ∷ [])
+unfolding expand same T_number reg
+same_mov = refl
+
+-- `sp := sp - 8`, by `subw`.
+sp_down : expand 0 (address sp sp 4294967288) ≡ some (T.subw T.sp T.sp 8 ∷ [])
+unfolding expand when is_sp with_offset reg
+sp_down = refl
+
+-- `sp := sp + 65536`, through `ip`.
+sp_up_far :
+    expand 0 (address sp sp 65536)
+      ≡ some (T.movw T.r12 0 ∷ T.movt T.r12 1 ∷ T.dp_reg T.add_op false T.sp T.sp T.r12 ∷ [])
+unfolding expand when is_sp with_offset reg constant_into append
+sp_up_far = refl
+
+-- `sp := sp - 24`, as a frame's room: `sub.w sp, sp, ip`.
+sp_room :
+    expand 0 (alu_imm sub sp 24) ≡ some (T.movw T.r12 24 ∷ T.dp_reg T.sub_op false T.sp T.sp T.r12 ∷ [])
+unfolding expand when is_sp adjusts alu_inst constant_into append reg
+sp_room = refl
+
+-- Only `add` and `sub` move sp.
+sp_and : expand 0 (alu_imm and sp 4294967288) ≡ none
+unfolding expand when is_sp adjusts
+sp_and = refl
+
+-- The same branch 8 bytes lower ends below 2^32.
+far_branch_below_the_top :
+    expand 4294967276 (branch_if eq r0 r1 4292870132) ≡ some (T.cmp_reg T.r0 T.r1 ∷ T.b_cond T.ne 2 ∷ T.b 15728638 ∷ [])
+unfolding expand branch_to near_offset far_offset distance reg condition opposite is_sp when
+far_branch_below_the_top = refl

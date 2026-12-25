@@ -1,0 +1,133 @@
+-- Runs of the core in which no handler returns while it waits for a futex to be woken.
+--
+-- The core lets a handler that has returned leave even if its last operation was a wait that nobody
+-- has ended, and a program that stands for another may get to that return a step earlier. Compiled
+-- code has no such wait on these chips. So each run that the chip theorem follows is one of these,
+-- and these are what carries over from the one program to the other.
+
+from RattleBaremetalHandlers.Sharing.OnCore use OnCore
+from RattleBaremetalHandlers.Sharing.Scene use Global
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, CoreSteps, StartsOnCore, Vectors, enters, enters_unhandled, exits,
+    first_core_step, no_core_steps, pauses, pends, runs
+from RattleMachine.Machine use Outcome, State, halted, is_asleep, running, trace_of
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from native.List use length
+from std.Bool use false
+from std.List use List
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The innermost context isn't asleep, if the program runs.
+abbrev pub IsAwake : Core → Type 0
+IsAwake core =
+    (threads : List Thread) (world : World)
+    → core.state ≡ running threads world
+    → is_asleep world (length core.active) ≡ false
+
+pub awake_at : {core : Core} {threads : List Thread} {world : World}
+    → core.state ≡ running threads world
+    → is_asleep world (length core.active) ≡ false
+    → IsAwake core
+awake_at {core} is awake _ _ same =
+    subst
+      (λ (it : State). elim it [
+        | running _ world ↦ is_asleep world (length core.active) ≡ false
+        | halted _ _ ↦ Unit
+      ])
+      (sym is ∙ same) awake
+
+pub on_awake : {core : Core} {g : Global} {contexts : ThreadId → Thread} {trace : List Event}
+    → OnCore core g contexts trace
+    → IsAwake core
+on_awake {core} on = awake_at {core = core} on.state (rw on.awake refl)
+
+mod _ {program : Program} {chip : Chip} {vectors : Vectors} where
+  -- A handler that returns with this step isn't asleep.
+  abbrev pub LeavesAwake : {a b : Core} → CoreStep program chip vectors a b → Type 0
+  LeavesAwake (exits core _ world _ _ _ _ _ _) = is_asleep world (length core.active) ≡ false
+  LeavesAwake _ = Unit
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) where
+  pub data AwakeSteps : Core → Core → Type 0 where
+    no_awake_steps : (a : Core) → AwakeSteps a a
+    first_awake_step : {a b c : Core} (step : CoreStep program chip vectors a b)
+        → LeavesAwake step
+        → AwakeSteps b c
+        → AwakeSteps a c
+
+mod _ {program : Program} {chip : Chip} {vectors : Vectors} where
+  pub then_awake_step : {a b c : Core}
+      → AwakeSteps program chip vectors a b
+      → (step : CoreStep program chip vectors b c) → LeavesAwake step
+      → AwakeSteps program chip vectors a c
+  then_awake_step (no_awake_steps _) step awake = first_awake_step step awake (no_awake_steps _)
+  then_awake_step (first_awake_step first before rest) step awake =
+      first_awake_step first before (then_awake_step rest step awake)
+
+  -- Whichever step comes next, a handler that returns with it isn't asleep.
+  pub then_core_step : {a b c : Core}
+      → AwakeSteps program chip vectors a b
+      → IsAwake b
+      → CoreStep program chip vectors b c
+      → AwakeSteps program chip vectors a c
+  then_core_step steps awake step = then_awake_step steps step (leaves step awake)
+    where
+      leaves :
+          {b c : Core} (step : CoreStep program chip vectors b c) → IsAwake b → LeavesAwake step
+      leaves (runs _ _ _ _ _ _ _ _ _) _ = tt
+      leaves (pends _ _ _ _ _ _) _ = tt
+      leaves (enters _ _ _ _ _ _ _ _) _ = tt
+      leaves (enters_unhandled _ _ _ _ _ _ _) _ = tt
+      leaves (exits _ threads world _ _ _ is _ _) awake = awake threads world is
+      leaves (pauses _) _ = tt
+
+  -- No return ends the program.
+  pub then_halts : {a b c : Core} {outcome : Outcome} {trace : List Event}
+      → AwakeSteps program chip vectors a b
+      → CoreStep program chip vectors b c
+      → c.state ≡ halted outcome trace
+      → AwakeSteps program chip vectors a c
+  then_halts {outcome} {trace} steps step ends = then_awake_step steps step (leaves step ends)
+    where
+      leaves : {b c : Core} (step : CoreStep program chip vectors b c)
+          → c.state ≡ halted outcome trace
+          → LeavesAwake step
+      leaves (runs _ _ _ _ _ _ _ _ _) _ = tt
+      leaves (pends _ _ _ _ _ _) _ = tt
+      leaves (enters _ _ _ _ _ _ _ _) _ = tt
+      leaves (enters_unhandled _ _ _ _ _ _ _) _ = tt
+      leaves (exits _ _ _ _ _ _ is _ _) ends = absurd (
+          subst (λ (it : State). elim it [ running _ _ ↦ Unit {0} | halted _ _ ↦ ⊥ ])
+            (sym is ∙ ends) tt)
+      leaves (pauses _) _ = tt
+
+  pub joined_awake : {a b c : Core}
+      → AwakeSteps program chip vectors a b
+      → AwakeSteps program chip vectors b c
+      → AwakeSteps program chip vectors a c
+  joined_awake (no_awake_steps _) more = more
+  joined_awake (first_awake_step step awake rest) more =
+      first_awake_step step awake (joined_awake rest more)
+
+  pub core_steps :
+      {a b : Core} → AwakeSteps program chip vectors a b → CoreSteps program chip vectors a b
+  core_steps (no_awake_steps a) = no_core_steps a
+  core_steps (first_awake_step step _ rest) = first_core_step step (core_steps rest)
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) (main : Invocation) where
+  abbrev pub MayEndAwake : Outcome → List Event → Type 0
+  MayEndAwake outcome trace =
+      (first last : Core) × StartsOnCore program chip vectors main first
+      × AwakeSteps program chip vectors first last
+      × (last.state ≡ halted outcome trace)
+
+  abbrev pub MayHaveTraceAwake : List Event → Type 0
+  MayHaveTraceAwake trace =
+      (first last : Core) × StartsOnCore program chip vectors main first
+      × AwakeSteps program chip vectors first last
+      × (trace_of last.state ≡ trace)

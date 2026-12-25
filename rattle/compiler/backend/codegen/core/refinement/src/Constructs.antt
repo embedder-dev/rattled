@@ -1,0 +1,820 @@
+-- Assignments that build an aggregate in a local's home: the core's counterpart of baseline's
+-- `lemmas/Places/Constructs.antt`.
+--
+-- `Construct` writes each field at its static offset in the target's home, then the variant's tag.
+-- While it does, the target holds no value: the frame is the one without it. The fields don't
+-- overlap each other or the tag, so a later write keeps what an earlier one put there, and at the
+-- end the home holds the aggregate's encoding.
+
+from Prim.Native.Nat use max, min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, readable_all, registers_after
+from RattleCoreMachine.Ops use Width, constant, r0, store, width_bytes
+from RattleCoreMachine.Plugin use Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, CanWrite, DescribedIn, Heap, HoldsIn, along, at_address, at_fault,
+    the_context, the_declarations
+from RattleCoreRefinement.Aggregates.Laws use
+    HasLayout, IsWellTyped, field_avoids_tag, field_fits, field_has_layout, fields_are_apart,
+    has_variant, holds_of_fields, tag_is_inside
+from RattleCoreRefinement.Changes use local_is_own, of_in_part, with_written
+from RattleCoreRefinement.Codegen use
+    Address, LoadWord, Store, Write, WriteAs, home_of, operand_repr, plus
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Convention use padded, type_of, type_size
+from RattleCoreRefinement.Copies use ReadsFirst, copying, effective, effective-plus, same_effective,
+    width_positive
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fields use described_fixed, effective_lt, finish_by, reads_first_of
+from RattleCoreRefinement.Fitting use fixed_value, repr_size, value_moves
+from RattleCoreRefinement.Fragments use Fragment, Label, Never, Placement, When, ◌▹◌
+from RattleCoreRefinement.Frame use
+    Plan, ShapeId, fixed_repr, home_size, local_repr, local_ty, no_repr
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Homes use homes_are_apart, place_size
+from RattleCoreRefinement.Invariant use CanHold, HasValue, Ready, Scope, home_address, without
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, private_of_frame, put-same, ready_loaded
+from RattleCoreRefinement.Place use
+    AtTag, FieldCode, InField, Known, WriteFields, WriteTag, WriteVariant, described, field_address,
+    known_nothing, known_shape, static_offset, tag_size, tag_width
+from RattleCoreRefinement.Preempting use known_of, live_is_small, own_is_live
+from RattleCoreRefinement.Representing use byte_of, wrap_bytes, written-inside, written-outside
+from RattleCoreRefinement.Top use fits_of_each, write_below
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, run_is, same_core
+from RattleCoreRefinement.Shapes use HasTags, field_at, tag_bytes, tag_for
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use frame_is_addressable, home_base
+from RattleCoreRefinement.Transfers use
+    home_at, moved_size, padded_covers, run_write, update-other, update-same
+from RattleCoreRefinement.Typing use by_option, is_well_typed
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use finish_with, normally, run_action
+from RattleDenotation.Expressions use Locals, read, update
+from RattleFunction.Agreement use IsWellFormedOn
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of, overlap, range
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Ty, copy, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, aggregate, to_values
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub ranges_apart :
+    (a b : Range) → overlap a b ≡ false → min (end_of a) (end_of b) ≤ max a.start b.start
+ranges_apart _ _ apart = grind_qf only apart
+
+-- The operands are the fields from `index` on.
+abbrev pub AreFields :
+    (read : Operand → Option Value) (field : ℕ → Option Value) → List Operand → (index : ℕ) → Type 0
+AreFields _ field [] index = (more : ℕ) → field (index + more) ≡ none
+AreFields read field (source ∷ rest) index =
+    (value : Value) × (read source ≡ some value)
+    × (field index ≡ some value)
+    × AreFields read field rest (suc index)
+
+pub are_fields :
+    (read : Operand → Option Value) (field : ℕ → Option Value) (sources : List Operand)
+    (values : List Value) (index : ℕ)
+    → traverse read sources ≡ some values
+    → ((more : ℕ) → field (index + more) ≡ get_elem? values more)
+    → AreFields read field sources index
+are_fields _ _ [] values _ has_values agree = λ more.
+    let is_empty : values ≡ [] = cc only has_values in
+    agree more ∙ ap (λ (it : List Value). get_elem? it more) is_empty
+are_fields read field (source ∷ rest) values index has_values agree =
+    let (value, has_value, after_first) = bind_found (read source) _ has_values in
+    let (others, has_others, is_all) = bind_found (traverse read rest) _ after_first in
+    let same : values ≡ value ∷ others = cc only is_all in
+    (value, has_value,
+      ap field (omega only) ∙ agree 0 ∙ ap (λ (it : List Value). get_elem? it 0) same,
+      are_fields read field rest others (suc index) has_others λ more.
+        let is_next : suc index + more ≡ index + suc more = omega only in
+        ap field is_next
+        ∙ agree (suc more)
+        ∙ ap (λ (it : List Value). get_elem? it (suc more)) same)
+
+typed_of_checked : (context : Context) (ty : Ty) (option : Option Value) {value : Value}
+    → bind option (λ v. only_if (has_type context v ty) v) ≡ some value
+    → has_type context value ty ≡ true
+typed_of_checked context ty option found =
+    let (v, _, checked) = bind_found option _ found in
+    let (typed, same) = only_if_found (has_type context v ty) v checked in
+    subst (λ x. has_type context x ty ≡ true) same typed
+
+-- The code moves just the bytes of an operand's value.
+pub operand_moves : (this : Activation) (locals : Locals) (source : Operand) (value : Value)
+    → ((local : Local) (found : Value) → locals local ≡ some found → CanHold this local found)
+    → read (the_context this) locals source ≡ some value
+    → ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr)
+    → type_size (the_declarations this) (type_of value)
+      ≡ moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+operand_moves this locals (copy local) value can_hold found housed =
+    repr_size this (local_ty this.plan local) value (can_hold local value found).is_typed housed
+operand_moves this _ (Operand.constant ty bits) value _ found housed =
+    repr_size this ty value (typed_of_checked (the_context this) ty _ found) housed
+
+-- A byte outside a part.
+pub either_side :
+    (x start size : ℕ) → ¬ ((start ≤ x) × (x < start + size)) → (x < start) ⊎ (start + size ≤ x)
+either_side x start size outside =
+    by_test (ltb x start) (λ below. inl (grind_qf only below))
+      λ not_below.
+        let low : start ≤ x = grind_qf only not_below in
+        by_test (ltb x (start + size)) (λ is_in. absurd (outside (low, grind_qf only is_in)))
+          λ above. inr (grind_qf only above)
+
+pub not_target_of : (locals : Locals) (target local : Local) {value : Value}
+    → without locals target local ≡ some value
+    → ¬ (local ≡ target)
+not_target_of locals target local found =
+    by_test (eqb local target) (λ same. absurd (cc only (rw same at found)))
+      λ differ same. grind_qf only (differ, same)
+
+pub without-found : (locals : Locals) (target local : Local) {value : Value}
+    → without locals target local ≡ some value
+    → locals local ≡ some value
+without-found locals target local found =
+    by_test (eqb local target) (λ same. absurd (cc only (rw same at found)))
+      λ apart. rw apart at found
+
+-- `WriteVariant` is for a home with a fixed repr.
+abbrev VariantCode : {p : Plugin} (plan : Plan) (local : Local) (variant : ℕ) → Known → Fragment p
+VariantCode {p} plan local variant (known_shape shape) =
+    WriteTag plan (home_of {p = p} plan local) shape (plan.shapes.tag_of_variant shape variant)
+VariantCode _ _ _ known_nothing = Never
+
+pub variant_code :
+    {p : Plugin} (plan : Plan) (local : Local) (variant : ℕ) {at : Placement p} {from to : ℕ}
+    → WriteVariant plan local variant at from to
+    → (size : ℕ) × (shape : ShapeId) × (local_repr plan local ≡ fixed_repr size shape)
+      × WriteTag plan
+          (home_of {p = p} plan local)
+          shape
+          (plan.shapes.tag_of_variant shape variant)
+          at from to
+variant_code {p} plan local variant {at} {from} {to} code =
+    by_known (described (local_repr plan local)) refl
+      (subst⁻¹ (λ k. VariantCode plan local variant k at from to) refl code)
+  where
+    by_known : (known : Known)
+        → described (local_repr plan local) ≡ known
+        → VariantCode plan local variant known at from to
+        → (size : ℕ) × (shape : ShapeId) × (local_repr plan local ≡ fixed_repr size shape)
+          × WriteTag plan
+              (home_of {p = p} plan local)
+              shape
+              (plan.shapes.tag_of_variant shape variant)
+              at from to
+    by_known (known_shape shape) is_known tag_code =
+        let (size, is_fixed) = described_fixed (local_repr plan local) is_known in
+        (size, shape, is_fixed, tag_code)
+    by_known known_nothing _ never = absurd never
+
+pub without-other : (locals : Locals) (target local : Local) {value : Value}
+    → ¬ (local ≡ target)
+    → locals local ≡ some value
+    → without locals target local ≡ some value
+without-other locals target local differ found =
+    by_test (eqb local target) (λ same. absurd (differ (grind_qf only same)))
+      λ apart. rw apart found
+
+mod _ (labels : Label → ℕ) (this : Activation) {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} (scope : Scope this) (locals : Locals) (target : Local) (ty : Concrete)
+    (variant : ℕ) (values : List Value)
+    (can_hold : CanHold this target (aggregate ty variant (to_values values))) (size : ℕ)
+    (shape : ShapeId) (is_fixed : local_repr this.plan target ≡ fixed_repr size shape) where
+  abbrev home : ℕ
+  home = home_address this target
+
+  abbrev pub IsBuilding : Core → Type 0
+  IsBuilding t = Ready scope at_sp (without locals target) h.shared t
+
+  pub is_typed : IsWellTyped (the_declarations this) (aggregate ty variant (to_values values))
+  is_typed = is_well_typed (the_context this) _ (local_ty this.plan target) can_hold.is_typed
+
+  describes : this.Describes shape ty
+  describes = (fixed_value this target _ size shape can_hold is_fixed).0
+
+  has_layout : HasLayout (the_declarations this) ty
+  has_layout = ap is_some (this.has_shapes.layout shape ty describes).1
+
+  pub whole_fits : type_size (the_declarations this) ty ≤ place_size this target
+  whole_fits =
+      let place_is : place_size this target ≡ padded this.plan.word size =
+        ap (home_size this.plan.word) is_fixed in
+      let moves_is : type_size (the_declarations this) ty ≡ size =
+        value_moves this target _ can_hold (λ e. cc only (sym is_fixed ∙ e))
+        ∙ ap (moved_size this.host.plugin.word) is_fixed in
+      omega only (place_is, moves_is, padded_covers this.plan.word size)
+
+  -- The fields before `count` are in place.
+  abbrev pub HasFields : (count : ℕ) (bytes : ℕ → ℕ) → Type 0
+  HasFields count bytes =
+      (index : ℕ) (value : Value) (a : ℕ × Concrete)
+      → index < count
+      → get_elem? values index ≡ some value
+      → field_at (the_declarations this) ty variant index ≡ some a
+      → HoldsIn this h.shared value λ i. bytes (home + (a.0 + i))
+
+  -- A field's value fills its part, which is inside the home.
+  field_part : (index : ℕ) (value : Value) (a : ℕ × Concrete)
+      → get_elem? values index ≡ some value
+      → field_at (the_declarations this) ty variant index ≡ some a
+      → (type_size (the_declarations this) (type_of value) ≡ type_size (the_declarations this) a.1)
+        × (a.0 + type_size (the_declarations this) a.1 ≤ place_size this target)
+  field_part index value a has_value is_field =
+      let declarations = the_declarations this in
+      let (offset, own, is_found, has_size, _) =
+        field_fits declarations (fit_of this).is_little ty variant values is_typed index value
+          has_value in
+      let same : (offset, own) ≡ a = cc only (sym is_found ∙ is_field) in
+      let (_, is_inside) =
+        field_has_layout declarations ty own variant index offset has_layout is_found in
+      (has_size ∙ ap (λ (it : ℕ × Concrete). type_size declarations it.1) same,
+        omega only (is_inside, whole_fits, ap (λ (it : ℕ × Concrete). it.0) same,
+          ap (λ (it : ℕ × Concrete). type_size declarations it.1) same))
+
+  -- No field's value is the target's old one, which is of the aggregate's own type.
+  pub not_old : (old : Value)
+      → CanHold this target old
+      → (index : ℕ) (value : Value) → get_elem? values index ≡ some value
+      → ¬ (value ≡ old)
+  not_old old old_can_hold index value has_value same =
+      let (_, _, old_type) = fixed_value this target old size shape old_can_hold is_fixed in
+      let (_, _, new_type) = fixed_value this target _ size shape can_hold is_fixed in
+      let (_, _, _, _, not_whole) =
+        field_fits (the_declarations this) (fit_of this).is_little ty variant values is_typed index
+          value has_value in
+      let old_is : type_of old ≡ ty = cc only (sym old_type ∙ new_type) in
+      not_whole (ap type_of same ∙ old_is)
+
+  -- What MIR reads from the other locals, the code reads while the target is being built.
+  pub reads_without :
+      (old_can_hold : (old : Value) → locals target ≡ some old → CanHold this target old)
+      (source : Operand) (index : ℕ) (value : Value)
+      → read (the_context this) locals source ≡ some value
+      → get_elem? values index ≡ some value
+      → read (the_context this) (without locals target) source ≡ some value
+  reads_without _ (Operand.constant _ _) _ _ found _ = found
+  reads_without old_can_hold (copy local) index value found has_value =
+      by_test (eqb local target)
+        (λ is_same.
+          let same : local ≡ target = grind_qf only is_same in
+          let has_old : locals target ≡ some value = rw (← same) found in
+          absurd (not_old value (old_can_hold value has_old) index value has_value refl))
+        λ apart. rw apart found
+
+  r0_is_scratch : IsScratchRegister r0
+  r0_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+  -- `Write` puts a field's value in its part of the home.
+  write_field : (index : ℕ) (source : Operand) (value : Value) {pc next : ℕ} {t : Core}
+      → InField {p = this.host.plugin} this.plan target variant index
+          (λ to. Write {p = this.host.plugin} this.plan to source)
+          (at labels this)
+          pc next
+      → IsBuilding t
+      → HasFields index t.bytes
+      → read (the_context this) (without locals target) source ≡ some value
+      → get_elem? values index ≡ some value
+      → ((u : Core) → IsBuilding u → HasFields (suc index) u.bytes → At aim tree h next u)
+      → At aim tree h pc t
+  write_field index source value {pc} {next} {t} code ready so_far reads has_value rest =
+      let w = this.host.plugin.word in
+      let declarations = the_declarations this in
+      let exists = can_hold.exists in
+      let is_shape : described (local_repr this.plan target) ≡ known_shape shape =
+        rw is_fixed refl in
+      let field_code =
+        subst
+          (λ k.
+            FieldCode {p = this.host.plugin} this.plan k variant index (at labels this) pc
+              code.middle)
+          is_shape code.first in
+      let start =
+        field_address {p = this.host.plugin} this.plan
+          (home_of {p = this.host.plugin} this.plan target) (known_shape shape) variant index in
+      let writing =
+        subst
+          (λ k.
+            Write {p = this.host.plugin} this.plan
+              (field_address {p = this.host.plugin} this.plan
+                (home_of {p = this.host.plugin} this.plan target) k variant index)
+              source (at labels this) code.middle next)
+          is_shape code.rest in
+      let static = static_offset {p = this.host.plugin} this.plan shape variant index in
+      let (own, is_static, _) =
+        this.has_shapes.field shape ty variant index static describes field_code.fact in
+      let (fills, is_inside) = field_part index value (static, own) has_value is_static in
+      let housed : ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr) = λ is_none.
+        subst
+          (λ r.
+            WriteAs {p = this.host.plugin} this.plan r start source (at labels this) code.middle
+              next)
+          is_none writing in
+      let moved = moved_size w (operand_repr {p = this.host.plugin} this.plan source) in
+      let moves : type_size declarations (type_of value) ≡ moved =
+        operand_moves this (without locals target) source value
+          (λ l v found. (ready.frame.has_values l v found).can_hold) reads housed in
+      let inside : static + moved ≤ place_size this target = omega only (fills, is_inside, moves) in
+      let target_at = effective w start t.view in
+      let limit = frame_is_addressable ready in
+      let part = range home (place_size this target) in
+      let when_moved : 0 < moved
+          → (target_at ≡ home + static) × (home + static + moved ≤ W.modulus w) =
+        λ positive.
+          let last = home + static + moved - 1 in
+          let (_, last_below) =
+            local_is_own ready.frame target last exists
+              (of_in_part part last (omega only (positive, inside))) in
+          let at_home : effective w (home_of {p = this.host.plugin} this.plan target) t.view
+              ≡ home =
+            home_at target exists (omega only (positive, inside)) ready in
+          let plus_is =
+            effective-plus w (home_of {p = this.host.plugin} this.plan target) t.view static
+              (omega only (at_home, last_below, limit, positive)) in
+          (plus_is ∙ ap (λ e. e + static) at_home, omega only (last_below, limit, positive)) in
+      let target_fits : target_at + moved ≤ W.modulus w =
+        by_test (ltb 0 moved) (λ is_positive. omega only (when_moved (grind_qf only is_positive)))
+          λ not_positive.
+            let is_zero : moved ≡ 0 = grind_qf only not_positive in
+            omega only (is_zero, effective_lt w start t.view) in
+      let reads_first : (l : Local)
+          → source ≡ copy l
+          → ReadsFirst target_at (home_address this l) moved =
+        λ l is_copy. reads_first_of target_at (home_address this l) moved λ positive.
+          let found_l : without locals target l ≡ some value =
+            subst (λ x. read (the_context this) (without locals target) x ≡ some value) is_copy
+              reads in
+          let differ = not_target_of locals target l found_l in
+          let has_l = ready.frame.has_values l value found_l in
+          let (is_target, _) = when_moved positive in
+          by_test (ltb l target)
+            (λ is_less.
+              elim (homes_are_apart scope.prepared l target (grind_qf only is_less) exists) [
+                | inl before ↦ inr (omega only (before, is_target, moves, has_l.fits))
+                | inr beyond ↦ inl (omega only (beyond, is_target, inside))
+              ])
+            λ not_less.
+              elim (homes_are_apart scope.prepared target l (grind_qf only (not_less, differ))
+                has_l.can_hold.exists) [
+                  | inl before ↦ inl (omega only (before, is_target, inside))
+                  | inr beyond ↦ inr (omega only (beyond, is_target, moves, has_l.fits))
+                ] in
+      let from_base : ¬ (start.base ≡ r0) =
+        λ e. cc only (home_base {this = this} {scope = scope} target, e) in
+      at_address field_code.code (record {
+        from = assume_valid λ valid.
+            let can_write : CanWrite this h target_at moved = λ a low high.
+              let (is_target, _) = when_moved (omega only (low, high)) in
+              grind_qf only (
+                private_of_frame ready.frame _ valid.well_formed a (
+                  inl
+                    (local_is_own ready.frame target a exists
+                      (of_in_part part a (omega only (low, high, is_target, inside)))).0)) in
+            (run_write labels start target_at value source writing ready reads from_base refl
+              (omega only moves) can_write target_fits reads_first
+              λ junk bytes keeps holds _.
+                let changes = λ (a : ℕ).
+                  by_test (ltb a target_at) (λ below. inl (keeps a (inl (grind_qf only below))))
+                    λ not_below.
+                      by_test (ltb a (target_at + moved))
+                        (λ is_in.
+                          let within : (target_at ≤ a) × (a < target_at + moved) =
+                            grind_qf only (not_below, is_in) in
+                          let (is_target, _) = when_moved (omega only within) in
+                          let inside_a =
+                            of_in_part part a (omega only (within, is_target, inside)) in
+                          inr (inr inside_a, (local_is_own ready.frame target a exists inside_a).1))
+                        λ above. inl (keeps a (inr (grind_qf only above))) in
+                let building : IsBuilding (copying t junk bytes) =
+                  ready_loaded r0 junk r0_is_scratch (record {
+                    frame =
+                        with_written ready.frame valid.well_formed target exists
+                          (without locals target) bytes changes (λ _ _ found _. found)
+                          λ v found. absurd (not_target_of locals target target found refl);
+                    has_sp = ready.has_sp;
+                    has_fp = ready.has_fp;
+                  }) in
+                let placed : HasFields (suc index) bytes = λ j v a is_before has_v is_field.
+                  by_test (eqb j index)
+                    (λ is_same.
+                      let same_j : j ≡ index = grind_qf only is_same in
+                      let has_v' : get_elem? values index ≡ some v = rw same_j at has_v in
+                      let is_field' : field_at (the_declarations this) ty variant index ≡ some a =
+                        rw same_j at is_field in
+                      let same_v : value ≡ v = cc only (sym has_value ∙ has_v') in
+                      let same_a : (static, own) ≡ a = cc only (sym is_static ∙ is_field') in
+                      subst (λ it. HoldsIn this h.shared it λ i. bytes (home + (a.0 + i))) same_v
+                        (holds_moves _ holds λ i is_early.
+                          let (is_target, _) = when_moved (omega only (is_early, moves)) in
+                          ap bytes
+                            (omega only (is_target, ap (λ (it : ℕ × Concrete). it.0) same_a))))
+                    λ differs.
+                      let not_same : ¬ (j ≡ index) = λ e. grind_qf only (e, differs) in
+                      let earlier : j < index = omega only (is_before, not_same) in
+                      let (v_fills, _) = field_part j v a has_v is_field in
+                      let apart = ranges_apart _ _ (
+                        fields_are_apart (the_declarations this) (fit_of this).is_little ty variant
+                          values is_typed j index a (static, own) earlier is_field is_static) in
+                      holds_moves _ (so_far j v a earlier has_v is_field) λ i is_early.
+                        keeps (home + (a.0 + i)) (
+                          either_side (home + (a.0 + i)) target_at moved λ inside_it.
+                            let (is_target, _) = when_moved (omega only inside_it) in
+                            omega only
+                              (inside_it, is_target, apart, is_early, v_fills, fills, moves)) in
+                rest (copying t junk bytes) building placed).from;
+      })
+
+  -- Every field is in place.
+  abbrev pub AllFields : (bytes : ℕ → ℕ) → Type 0
+  AllFields bytes =
+      (index : ℕ) (value : Value) (a : ℕ × Concrete)
+      → get_elem? values index ≡ some value
+      → field_at (the_declarations this) ty variant index ≡ some a
+      → HoldsIn this h.shared value λ i. bytes (home + (a.0 + i))
+
+  -- `WriteFields` puts the fields from `index` on in place.
+  run_fields :
+      (old_can_hold : (old : Value) → locals target ≡ some old → CanHold this target old)
+      (sources : List Operand) (index : ℕ) {pc next : ℕ} {t : Core}
+      → WriteFields {p = this.host.plugin} this.plan target variant sources index
+          (at labels this)
+          pc next
+      → AreFields (read (the_context this) locals) (get_elem? values) sources index
+      → IsBuilding t
+      → HasFields index t.bytes
+      → ((u : Core) → IsBuilding u → AllFields u.bytes → At aim tree h next u)
+      → At aim tree h pc t
+  run_fields _ [] index {t = t} code none_past ready so_far rest = at_address code (
+      rest t ready λ j value a has_value is_field.
+        by_test (ltb j index)
+          (λ is_before. so_far j value a (grind_qf only is_before) has_value is_field)
+          λ not_before.
+            let at_least : index ≤ j = grind_qf only not_before in
+            let past : index + (j - index) ≡ j = omega only at_least in
+            absurd (cc only (sym (none_past (j - index)) ∙ ap (get_elem? values) past ∙ has_value)))
+  run_fields old_can_hold (source ∷ more) index code (value, reads, has_value, are_more) ready
+        so_far rest =
+      write_field index source value code.first ready so_far
+        (reads_without old_can_hold source index value reads has_value) has_value
+        λ u ready_u placed.
+          run_fields old_can_hold more (suc index) code.rest are_more ready_u placed rest
+
+  -- A number stored through `r0`.
+  run_store_word :
+      (number : ℕ) (width : Width) (to : Address) (address : ℕ) {pc next : ℕ} {t : Core}
+      → (LoadWord {p = this.host.plugin} r0 number ▹ Store {p = this.host.plugin} width to r0)
+          (at labels this)
+          pc next
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to t.view ≡ address
+      → CanWrite this h address (width_bytes width)
+      → (let word = W.wrap this.host.plugin.word (W.wrap this.host.plugin.word number) in
+          At aim tree h next (copying t word (W.write t.bytes address (width_bytes width) word)))
+      → At aim tree h pc t
+  unfolding permits readable_all registers_after memory_after counter_after is_plain
+  run_store_word number width to address {next = next} {t = t} code to_base to_at can_write rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let k = width_bytes width in
+      let word = W.wrap w (W.wrap w number) in
+      let s1 = loaded r0 word t in
+      let new = W.write t.bytes address k word in
+      let at_target : effective w to s1.view ≡ address =
+        same_effective w to t.view r0 word to_base ∙ to_at in
+      let after_store : copying t word new ≡ after_op p (store width to.base to.offset r0) next s1 =
+        rw (at_target, put-same t.view r0 word) refl in
+      let writable : (i : ℕ)
+          → i < k
+          → is_writable this.host.setting h.shared.memory h.touched (address + i) ≡ true =
+        λ i is_inside. can_write (address + i) (omega only) (omega only is_inside) in
+      let stored : At aim tree h code.middle s1 = record {
+        from = assume_valid λ valid.
+            run_is code.rest refl
+              (rw (at_target,
+                  fits_of_each {this = this} _ address k (write_below {this = this} valid)
+                    (width_positive width) writable) (
+                all_below_of_forall k
+                  (λ i. is_writable this.host.setting h.shared.memory h.touched (address + i))
+                  writable))
+              (forget_instruction (same_core after_store rest.from));
+      } in
+      let after_load : s1 ≡ after_op p (constant r0 (W.wrap w number)) code.middle t = refl in
+      record {
+        from = run_is code.first refl refl (forget_instruction (same_core after_load stored.from));
+      }
+
+  -- Code that changes only bytes of the home, and `r0`, keeps the target being built.
+  still_building : {some_bytes : ℕ → ℕ} (t : Core) (junk : ℕ) (bytes : ℕ → ℕ) (start count : ℕ)
+      → IsWellFormedOn this.host.plugin.target this.host.setting h.shared.memory some_bytes
+      → IsBuilding t
+      → home ≤ start
+      → start + count ≤ home + place_size this target
+      → ((a : ℕ) → (a < start) ⊎ (start + count ≤ a) → bytes a ≡ t.bytes a)
+      → IsBuilding (copying t junk bytes)
+  still_building t junk bytes start count well_formed ready is_after is_before keeps =
+      let part = range home (place_size this target) in
+      let changes = λ (a : ℕ).
+        by_test (ltb a start) (λ below. inl (keeps a (inl (grind_qf only below))))
+          λ not_below.
+            by_test (ltb a (start + count))
+              (λ is_in.
+                let within : (start ≤ a) × (a < start + count) = grind_qf only (not_below, is_in) in
+                let inside_a = of_in_part part a (omega only (within, is_after, is_before)) in
+                inr (inr inside_a, (local_is_own ready.frame target a can_hold.exists inside_a).1))
+              λ above. inl (keeps a (inr (grind_qf only above))) in
+      ready_loaded r0 junk r0_is_scratch (record {
+        frame =
+            with_written ready.frame well_formed target can_hold.exists (without locals target)
+              bytes changes (λ _ _ found _. found)
+              λ v found. absurd (not_target_of locals target target found refl);
+        has_sp = ready.has_sp;
+        has_fp = ready.has_fp;
+      })
+
+  -- The tag's bytes are the variant's number.
+  abbrev pub HasTag : (bytes : ℕ → ℕ) → Type 0
+  HasTag bytes =
+      (number i : ℕ)
+      → tag_for (the_declarations this) ty variant ≡ some number
+      → i < (tag_bytes (the_declarations this) ty).size
+      → bytes (home + ((tag_bytes (the_declarations this) ty).start + i)) ≡ byte_of number i
+
+  tags : HasTags this.plan.shapes (the_declarations this) shape ty
+  tags = this.has_shapes.tags shape ty describes (
+      omega only
+        (has_variant (the_declarations this) (fit_of this).is_little ty variant values is_typed))
+
+  -- The variant's number in its tag.
+  store_tag : (number : ℕ) {pc next : ℕ} {t : Core}
+      → AtTag {p = this.host.plugin} this.plan
+          (home_of {p = this.host.plugin} this.plan target)
+          shape
+          (λ width to. LoadWord {p = this.host.plugin} r0 number ▹ Store width to r0)
+          (at labels this)
+          pc next
+      → tag_for (the_declarations this) ty variant ≡ some number
+      → 0 < tag_size {p = this.host.plugin} this.plan shape
+      → IsBuilding t
+      → AllFields t.bytes
+      → ((u : Core) → IsBuilding u → AllFields u.bytes → HasTag u.bytes → At aim tree h next u)
+      → At aim tree h pc t
+  store_tag number {t = t} code has_number positive ready all rest =
+      let w = this.host.plugin.word in
+      let declarations = the_declarations this in
+      let exists = can_hold.exists in
+      let tag = this.plan.shapes.tag shape in
+      let k = width_bytes (tag_width tag.size) in
+      let (k_is, in_word) = code.fact in
+      let tag_is : tag ≡ tag_bytes declarations ty = tags.bytes in
+      let start_is : tag.start ≡ (tag_bytes declarations ty).start =
+        ap (λ (it : Range). it.start) tag_is in
+      let size_is : tag.size ≡ (tag_bytes declarations ty).size =
+        ap (λ (it : Range). it.size) tag_is in
+      let tag_inside = tag_is_inside declarations ty has_layout in
+      let inside : tag.start + k ≤ place_size this target =
+        omega only (k_is, start_is, size_is, tag_inside, whole_fits) in
+      let address = home + tag.start in
+      let to = plus w (home_of {p = this.host.plugin} this.plan target) tag.start in
+      let limit = frame_is_addressable ready in
+      let part = range home (place_size this target) in
+      let last = address + k - 1 in
+      let (_, last_below) =
+        local_is_own ready.frame target last exists
+          (of_in_part part last (omega only (positive, k_is, inside))) in
+      let at_home : effective w (home_of {p = this.host.plugin} this.plan target) t.view ≡ home =
+        home_at target exists (omega only (positive, k_is, inside)) ready in
+      let to_at : effective w to t.view ≡ address =
+        effective-plus w (home_of {p = this.host.plugin} this.plan target) t.view tag.start
+          (omega only (at_home, last_below, limit, positive, k_is))
+        ∙ ap (λ e. e + tag.start) at_home in
+      let to_base : ¬ (to.base ≡ r0) =
+        λ e. cc only (home_base {this = this} {scope = scope} target, e) in
+      record {
+        from = assume_valid λ valid.
+            let can_write : CanWrite this h address k = λ a low high. grind_qf only (
+              private_of_frame ready.frame _ valid.well_formed a (
+                inl
+                  (local_is_own ready.frame target a exists
+                    (of_in_part part a (omega only (low, high, inside)))).0)) in
+            (run_store_word number (tag_width tag.size) to address code.code to_base to_at can_write
+              let word = W.wrap w (W.wrap w number) in
+                let new = W.write t.bytes address k word in
+                let keeps = λ (a : ℕ) (outside : (a < address) ⊎ (address + k ≤ a)).
+                  written-outside t.bytes address k word a outside in
+                let all_new : AllFields new = λ index value a has_value is_field.
+                  let (fills, _) = field_part index value a has_value is_field in
+                  let apart = ranges_apart _ _ (
+                    field_avoids_tag declarations (fit_of this).is_little ty variant values is_typed
+                      index number a has_number is_field) in
+                  holds_moves _ (all index value a has_value is_field) λ i is_early.
+                    keeps (home + (a.0 + i)) (
+                      either_side (home + (a.0 + i)) address k λ inside_it.
+                        omega only (inside_it, apart, is_early, fills, k_is, start_is, size_is)) in
+                let has_tag : HasTag new = λ n i has_n is_early.
+                  let same_n : number ≡ n = cc only (sym has_number ∙ has_n) in
+                  let at_i : home + ((tag_bytes declarations ty).start + i) ≡ address + i =
+                    omega only start_is in
+                  ap new at_i
+                  ∙ written-inside t.bytes address k word i (omega only (is_early, k_is, size_is))
+                  ∙ wrap_bytes w (W.wrap w number) i (omega only (is_early, size_is, in_word))
+                  ∙ wrap_bytes w number i (omega only (is_early, size_is, in_word))
+                  ∙ ap (λ m. byte_of m i) same_n in
+                rest (copying t word new)
+                  (still_building t word new address k valid.well_formed ready (omega only)
+                    (omega only inside) keeps)
+                  all_new has_tag).from;
+      }
+
+  write_tag : {pc next : ℕ} {t : Core}
+      → WriteTag {p = this.host.plugin} this.plan
+          (home_of {p = this.host.plugin} this.plan target)
+          shape
+          (this.plan.shapes.tag_of_variant shape variant)
+          (at labels this)
+          pc next
+      → IsBuilding t
+      → AllFields t.bytes
+      → ((u : Core) → IsBuilding u → AllFields u.bytes → HasTag u.bytes → At aim tree h next u)
+      → At aim tree h pc t
+  write_tag {pc} {next} {t} code ready all rest =
+      let declarations = the_declarations this in
+      let is_counted =
+        has_variant declarations (fit_of this).is_little ty variant values is_typed in
+      let number_is : this.plan.shapes.tag_of_variant shape variant
+          ≡ tag_for declarations ty variant =
+        tags.number variant (omega only (is_counted, tags.count)) in
+      by_number (tag_for declarations ty variant) refl (
+        subst
+          (λ found.
+            WriteTag {p = this.host.plugin} this.plan
+              (home_of {p = this.host.plugin} this.plan target) shape found (at labels this) pc
+              next)
+          number_is code)
+    where
+      by_size : (number : ℕ) (b : Bool)
+          → tag_for (the_declarations this) ty variant ≡ some number
+          → eqb (tag_size {p = this.host.plugin} this.plan shape) 0 ≡ b
+          → When
+              (not b)
+              (AtTag {p = this.host.plugin} this.plan
+                (home_of {p = this.host.plugin} this.plan target)
+                shape
+                λ width to. LoadWord {p = this.host.plugin} r0 number ▹ Store width to r0)
+              (at labels this)
+              pc next
+          → At aim tree h pc t
+      by_size _ true _ is_zero code' =
+          let size_is : tag_size {p = this.host.plugin} this.plan shape
+              ≡ (tag_bytes (the_declarations this) ty).size =
+            ap (λ (it : Range). it.size) tags.bytes in
+          let empty : tag_size {p = this.host.plugin} this.plan shape ≡ 0 = grind_qf only is_zero in
+          at_address code'
+            (rest t ready all λ _ i _ is_early. absurd (omega only (is_early, size_is, empty)))
+      by_size number false has_number not_zero code' =
+          store_tag number code' has_number (grind_qf only not_zero) ready all rest
+
+      by_number : (found : Option ℕ)
+          → tag_for (the_declarations this) ty variant ≡ found
+          → WriteTag {p = this.host.plugin} this.plan
+              (home_of {p = this.host.plugin} this.plan target)
+              shape found
+              (at labels this)
+              pc next
+          → At aim tree h pc t
+      by_number none has_none code' =
+          at_address code' (rest t ready all λ _ _ has _. absurd (cc only (sym has_none ∙ has)))
+      by_number (some number) has_number code' =
+          by_size number (eqb (tag_size {p = this.host.plugin} this.plan shape) 0) has_number refl
+            code'
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub construct_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (whole : Ty)
+      (variant : ℕ) (sources : List Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.construct whole variant sources)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to
+          (Mir.assign local (Mir.construct whole variant sources))
+  construct_performs aim here from to local whole variant sources code locals h s rest ready after =
+      along (bind_assoc _ _ rest) (
+        by_option (concrete (the_context this) whole) (λ is_none. rw is_none if_fault)
+          λ ty has_ty. rw has_ty (
+            by_option (traverse (read (the_context this) locals) sources)
+              (λ is_none. rw is_none if_fault)
+              λ values has_values. rw has_values (
+                along (pure-bind (aggregate ty variant (to_values values)) next)
+                  (finish_by local _ locals rest λ can_hold. build ty values has_values can_hold))))
+    where
+      next : Value → Computation
+      next value =
+          finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest
+
+      if_fault : At aim (run_action none >>= next) h from s
+      if_fault = along (fault-bind next) at_fault
+
+      build : (ty : Concrete) (values : List Value)
+          → traverse (read (the_context this) locals) sources ≡ some values
+          → CanHold this local (aggregate ty variant (to_values values))
+          → At aim
+              (rest (normally (update locals local (aggregate ty variant (to_values values)))))
+              h from s
+      build ty values has_values can_hold =
+          let value = aggregate ty variant (to_values values) in
+          let tree = rest (normally (update locals local value)) in
+          let declarations = the_declarations this in
+          let exists = can_hold.exists in
+          let (size, shape, is_fixed, tag_code) =
+            variant_code {p = this.host.plugin} this.plan local variant code.rest in
+          let old_can_hold : (old : Value) → locals local ≡ some old → CanHold this local old =
+            λ old found. (ready.frame.has_values local old found).can_hold in
+          let are =
+            are_fields (read (the_context this) locals) (get_elem? values) sources values 0
+              has_values λ more. ap (get_elem? values) (omega only) in
+          record {
+            from = assume_valid λ valid.
+                let starting : Ready here.scope here.scope.bottom (without locals local) h.shared
+                    s =
+                  record {
+                    frame =
+                        with_written ready.frame valid.well_formed local exists
+                          (without locals local) s.bytes (λ _. inl refl)
+                          (λ l _ found _. without-found locals local l found)
+                          λ v found. absurd (not_target_of locals local local found refl);
+                    has_sp = ready.has_sp;
+                    has_fp = ready.has_fp;
+                  } in
+                (run_fields labels this {aim = aim} {tree = tree} {h = h}
+                  {at_sp = here.scope.bottom} here.scope locals local ty variant values can_hold
+                  size shape is_fixed old_can_hold sources 0 code.first are starting
+                  (λ _ _ _ is_before. absurd (omega only is_before))
+                  λ u ready_u all_u.
+                    write_tag labels this {aim = aim} {tree = tree} {h = h}
+                      {at_sp = here.scope.bottom} here.scope locals local ty variant values can_hold
+                      size shape is_fixed tag_code ready_u all_u
+                      λ t ready_t all_t has_tag. record {
+                        from = assume_valid λ valid_t.
+                            let home = home_address this local in
+                            let fits =
+                              whole_fits labels this {aim = aim} {tree = tree} {h = h}
+                                {at_sp = here.scope.bottom} here.scope locals local ty variant
+                                values can_hold size shape is_fixed in
+                            let has_value : HasValue here.scope h.shared t.bytes local value =
+                              record {
+                                can_hold = can_hold;
+                                fits = fits;
+                                holds =
+                                    holds_of_fields declarations (fit_of this).is_little ty variant
+                                      values
+                                      (is_typed labels this {aim = aim} {tree = tree} {h = h}
+                                        {at_sp = here.scope.bottom} here.scope locals local ty
+                                        variant values can_hold size shape is_fixed)
+                                      (DescribedIn this) h.shared.memory (λ i. t.bytes (home + i))
+                                      (λ i is_inside.
+                                        live_is_small {this = this} (known_of {this = this} valid_t)
+                                          (home + i)
+                                          (own_is_live {this = this} ready_t (home + i)
+                                            (local_is_own ready_t.frame local (home + i) exists (
+                                              of_in_part (range home (place_size this local))
+                                                (home + i) (omega only (is_inside, fits)))).0))
+                                      all_t has_tag;
+                                is_extended =
+                                    λ is_scalar. absurd (cc only (rw is_fixed at is_scalar));
+                              } in
+                            let finished : Ready here.scope here.scope.bottom
+                                (update locals local value) h.shared t =
+                              record {
+                                frame =
+                                    with_written ready_t.frame valid_t.well_formed local exists
+                                      (update locals local value) t.bytes (λ _. inl refl)
+                                      (λ l v found differ.
+                                        without-other locals local l differ
+                                          (update-other locals local value l v found differ))
+                                      λ v found.
+                                        subst (λ it. HasValue here.scope h.shared t.bytes local it)
+                                          (update-same locals local value v found) has_value;
+                                has_sp = ready_t.has_sp;
+                                has_fp = ready_t.has_fp;
+                              } in
+                            (after (update locals local value) h t finished).from;
+                      }).from;
+          }

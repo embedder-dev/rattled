@@ -1,0 +1,145 @@
+-- Where the homes are, and that they are apart: the core's counterpart of the frame facts at the
+-- end of baseline's `lemmas/Invariant.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Ops use sp, word_bytes
+from RattleCoreRefinement.Activation use Activation, entry_core, frame_base, word
+from RattleCoreRefinement.Codegen use IsScalar
+from RattleCoreRefinement.Convention use arguments_size, arguments_start, stack_top
+from RattleCoreRefinement.Frame use
+    Plan, depth_after, home_size, is_parameter, local_repr, locals_depth, parameter_offset
+from RattleCoreRefinement.Invariant use
+    Prepared, arguments_top, home_address, stack_limit
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Syntax use Local, local_types
+from native.List use length
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (plan : Plan) where
+  pub depth_after-suc : (local : Local)
+      → depth_after plan (suc local)
+        ≡ depth_after plan local
+          + cond (is_parameter plan local) 0 (home_size plan.word (local_repr plan local))
+  unfolding depth_after
+  depth_after-suc _ = refl
+
+  pub depth_grows : (a b : ℕ) → a ≤ b → depth_after plan a ≤ depth_after plan b
+  depth_grows a zero is_less = grind_qf only is_less
+  depth_grows a (suc b) is_less =
+      by_equality a (suc b) (λ same. omega only (ap (depth_after plan) same))
+        λ differ. omega only (depth_grows a b (omega only (is_less, differ)), depth_after-suc b)
+
+  pub parameter_offset-suc : (local : Local)
+      → parameter_offset plan (suc local)
+        ≡ parameter_offset plan local + home_size plan.word (local_repr plan local)
+  unfolding parameter_offset
+  parameter_offset-suc _ = refl
+
+  pub offset_grows : (a b : ℕ) → a ≤ b → parameter_offset plan a ≤ parameter_offset plan b
+  offset_grows a zero is_less = grind_qf only is_less
+  offset_grows a (suc b) is_less =
+      by_equality a (suc b) (λ same. omega only (ap (parameter_offset plan) same))
+        λ differ. omega only (offset_grows a b (omega only (is_less, differ)), parameter_offset-suc b)
+
+  -- A variable's home is below `fp`, under the ones before it.
+  pub variable_depth : (local : Local)
+      → is_parameter plan local ≡ false
+      → depth_after plan (suc local)
+        ≡ depth_after plan local + home_size plan.word (local_repr plan local)
+  variable_depth local is_variable =
+      depth_after-suc local
+      ∙ ap (λ it. depth_after plan local
+          + cond it 0 (home_size plan.word (local_repr plan local))) is_variable
+
+mod _ (this : Activation) where
+  abbrev pub place_size : Local → ℕ
+  place_size local = home_size this.plan.word (local_repr this.plan local)
+
+  pub scalar_size : (local : Local)
+      → IsScalar (local_repr this.plan local)
+      → place_size local ≡ word this
+  scalar_size local is_scalar = ap (home_size this.plan.word) is_scalar ∙ ap word_bytes this.has_word
+
+mod _ {this : Activation} (prepared : Prepared this) where
+  pub entry_sp : (entry_core this).view sp ≡ stack_top this.host.plugin this.host.setting this.start.cpu
+  entry_sp = refl
+
+  pub same_word : word_bytes this.plan.word ≡ word this
+  same_word = ap word_bytes this.has_word
+
+  -- The parts of the frame, from the lowest up.
+  pub frame_order :
+      (this.host.setting.stack.start + this.spare ≤ stack_limit this)
+      × (stack_limit this + this.plan.greatest_depth ≤ frame_base this)
+      × (locals_depth this.plan ≤ this.plan.greatest_depth)
+      × (frame_base this + 2 * word this
+          ≡ arguments_start this.host.plugin this.host.setting this.start.cpu)
+      × (arguments_top this
+          ≡ frame_base this + 2 * word this + parameter_offset this.plan (length this.plan.f.parameters))
+  frame_order = omega only (this.has_room, prepared.fits, prepared.has_locals,
+      prepared.has_arguments, entry_sp,
+      ap (λ w. arguments_size w this.host.setting.program.declarations this.site.arguments)
+        this.has_word)
+
+  pub parameter_home : (local : Local)
+      → is_parameter this.plan local ≡ true
+      → home_address this local
+        ≡ frame_base this + (2 * word_bytes this.plan.word + parameter_offset this.plan local)
+  parameter_home local is_param = rw is_param refl
+
+  pub variable_home : (local : Local)
+      → is_parameter this.plan local ≡ false
+      → home_address this local ≡ frame_base this - depth_after this.plan (suc local)
+  variable_home local is_variable = rw is_variable refl
+
+  -- A variable's home is below `fp` and among the locals; a parameter's is among the arguments.
+  pub place_facts : (local : Local)
+      → local < length (local_types this.plan.f)
+      → ((is_parameter this.plan local ≡ false)
+          × ((frame_base this ≤ home_address this local + locals_depth this.plan)
+            × (home_address this local + place_size this local ≤ frame_base this)
+            × (home_address this local + depth_after this.plan (suc local) ≡ frame_base this)
+            × (depth_after this.plan (suc local) ≤ locals_depth this.plan)))
+        ⊎ ((is_parameter this.plan local ≡ true)
+          × ((frame_base this + 2 * word this ≤ home_address this local)
+            × (home_address this local + place_size this local ≤ arguments_top this)
+            × (home_address this local
+                ≡ frame_base this + 2 * word this + parameter_offset this.plan local)))
+  place_facts local exists =
+      by_test (is_parameter this.plan local)
+        (λ is_param.
+          let is_early : local < length this.plan.f.parameters = grind_qf only is_param in
+          inr (is_param,
+            omega only (parameter_home local is_param, same_word, frame_order,
+              parameter_offset-suc this.plan local,
+              offset_grows this.plan (suc local) (length this.plan.f.parameters) is_early)))
+        λ is_variable.
+          let bounded = depth_grows this.plan (suc local) (length (local_types this.plan.f)) exists in
+          inl (is_variable,
+            omega only (variable_home local is_variable, variable_depth this.plan local is_variable,
+              bounded, frame_order))
+
+  -- Two homes don't overlap.
+  pub homes_are_apart : (a b : Local)
+      → a < b
+      → b < length (local_types this.plan.f)
+      → (home_address this a + place_size this a ≤ home_address this b)
+        ⊎ (home_address this b + place_size this b ≤ home_address this a)
+  homes_are_apart a b is_less exists =
+      let a_exists : a < length (local_types this.plan.f) = omega only (is_less, exists) in
+      elim (place_facts a a_exists) [
+        | inl first ↦ elim (place_facts b exists) [
+          | inl second ↦
+              inr (omega only (first, second, depth_grows this.plan (suc a) b is_less,
+                variable_depth this.plan b second.0))
+          | inr second ↦ inl (omega only (first, second))
+        ]
+        | inr first ↦ elim (place_facts b exists) [
+          | inl second ↦ inr (omega only (first, second))
+          | inr second ↦
+              inl (omega only (first, second, parameter_offset-suc this.plan a,
+                offset_grows this.plan (suc a) b is_less))
+        ]
+      ]

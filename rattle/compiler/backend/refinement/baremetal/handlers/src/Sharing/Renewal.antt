@@ -1,0 +1,573 @@
+-- The innermost context synchronizes: it lets go of what it has touched, and takes a new picture.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleBaremetalHandlers.Picture use Misses, covers, touches, writes_to
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals, shared_after
+from RattleBaremetalHandlers.Sharing.Effect use Effect, formed_reshaped
+from RattleBaremetalHandlers.Sharing.Pictured use innermost_view
+from RattleBaremetalHandlers.Sharing.Quiet use quiet_effect
+from RattleBaremetalHandlers.Sharing.Scene use
+    Core, Formed, Global, HasBytes, HasImage, IsCurrent, Layout, Local, Present, SamePlace, Shared,
+    is_dead_for, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use Hides, of_context, same_context
+from RattleFunction.Agreement use
+    Agree, Encodes, has_byte, is_private, is_real, is_visible, limit_is_low
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_found, by_equality, by_test
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Byte, Provenance, uninit
+from RattleMachine.History use Access
+from RattleMemory.Memory use Block, Memory, ThreadId, holds_static
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use
+    assigned_at, assigned_off, both_true, either_true, never_both, not_both, one_true
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, KeepsReal, SameShape, agree_at, agree_each, becomes_each, block_at, block_mapped,
+    encodes_grows, in_holes, own_part_at, own_view, same_own_view, shape_has, some_has, which_has
+from RattleThreads.Proofs.Sharing.Words use Alike
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+written_is_touched : (accesses : List Access) (block : BlockId) (address : ℕ)
+    → writes_to accesses block address ≡ true
+    → touches accesses block address ≡ true
+written_is_touched [] _ _ wrote = wrote
+written_is_touched (first ∷ rest) block address wrote =
+    elim (either_true (first.writes && covers first.location block address) _ wrote) [
+      | inl here ↦ rw (both_true first.writes _ here).1 refl
+      | inr later ↦ one_true _ _ (inr (written_is_touched rest block address later))
+    ]
+
+abbrev pub released : Global → ThreadId → Global
+released g me = record g { held = assigned g.held me [] }
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  -- What another context holds, this one hasn't seen.
+  pub held_is_missed :
+      {g : Global} (core : Core target setting Describes g) (id other : ThreadId) (block : BlockId)
+      (address : ℕ)
+      → ¬ (id ≡ other)
+      → writes_to (g.held other) block address ≡ true
+      → Misses g.known.history id block address
+  held_is_missed {g} core id other block address differs wrote =
+      let found = any_found _ (g.held other) wrote in
+      let hidden = core.keeps.hides other found.0 found.1 found.2 in
+      let parts = both_true found.1.writes _ found.3 in
+      (hidden.number, found.1, hidden.found, parts.0, parts.1,
+        hidden.is_secret (of_context id) λ same. differs (same_context id other same))
+
+  -- ## Below `sp` lies no block
+
+  pub clear_below : {memory other : Memory} {own : Local}
+      → Formed target (on_stack setting own.stack) memory
+      → ((block : BlockId)
+          → own_view (on_stack setting own.stack) (block_at memory block)
+            ≡ own_view (on_stack setting own.stack) (block_at other block))
+      → IsShieldedAt (on_stack setting own.stack) other own.sp
+      → (g : Global) (block : BlockId) (address : ℕ)
+      → is_dead_for target setting Describes g own address ≡ true
+      → ¬ (has_byte address (block_at memory block) ≡ true)
+  clear_below {memory} {other} {own} formed views shielded _ block address dead has =
+      let inner = on_stack setting own.stack in
+      let it = block_at memory block in
+      let on_it : in_range own.stack address ≡ true =
+        grind only (dead, shielded.above, shielded.below) in
+      let fine = formed.fine block in
+      let mine = fine.is_owned address (both_true (is_real it) _ has).1 (rw on_it refl) in
+      let live : it.live ≡ true = grind_qf only has in
+      let seen =
+        by_test (is_real it)
+          (λ real.
+            shielded.blocks block (record it { contents = λ _. uninit; exposed = false })
+              (own_part_at inner other block ∙ sym (views block) ∙ rw (live, mine, real) refl))
+          λ hidden. absurd (grind_qf only (has, hidden)) in
+      let limit = limit_is_low target in
+      let low = fine.is_low address has in
+      grind only (seen, has, dead, low.1, limit, shielded.below)
+
+  mod _ {g : Global} {me : ThreadId} {own : Local}
+      (present : Present target setting Describes g me own) where
+    abbrev inner : Setting
+    inner = on_stack setting own.stack
+
+    pub touched_is_current : (block : BlockId) (address : ℕ)
+        → touches own.touched block address ≡ true
+        → has_byte address (block_at g.memory block) ≡ true
+        → (has_byte address (block_at own.memory block) ≡ true)
+          × IsCurrent target setting Describes g own block address
+    touched_is_current block address touched has =
+        let place = present.places block (present.touched_visible block address touched) in
+        let had : has_byte address (block_at own.memory block) ≡ true =
+          grind_qf only (has, place.addresses, place.live, place.holes address) in
+        (had,
+          elim (present.contents block address has (grind_qf only had)) [
+            | inl (_, _, untouched) ↦ absurd (never_both touched untouched)
+            | inr current ↦ current
+          ])
+
+  -- ## Letting go
+
+  mod _ {g : Global} {me : ThreadId} {own : Local} (core : Core target setting Describes g)
+      (present : Present target setting Describes g me own)
+      (innermost : (id : ThreadId) (stack : Range) → g.stacks id ≡ some stack → id ≤ me)
+      (agrees : Agree Describes own.memory own.bytes)
+      (shielded : IsShieldedAt (on_stack setting own.stack) own.memory own.sp) where
+    abbrev outer : Setting
+    outer = on_stack setting own.stack
+
+    views : (block : BlockId)
+        → own_view outer (block_at g.memory block) ≡ own_view outer (block_at own.memory block)
+    views = innermost_view target setting Describes g own present innermost
+
+    clear : (block : BlockId) (address : ℕ)
+        → is_dead_for target setting Describes g own address ≡ true
+        → ¬ (has_byte address (block_at g.memory block) ≡ true)
+    clear = clear_below {own = own} present.really_formed views shielded g
+
+    keeps_places : KeepsReal own.memory g.memory
+    keeps_places block real =
+        (λ i. is_real (record (block_at g.memory block) {
+          addresses = (present.places block (rw real refl)).addresses i;
+        }))
+        ∙ real
+
+    caught_up : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → writes_to (g.held me) block address ≡ true
+        → Encodes Describes g.memory ((block_at g.memory block).contents address) (g.ram address)
+    caught_up block address has wrote =
+        let touched =
+          written_is_touched own.touched block address
+            (sym (ap (λ list. writes_to list block address) present.has_held) ∙ wrote) in
+        let seen = touched_is_current present block address touched has in
+        let same_byte : own.bytes address ≡ g.ram address = elim seen.1.1 [
+          | inl dead ↦ absurd (clear block address dead has)
+          | inr same ↦ same
+        ] in
+        transport (λ i. Encodes Describes g.memory (seen.1.0 i) (same_byte i))
+          (encodes_grows {Old = Describes} {New = Describes} own.memory g.memory (λ _ it. it)
+            keeps_places _ _ (agree_at Describes own.memory own.bytes agrees block address seen.0))
+
+    pub core_released : Core target setting Describes (released g me)
+    core_released =
+        let held_by : (P : List Access → Type 0) (id : ThreadId)
+            → P []
+            → P (g.held id)
+            → P (assigned g.held me [] id) =
+          λ P id empty full.
+            by_equality id me (λ same. subst P (sym (assigned_at g.held [] same)) empty)
+              λ differs. subst P (sym (assigned_off g.held [] differs)) full in
+        record {
+          layout = core.layout;
+          encodes = λ block address has. elim (core.encodes block address has) [
+            | inr encodes ↦ inr encodes
+            | inl (id, wrote) ↦
+                by_equality id me
+                  (λ same. inr (
+                    caught_up block address has
+                      (sym (ap (λ it. writes_to (g.held it) block address) same) ∙ wrote)))
+                  λ differs. inl (id,
+                    ap (λ list. writes_to list block address) (assigned_off g.held [] differs)
+                      ∙ wrote)
+          ];
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          keeps = record {
+            hides = λ id.
+                held_by
+                  (λ list.
+                    (index : ℕ) (it : Access)
+                    → get_elem? list index ≡ some it
+                    → Hides g.known id it)
+                  id (λ _ it found. absurd (not_both refl found)) (core.keeps.hides id);
+            bounded = core.keeps.bounded;
+          };
+          latest = core.latest;
+          held_writable = λ id block address.
+              held_by
+                (λ list.
+                  writes_to list block address ≡ true → (block_at g.memory block).writable ≡ true)
+                id (λ never. absurd (false≢true never)) (core.held_writable id block address);
+          apart = λ id other block address differs.
+              held_by
+                (λ list.
+                  writes_to list block address ≡ true
+                  → touches (assigned g.held me [] other) block address ≡ false)
+                id (λ never. absurd (false≢true never))
+                λ wrote.
+                  held_by (λ list. touches list block address ≡ false) other refl
+                    (core.apart id other block address differs wrote);
+          unborn = λ id none_yet. held_by (λ list. list ≡ []) id refl (core.unborn id none_yet);
+        }
+
+  -- ## A new picture is memory as it is, but for the bytes that other contexts may be writing
+
+  mod _ {g : Global} (core : Core target setting Describes g) {me : ThreadId} {own : Local}
+      (formed : Formed target (on_stack setting own.stack) g.memory) where
+    abbrev IsClean : BlockId → (address : ℕ) → Type 0
+    IsClean block address =
+        Encodes Describes g.memory ((block_at g.memory block).contents address) (g.ram address)
+
+    abbrev IsDirty : BlockId → (address : ℕ) → Type 0
+    IsDirty block address = (id : ThreadId) × (writes_to (g.held id) block address ≡ true)
+
+    sort_byte : (address : ℕ)
+        → (is_clean : Bool) × ((block : BlockId)
+            → has_byte address (block_at g.memory block) ≡ true
+            → cond is_clean (IsClean block address) (IsDirty block address))
+    sort_byte address =
+        by_test (any (has_byte address) g.memory)
+          (λ has.
+            let found = which_has g.memory address has in
+            elim (core.encodes found.0 address found.1) [
+              | inl dirty ↦ (false,
+                  λ block also.
+                    subst (λ it. IsDirty it address)
+                      (formed.disjoint found.0 block address found.1 also) dirty)
+              | inr clean ↦ (true,
+                  λ block also.
+                    subst (λ it. IsClean it address)
+                      (formed.disjoint found.0 block address found.1 also) clean)
+            ])
+          λ has_not. (true,
+            λ block has. absurd (false≢true (sym has_not ∙ some_has g.memory block address has)))
+
+    abbrev blanked : Block → Block
+    blanked block = record block {
+      contents =
+          cond (is_real block)
+            (λ address. cond (sort_byte address).0 (block.contents address) uninit) block.contents;
+    }
+
+    pub picture_of : Memory
+    picture_of = map blanked g.memory
+
+    picture_at : (block : BlockId) → block_at picture_of block ≡ blanked (block_at g.memory block)
+    unfolding picture_of
+    picture_at block = block_mapped blanked g.memory block refl
+
+    pub picture_shape :
+        (block : BlockId) → SameShape (block_at g.memory block) (block_at picture_of block)
+    picture_shape block = record {
+      kind = λ i. (picture_at block i).kind;
+      addresses = λ i. (picture_at block i).addresses;
+      live = λ i. (picture_at block i).live;
+      writable = λ i. (picture_at block i).writable;
+      holes = λ i. (picture_at block i).holes;
+    }
+
+    pub picture_view : (outer : Setting) (block : BlockId)
+        → own_view outer (block_at picture_of block) ≡ own_view outer (block_at g.memory block)
+    picture_view outer block =
+        same_own_view outer _ _ (picture_shape block) λ _ hidden. picture_at block ∙ rw hidden refl
+
+    pub picture_is_real : KeepsReal g.memory picture_of
+    picture_is_real block real = ap is_real (picture_at block) ∙ real
+
+    picture_byte : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (((block_at picture_of block).contents address
+              ≡ (block_at g.memory block).contents address)
+            × IsClean block address)
+          ⊎ (((block_at picture_of block).contents address ≡ uninit) × IsDirty block address)
+    picture_byte block address has =
+        let real : is_real (block_at g.memory block) ≡ true = grind_qf only has in
+        by_cases (sort_byte address).0 ((λ i. (picture_at block i).contents address) ∙ rw real refl)
+          ((sort_byte address).1 block has)
+      where
+        by_cases : (is_clean : Bool)
+            → (block_at picture_of block).contents address
+              ≡ cond is_clean ((block_at g.memory block).contents address) uninit
+            → cond is_clean (IsClean block address) (IsDirty block address)
+            → (((block_at picture_of block).contents address
+                  ≡ (block_at g.memory block).contents address)
+                × IsClean block address)
+              ⊎ (((block_at picture_of block).contents address ≡ uninit) × IsDirty block address)
+        by_cases true same clean = inl (same, clean)
+        by_cases false blank dirty = inr (blank, dirty)
+
+    -- Below `sp` the context has what it had, and nothing reads that.
+    abbrev pub new_bytes : (address : ℕ) → ℕ
+    new_bytes address =
+        cond (is_dead_for target setting Describes g own address) (own.bytes address)
+          (g.ram address)
+
+    new_byte : (address : ℕ)
+        → (is_dead_for target setting Describes g own address ≡ true)
+          ⊎ (new_bytes address ≡ g.ram address)
+    new_byte address =
+        by_test (is_dead_for target setting Describes g own address) inl
+          λ alive. inr (rw alive refl)
+
+    pub picture_agrees :
+        ((block : BlockId) (address : ℕ)
+          → is_dead_for target setting Describes g own address ≡ true
+          → ¬ (has_byte address (block_at g.memory block) ≡ true))
+        → Agree Describes picture_of new_bytes
+    picture_agrees clear = agree_each Describes picture_of new_bytes λ block address also.
+        let has = sym (shape_has (picture_shape block) address) ∙ also in
+        let same_byte : new_bytes address ≡ g.ram address = elim (new_byte address) [
+          | inl dead ↦ absurd (clear block address dead has)
+          | inr same ↦ same
+        ] in
+        let Means : Byte → Type 0 = λ it. Encodes Describes picture_of it (new_bytes address) in
+        elim (picture_byte block address has) [
+          | inl (same, clean) ↦
+              transport (λ i. Encodes Describes picture_of (sym same i) (sym same_byte i))
+                (encodes_grows {Old = Describes} {New = Describes} g.memory picture_of (λ _ it. it)
+                  picture_is_real _ _ clean)
+          | inr (blank, _) ↦ subst Means (sym blank) tt
+        ]
+
+    picture_length : length picture_of ≡ length g.memory
+    unfolding picture_of
+    picture_length = go g.memory
+      where
+        go : (memory : Memory) → length (map blanked memory) ≡ length memory
+        go [] = refl
+        go (_ ∷ rest) = ap suc (go rest)
+
+    abbrev pub renewed : Local
+    renewed = record {
+      stack = own.stack;
+      sp = own.sp;
+      memory = picture_of;
+      touched = [];
+      bytes = new_bytes;
+    }
+
+    pub picture_is_present :
+        g.stacks me ≡ some own.stack
+        → Layout target (on_stack setting own.stack)
+        → HasBytes own.bytes
+        → HasImage setting own.bytes
+        → ((id : ThreadId) (stack : Range) → g.stacks id ≡ some stack → id ≤ me)
+        → g.held me ≡ []
+        → Present target setting Describes g me renewed
+    picture_is_present has_stack laid_out has_bytes has_image innermost holds_nothing = record {
+      has_stack = has_stack;
+      has_held = holds_nothing;
+      formed = formed_reshaped target (on_stack setting own.stack) picture_shape formed;
+      really_formed = formed;
+      laid_out = laid_out;
+      has_bytes = λ address.
+          by_test (is_dead_for target setting Describes g own address)
+            (λ dead. rw dead (has_bytes address)) λ alive. rw alive (core.has_bytes address);
+      has_image = λ address n is_byte.
+          by_test (is_dead_for target setting Describes g own address)
+            (λ dead. rw dead (has_image address n is_byte))
+            λ alive. rw alive (core.has_image address n is_byte);
+      shorter = omega picture_length;
+      places = λ block _.
+          let shape = picture_shape block in
+          record {
+            kind = sym shape.kind;
+            addresses = sym shape.addresses;
+            writable = sym shape.writable;
+            live = λ live. shape.live ∙ live;
+            holes = λ address it. (λ i. in_holes (shape.holes i) address) ∙ it;
+          };
+      views = λ block. inl (sym (picture_view (on_stack setting own.stack) block));
+      same_private = λ address _ alive. rw alive refl;
+      statics = λ block item. ap (holds_static item) (picture_at block);
+      contents = λ block address has _. elim (picture_byte block address has) [
+        | inl (same, _) ↦ inr (same, new_byte address)
+        | inr (_, (other, wrote)) ↦
+            let differs : ¬ (me ≡ other) = λ same. false≢true (
+              ap (λ list. writes_to list block address) (sym holds_nothing ∙ ap g.held same)
+              ∙ wrote) in
+            inl (held_is_missed core me other block address differs wrote,
+              core.held_writable other block address wrote, refl)
+      ];
+      constants = λ block address has _. sym (shape_has (picture_shape block) address) ∙ has;
+      claimed = λ _ _ _ never. absurd (false≢true never);
+      touched_visible = λ _ _ never. absurd (false≢true never);
+      rests = λ id stack nested has. absurd (omega only (nested, innermost id stack has));
+    }
+
+  -- ## The context synchronizes
+
+  -- Where the innermost context may take a new picture: it holds nothing, and it knows its own
+  -- stack.
+  pub record Settled (g : Global) (me : ThreadId) (own : Local) : Type 0 where
+    pub has_stack : g.stacks me ≡ some own.stack
+    pub holds_nothing : g.held me ≡ []
+    pub formed : Formed target (on_stack setting own.stack) g.memory
+    pub laid_out : Layout target (on_stack setting own.stack)
+    pub has_bytes : HasBytes own.bytes
+    pub has_image : HasImage setting own.bytes
+    pub places : (block : BlockId)
+        → is_visible (on_stack setting own.stack) (block_at own.memory block) ≡ true
+        → SamePlace (block_at own.memory block) (block_at g.memory block)
+    pub views : (block : BlockId)
+        → own_view (on_stack setting own.stack) (block_at g.memory block)
+          ≡ own_view (on_stack setting own.stack) (block_at own.memory block)
+    pub same_private : (address : ℕ)
+        → is_private (on_stack setting own.stack) own.memory address ≡ true
+        → is_dead_for target setting Describes g own address ≡ false
+        → g.ram address ≡ own.bytes address
+    pub shielded : IsShieldedAt (on_stack setting own.stack) own.memory own.sp
+
+  -- A picture just taken. It lacks only what other contexts may be writing.
+  pub record Fresh (g : Global) (me : ThreadId) (own : Local) : Type 0 where
+    pub settled : Settled g me own
+    pub alike : Alike g.memory own.memory
+    pub contents : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((block_at own.memory block).contents address
+            ≡ (block_at g.memory block).contents address)
+          ⊎ ((id : ThreadId) × (writes_to (g.held id) block address ≡ true))
+    pub bytes : (address : ℕ)
+        → is_dead_for target setting Describes g own address ≡ false
+        → own.bytes address ≡ g.ram address
+
+  mod _ {g : Global} {me : ThreadId} {own : Local} (core : Core target setting Describes g)
+      (settled : Settled g me own) where
+    pub new_picture : Local
+    new_picture = renewed core {me = me} {own = own} settled.formed
+
+    pub picture_present :
+        ((id : ThreadId) (stack : Range) → g.stacks id ≡ some stack → id ≤ me)
+        → Present target setting Describes g me new_picture
+    unfolding new_picture
+    picture_present innermost =
+        picture_is_present core settled.formed settled.has_stack settled.laid_out settled.has_bytes
+          settled.has_image innermost settled.holds_nothing
+
+    pub new_agrees : Agree Describes new_picture.memory new_picture.bytes
+    unfolding new_picture
+    new_agrees =
+        picture_agrees core {me = me} {own = own} settled.formed
+          (clear_below {own = own} settled.formed settled.views settled.shielded g)
+
+    -- What `Synchronizes` asks for.
+    pub picture_becomes :
+        Becomes
+          (on_stack setting own.stack)
+          own.memory own.bytes new_picture.memory new_picture.bytes
+    unfolding new_picture
+    picture_becomes =
+        let shape = picture_shape core {me = me} {own = own} settled.formed in
+        becomes_each (on_stack setting own.stack)
+          (λ block visible.
+            let place = settled.places block visible in
+            ((shape block).kind ∙ place.kind, (shape block).addresses ∙ place.addresses))
+          (λ block.
+            picture_view core {me = me} {own = own} settled.formed (on_stack setting own.stack)
+              block
+            ∙ settled.views block)
+          λ address private.
+            by_test (is_dead_for target setting Describes g own address) (λ dead. rw dead refl)
+              λ alive. rw alive (settled.same_private address private alive)
+
+    pub picture_is_fresh : Fresh g me new_picture
+    unfolding new_picture
+    picture_is_fresh =
+        let inner = on_stack setting own.stack in
+        let shape = picture_shape core {me = me} {own = own} settled.formed in
+        let view = picture_view core {me = me} {own = own} settled.formed in
+        record {
+          settled = record {
+            has_stack = settled.has_stack;
+            holds_nothing = settled.holds_nothing;
+            formed = settled.formed;
+            laid_out = settled.laid_out;
+            has_bytes = λ address.
+                by_test (is_dead_for target setting Describes g own address)
+                  (λ dead. rw dead (settled.has_bytes address))
+                  λ alive. rw alive (core.has_bytes address);
+            has_image = λ address n is_byte.
+                by_test (is_dead_for target setting Describes g own address)
+                  (λ dead. rw dead (settled.has_image address n is_byte))
+                  λ alive. rw alive (core.has_image address n is_byte);
+            places = λ block _. record {
+              kind = sym (shape block).kind;
+              addresses = sym (shape block).addresses;
+              writable = sym (shape block).writable;
+              live = λ live. (shape block).live ∙ live;
+              holes = λ address it. (λ i. in_holes ((shape block).holes i) address) ∙ it;
+            };
+            views = λ block. sym (view inner block);
+            same_private = λ address _ alive. rw alive refl;
+            shielded = record {
+              above = settled.shielded.above;
+              below = settled.shielded.below;
+              blocks = λ block it found.
+                  settled.shielded.blocks block it
+                    (sym (picture_becomes.same_stack_blocks block) ∙ found);
+            };
+          };
+          alike = record { shape = shape; view = view };
+          contents = λ block address has.
+              elim (picture_byte core {me = me} {own = own} settled.formed block address has) [
+                | inl (same, _) ↦ inl same
+                | inr (_, dirty) ↦ inr dirty
+              ];
+          bytes = λ address alive. rw alive refl;
+        }
+
+    pub same_stack : new_picture.stack ≡ own.stack
+    unfolding new_picture
+    same_stack = refl
+
+    pub same_sp : new_picture.sp ≡ own.sp
+    unfolding new_picture
+    same_sp = refl
+
+    pub touches_nothing : new_picture.touched ≡ []
+    unfolding new_picture
+    touches_nothing = refl
+
+    -- The step before may have changed memory.
+    pub shared_afresh : {before : Global} {locals : Locals target setting Describes} {was : Local}
+        → Shared target setting Describes before me locals
+        → locals me ≡ some was
+        → Effect target setting Describes me was.stack before g
+        → Shared target setting Describes g me (assigned locals me (some new_picture))
+    shared_afresh shared is_own_local effect =
+        shared_after target setting Describes shared is_own_local core effect (
+          picture_present λ id stack has.
+            shared.is_innermost id stack (sym (ap (λ table. table id) effect.same_stacks) ∙ has))
+
+  mod _ {g : Global} {locals : Locals target setting Describes} {me : ThreadId} {own : Local}
+      (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+      (agrees : Agree Describes own.memory own.bytes)
+      (shielded : IsShieldedAt (on_stack setting own.stack) own.memory own.sp) where
+    abbrev present : Present target setting Describes g me own
+    present = shared.present me own is_own_local
+
+    pub core_let_go : Core target setting Describes (released g me)
+    core_let_go = core_released shared.core present shared.is_innermost agrees shielded
+
+    pub settled_let_go : Settled (released g me) me own
+    settled_let_go = record {
+      has_stack = present.has_stack;
+      holds_nothing = assigned_at g.held [] refl;
+      formed = present.really_formed;
+      laid_out = present.laid_out;
+      has_bytes = present.has_bytes;
+      has_image = present.has_image;
+      places = present.places;
+      views = views shared.core present shared.is_innermost agrees shielded;
+      same_private = present.same_private;
+      shielded = shielded;
+    }
+
+    pub let_go_effect : Effect target setting Describes me own.stack g (released g me)
+    let_go_effect =
+        quiet_effect target setting Describes g.known (assigned g.held me []) present.has_stack
+          (λ _ differs. assigned_off g.held [] differs) λ _ _ _ _ missed. missed
+
+    pub shared_renewed :
+        Shared target setting Describes
+          (released g me)
+          me
+          (assigned locals me (some (new_picture core_let_go settled_let_go)))
+    shared_renewed = shared_afresh core_let_go settled_let_go shared is_own_local let_go_effect

@@ -1,0 +1,90 @@
+-- How a driver's `io` clause reads its calls as device events.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBaremetal.Device use device_read, device_write
+from RattleBaremetal.Io use Did, DidMasked, Does, DoesMasked, devices_of
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev call : String → List ℕ → ℤ → Exchange
+call name arguments result = record {
+  request = record { name = name; arguments = arguments; sent = [] };
+  received = [];
+  result = result;
+}
+
+-- One write to a set/reset register, and nothing else.
+sets_a_pin : Did [ call "device_write" [ 24, 4, 2 ] (pos 0) ] [ device_write 24 4 2 ]
+sets_a_pin = (refl, refl)
+
+-- A read's event has the value it answered, as the device's view of the trace does: here -1,
+-- which is 0xffffffff in 32 bits.
+reads_all_ones : devices_of [ call "device_read" [ 20, 4 ] (negsuc 0) ]
+    ≡ [ device_read 20 4 4294967295 ]
+reads_all_ones = refl
+
+-- Masking interrupts is a call too, so a driver that does it doesn't meet `Did`.
+masking_is_not_a_device_call :
+    Did [ call "mask_interrupts" [] (pos 0), call "device_write" [ 24, 4, 2 ] (pos 0) ]
+      [ device_write 24 4 2 ]
+    → false ≡ true
+masking_is_not_a_device_call it = it.0
+
+abbrev mask : ℤ → Exchange
+mask before = call "mask_interrupts" [] before
+
+abbrev restore : ℕ → Exchange
+restore value = call "restore_interrupts" [ value ] (pos 0)
+
+-- A read-modify-write of a shared enable register, with interrupts masked around it.
+enables_a_clock :
+    DidMasked
+      [ mask (pos 0), call "device_read" [ 140, 4 ] (pos 1), call "device_write" [ 140, 4, 3 ] (pos 0),
+        restore 0 ]
+      [ device_read 140 4 1, device_write 140 4 3 ]
+enables_a_clock = (refl, (refl, refl))
+
+-- Inside another critical section the mask replies 1, and the restore puts that back.
+nests : DidMasked [ mask (pos 1), call "device_write" [ 24, 4, 2 ] (pos 0), restore 1 ]
+    [ device_write 24 4 2 ]
+nests = (refl, (refl, refl))
+
+-- A section with no accesses in it.
+masks_nothing : DidMasked [ mask (pos 0), restore 0 ] []
+masks_nothing = (refl, (refl, refl))
+
+-- Restoring a value that the mask didn't reply would unmask a caller's section.
+unmasks_the_caller : DidMasked [ mask (pos 1), restore 0 ] [] → false ≡ true
+unmasks_the_caller it = it.0
+
+leaves_masked : DidMasked [ mask (pos 0), call "device_write" [ 24, 4, 2 ] (pos 0) ]
+    [ device_write 24 4 2 ]
+    → false ≡ true
+leaves_masked it = it.0
+
+-- Without its mask the section isn't one.
+restores_only : DidMasked [ call "device_write" [ 24, 4, 2 ] (pos 0), restore 0 ]
+    [ device_write 24 4 2 ]
+    → false ≡ true
+restores_only it = it.0
+
+-- A caller's earlier calls aren't the function's.
+after_the_caller :
+    Does [ call "device_read" [ 20, 4 ] (pos 0) ]
+      [ call "device_read" [ 20, 4 ] (pos 0), call "device_write" [ 24, 4, 2 ] (pos 0) ]
+      [ device_write 24 4 2 ]
+after_the_caller = record { calls = [ call "device_write" [ 24, 4, 2 ] (pos 0) ]; appended = refl; did = (refl, refl) }
+
+masked_after_the_caller :
+    DoesMasked [ call "device_read" [ 20, 4 ] (pos 0) ]
+      [ call "device_read" [ 20, 4 ] (pos 0), mask (pos 0), call "device_write" [ 24, 4, 2 ] (pos 0), restore 0 ]
+      [ device_write 24 4 2 ]
+masked_after_the_caller = record {
+  calls = [ mask (pos 0), call "device_write" [ 24, 4, 2 ] (pos 0), restore 0 ];
+  appended = refl;
+  did = (refl, (refl, refl));
+}

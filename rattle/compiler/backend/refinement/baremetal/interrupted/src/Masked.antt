@@ -1,0 +1,353 @@
+-- Interrupts are masked, on the way from a context's end to the hook. No handler starts any more, and
+-- a line that a device raises only stays pending. The rest of `mask_interrupts` returns to the start
+-- code, which calls the hook. MIR's core has only its last steps left: `main` returns its value, or
+-- the context that panicked aborts.
+
+use ChipThumb.Chip.{State}
+use ChipThumb.Exceptions.{Exc, XState, XStep, may_enter}
+use ChipThumb.Nvic.{h5_nvic}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌-◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalClaim.Claim use HasEnded, has_panicked, has_returned
+from RattleBaremetalException.Alike use Alike, alike-sp
+use RattleBaremetalH5.Ends as Ends
+use RattleBaremetalH5.Start as Start
+from RattleBaremetalHandlers.Awake use core_steps, on_awake, then_core_step
+from RattleBaremetalHandlers.Sharing.OnCore use OnCore, line_pends, thinks
+from RattleBaremetalHandlers.Sharing.Scene use Global
+from RattleBaremetalInterrupted.Build use
+    Build, Facts, Reached, StartCode, first, low, program, vectors
+from RattleBaremetalInterrupted.Follow use
+    Holds, Near, anywhere, exact, follow, image-stays, merges, step-keeps, step-small
+from RattleBaremetalInterrupted.Parts use Explained, IsTracked
+from RattleBaremetalInterrupted.Scene use Contexts
+from RattleBaremetalPreempted.Access use Intervenes, raised, taken
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Preempted use Anyway, Clobbers, arrives, steps
+from RattleDenotation.Operations use abort
+from RattleFunction.Operations use IsPanicking
+from RattleFunction.Processor use Cpu, Rights, plain
+from RattleInterrupts.Core use Core, CoreStep, pended, runs
+from RattleLanguage.Syntax use user_abort
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    Outcome, State as MirState, aborted, ending, halted, halts, returned, trace_of
+from RattleMachine.Thread use Thread, ThreadStep, at_node, returns
+from RattleThreads.Proofs.Landing.Facts use assigned_at
+from RattleThumbMachine.Bytes use Small
+from RattleThumbMachine.Calm use any-allows, masked-stays, narrower-step, wider-may
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use chip_of, never_unmasks
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Why the context at this depth has ended.
+pub data Cause (depth : ℕ) (thread : Thread) : Type 0 where
+  has_result :
+      (value : Value) → depth ≡ 0 → thread ≡ at_node (ret value) [ pure ] → Cause depth thread
+  panicked : IsPanicking thread → Cause depth thread
+
+pub panic_ends : (depth : ℕ) (thread : Thread)
+    → IsPanicking thread
+    → ending depth thread ≡ some (aborted user_abort)
+panic_ends depth (at_node (op (inl (abort user_abort)) _) _) _ = refl
+panic_ends depth _ never = absurd never
+
+mod _ (b : Build) (facts : Facts b) where
+  -- ## MIR's core, which waits
+
+  pub record Waits (s : XState b.rev) : Type 0 where
+    pub core : Core
+    pub g : Global
+    pub contexts : Contexts b
+    pub trace : _
+    pub reached : Reached b core
+    pub on : OnCore core g contexts trace
+    pub same_accesses : s.exc.accesses ≡ device_view (trace_of core.state)
+    pub same_pending : s.exc.pending ≡ core.pending
+    pub cause : Cause (length core.active) (contexts (length core.active))
+
+  -- The core halts when the context has nothing else to do.
+  halts_at :
+      {core : Core} {g : Global} {contexts : Contexts b} {trace : _}
+      (on : OnCore core g contexts trace) (outcome : Outcome)
+      → ending (length core.active) (contexts (length core.active)) ≡ some outcome
+      → CoreStep
+          (program b)
+          b.chip
+          (vectors b)
+          core
+          (record core { state = halted outcome on.world.trace })
+  halts_at {core} {contexts = contexts} on outcome is_end =
+      runs core on.threads on.world (contexts (length core.active)) (halted outcome on.world.trace)
+        on.state (on.finds (length core.active) omega) (rw on.awake refl)
+        (halts (contexts (length core.active)) outcome is_end)
+
+  record Halted (accesses : List DeviceEvent) : Type 0 where
+    pub last : Core
+    pub reached : Reached b last
+    pub same_accesses : device_view (trace_of last.state) ≡ accesses
+    pub has_ended : HasEnded last.state
+
+  ended : (s : XState b.rev) → Waits s → Halted s.exc.accesses
+  ended s waits = by_cause waits.cause
+    where
+      core : Core
+      core = waits.core
+
+      at_halt :
+          {g : Global} {contexts : Contexts b} {trace : _} {core' : Core}
+          (on : OnCore core' g contexts trace)
+          → trace ≡ waits.trace
+          → s.exc.accesses ≡ device_view on.world.trace
+      at_halt on same =
+          waits.same_accesses
+          ∙ ap (λ (it : MirState). device_view (trace_of it)) waits.on.state
+          ∙ ap device_view (waits.on.same_trace ∙ sym same ∙ sym on.same_trace)
+
+      by_cause :
+          Cause (length core.active) (waits.contexts (length core.active)) → Halted s.exc.accesses
+      by_cause (panicked why) = record {
+        last = record core { state = halted (aborted user_abort) waits.on.world.trace };
+        reached =
+            then_core_step waits.reached (on_awake waits.on)
+              (halts_at waits.on (aborted user_abort) (panic_ends (length core.active) _ why));
+        same_accesses = sym (at_halt waits.on refl);
+        has_ended = has_panicked _;
+      }
+      by_cause (has_result value at_bottom is_at) =
+          let me = length core.active in
+          let after : Thread = at_node (root (pure value)) [] in
+          let moved =
+            thinks (program b) b.chip (vectors b) waits.on after
+              (subst (λ it. ThreadStep (program b) it after) (sym is_at) (returns value pure [])) in
+          record {
+            last = record core { state = halted (returned value) moved.2.world.trace };
+            reached =
+                then_core_step (then_core_step waits.reached (on_awake waits.on) moved.1)
+                  (on_awake moved.2)
+                  (halts_at moved.2 (returned value) (
+                    ap (ending me) (assigned_at waits.contexts after refl)
+                    ∙ ap (λ node. ending me (at_node node [])) (root-node (ret value))
+                    ∙ ap (λ id. cond (eqb id 0) (some (returned value)) none) at_bottom));
+            same_accesses = sym (at_halt moved.2 refl);
+            has_ended = has_returned value _;
+          }
+
+  -- A raised line is one that MIR's core may have pending too. No handler starts.
+  pub waits_on : (s t : XState b.rev)
+      → IsTracked b s
+      → s.core.cpu.registers.primask ≡ true
+      → Waits s
+      → Intervenes s t
+      → Waits t × (t.core ≡ s.core)
+  waits_on s t tracked masked waits (raised line raises same exc) =
+      let is_raised : b.chip.raises (device_view waits.trace) line ≡ true =
+        subst (λ accesses. b.chip.raises accesses line ≡ true)
+          (waits.same_accesses
+            ∙ ap (λ (it : MirState). device_view (trace_of it)) waits.on.state
+            ∙ ap device_view waits.on.same_trace)
+          (facts.raises s.exc.accesses s.core.dev line tracked raises) in
+      let went = line_pends (program b) b.chip (vectors b) waits.on line is_raised in
+      (record {
+        core = pended waits.core line;
+        g = waits.g;
+        contexts = waits.contexts;
+        trace = waits.trace;
+        reached = then_core_step waits.reached (on_awake waits.on) went.0;
+        on = went.1;
+        same_accesses = ap (λ (it : Exc). it.accesses) exc ∙ waits.same_accesses;
+        same_pending =
+            ap (λ (it : Exc). it.pending) exc
+            ∙ ap (λ (pending : ℕ → Bool) other. cond (eqb other line) true (pending other))
+                waits.same_pending;
+        cause = waits.cause;
+      },
+        same)
+  waits_on s t tracked masked waits (taken line en) =
+      let nmi : (eqb line h5_nvic.nmi ≡ true) × (s.exc.pending line ≡ true) =
+        nmi_only (rw masked at en.may) in
+      absurd (
+        cc only (
+          sym (facts.no_nmi waits.core waits.reached)
+          ∙ sym (ap (λ (pending : ℕ → Bool). pending h5_nvic.nmi) waits.same_pending)
+          ∙ ap s.exc.pending (sym ((eqb-eq-true_iff _ _).0 nmi.0))
+          ∙ nmi.1))
+    where
+      nmi_only :
+          may_enter s.exc true line ≡ true
+          → (eqb line h5_nvic.nmi ≡ true) × (s.exc.pending line ≡ true)
+      nmi_only may = grind_qf only may
+
+  -- ## The processor
+
+  abbrev code : StartCode b
+  code = facts.start_code
+
+  -- Back from `mask_interrupts`, with interrupts masked.
+  abbrev pub Back : Cpu Registers → Type 0
+  Back c =
+      (Ends.AtOp b.listing b.setting.image b.at b.settings code.readable code.writable code.placed
+          (low b) anywhere 21 (b.settings.stack_top - 4) c
+        ⊎ ((top : ℕ) × Ends.AtOp b.listing b.setting.image b.at b.settings code.readable
+              code.writable code.placed (low b) anywhere 27 top c))
+      × (c.registers.primask ≡ true)
+
+  abbrev pub Called : Cpu Registers → Type 0
+  Called =
+      Ends.Called b.listing b.setting.image b.at b.settings code.readable code.writable code.placed
+        (low b) anywhere
+
+  -- The rest of a run that no handler interrupts.
+  abbrev pub Rest : Rights → (Cpu Registers → Type 0) → Cpu Registers → Type 0
+  Rest rights = Anyway (chip_of never_unmasks) (low b) thumb_sp b.setting.image rights anywhere
+
+  pub data Stage (chip : Cpu Registers) : Type 0 where
+    -- In `mask_interrupts`, which the code that follows runs beside the chip.
+    masking :
+        (readable writable : ℕ → Bool) (rights : InMemory readable writable) (c : Cpu Registers)
+        → Near b.setting facts.layout readable writable rights (low b) c chip
+        → Rest (plain readable writable) Back c
+        → Stage chip
+    -- On to the hook.
+    calling : Rest (plain code.readable code.writable) Called chip → Stage chip
+
+  pub record Masked (s : XState b.rev) : Type 0 where
+    pub waits : Waits s
+    pub masked : s.core.cpu.registers.primask ≡ true
+    pub small : Small s.core.cpu.bytes
+    pub holds : Holds b.setting s.core.cpu.bytes
+    pub stage : Stage s.core.cpu
+
+  -- ## What the statement asks
+
+  pub masked_explained : (s : XState b.rev) → Masked s → Explained b s
+  masked_explained s it =
+      let end = ended s it.waits in
+      let laid = code.laid in
+      ∣ (record {
+        first = first b;
+        last = end.last;
+        starts = (Start.first b.main b.statics,
+            Start.mir-starts b.setting b.main b.statics laid.placement laid.has_statics, refl);
+        steps = core_steps end.reached;
+        same_accesses = end.same_accesses;
+        has_ended = λ _. end.has_ended;
+      },
+        end.reached) ∣₁
+
+  -- The start code goes on from where `mask_interrupts` came back to.
+  goes_on : (c chip : Cpu Registers)
+      → Alike c.registers chip.registers
+      → Back c
+      → Rest (plain code.readable code.writable) Called chip
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+      RattleThumbMachine.State.value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+  goes_on c chip alike (inl back, _) =
+      Ends.main-calls b.listing b.setting.image b.at b.settings code.readable code.writable
+        code.placed (low b) anywhere code.fits code.grants.writes_slot (omega only code.main_spare)
+        (λ _. tt) chip (sym alike.same_pc ∙ back.0, sym (alike-sp alike) ∙ back.1)
+  goes_on c chip alike (inr (top, back), _) =
+      Ends.panic-calls b.listing b.setting.image b.at b.settings code.readable code.writable
+        code.placed (low b) anywhere code.fits code.grants.writes_slot (λ _. tt) top chip
+        (sym alike.same_pc ∙ back.0, sym (alike-sp alike) ∙ back.1)
+
+  pub waits_still : {s t : XState b.rev} → t.exc ≡ s.exc → Waits s → Waits t
+  waits_still same waits = record {
+    core = waits.core;
+    g = waits.g;
+    contexts = waits.contexts;
+    trace = waits.trace;
+    reached = waits.reached;
+    on = waits.on;
+    same_accesses = ap (λ (it : Exc). it.accesses) same ∙ waits.same_accesses;
+    same_pending = ap (λ (it : Exc). it.pending) same ∙ waits.same_pending;
+    cause = waits.cause;
+  }
+
+  mod _ (s : XState b.rev) (accesses : List DeviceEvent) (t : XState b.rev)
+      (tracked : IsTracked b s) (it : Masked s) (step : XStep b.rev s accesses t) where
+    left_alone : Intervenes s t → Masked t
+    left_alone by =
+        let went = waits_on s t tracked it.masked it.waits by in
+        let same : t.core.cpu ≡ s.core.cpu = ap (λ (core : State b.rev). core.cpu) went.1 in
+        record {
+          waits = went.0;
+          masked = ap (λ (cpu : Cpu Registers). cpu.registers.primask) same ∙ it.masked;
+          small = subst (λ (cpu : Cpu Registers). Small cpu.bytes) (sym same) it.small;
+          holds = subst (λ (cpu : Cpu Registers). Holds b.setting cpu.bytes) (sym same) it.holds;
+          stage = subst Stage (sym same) it.stage;
+        }
+
+    calls_on :
+        ¬ (s.core.cpu.registers.pc ≡ b.hook)
+        → Rest (plain code.readable code.writable) Called s.core.cpu
+        → Masked t
+    unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+    calls_on away (arrives called) = absurd (away (called.0 ∙ code.hook_is))
+    calls_on away (steps _ may go) =
+        let cpu = s.core.cpu in
+        let rights = plain code.readable code.writable in
+        let still : Clobbers (chip_of never_unmasks) (low b) thumb_sp cpu cpu = record {
+          same_registers = refl;
+          same_bytes = λ _ _. refl;
+          has_bytes = it.small;
+        } in
+        let may_run = may cpu still in
+        elim ((exact b.setting facts.layout code.readable code.writable code.rights s it.holds
+          (wider-may (any-allows never_unmasks) b.setting.image rights cpu may_run) accesses t
+          step).1) [
+            | inl by ↦ left_alone by
+            | inr (stepped, exc) ↦
+                let moved =
+                  narrower-step (any-allows never_unmasks) b.setting.image rights cpu t.core.cpu
+                    may_run stepped in
+                record {
+                  waits = waits_still exc it.waits;
+                  masked = masked-stays b.setting.image rights cpu t.core.cpu moved it.masked;
+                  small = step-small b.setting.image rights cpu t.core.cpu stepped it.small;
+                  holds =
+                      image-stays b.setting facts.layout code.readable code.writable code.rights
+                        cpu.bytes t.core.cpu.bytes
+                        (step-keeps b.setting.image rights cpu t.core.cpu stepped) it.holds;
+                  stage = calling (go cpu t.core.cpu still moved);
+                }
+          ]
+
+    steps_at : ¬ (s.core.cpu.registers.pc ≡ b.hook) → Stage s.core.cpu → Masked t
+    steps_at away (calling rest) = calls_on away rest
+    steps_at away (masking _ _ _ c near (arrives back)) =
+        calls_on away (goes_on c s.core.cpu near.alike back)
+    steps_at away (masking readable writable rights c near (steps _ may go)) =
+        let cl =
+          merges b.setting facts.layout readable writable rights (low b) {c = c} {chip = s.core.cpu}
+            near.small it.small in
+        elim ((follow b.setting facts.layout readable writable rights (low b) c s near it.small
+          it.holds (may _ cl) accesses t step).1) [
+            | inl by ↦ left_alone by
+            | inr went ↦ record {
+              waits = waits_still went.same_exc it.waits;
+              masked =
+                  sym went.together.alike.same_primask
+                  ∙ masked-stays b.setting.image (plain readable writable) _ went.after went.moved
+                      (near.alike.same_primask ∙ it.masked);
+              small = went.small;
+              holds = went.holds;
+              stage =
+                  masking readable writable rights went.after went.near
+                    (go _ went.after cl went.moved);
+            }
+          ]
+
+    pub masked_steps : ¬ (s.core.cpu.registers.pc ≡ b.hook) → Masked t
+    masked_steps away = steps_at away it.stage

@@ -1,0 +1,33 @@
+name: Use the pull request's own cache
+description: >
+  Starts ci/pr_cache.py, which reads the pull request's own results and then main's, and stores what this
+  job checks only for this pull request, and points BAZEL_CACHE_FLAGS at it. gcloud has to be signed in
+  with a key that may write bazel-pr/ in the bucket (secrets.CACHE_PR_KEY). Without one it changes nothing.
+inputs:
+  pr:
+    description: The pull request's number
+    required: true
+  enabled:
+    description: true if gcloud is signed in with the pull request cache's key
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PR: ${{ inputs.pr }}
+        ENABLED: ${{ inputs.enabled }}
+      run: |
+        if [[ $ENABLED != true || ! $PR =~ ^[0-9]+$ ]]; then
+          echo "No key for the pull request cache, so this job takes main's results but keeps none of its own"
+          exit 0
+        fi
+        port=$RUNNER_TEMP/pr-cache.port
+        nohup python3 ci/pr_cache.py serve "$PR" "$port" > "$RUNNER_TEMP/pr-cache.log" 2>&1 &
+        for _ in $(seq 1 50); do [[ -s $port ]] && break; sleep 0.2; done
+        if [[ ! -s $port ]]; then
+          echo "::warning title=No pull request cache::ci/pr_cache.py didn't start: $(cat "$RUNNER_TEMP/pr-cache.log")"
+          exit 0
+        fi
+        echo "BAZEL_CACHE_FLAGS=--remote_cache=http://127.0.0.1:$(cat "$port") --remote_upload_local_results=true --remote_timeout=120" >> "$GITHUB_ENV"
+        echo "This job takes this pull request's earlier results, then main's, and keeps its own for the pull request's later runs"

@@ -1,0 +1,540 @@
+-- An atomic access or a fence of compiled code (`Stop.at_atomic`), run by the chip in one
+-- instruction. The context synchronizes before it and after it, and MIR's core makes the operation
+-- between the two. It doesn't fault, so the operation is defined, and the instruction may run.
+
+use ChipThumb.Exceptions.{XState, XStep}
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalChip.Atomics use writes-only
+from RattleBaremetalChip.Frame use step-tidy
+from RattleBaremetalChip.Valid use valid-of
+from RattleBaremetalException.Processor use
+    Beside, Together, both_do, chip-alike, chip_enters, chip_waits
+from RattleBaremetalHandlers.Awake use on_awake, then_core_step
+from RattleBaremetalHandlers.Reaching use Clobbers, ExecutesAnyway, IsShielded, shielded_at
+from RattleBaremetalHandlers.Sharing.Afresh use Afresh, present_is_valid
+from RattleBaremetalHandlers.Sharing.Instructions use really_private, shared_moved
+from RattleBaremetalHandlers.Sharing.Laws use
+    AllKnow, LeadsTo, moves_alone, on_atomic, on_fence, on_nothing
+from RattleBaremetalHandlers.Sharing.OnCore use MayFault
+from RattleBaremetalHandlers.Sharing.Renewal use Fresh, released
+from RattleBaremetalHandlers.Sharing.Scene use
+    Global, HasBytes, Local, Shared, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, P, program, vectors
+from RattleBaremetalInterrupted.Code use Origin, Reaches, Running, Stands, inner, local_of
+from RattleBaremetalInterrupted.Compiled.Instruction use second-small, written-or-kept
+from RattleBaremetalInterrupted.Compiled.Onward use assigned-twice, matches-on, trace-on
+from RattleBaremetalInterrupted.Compiled.Picture use
+    agrees-caught-up, atomic-still, before, catches-up, caught_up, fresh-caught-up, pictured-fresh,
+    pictured-shared, pictured-synchronizes
+from RattleBaremetalInterrupted.Compiled.Readable use
+    atomic-in-memory, decodes-alike, placed-reshaped, runs-in-code
+from RattleBaremetalInterrupted.Parts use IsPart
+from RattleBaremetalInterrupted.Scene use
+    After, Contexts, Goes, IsPlaced, Pictures, Scene, goes, intervened
+from RattleBaremetalPreempted.Access use raised, taken
+from RattleBaremetalPreempted.Matches use Matches
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleDenotation.Platform use Event
+from RattleFunction.Agreement use Agree, IsWellFormedOn, has_byte, is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use IsAtomic, is_atomic, is_fence, perform_atomic, resumed
+from RattleFunction.Processor use Access, Cpu, Image, atomic, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use
+    InSync, State, Synchronizes, after_instruction, after_step, synchronizes
+from RattleInterrupts.Core use Core
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Target use Target
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, both_true, is_false
+from RattleThreads.Proofs.Sharing.Blocks use shape_has, which_has
+from RattleThumbMachine.Calm use any-allows, code-keeps-mask, narrower-step, wider-may
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use
+    MayRunOf, any_inst, applied, is_calm, permits, run_fetched, step, step_of
+from native.List use length
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An atomic access's rights are plain rights to its own bytes.
+as-plain : (image : Image) (access : Access) (now : Cpu Registers)
+    → step image (atomic access) now
+      ≡ step image (plain (may_read (atomic access)) (may_write (atomic access))) now
+unfolding step_of run_fetched applied permits
+as-plain _ _ _ = refl
+
+mod _ (b : Build) (facts : Facts b) (stack : Range) where
+  abbrev target : Target
+  target = (program b).declarations.target
+
+  abbrev Knows : Core → Global → Contexts b → Pictures b → List Event → Type 0
+  Knows = AllKnow (program b) b.chip (vectors b) b.setting (Describes b)
+
+  abbrev Known : Local → Type 0
+  Known own = Agree (Describes b) own.memory own.bytes
+
+  -- ## MIR's core makes the access
+
+  -- What it did, for the chip's bytes after the instruction, `ram`.
+  record Made (core : Core) (contexts : Contexts b) (locals : Pictures b) (trace : List Event)
+      (was : Local) (thread : Thread) (ram : (address : ℕ) → ℕ) : Type 0 where
+    after : Global
+    same_ram : after.ram ≡ ram
+    placed : IsPlaced after.memory
+    before' : Pictures b
+    same_others : (own : Local)
+        → assigned before' (length core.active) (some own)
+          ≡ assigned locals (length core.active) (some own)
+    now_is : Afresh target b.setting (Describes b) after (length core.active) before' was
+    led :
+        LeadsTo
+          (program b)
+          b.chip
+          (vectors b)
+          b.setting
+          (Describes b)
+          core after
+          (assigned contexts (length core.active) thread)
+          (assigned before' (length core.active) (some now_is.own))
+          trace
+
+  -- It makes the same access as the simulation, whose bytes are all the chip's.
+  record Makes (core : Core) (g : Global) (contexts : Contexts b) (locals : Pictures b)
+      (trace : List Event) (own : Local) (access : Access) : Type 0 where
+    thread : Thread
+    memory : Memory
+    performed : perform_atomic (contexts (length core.active)) own.memory ≡ done (thread, memory)
+    makes : (bytes ram : (address : ℕ) → ℕ)
+        → HasBytes bytes
+        → HasBytes ram
+        → ((address : ℕ)
+            → ((bytes address ≡ own.bytes address) × (ram address ≡ g.ram address))
+              ⊎ ((may_write (atomic access) address ≡ true) × (bytes address ≡ ram address)))
+        → Agree (Describes b) memory bytes
+        → Made core contexts locals trace (record own { memory = memory; bytes = bytes }) thread ram
+
+  mod _ (part : IsPart b stack) {core : Core} {g : Global} {contexts : Contexts b}
+      {locals : Pictures b} {trace : List Event} {own : Local}
+      (all : Knows core g contexts locals trace)
+      (never_faults : ¬ MayFault (program b) b.chip (vectors b) core)
+      (is_own_local : locals (length core.active) ≡ some own) (same_stack : own.stack ≡ stack)
+      (fresh : Fresh target b.setting (Describes b) g (length core.active) own)
+      (whole : own.bytes ≡ g.ram) (placed : IsPlaced g.memory) where
+    make : {thread : Thread} {access : Access}
+        → contexts (length core.active) ≡ thread
+        → IsAtomic (on_stack b.setting own.stack) own.memory thread access
+        → Makes core g contexts locals trace own access
+    make is_at
+          (is_atomic {order} {o} {pointer} {size} {next} {callers} is_shared divides is_locked) =
+        elim (on_atomic (program b) b.chip (vectors b) b.setting (Describes b) all is_own_local
+          fresh (ap (λ (target : Target). target.endianness) facts.on_target) is_at is_shared
+          divides) [
+            | inl may ↦ absurd (never_faults may)
+            | inr went ↦ record {
+              thread = _;
+              memory = went.picture;
+              performed = went.is_done;
+              makes = λ bytes ram _ small changes agrees.
+                  let (after, same_ram, _, blocks, now_is, led) =
+                    went.leads_on bytes ram small
+                      (λ address. elim (changes address) [
+                        | inl (kept, ram_kept) ↦ inl (ram_kept, kept)
+                        | inr (may, same) ↦
+                            let it = writes-only b.setting order o is_locked _ address may in
+                            inr (it.0, it.1, same)
+                      ])
+                      agrees in
+                  record {
+                    after = after;
+                    same_ram = same_ram;
+                    placed =
+                        placed-reshaped target b.setting (Describes b) facts.layout own.stack
+                          (ap (λ (it : Range). it.start) same_stack ∙ part.same_start)
+                          (subst (λ it. end_of it ≤ end_of b.setting.stack) (sym same_stack)
+                            part.ends_inside)
+                          blocks placed;
+                    before' = locals;
+                    same_others = λ _. refl;
+                    now_is = now_is;
+                    led = led;
+                  };
+            }
+          ]
+    make is_at (is_fence {address} {next} {callers} private) = record {
+      thread = resumed (next tt) callers;
+      memory = own.memory;
+      performed = ap (λ thread. perform_atomic thread own.memory) is_at;
+      makes = λ bytes ram bytes_small small changes agrees.
+          let me = length core.active in
+          let moved =
+            shared_moved target b.setting (Describes b) all.shared is_own_local {bytes = bytes}
+              {ram = ram} own.sp
+              (λ at. elim (changes at) [
+                | inl (kept, ram_kept) ↦
+                    inl
+                      (kept
+                          ∙ by_test (is_dead_for target b.setting (Describes b) g own at)
+                              (λ dead. ap (λ all. all at) whole ∙ rw dead refl)
+                              λ alive. rw alive refl,
+                        ram_kept)
+                | inr (may, same) ↦ inr (grind (may, private), same)
+              ])
+              bytes_small small in
+          let went =
+            on_fence (program b) b.chip (vectors b) b.setting (Describes b)
+              (moves_alone (program b) b.chip (vectors b) b.setting (Describes b) all ram moved)
+              (assigned_at locals (some (record own { bytes = bytes })) refl) agrees
+              fresh.settled.shielded is_at in
+          record {
+            after = _;
+            same_ram = refl;
+            placed = placed;
+            before' = assigned locals me (some (record own { bytes = bytes }));
+            same_others =
+                λ it. assigned-twice locals me (some (record own { bytes = bytes })) (some it);
+            now_is = went.0;
+            led = went.1;
+          };
+    }
+
+  -- ## The access of the code
+
+  mod _ (part : IsPart b stack) {spare : ℕ} (origin : Origin b facts stack spare) {s : XState b.rev}
+      {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+      (scene : Scene b s core g contexts locals)
+      (is_own_local : locals (length core.active) ≡ some own) {from now : State P}
+      (stands : Stands stack now (contexts (length core.active)) own s.core.cpu.registers)
+      (shielded : IsShielded P (inner b facts stack spare) thumb_sp spare now) {access : Access}
+      (is_access : IsAtomic (inner b facts stack spare) now.memory now.thread access)
+      (in_sync : InSync P (inner b facts stack spare) now)
+      (runs : (before : State P) (thread : Thread) (memory : Memory)
+        → Synchronizes P (inner b facts stack spare) now before
+        → perform_atomic before.thread before.memory ≡ done (thread, memory)
+        → ExecutesAnyway P (inner b facts stack spare) thumb_sp (atomic access) before λ cpu.
+          InSync P (inner b facts stack spare) (record before { memory = memory; cpu = cpu })) where
+    abbrev me : ThreadId
+    me = length core.active
+
+    is_mine : locals me ≡ some (local_of stack now)
+    is_mine = is_own_local ∙ ap some stands.same_local
+
+    -- The context synchronizes, and has its picture with all of the chip's bytes.
+    abbrev g0 : Global
+    g0 = record (released g me) { known = g.known }
+
+    learned : Afresh target b.setting (Describes b) g0 me locals (local_of stack now)
+    learned =
+        on_nothing (program b) b.chip (vectors b) b.setting (Describes b) scene.all is_mine in_sync
+          (shielded_at shielded)
+
+    abbrev first : State P
+    first = before b facts stack {now = now} learned
+
+    first-shared :
+        Shared target b.setting
+          (Describes b)
+          g0 me
+          (assigned locals me (some (local_of stack first)))
+    first-shared = pictured-shared b facts stack {now = now} learned
+
+    first-fresh : Fresh target b.setting (Describes b) g0 me (local_of stack first)
+    first-fresh = pictured-fresh b facts stack {now = now} learned
+
+    first-is : assigned locals me (some (local_of stack first)) me ≡ some (local_of stack first)
+    first-is = assigned_at locals (some (local_of stack first)) refl
+
+    abbrev caught : Local
+    caught =
+        caught_up target b.setting (Describes b) first-shared first-is first-fresh
+          (thumb_sp now.cpu.registers)
+
+    abbrev table : Pictures b
+    table = assigned (assigned locals me (some (local_of stack first))) me (some caught)
+
+    caught-all : Knows core g0 contexts table scene.trace
+    caught-all = record {
+      on = record {
+        threads = scene.all.on.threads;
+        world = scene.all.on.world;
+        state = scene.all.on.state;
+        finds = scene.all.on.finds;
+        awake = scene.all.on.awake;
+        memory = scene.all.on.memory;
+        history = scene.all.on.history;
+        released = scene.all.on.released;
+        completed = scene.all.on.completed;
+        same_trace = scene.all.on.same_trace;
+      };
+      shared =
+          catches-up target b.setting (Describes b) first-shared first-is first-fresh
+            (thumb_sp now.cpu.registers);
+    }
+
+    caught-fresh : Fresh target b.setting (Describes b) g0 me caught
+    caught-fresh = fresh-caught-up target b.setting (Describes b) first-shared first-is first-fresh
+
+    still_private : (address : ℕ)
+        → is_private (inner b facts stack spare) now.memory address ≡ true
+        → is_private (inner b facts stack spare) caught.memory address ≡ true
+    still_private address private =
+        let on_stack = (both_true (in_range stack address) _ private).0 in
+        let free : any (has_byte address) caught.memory ≡ false = is_false _ λ has.
+          let found = which_has caught.memory address has in
+          really_private target b.setting (Describes b) scene.all.shared is_mine address private
+            found.0 (sym (shape_has (caught-fresh.alike.shape found.0) address) ∙ found.1) in
+        rw (on_stack, free) refl
+
+    is_still : IsAtomic (inner b facts stack spare) caught.memory now.thread access
+    is_still = atomic-still (inner b facts stack spare) learned.becomes still_private is_access
+
+    makes : Makes core g0 contexts table scene.trace caught access
+    makes =
+        make part caught-all (facts.never_faults core scene.reached)
+          (assigned_at (assigned locals me (some (local_of stack first))) (some caught) {id = me}
+            refl)
+          refl caught-fresh refl scene.placed stands.same_thread is_still
+
+    -- So the instruction may run.
+    abbrev found : Cpu Registers
+    found = record { registers = now.cpu.registers; bytes = g.ram }
+
+    was_clobbered : Clobbers P (inner b facts stack spare) thumb_sp first.cpu found
+    was_clobbered = record {
+      same_registers = refl;
+      same_bytes = λ address alive. sym (first-fresh.bytes address alive);
+      has_bytes = scene.all.shared.core.has_bytes;
+    }
+
+    synchronized : Synchronizes P (inner b facts stack spare) now first
+    synchronized = pictured-synchronizes b facts stack learned
+
+    performed : perform_atomic first.thread first.memory ≡ done (makes.thread, makes.memory)
+    performed =
+        ap (λ thread. perform_atomic thread first.memory) (sym stands.same_thread) ∙ makes.performed
+
+    executes :
+        MayRunOf is_calm b.setting.image (atomic access) found
+        × ((after : Cpu Registers)
+            → P.Step b.setting.image (atomic access) found after
+            → Agree (Describes b) makes.memory after.bytes)
+    executes = runs first makes.thread makes.memory synchronized performed found was_clobbered
+
+    can : MayRunOf any_inst b.setting.image (atomic access) found
+    can = wider-may (any-allows is_calm) b.setting.image (atomic access) found executes.0
+
+    pub atomic-in-code : in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+    atomic-in-code =
+        ap (in_range b.setting.image.code) (sym stands.alike.same_pc)
+        ∙ runs-in-code any_inst b.setting.image (atomic access) found can.0 can.1
+
+    beside : (accesses : List DeviceEvent) (t : XState b.rev)
+        → XStep b.rev s accesses t
+        → (accesses ≡ []) × Beside b.setting.image (atomic access) found s t
+    beside accesses t stepped =
+        chip-alike b.setting.image (atomic access)
+          (atomic-in-memory target b.setting (Describes b) facts.layout part.same_start
+            part.ends_inside scene.placed caught-fresh is_still
+            (ap (λ thread. perform_atomic thread caught.memory) (sym stands.same_thread)
+              ∙ makes.performed))
+          found s stands.alike (λ address _. ap (λ bytes. bytes address) scene.same_bytes)
+          (decodes-alike b.setting facts.layout s.core.cpu.bytes
+            (λ address n is_byte.
+              ap (λ bytes. bytes address) (sym scene.same_bytes)
+              ∙ scene.all.shared.core.has_image address n is_byte)
+            s.core.cpu.registers.pc atomic-in-code)
+          can accesses t stepped
+
+    mod _ {left : Cpu Registers} {t : XState b.rev}
+        (stepped : step b.setting.image (atomic access) found ≡ some left)
+        (together : Together (atomic access) found s.core.cpu left t.core.cpu)
+        (same_exc : t.exc ≡ s.exc) where
+      ran : P.Step b.setting.image (atomic access) found left
+      ran =
+          narrower-step (any-allows is_calm) b.setting.image (atomic access) found left executes.0
+            stepped
+
+      is_small : HasBytes left.bytes
+      is_small =
+          (step-tidy b.setting.image (may_read (atomic access)) (may_write (atomic access)) found
+              left (sym (as-plain b.setting.image access found) ∙ stepped)).1
+            scene.all.shared.core.has_bytes
+
+      made :
+          Made core contexts table scene.trace
+            (record caught { memory = makes.memory; bytes = left.bytes })
+            makes.thread t.core.cpu.bytes
+      made =
+          makes.makes left.bytes t.core.cpu.bytes is_small
+            (second-small together is_small
+              (subst HasBytes scene.same_bytes scene.all.shared.core.has_bytes))
+            (λ address. elim (written-or-kept together address) [
+              | inl (kept, chip_kept) ↦
+                  inl (kept, chip_kept ∙ ap (λ bytes. bytes address) (sym scene.same_bytes))
+              | inr written ↦ inr written
+            ])
+            (executes.1 left ran)
+
+      -- Both sides had the same bytes, and still do.
+      same_bytes : (address : ℕ) → made.after.ram address ≡ left.bytes address
+      same_bytes address =
+          ap (λ bytes. bytes address) made.same_ram ∙ elim (written-or-kept together address) [
+            | inl (kept, chip_kept) ↦
+                chip_kept ∙ ap (λ bytes. bytes address) (sym scene.same_bytes) ∙ sym kept
+            | inr (_, same) ↦ sym same
+          ]
+
+      -- The simulation once the instruction has run, and once the context has synchronized again.
+      abbrev middle : State P
+      middle =
+          after_instruction P (inner b facts stack spare)
+            (after_step P (inner b facts stack spare) first makes.thread makes.memory) left
+
+      abbrev last : State P
+      last = record middle {
+        memory = made.now_is.own.memory;
+        cpu.bytes = made.after.ram;
+        touched = [];
+      }
+
+      same_mask : t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask
+      same_mask =
+          sym together.alike.same_primask
+          ∙ code-keeps-mask b.setting.image (atomic access) found left ran
+          ∙ stands.alike.same_primask
+
+      last-is :
+          record made.now_is.own { sp = thumb_sp left.registers; bytes = made.after.ram }
+          ≡ local_of stack last
+      last-is = λ i. record {
+        stack = made.now_is.has_stack i;
+        sp = thumb_sp left.registers;
+        memory = made.now_is.own.memory;
+        touched = made.now_is.is_untouched i;
+        bytes = made.after.ram;
+      }
+
+      same-table : (it : Local) → assigned made.before' me (some it) ≡ assigned locals me (some it)
+      same-table it =
+          made.same_others it
+          ∙ assigned-twice (assigned locals me (some (local_of stack first))) me (some caught)
+              (some it)
+          ∙ assigned-twice locals me (some (local_of stack first)) (some it)
+
+      last-shared :
+          Shared target b.setting
+            (Describes b)
+            made.after me
+            (assigned locals me (some (local_of stack last)))
+      last-shared =
+          let now_is = made.now_is in
+          let it : Local = record now_is.own {
+            sp = thumb_sp left.registers;
+            bytes = made.after.ram;
+          } in
+          subst (Shared target b.setting (Describes b) made.after me)
+            (assigned-twice made.before' me (some now_is.own) (some it)
+              ∙ same-table it
+              ∙ ap (λ it. assigned locals me (some it)) last-is)
+            (catches-up target b.setting (Describes b) now_is.shared
+              (assigned_at made.before' (some now_is.own) refl) now_is.fresh
+              (thumb_sp left.registers))
+
+      synchronized-again : Synchronizes P (inner b facts stack spare) middle last
+      synchronized-again =
+          let now_is = made.now_is in
+          synchronizes {memory = now_is.own.memory} {bytes = made.after.ram} {tables = now.tables}
+            (record {
+              same_addresses = now_is.becomes.same_addresses;
+              same_stack_blocks = now_is.becomes.same_stack_blocks;
+              same_private_bytes = λ address _ _. same_bytes address;
+            })
+            no_updates
+            (agrees-caught-up target b.setting (Describes b) now_is.shared
+              (assigned_at made.before' (some now_is.own) refl) now_is.fresh now_is.agrees)
+            (valid-of thumb (inner b facts stack spare) facts.layout.no_cache last refl (
+              subst
+                (λ (target : Target).
+                  IsWellFormedOn target (inner b facts stack spare) now_is.own.memory
+                    made.after.ram)
+                facts.on_target
+                (present_is_valid target b.setting (Describes b) (
+                  last-shared.present me (local_of stack last)
+                    (assigned_at locals (some (local_of stack last)) refl)))))
+
+      goes-on :
+          Reaches b facts stack spare origin from last
+          → Goes b core contexts locals own (Running b facts stack spare origin) t
+      goes-on reaches =
+          let (state, step, all) = made.led in
+          record {
+            core' = record core { state = state };
+            g' = made.after;
+            thread = makes.thread;
+            own' = local_of stack last;
+            same_active = refl;
+            same_stack = sym λ i. (stands.same_local i).stack;
+            scene = record {
+              trace = scene.trace;
+              reached = then_core_step scene.reached (on_awake scene.all.on) step;
+              all = record { on = all.on; shared = last-shared };
+              same_bytes = made.same_ram;
+              matches =
+                  subst (λ masked. Matches masked t.exc (record core { state = state }))
+                    (sym same_mask)
+                    (subst
+                      (λ exc.
+                        Matches s.core.cpu.registers.primask exc (record core { state = state }))
+                      (sym same_exc)
+                      (matches-on _ _ core state (trace-on all.on ∙ sym (trace-on scene.all.on))
+                        scene.matches));
+              placed = made.placed;
+            };
+            doing = record {
+              now = last;
+              from = from;
+              stands = record { same_thread = refl; same_local = refl; alike = together.alike };
+              reaches = reaches;
+            };
+          }
+
+    -- The code of `Stop.at_atomic` goes on, or a line pends, or a handler starts.
+    pub atomic-steps :
+        ((before after : State P) (thread : Thread) (memory : Memory) (cpu left : Cpu Registers)
+          → Synchronizes P (inner b facts stack spare) now before
+          → perform_atomic before.thread before.memory ≡ done (thread, memory)
+          → Clobbers P (inner b facts stack spare) thumb_sp before.cpu cpu
+          → P.Step b.setting.image (atomic access) cpu left
+          → Synchronizes P
+              (inner b facts stack spare)
+              (after_instruction P
+                (inner b facts stack spare)
+                (after_step P (inner b facts stack spare) before thread memory)
+                left)
+              after
+          → Reaches b facts stack spare origin from after)
+        → (accesses : List DeviceEvent) (t : XState b.rev) → XStep b.rev s accesses t
+        → After b s core contexts locals own
+            (Running b facts stack spare origin)
+            (λ _. ⊥)
+            accesses t
+    atomic-steps next accesses t moved =
+        let (empty, it) = beside accesses t moved in
+        elim it [
+          | both_do left stepped together same_exc ↦ goes (
+              goes-on stepped together same_exc (
+                next first (last stepped together same_exc) makes.thread makes.memory found left
+                  synchronized performed was_clobbered (ran {t = t} stepped together same_exc)
+                  (synchronized-again stepped together same_exc)))
+          | chip_waits line raises same exc ↦ intervened empty (raised line raises same exc)
+          | chip_enters line entry ↦ intervened empty (taken line entry)
+        ]

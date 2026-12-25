@@ -1,0 +1,66 @@
+-- The stack bound (M9). When the compiler's check passes (`fits`), a call of `main` with the stack's
+-- size below its `frame_top` runs as a whole thread, and each call in it is entered with room for
+-- what its callee needs, so for the callee's own frame too: each frame lies above the stack's start.
+-- `Frames` has why the amounts are the least that work and the same for every order.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBaremetalStack.Compose use SimulationInRoom, functions_compose_in_room
+from RattleBaremetalStack.Frames use Covers, Frames, ListsCallers, fits, fits-sound, need
+from RattleBaremetalStack.Within use CoreImplements, HasRoom
+from RattleFunction.Function use CallSite, IsEntry, IsExit, routine_of
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use FunctionId
+from std.Bool use true
+from std.List use List
+from std.Path use ◌≡◌
+
+-- A call with room for what its callee needs has room for the callee's own frame.
+pub room-for-frame :
+    (processor : Processor) (setting : Setting) (frames : Frames) (need : FunctionId → ℕ)
+    → Covers frames need
+    → (site : CallSite) (now : State processor) → HasRoom processor setting frames need site now
+    → setting.stack.start + frames.frame site.callee.id
+      ≤ processor.frame_top setting (routine_of site) site.arguments now.cpu
+room-for-frame processor setting frames need covers site now room =
+    omega ((covers site.callee.id).0, room)
+
+mod _ {processor : Processor} {setting : Setting} {frames : Frames}
+    (core : CoreImplements processor setting frames) where
+  -- The stack-bound theorem: with the check passed, `main` called with `stack_size` bytes below its
+  -- `frame_top` runs as a whole thread, every call in it within the frames.
+  pub stack-bound : (rank : ℕ → ℕ) (functions : List ℕ) (main stack_size : ℕ)
+      → ListsCallers frames functions
+      → fits frames rank functions main stack_size ≡ true
+      → (site : CallSite) (start : State processor) → site.callee.id ≡ main
+      → IsEntry processor setting site start
+      → setting.stack.start + stack_size
+        ≤ processor.frame_top setting (routine_of site) site.arguments start.cpu
+      → SimulationInRoom processor setting frames
+          (need frames rank)
+          start
+          (IsExit processor setting site start)
+  stack-bound rank functions main stack_size lists checked site start is_main entry room =
+      let sound = fits-sound frames rank functions main stack_size lists checked in
+      let enough : need frames rank site.callee.id ≤ stack_size = rw is_main sound.2 in
+      let has_room : HasRoom processor setting frames (need frames rank) site start =
+        omega (enough, room) in
+      functions_compose_in_room (core (need frames rank) sound.1) site start entry has_room
+
+  -- The same for the stack region itself: the check passed for its size, and `main` entered at its
+  -- top, as the start code enters it.
+  pub stack-bound-region : (rank : ℕ → ℕ) (functions : List ℕ) (main : ℕ)
+      → ListsCallers frames functions
+      → fits frames rank functions main setting.stack.size ≡ true
+      → (site : CallSite) (start : State processor) → site.callee.id ≡ main
+      → IsEntry processor setting site start
+      → processor.frame_top setting (routine_of site) site.arguments start.cpu
+        ≡ end_of setting.stack
+      → SimulationInRoom processor setting frames
+          (need frames rank)
+          start
+          (IsExit processor setting site start)
+  stack-bound-region rank functions main lists checked site start is_main entry at_top =
+      stack-bound rank functions main setting.stack.size lists checked site start is_main entry
+        (omega at_top)

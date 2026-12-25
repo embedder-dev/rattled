@@ -1,0 +1,134 @@
+-- Lemmas for building a frame, one local at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Frames use AddsHome, HasHomes, Housed, Lacks, next_home
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-push, get_elem?-push_other
+from Rattle.cm_backend.specs.Meaning use IsSmall, home_from, repr_from
+from Rattle.cm_backend.types use frame-Frame as Frame, frame-Repr as Repr, frame-Slot as Slot
+from RattleCoreMachine.Ops use word_bytes
+from RattleCoreRefinement.Frame use
+    IsHoused, Plan, above, below, depth_after, home, home_size, is_parameter, local_repr, local_ty,
+    no_repr,
+    parameter_offset, repr_of
+from RattleLanguage.Syntax use Ty, local_types
+from native.Bool use ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+old_or_last : {A : Type 0} (items : List A) (last : A) (i : ℕ) (it : A)
+    → get_elem? (items ++ last ∷ []) i ≡ some it
+    → (get_elem? items i ≡ some it) ⊎ ((i ≡ length items) × (it ≡ last))
+old_or_last [] last zero it found = inr (refl, cc only found)
+old_or_last [] last (suc _) it found = absurd (cc only found)
+old_or_last (_ ∷ _) last zero it found = inl found
+old_or_last (_ ∷ items) last (suc i) it found = elim (old_or_last items last i it found) [
+  | inl is_old ↦ inl is_old
+  | inr (is_end, is_last) ↦ inr (ap suc is_end, is_last)
+]
+
+-- The home that the next local gets is the plan's.
+next_is_home : (plan : Plan) (frame : Frame) (size : ℕ) (b : Bool)
+    → ltb (length frame.homes) frame.parameters ≡ b
+    → frame.parameters ≡ length plan.f.parameters
+    → frame.above ≡ parameter_offset plan (length frame.homes)
+    → frame.below ≡ depth_after plan (length frame.homes)
+    → size ≡ home_size plan.word (local_repr plan (length frame.homes))
+    → next_home plan.word frame size ≡ home plan (length frame.homes)
+unfolding depth_after
+next_is_home plan frame size true is_parameter parameters has_above _ _ =
+    rw (is_parameter, ← parameters, is_parameter, has_above) refl
+next_is_home plan frame size false is_parameter parameters _ has_below has_size =
+    rw (is_parameter, ← parameters, is_parameter, has_below, has_size) refl
+
+pub lacks_fewer : (plan : Plan) (old new : Frame) (ty : Ty) (rest : List Ty) (repr : Repr)
+    → Lacks plan old (ty ∷ rest)
+    → repr_from repr ≡ repr_of plan.word plan.shapes ty
+    → IsSmall repr
+    → AddsHome plan.word old new repr
+    → Lacks plan new rest
+unfolding parameter_offset depth_after
+lacks_fewer plan old new ty rest repr lacks is_repr small added =
+    let local = length old.homes in
+    let grows : length new.homes ≡ suc local = rw (added.is_last, length-append) omega in
+    let has_type : get_elem? (local_types plan.f) local ≡ some ty = grind_qf only (lacks.later 0) in
+    let has_repr : repr_from repr ≡ local_repr plan local = rw has_type is_repr in
+    let size = home_size plan.word (repr_from repr) in
+    let is_home : next_home plan.word old size ≡ home plan local =
+      next_is_home plan old size (ltb local old.parameters) refl lacks.parameters lacks.above
+        lacks.below (ap (home_size plan.word) has_repr) in
+    record {
+      count = omega only (grows, lacks.count);
+      parameters = added.parameters ∙ lacks.parameters;
+      above = rw (grows, added.above, lacks.above, has_repr) refl;
+      below = rw (grows, added.below, lacks.below, lacks.parameters, has_repr) refl;
+      each = λ i it found. elim (old_or_last old.homes added.slot i it (rw added.is_last at found)) [
+        | inl is_old ↦ lacks.each i it is_old
+        | inr (is_local, is_last) ↦
+            rw (is_local, is_last) (added.has_home ∙ is_home,
+              ap repr_from added.has_repr ∙ has_repr, rw added.has_repr small)
+      ];
+      later = λ i. grind_qf only (grows, lacks.later (suc i));
+    }
+
+pub lacks_all : (plan : Plan) (frame : Frame)
+    → frame.homes ≡ []
+    → frame.parameters ≡ length plan.f.parameters
+    → frame.above ≡ 0
+    → frame.below ≡ 0
+    → Lacks plan frame (local_types plan.f)
+unfolding parameter_offset depth_after
+lacks_all plan frame is_empty parameters has_above has_below = record {
+  count = rw is_empty omega;
+  parameters = parameters;
+  above = rw is_empty has_above;
+  below = rw is_empty has_below;
+  each = λ local it found. absurd (cc only (rw is_empty at found));
+  later = λ i. rw is_empty (ap (get_elem? (local_types plan.f)) omega);
+}
+
+-- What the frame lacks doesn't depend on the bytes that its caller passes.
+pub lacks_arguments : (plan : Plan) (frame : Frame) (rest : List Ty) (arguments : ℕ)
+    → Lacks plan frame rest → Lacks plan (record frame { arguments = arguments }) rest
+lacks_arguments plan frame rest arguments lacks = record {
+  count = lacks.count;
+  parameters = lacks.parameters;
+  above = lacks.above;
+  below = lacks.below;
+  each = lacks.each;
+  later = lacks.later;
+}
+
+-- A home pushed after the others, of a value that the core can be given.
+pub housed_push : (old new : Frame) (slot : Slot)
+    → Housed old → new.homes ≡ old.homes ++ [ slot ] → ¬ (slot.repr ≡ Repr.Nothing)
+    → Housed new
+housed_push old new slot housed is_last fine local s found is_nothing =
+    let pushed = rw is_last at found in
+    grind_qf (housed local s, get_elem?-push old.homes slot local, get_elem?-push_other old.homes slot local,
+      pushed, fine, is_nothing)
+
+get_within : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+get_within [] i inside = absurd omega
+get_within (x ∷ xs) zero inside = (x, grind_qf)
+get_within (x ∷ xs) (suc i) inside =
+    let found = get_within xs i omega in
+    (found.0, grind_qf (found.1))
+
+nothing_only : (repr : Repr) → repr_from repr ≡ no_repr → repr ≡ Repr.Nothing
+nothing_only Repr.Unit is = absurd (cc only is)
+nothing_only (Repr.Scalar _) is = absurd (cc only is)
+nothing_only (Repr.Long _) is = absurd (cc only is)
+nothing_only (Repr.Fixed _ _) is = absurd (cc only is)
+nothing_only Repr.Nothing is = refl
+
+-- Every local of a frame whose homes hold values that the core can be given is housed.
+pub housed_reprs : (plan : Plan) (frame : Frame) → HasHomes plan frame → Housed frame
+    → (local : ℕ) → local < length (local_types plan.f) → IsHoused plan local
+housed_reprs plan frame homes housed local inside is_none =
+    let found = get_within frame.homes local (omega (homes.count, inside)) in
+    let same = (homes.each local found.0 found.1).1 in
+    housed local found.0 found.1 (nothing_only found.0.repr (same ∙ is_none))

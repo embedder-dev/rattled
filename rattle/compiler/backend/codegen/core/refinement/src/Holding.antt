@@ -1,0 +1,82 @@
+-- What stays true of a value's bytes as the program goes on: the core's counterpart of the holding
+-- lemmas in baseline's `lemmas/Values.antt` and `lemmas/Activation.antt`.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleCoreMachine.Ops use WordSize
+from RattleCoreRefinement.Activation use Activation, Advances, DescribedIn, HoldsIn, PublicIn, Shared
+from RattleCoreRefinement.Convention use Holds, type_of, type_size
+from RattleCoreRefinement.Values use Represents
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Frame use stays_encoded, stays_public
+
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Byte, Provenance, Value, ptr
+from std.Option use Option, none, some
+from std.Path use ap, subst⁻¹, ◌≡◌
+
+pub size_of_layout : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → type_size declarations ty ≡ layout.size
+size_of_layout _ _ _ =
+    ap λ (found : Option Layout). elim found as (λ _. ℕ) [ some it ↦ it.size | none ↦ 0 ]
+
+mod _ {declarations : Declarations} {value : Value} where
+  pub holds_weaken : {Old New : Encoding} {actual : ℕ → ℕ}
+      → ((it : Byte) (n : ℕ) → Old it n → New it n)
+      → Holds declarations Old value actual
+      → Holds declarations New value actual
+  holds_weaken stays holds = record {
+    layout = holds.layout;
+    nans = holds.nans;
+    bytes = holds.bytes;
+    has_layout = holds.has_layout;
+    encodes = holds.encodes;
+    each = λ i is_inside. stays _ _ (holds.each i is_inside);
+  }
+
+  pub holds_moves : {Stands : Encoding} {old : ℕ → ℕ} (new : ℕ → ℕ)
+      → Holds declarations Stands value old
+      → ((i : ℕ) → i < type_size declarations (type_of value) → new i ≡ old i)
+      → Holds declarations Stands value new
+  holds_moves {Stands} _ holds same = record {
+    layout = holds.layout;
+    nans = holds.nans;
+    bytes = holds.bytes;
+    has_layout = holds.has_layout;
+    encodes = holds.encodes;
+    each = λ i is_inside.
+        subst⁻¹ (Stands (holds.bytes i))
+          (same i (
+            subst⁻¹ (λ size. i < size)
+              (size_of_layout declarations (type_of value) holds.layout holds.has_layout)
+              is_inside))
+          (holds.each i is_inside);
+  }
+
+pub represents_weaken : {w : WordSize} {Old New : Provenance → Type 0} (word : ℕ) (value : Value)
+    → ((it : Provenance) → Old it → New it)
+    → Represents w Old word value
+    → Represents w New word value
+represents_weaken _ (ptr pointer) stays (is_word, is_address, is_public) =
+    (is_word, is_address, stays pointer.provenance is_public)
+represents_weaken _ _ _ represents = represents
+
+mod _ {this : Activation} where
+  pub still_public : {old new : Shared}
+      → Advances this old new
+      → (it : Provenance) → PublicIn this old it
+      → PublicIn this new it
+  still_public advances = stays_public (DescribedIn this) advances
+
+  pub still_represents : {w : WordSize} {old new : Shared}
+      → Advances this old new
+      → (word : ℕ) (value : Value) → Represents w (PublicIn this old) word value
+      → Represents w (PublicIn this new) word value
+  still_represents advances word value = represents_weaken word value (still_public advances)
+
+  pub still_holds : {old new : Shared} {value : Value} {actual : ℕ → ℕ}
+      → Advances this old new
+      → HoldsIn this old value actual
+      → HoldsIn this new value actual
+  still_holds advances = holds_weaken (stays_encoded (DescribedIn this) advances)

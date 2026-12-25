@@ -1,0 +1,237 @@
+-- One step of the chip where the start code, or `mask_interrupts` that it calls, is at an
+-- instruction: the processor's step, a raised line, or a handler's start. The code is given as a run
+-- of the processor. Either the processor is the chip's own (`exact`), or a handler may have come
+-- between, and then it is the chip's but for the stack below `sp` and what the code may not read
+-- (`Near`, `follow`).
+
+use ChipThumb.Exceptions.{XState, XStep}
+use ChipThumb.View.{InMemory, ran}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalChip.CodeStep use decode-positive, image-byte, same-decode
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalException.Processor use
+    Together, both_do, chip-alike, chip_enters, chip_waits, fetch-decodes, ran-by
+from RattleBaremetalException.Steps use does, goes, raised, taken
+from RattleBaremetalH5.Lift use execute-frame
+use RattleBaremetalPreempted.Access as Access
+from RattleBaremetalPreempted.Access use Intervenes
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Preempted use Anyway, Clobbers, arrives, is_dead_from, steps
+from RattleCoreMachine.Rights use may_write
+from RattleFunction.Processor use Cpu, Image, Rights, Setting, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use decode
+from RattleThumbMachine.Bytes use Small, execute-keeps-bytes
+from RattleThumbMachine.Calm use any-allows, narrower-step, wider-may
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use MayRun, MayRunOf, StepOf, chip_of, code_bytes, never_unmasks, step
+from native.Bool use of_all_below
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The chip's bytes hold the image.
+abbrev pub Holds : Setting → (bytes : ℕ → ℕ) → Type 0
+Holds setting bytes = (address n : ℕ) → setting.image.bytes address ≡ some n → bytes address ≡ n
+
+-- ## Any step
+
+pub step-keeps : (image : Image) (rights : Rights) (c next : Cpu Registers)
+    → step image rights c ≡ some next
+    → (a : ℕ) → may_write rights a ≡ false
+    → next.bytes a ≡ c.bytes a
+step-keeps image rights c next stepped a out =
+    let r = ran-by image rights c next stepped in
+    ap (λ (x : Cpu Registers). x.bytes a) r.then
+    ∙ execute-frame (may_write rights) r.found.0 r.found.1 c.registers c.bytes r.effect r.runs
+        r.writes a out
+
+pub step-small : (image : Image) (rights : Rights) (c next : Cpu Registers)
+    → step image rights c ≡ some next
+    → Small c.bytes
+    → Small next.bytes
+step-small image rights c next stepped small =
+    let r = ran-by image rights c next stepped in
+    subst (λ (x : Cpu Registers). Small x.bytes) (sym r.then)
+      (execute-keeps-bytes r.found.0 r.found.1 c.registers c.bytes r.effect r.runs small)
+
+-- `sp` need not be shielded any more once no handler can start.
+abbrev pub anywhere : (top : ℕ) → Type 0
+anywhere _ = Unit {0}
+
+mod _ (setting : Setting) (layout : Layout setting) (readable writable : ℕ → Bool)
+    (rights : InMemory readable writable) where
+  abbrev pub R : Rights
+  R = plain readable writable
+
+  pub starts-in-code : (c : Cpu Registers)
+      → MayRun setting.image R c
+      → in_range setting.image.code c.registers.pc ≡ true
+  starts-in-code c may =
+      let r = ran setting.image readable writable c may.0 may.1 in
+      let pc = c.registers.pc in
+      subst (λ x. in_range setting.image.code x ≡ true) {x = pc + 0} omega
+        (of_all_below r.found.1 (λ i. in_range setting.image.code (pc + i)) r.in_code 0
+          (decode-positive (code_bytes setting.image) pc r.found r.decodes))
+
+  decodes-here : (bytes : ℕ → ℕ) (pc : ℕ)
+      → Holds setting bytes
+      → in_range setting.image.code pc ≡ true
+      → decode (code_bytes setting.image) pc ≡ decode bytes pc
+  decodes-here bytes pc holds in_code = same-decode setting.image bytes pc λ k less.
+      image-byte (setting.image.bytes (pc + k)) (bytes (pc + k))
+        (layout.code_window pc k in_code less) λ n found. holds (pc + k) n found
+
+  -- No instruction with these rights writes the image.
+  pub image-stays : (bytes after : ℕ → ℕ)
+      → ((a : ℕ) → writable a ≡ false → after a ≡ bytes a)
+      → Holds setting bytes
+      → Holds setting after
+  image-stays bytes after kept holds a n found =
+      kept a (unwritten (writable a) refl) ∙ holds a n found
+    where
+      unwritten : (it : Bool) → writable a ≡ it → writable a ≡ false
+      unwritten false is = is
+      unwritten true is =
+          absurd (false≢true (sym (layout.image_in_flash a (rw found refl)).1 ∙ rights.writes a is))
+
+  -- ## From the chip's own processor
+
+  pub exact : {rev : _} (s : XState rev)
+      → Holds setting s.core.cpu.bytes
+      → MayRun setting.image R s.core.cpu
+      → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+      → (accesses ≡ [])
+        × (Intervenes s t ⊎ ((step setting.image R s.core.cpu ≡ some t.core.cpu) × (t.exc ≡ s.exc)))
+  exact s holds may accesses t st =
+      let c = s.core.cpu in
+      let same = decodes-here c.bytes c.registers.pc holds (starts-in-code c may) in
+      let r = ran-by setting.image R c may.0 may.1 in
+      let parts = ran setting.image readable writable c may.0 may.1 in
+      let g =
+        goes s r.found r.effect
+          (sym same ∙ fetch-decodes setting.image c.registers.pc r.found r.fetched) r.runs
+          (ChipThumb.View.all-mono readable _ rights.reads r.effect.reads r.reads)
+          (ChipThumb.View.all-mono writable _ rights.writes r.effect.writes r.writes) accesses t
+          st in
+      (g.0,
+        elim (g.1) [
+          | does is exc ↦ inr (may.1 ∙ ap some (r.then ∙ sym is), exc)
+          | raised line raises core exc ↦ inl (Access.raised line raises core exc)
+          | taken line en ↦ inl (Access.taken line en)
+        ])
+
+  -- ## From one that a handler may have left
+
+  mod _ (start : ℕ) where
+    -- The code's processor `c`, beside the chip's.
+    pub record Near (c chip : Cpu Registers) : Type 0 where
+      pub alike : Alike c.registers chip.registers
+      pub agree : (a : ℕ)
+          → readable a ≡ true
+          → is_dead_from start (thumb_sp c.registers) a ≡ false
+          → c.bytes a ≡ chip.bytes a
+      pub small : Small c.bytes
+
+    -- `c`, with what is below `sp` on the chip.
+    abbrev pub merged : (c chip : Cpu Registers) → Cpu Registers
+    merged c chip = record {
+      registers = c.registers;
+      bytes = λ a. cond (is_dead_from start (thumb_sp c.registers) a) (chip.bytes a) (c.bytes a);
+    }
+
+    pub merges : {c chip : Cpu Registers}
+        → Small c.bytes
+        → Small chip.bytes
+        → Clobbers (chip_of never_unmasks) start thumb_sp c (merged c chip)
+    merges {c} {chip} small chip_small = record {
+      same_registers = refl;
+      same_bytes = λ a live. rw live refl;
+      has_bytes = λ a. pick (is_dead_from start (thumb_sp c.registers) a) a;
+    }
+      where
+        pick : (dead : Bool) (a : ℕ) → cond dead (chip.bytes a) (c.bytes a) < 256
+        pick true a = chip_small a
+        pick false a = small a
+
+    -- The code's step, from `merged`, beside the chip's.
+    pub record Followed {rev : _} (c : Cpu Registers) (s t : XState rev) : Type 0 where
+      pub after : Cpu Registers
+      pub moved : StepOf never_unmasks setting.image R (merged c s.core.cpu) after
+      pub together : Together R (merged c s.core.cpu) s.core.cpu after t.core.cpu
+      pub same_exc : t.exc ≡ s.exc
+      pub near : Near after t.core.cpu
+      pub small : Small t.core.cpu.bytes
+      pub holds : Holds setting t.core.cpu.bytes
+
+    pub follow : {rev : _} (c : Cpu Registers) (s : XState rev)
+        → Near c s.core.cpu
+        → Small s.core.cpu.bytes
+        → Holds setting s.core.cpu.bytes
+        → MayRunOf never_unmasks setting.image R (merged c s.core.cpu)
+        → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+        → (accesses ≡ []) × (Intervenes s t ⊎ Followed c s t)
+    follow {rev} c s near small holds may accesses t st =
+        let from = merged c s.core.cpu in
+        let any = wider-may (any-allows never_unmasks) setting.image R from may in
+        let in_code : in_range setting.image.code s.core.cpu.registers.pc ≡ true =
+          subst (λ pc. in_range setting.image.code pc ≡ true) near.alike.same_pc
+            (starts-in-code from any) in
+        let agree : (a : ℕ) → readable a ≡ true → from.bytes a ≡ s.core.cpu.bytes a =
+          λ a reads. at_byte a reads (is_dead_from start (thumb_sp c.registers) a) refl in
+        let it =
+          chip-alike setting.image R rights from s near.alike agree
+            (decodes-here s.core.cpu.bytes s.core.cpu.registers.pc holds in_code) any accesses t
+            st in
+        (it.0,
+          elim (it.1) [
+            | chip_waits line raises core exc ↦ inl (Access.raised line raises core exc)
+            | chip_enters line en ↦ inl (Access.taken line en)
+            | both_do after stepped together exc ↦
+                let after_small : Small after.bytes =
+                  step-small setting.image R from after stepped
+                    (merges {chip = s.core.cpu} near.small small).has_bytes in
+                inr (record {
+                  after = after;
+                  moved =
+                      narrower-step (any-allows never_unmasks) setting.image R from after may
+                        stepped;
+                  together = together;
+                  same_exc = exc;
+                  near = record {
+                    alike = together.alike;
+                    agree = λ a reads _. elim (together.bytes a) [
+                      | inl same ↦ same
+                      | inr (one, other) ↦ one ∙ agree a reads ∙ sym other
+                    ];
+                    small = after_small;
+                  };
+                  small = λ a. elim (together.bytes a) [
+                    | inl same ↦ subst (λ n. n < 256) same (after_small a)
+                    | inr (_, other) ↦ subst (λ n. n < 256) (sym other) (small a)
+                  ];
+                  holds = image-stays s.core.cpu.bytes t.core.cpu.bytes together.second_keeps holds;
+                })
+          ])
+      where
+        at_byte : (a : ℕ)
+            → readable a ≡ true
+            → (dead : Bool) → is_dead_from start (thumb_sp c.registers) a ≡ dead
+            → cond (is_dead_from start (thumb_sp c.registers) a) (s.core.cpu.bytes a) (c.bytes a)
+              ≡ s.core.cpu.bytes a
+        at_byte a reads true dead = rw dead refl
+        at_byte a reads false live = rw live (near.agree a reads live)
+
+-- A run asks less of `sp` where less has to be shielded.
+pub unshielded :
+    (image : Image) (rights : Rights) (start : ℕ) {Shielded : ℕ → Type 0}
+    {Goal : Cpu Registers → Type 0} {now : Cpu Registers}
+    → Anyway (chip_of never_unmasks) start thumb_sp image rights Shielded Goal now
+    → Anyway (chip_of never_unmasks) start thumb_sp image rights anywhere Goal now
+unshielded image rights start (arrives goal) = arrives goal
+unshielded image rights start (steps _ may go) =
+    steps tt may λ cpu next left stepped. unshielded image rights start (go cpu next left stepped)

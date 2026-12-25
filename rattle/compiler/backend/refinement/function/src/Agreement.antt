@@ -1,5 +1,6 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: generic over the target, for the shared core (WS2 M5).
 
 -- How MIR's memory relates to the processor's. A block has the same address in both.
 
@@ -8,7 +9,7 @@ from RattleFunction.Processor use Encoding, Setting, in_cache
 from RattleLanguage.Bytes use Range, in_range, is_inside, range
 from RattleLanguage.Options use any, bind, is_some, only_if
 from RattleLanguage.Syntax use StaticId
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, x86_64
 from RattleLanguage.Value use BlockId, Provenance, byte, no_provenance, to_block, uninit
 from RattleMemory.Memory use Block, Memory, has_address, holds_static, is_stack
 from native.Bool use ltb
@@ -87,16 +88,30 @@ mod _ (setting : Setting) where
   abbrev pub is_outside_mir : (address : ℕ) → Bool
   is_outside_mir address = is_some (setting.image.bytes address) || in_cache setting.image address
 
+-- Every address that a program may use is below this: x86-64 Linux gives user space 2^47 bytes.
+abbrev pub address_limit : Target → ℕ
+address_limit target = elim target.pointer_size [ bits32 ↦ 2 ^ 32 | bits64 ↦ 2 ^ 47 ]
+
+pub limit_is_low : (target : Target) → address_limit target ≤ 2 ^ 47
+limit_is_low target = by_size target.pointer_size
+  where
+    by_size : (size : PointerSize)
+        → elim size [ bits32 ↦ 2 ^ 32 | bits64 ↦ 2 ^ 47 ] ≤ 2 ^ 47
+    by_size bits32 = omega only
+    by_size bits64 = omega only
+
+mod _ (target : Target) (setting : Setting) where
   -- What holds at all times. The linker proves it, and a backend may assume it.
-  pub record IsWellFormed (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+  pub record IsWellFormedOn (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
     pub has_bytes : (address : ℕ) → bytes address < 256
     pub has_image : (address n : ℕ) → setting.image.bytes address ≡ some n → bytes address ≡ n
     pub is_mapped : (address : ℕ)
-        → any (has_byte address) memory || in_range setting.stack address || is_outside_mir address
+        → any (has_byte address) memory || in_range setting.stack address
+            || is_outside_mir setting address
           ≡ true
-        → x86_64.page_size ≤ address × address + x86_64.page_size < 2 ^ 47
+        → target.page_size ≤ address × address + target.page_size < address_limit target
     pub image_is_apart : (address : ℕ)
-        → is_outside_mir address ≡ true
+        → is_outside_mir setting address ≡ true
         → in_range setting.stack address
             || any (λ (block : Block). has_byte address block && block.writable) memory
           ≡ false
@@ -114,4 +129,9 @@ mod _ (setting : Setting) where
         → get_elem? memory id ≡ some block
         → has_address block address ≡ true
         → in_range setting.stack address || in_range (shadow setting.stack) address ≡ true
-        → is_own block ≡ true
+        → is_own setting block ≡ true
+
+mod _ (setting : Setting) where
+  -- On x86-64, which every backend but the shared core's plug-ins targets.
+  abbrev pub IsWellFormed : Memory → (ℕ → ℕ) → Type 0
+  IsWellFormed = IsWellFormedOn x86_64 setting

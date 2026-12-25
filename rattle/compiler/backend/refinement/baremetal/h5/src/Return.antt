@@ -1,0 +1,122 @@
+-- A routine's return on the H5 chip, as the core's `return` expands: the link into ip, sp a word
+-- up, and on at the link without its Thumb bit. It reads the link's word, which is memory, and makes
+-- no access.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use all_below, all_below_of_forall, of_all_below
+from RattleArmv8m.Memory use addresses-all
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Stack use exec-add-sp, exec-load-sp, read-small, return-ip, return-keeps, return-view, sp-room
+from RattleArmv8m.Straight use exec-bx-ip, exec-orr-ip, general-ip, ip-value, odd-ip, value-small
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalH5.Script use
+    Lies, Script, by-raise-at, ends, in_frame, in_rest, ip-level, lies-on, pc-level
+from RattleBaremetalRoutines.Interrupts use wrap-small
+from RattleBaremetalRoutines.Return use Returns, return-sp, return_insts
+from RattleCoreMachine.Machine use bytes_of
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu
+from RattleThumb.Encode use encode
+from RattleThumb.RoundTrip use encodable
+use RattleThumb.Inst as T
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Option use Option
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.Chip.{State}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+under : (before : Cpu Registers) (words a : ℕ) → in_frame before words a ≡ true
+    → a + 1 ≤ value before.registers T.sp + 4 * words
+under before words a h = grind h
+
+from-sp : (before : Cpu Registers) (words : ℕ) (regs : Registers) (i : ℕ)
+    → value regs T.sp + i < value before.registers T.sp + 4 * words
+    → in_rest before words regs (value regs T.sp + i) ≡ true
+from-sp before words regs i h = grind h
+
+pub by-return :
+    {rev : Revision} {before : Cpu Registers} {N words : ℕ} {sets : Option Bool}
+    {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made : List DeviceEvent) (s : State rev) (c : Cpu Registers)
+    → s.cpu ≡ c
+    → value c.registers T.sp ≡ value before.registers T.sp
+    → Lies before N c (bytes_of thumb return_insts)
+    → all_below 4 (λ i. in_frame before words (value c.registers T.sp + i)) ≡ true
+    → value c.registers T.sp + 4 < 4294967296
+    → ((t : State rev) → c.registers.pc ≤ t.cpu.registers.pc → t.cpu.registers.pc < c.registers.pc + 14
+        → Along made t)
+    → ((t : State rev) → Returns c t.cpu → Goal made t)
+    → Script before N words sets Along Goal true made s
+unfolding
+    return_insts bytes_of RattleCoreMachine.Machine.append encodable RattleThumb.Encode.entry_of
+    RattleThumb.Encode.memory_entry RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.bx_entry
+    E.only assign with_pc RattleThumb.Encode.reg_number RattleThumbMachine.Step.all
+    RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n RattleBaremetalH5.Code.drop_n
+    encode RattleThumb.Encode.bytes_of RattleThumb.Encode.dp_code
+by-return {rev} {before} {N} {words} {sets} {Along} {Goal} made s c is level code link room along goal =
+    let R = c.registers in
+    let B = c.bytes in
+    let at = R.pc in
+    let a = value R T.sp in
+    let w = W.read B a 4 in
+    let ret = bytes_of thumb return_insts in
+    let i1 = T.load T.word T.r12 T.sp 0 in
+    let i2 = T.dp_imm T.add_op false T.sp T.sp 4 in
+    let i3 = T.dp_imm T.orr_op false T.r12 T.r12 1 in
+    let i4 = T.bx T.r12 in
+    let r1 = assign (with_pc R (at + 4)) T.r12 w in
+    let e1 : Effect = record { registers = r1; bytes = B; reads = E.addresses a 4; writes = [] } in
+    let r2 = assign (with_pc r1 (r1.pc + 4)) T.sp (E.wrap (value r1 T.sp + 4)) in
+    let e2 : Effect = record { registers = r2; bytes = B; reads = []; writes = [] } in
+    let y = bit_or (E.wrap (value r2 T.r12)) 1 in
+    let r3 = assign (with_pc r2 (r2.pc + 4)) T.r12 y in
+    let e3 : Effect = record { registers = r3; bytes = B; reads = []; writes = [] } in
+    let back = value r2 T.r12 / 2 * 2 in
+    let e4 : Effect = record { registers = with_pc r3 back; bytes = B; reads = []; writes = [] } in
+    let ip = return-ip R w (at + 4) (r1.pc + 4) (E.wrap (value r1 T.sp + 4)) (read-small B a) in
+    let facts = odd-ip (value r2 T.r12) (value-small r2 T.r12) in
+    let ipv : value r3 T.r12 ≡ y = ip-value (with_pc r2 (r2.pc + 4)) y facts.0 in
+    let of_frame = of_all_below 4 (λ i. in_frame before words (a + i)) link in
+    let top = under before words (a + 3) (of_frame 3 omega) in
+    let reads : RattleThumbMachine.Step.all (in_rest before words R) (E.addresses a 4) ≡ true =
+        addresses-all (in_rest before words R) a 4 (sp-room R)
+          (all_below_of_forall 4 (λ i. in_rest before words R (a + i)) (λ i lt. from-sp before words R i (omega (top, lt)))) in
+    let sp1 : value r1 T.sp ≡ a = ip-level R (at + 4) w in
+    let sp2 : value r2 T.sp ≡ a + 4 = return-sp R w (at + 4) (r1.pc + 4) ∙ wrap-small (a + 4) room in
+    let sp3 : value r3 T.sp ≡ a + 4 = ip-level r2 (r2.pc + 4) y ∙ sp2 in
+    let sp4 : value (after_effect e4).registers T.sp ≡ a + 4 = pc-level r3 back ∙ sp3 in
+    let returns : Returns c (after_effect e4) = record {
+        is_back = rw (ip) refl;
+        pops = λ r. return-view R w (at + 4) (r1.pc + 4) (r2.pc + 4) y back r;
+        keeps = return-keeps R w (at + 4) (r1.pc + 4) (E.wrap (value r1 T.sp + 4)) (r2.pc + 4) y back;
+        keeps_mask = refl;
+        keeps_memory = refl } in
+    by-raise-at made s c i1 e1 is refl
+      (lies-on before N c c ret 0 (encode i1) code refl refl (omega) (omega))
+      (exec-load-sp R B T.r12 general-ip)
+      (record { up = omega (sp1); within = omega (sp1, level) }) reads refl
+      (subst (Along made) (sym refl) (along s (rw (is) (omega)) (rw (is) (omega))))
+      (λ t1 h1.
+        by-raise-at made t1 (after_effect e1) i2 e2 h1 refl
+          (lies-on before N c (after_effect e1) ret 4 (encode i2) code refl refl (omega) (omega))
+          (exec-add-sp r1 B)
+          (record { up = omega (sp1, sp2); within = omega (sp2, level) }) refl refl
+          (along t1 (rw (h1) (omega)) (rw (h1) (omega)))
+          (λ t2 h2.
+            by-raise-at made t2 (after_effect e2) i3 e3 h2 refl
+              (lies-on before N c (after_effect e2) ret 8 (encode i3) code refl refl (omega) (omega))
+              (exec-orr-ip r2 B T.r12 general-ip)
+              (record { up = omega (sp2, sp3); within = omega (sp3, level) }) refl refl
+              (along t2 (rw (h2) (omega)) (rw (h2) (omega)))
+              (λ t3 h3.
+                by-raise-at made t3 (after_effect e3) i4 e4 h3 refl
+                  (lies-on before N c (after_effect e3) ret 12 (encode i4) code refl refl (omega) (omega))
+                  (exec-bx-ip r3 B (rw (ipv) facts.1) ∙ rw (ipv, facts.2) refl)
+                  (record { up = omega (sp3, sp4); within = omega (sp4, level) }) refl refl
+                  (along t3 (rw (h3) (omega)) (rw (h3) (omega)))
+                  (λ t4 h4. ends (goal t4 (subst (Returns c) (sym h4) returns))))))

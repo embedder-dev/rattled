@@ -1,0 +1,123 @@
+-- Code in the chip's memory: a routine's bytes lie at its address, and keep lying there while the
+-- routine writes only words apart from them. And what a routine keeps of the registers that it was
+-- called with (`Like`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Memory use write-agrees
+from RattleArmv8m.Plugin use Keeps
+from RattleCoreMachine.Machine use count_bytes
+from RattleCoreMachine.Ops use Register, r0, same_register
+use RattleCoreMachine.Words as W
+from RattleThumb.RoundTrip use lies_at
+use RattleThumb.Inst as T
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes that lie at an address
+
+unfoldable pub drop_n : ℕ → List ℕ → List ℕ
+drop_n zero xs = xs
+drop_n (suc k) [] = []
+drop_n (suc k) (_ ∷ xs) = drop_n k xs
+
+unfoldable pub take_n : ℕ → List ℕ → List ℕ
+take_n zero xs = []
+take_n (suc n) [] = []
+take_n (suc n) (x ∷ xs) = x ∷ take_n n xs
+
+pub lies-drop : (bytes : ℕ → ℕ) (at k : ℕ) (xs : List ℕ) → lies_at bytes at xs → lies_at bytes (at + k) (drop_n k xs)
+unfolding lies_at drop_n
+lies-drop bytes at zero xs h = subst (λ a. lies_at bytes a xs) (omega) h
+lies-drop bytes at (suc k) [] h = tt
+lies-drop bytes at (suc k) (x ∷ xs) h =
+    subst (λ a. lies_at bytes a (drop_n k xs)) (omega) (lies-drop bytes (suc at) k xs h.1)
+
+pub lies-take : (bytes : ℕ → ℕ) (at n : ℕ) (xs : List ℕ) → lies_at bytes at xs → lies_at bytes at (take_n n xs)
+unfolding lies_at take_n
+lies-take bytes at zero xs h = tt
+lies-take bytes at (suc n) [] h = tt
+lies-take bytes at (suc n) (x ∷ xs) h = (h.0, lies-take bytes (suc at) n xs h.1)
+
+-- The same bytes where the list lies.
+pub lies-same :
+    (f g : ℕ → ℕ) (at : ℕ) (xs : List ℕ) → ((k : ℕ) → k < count_bytes xs → g (at + k) ≡ f (at + k))
+    → lies_at f at xs → lies_at g at xs
+unfolding lies_at count_bytes
+lies-same f g at [] same h = tt
+lies-same f g at (x ∷ xs) same h =
+    (subst (λ a. g a ≡ f a) (omega) (same 0 omega) ∙ h.0,
+     lies-same f g (suc at) xs
+       (λ k lt. subst (λ a. g a ≡ f a) (omega) (same (suc k) omega)) h.1)
+
+-- An instruction's bytes, cut from a routine's.
+pub lies-piece :
+    (f g : ℕ → ℕ) (at : ℕ) (xs : List ℕ) (k : ℕ) (ys : List ℕ) (pc : ℕ)
+    → lies_at f at xs
+    → ((j : ℕ) → j < count_bytes (take_n (count_bytes ys) (drop_n k xs)) → g (at + k + j) ≡ f (at + k + j))
+    → take_n (count_bytes ys) (drop_n k xs) ≡ ys
+    → pc ≡ at + k
+    → lies_at g pc ys
+lies-piece f g at xs k ys pc h same cut here =
+    subst (λ a. lies_at g a ys) (sym here)
+      (subst (lies_at g (at + k)) cut
+         (lies-same f g (at + k) (take_n (count_bytes ys) (drop_n k xs)) same
+            (lies-take f (at + k) (count_bytes ys) (drop_n k xs) (lies-drop f at k xs h))))
+
+-- ## Writes apart from the code
+
+pub write-outside :
+    (bytes : ℕ → ℕ) (a n x b : ℕ) → (b < a) ⊎ (a + n ≤ b) → W.write bytes a n x b ≡ bytes b
+unfolding W.write
+write-outside bytes a n x b outside =
+    elim outside [
+      inl below ↦ rw ((leb-eq-false_iff a b).1 below) refl
+    | inr above ↦
+        rw ((leb-eq-true_iff a b).1 (omega only (above)), (ltb-eq-false_iff b (a + n)).1 above) refl ]
+
+-- A word written below `at`, or from `at + size` on, leaves the bytes from `at` to `at + size`.
+pub write-apart :
+    (bytes : ℕ → ℕ) (a v at size : ℕ) → a + 4 ≤ 4294967296 → (a + 4 ≤ at) ⊎ (at + size ≤ a)
+    → (k : ℕ) → k < size → E.write bytes a 4 v (at + k) ≡ bytes (at + k)
+write-apart bytes a v at size room apart k lt =
+    write-agrees bytes a 4 v (at + k) room
+      ∙ write-outside bytes a 4 v (at + k)
+          (elim apart [ inl below ↦ inr (omega only (below)) | inr above ↦ inl (omega only (above, lt)) ])
+
+-- ## What a routine keeps of the registers
+
+-- The view but for r0, the registers that the plug-in keeps, and PRIMASK, as they were.
+pub record Like (before regs : Registers) : Type 0 where
+  pub view : (r : Register) → same_register r r0 ≡ false → value regs (reg r) ≡ value before (reg r)
+  pub keeps : Keeps before regs
+  pub mask : regs.primask ≡ before.primask
+
+pub like-refl : (regs : Registers) → Like regs regs
+like-refl regs = record { view = λ r _. refl; keeps = λ k _. refl; mask = refl }
+
+pub like-ip : (before regs : Registers) (p x : ℕ) → Like before regs → Like before (assign (with_pc regs p) T.r12 x)
+unfolding value assign with_pc reg RattleThumb.Encode.reg_number RattleArmv8m.Plugin.kept
+like-ip before regs p x l = record {
+    view = λ r other. grind (l.view r other);
+    keeps = λ k h. grind (l.keeps k h, h);
+    mask = l.mask }
+
+pub like-r0 : (before regs : Registers) (p x : ℕ) → Like before regs → Like before (assign (with_pc regs p) T.r0 x)
+unfolding value assign with_pc reg RattleThumb.Encode.reg_number RattleArmv8m.Plugin.kept
+like-r0 before regs p x l = record {
+    view = λ r other. grind (l.view r other, other);
+    keeps = λ k h. grind (l.keeps k h, h);
+    mask = l.mask }
+
+pub like-pc : (before regs : Registers) (p : ℕ) → Like before regs → Like before (with_pc regs p)
+unfolding value with_pc
+like-pc before regs p l = record { view = l.view; keeps = l.keeps; mask = l.mask }
+
+pub like-flags : (before regs : Registers) (p : ℕ) (f : Flags) → Like before regs → Like before (with_flags (with_pc regs p) f)
+unfolding value with_pc with_flags
+like-flags before regs p f l = record { view = l.view; keeps = l.keeps; mask = l.mask }

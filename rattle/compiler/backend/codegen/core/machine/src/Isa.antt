@@ -1,0 +1,84 @@
+-- An instruction set for the Core Machine: a plug-in, and the proof that its expansions do what the
+-- ops say.
+
+from Prim.Native.Nat use ℕ
+from RattleCoreMachine.Machine use Allowed, At, Listing, MayRun, Performs, Step, program_counter
+from RattleCoreMachine.Ops use Op
+from RattleCoreMachine.Plugin use Chip, Plugin
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic
+
+-- The processor gets to the goal after finitely many instructions, whichever way each one goes.
+pub data Leads (P : Chip) (image : Image) (rights : Rights) (Goal : Cpu P.Registers → Type 0)
+    : Cpu P.Registers → Type 0 where
+  arrives : {now : Cpu P.Registers} → Goal now → Leads P image rights Goal now
+  steps : {now : Cpu P.Registers}
+      → P.MayRun image rights now
+      → ((next : Cpu P.Registers) → P.Step image rights now next → Leads P image rights Goal next)
+      → Leads P image rights Goal now
+
+-- At least one instruction, as the refinement's `by_instruction` takes them.
+abbrev pub Runs :
+    (P : Chip) → Image → Rights → (Goal : Cpu P.Registers → Type 0) → Cpu P.Registers → Type 0
+Runs P image rights Goal now =
+    P.MayRun image rights now
+      × ((next : Cpu P.Registers) → P.Step image rights now next → Leads P image rights Goal next)
+
+-- Exactly one instruction, as the refinement's `by_atomic` takes it.
+abbrev pub RunsOnce :
+    (P : Chip) → Image → Rights → (Goal : Cpu P.Registers → Type 0) → Cpu P.Registers → Type 0
+RunsOnce P image rights Goal now =
+    P.MayRun image rights now
+      × ((next : Cpu P.Registers) → P.Step image rights now next → Goal next)
+
+pub leads-map :
+    (P : Chip) (image : Image) (rights : Rights) {G H : Cpu P.Registers → Type 0}
+    → ((c : Cpu P.Registers) → G c → H c)
+    → {now : Cpu P.Registers} → Leads P image rights G now → Leads P image rights H now
+leads-map P image rights f (arrives {now = c} g) = arrives (f c g)
+leads-map P image rights f (steps may go) = steps may (λ c s. leads-map P image rights f (go c s))
+
+-- Wherever an op's expansion lies and may run, the processor runs it to a state where the op has
+-- been performed.
+abbrev pub Simulates : Plugin → Type 0
+Simulates p =
+    (image : Image) (rights : Rights) (before : Cpu p.chip.Registers) (op : Op) (next : ℕ)
+      → At p image (program_counter p before) op next
+      → Allowed p rights op before
+      → Runs p.chip image rights (Performs p next op before) before
+
+-- An op that may run as an atomic access is one instruction, so nothing comes between its parts.
+abbrev pub SimulatesAtomic : Plugin → Type 0
+SimulatesAtomic p =
+    (image : Image) (access : Access) (before : Cpu p.chip.Registers) (op : Op) (next : ℕ)
+      → At p image (program_counter p before) op next
+      → Allowed p (atomic access) op before
+      → RunsOnce p.chip image (atomic access) (Performs p next op before) before
+
+pub record Isa : Type 1 where
+  pub plugin : Plugin
+  pub simulates : Simulates plugin
+  pub simulates_atomic : SimulatesAtomic plugin
+
+-- Each step of the Core Machine (`cm`) that may run is one or more steps of the processor.
+pub runs-cm :
+    (isa : Isa) (listing : Listing) (image : Image) (rights : Rights)
+    (before : Cpu isa.plugin.chip.Registers)
+    → MayRun isa.plugin listing image rights before
+    → Runs isa.plugin.chip image rights (Step isa.plugin listing image rights before) before
+runs-cm isa listing image rights before may =
+    ( (isa.simulates image rights before may.0 may.1 may.2.1 may.3).0
+    , λ c s. leads-map isa.plugin.chip image rights
+        (λ after performs. (may.0, may.1, may.2, performs))
+        ((isa.simulates image rights before may.0 may.1 may.2.1 may.3).1 c s) )
+
+-- A step of the Core Machine under an atomic's rights is one step of the processor.
+pub runs-cm-atomic :
+    (isa : Isa) (listing : Listing) (image : Image) (access : Access)
+    (before : Cpu isa.plugin.chip.Registers)
+    → MayRun isa.plugin listing image (atomic access) before
+    → RunsOnce isa.plugin.chip image (atomic access)
+        (Step isa.plugin listing image (atomic access) before)
+        before
+runs-cm-atomic isa listing image access before may =
+    let runs = isa.simulates_atomic image access before may.0 may.1 may.2.1 may.3 in
+    (runs.0, λ c s. (may.0, may.1, may.2, runs.1 c s))

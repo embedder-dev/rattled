@@ -1,0 +1,112 @@
+-- A call's arguments, one at a time, and a local's declared type.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Calls use PassLeads
+from Rattle.cm_backend.specs.Emits use Agrees, Codegen, Emits, Piece
+from Rattle.cm_backend.specs.Lemmas.Emitting use emits_nothing, emits_then, emits_weaker
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Entry as E, ty-Ty as MirTy
+from RattleCoreMachine.Ops use r0, sp
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Call use PassAs, PassEach, argument_room
+from RattleCoreRefinement.Codegen use Address, LoadScalar, Store, WriteAs, operand_repr, word_width
+from RattleCoreRefinement.Frame use
+    Plan, Repr, Scalar, fixed_repr, is_scalar, local_ty, long_repr, no_repr, scalar_repr, unit_repr
+from RattleCoreRefinement.Fragments use Placement, ◌▹◌
+from RattleLists.Elements use at_back, at_front, is_below
+from std.Bool use Bool, false, true
+from Rattle.cm_backend.specs.Statements use IsListed, Lists
+from Rattle.cm_backend.types use listing-Callee as Callee
+from RattleLanguage.Syntax use Operand
+from RattleLemmas.Proofs.Lists.Maps use get_elem?-map
+from native.List use drop, get_elem?, length
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub pass_start : (a : Codegen) (all : List Operand) → Emits a a (PassLeads all all 0)
+pass_start a all =
+    emits_weaker a a _ _ (emits_nothing a) λ plan _ p _ at start middle nothing end later.
+      subst (λ m. PassEach {p = p} plan 0 all at m end) nothing later
+
+pub pass_step : (a b c : Codegen) (all rest : List Operand) (argument : Operand) (offset next : ℕ)
+    (to : Address)
+    → Emits a b (PassLeads all (argument ∷ rest) offset)
+    → Emits b c (λ p plan. PassAs {p = p} plan (operand_repr {p = p} plan argument) to argument)
+    → ((plan : Plan) → Agrees plan a → (p : Plugin) → p.word ≡ plan.word
+        → (to ≡ record { base = sp; offset = W.wrap p.word offset })
+          × (next ≡ offset + argument_room {p = p} plan argument))
+    → Emits a c (PassLeads all rest next)
+pass_step a b c all rest argument offset next to lead pass facts =
+    emits_weaker a c _ _ (emits_then a b c _ _ lead pass)
+      λ plan agrees p same at start finish both end later.
+        let fact = facts plan agrees p same in
+        both.first end (record {
+          middle = finish;
+          first = rw fact.0 at both.rest;
+          rest = rw fact.1 at later;
+        })
+
+pub pass_end : (a b : Codegen) (all : List Operand) (offset : ℕ)
+    → Emits a b (PassLeads all [] offset)
+    → Emits a b (λ p plan. PassEach {p = p} plan 0 all)
+pass_end a b all offset lead =
+    emits_weaker a b _ _ lead λ plan _ p _ at start finish so_far. so_far finish refl
+
+-- A local's type is what the function declares.
+pub local_ty_at : (plan : Plan) (f : Function) (index : ℕ) (ty : MirTy)
+    → plan.f ≡ function_of f
+    → f.entry ≡ E.Start
+    → get_elem? (f.parameters ++ f.variables) index ≡ some ty
+    → ty_of ty ≡ local_ty plan index
+local_ty_at plan f index ty is_f start found =
+    let mapped : get_elem? (map ty_of (f.parameters ++ f.variables)) index ≡ some (ty_of ty) =
+      rw (get_elem?-map ty_of (f.parameters ++ f.variables) index, found) refl in
+    rw (is_f, start, ← map-append ty_of f.parameters f.variables, mapped) refl
+
+pub parameter_at : (front back : List MirTy) (i : ℕ) (ty : MirTy)
+    → get_elem? front i ≡ some ty → get_elem? (front ++ back) i ≡ some ty
+parameter_at front back i ty found = at_front front back i (is_below front i found) ∙ found
+
+pub variable_at : (front back : List MirTy) (i : ℕ) (ty : MirTy)
+    → length front ≤ i → get_elem? back (i - length front) ≡ some ty
+    → get_elem? (front ++ back) i ≡ some ty
+variable_at front back i ty after found =
+    let back_at : length front + (i - length front) ≡ i = omega in
+    subst (λ k. get_elem? (front ++ back) k ≡ some ty) back_at (at_back front back (i - length front) ∙ found)
+
+mod _ {p : Plugin} (plan : Plan) where
+  -- A scalar goes as its whole word.
+  pub pass_scalar : (repr : Repr) (kind : Scalar) (to : Address) (argument : Operand)
+      (at : Placement p) (from end : ℕ)
+      → scalar_repr kind ≡ repr
+      → (LoadScalar plan r0 argument ▹ Store (word_width p.word) to r0) at from end
+      → PassAs plan repr to argument at from end
+  pass_scalar repr kind to argument at from end is code = rw (← is) code
+
+  -- Anything else is written as it is.
+  pub pass_written : (repr : Repr) (to : Address) (argument : Operand) (at : Placement p) (from end : ℕ)
+      → is_scalar repr ≡ false
+      → WriteAs plan repr to argument at from end
+      → PassAs plan repr to argument at from end
+  pass_written (scalar_repr _) _ _ _ _ _ wrong _ = absurd (cc only wrong)
+  pass_written unit_repr _ _ _ _ _ _ code = code
+  pass_written (long_repr _) _ _ _ _ _ _ code = code
+  pass_written (fixed_repr _ _) _ _ _ _ _ _ code = code
+  pass_written no_repr _ _ _ _ _ _ code = code
+
+-- A call adds its callee to the end of the list.
+pub lists_last : (lists : ℕ → Bool) (Pointers : Type 0) (calls : List Callee) (callee : Callee)
+    → Lists lists Pointers (calls ++ [ callee ]) → IsListed lists Pointers callee
+lists_last lists Pointers [] callee all = all.0
+lists_last lists Pointers (_ ∷ rest) callee all = lists_last lists Pointers rest callee all.1
+
+-- A list has nothing past its length: what a match on a name's bytes knows at its end.
+pub drop_all : (bytes : List ℕ) (n : ℕ) → length bytes ≡ n → drop n bytes ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc _) _ = refl
+drop_all (_ ∷ _) zero long = absurd (omega only long)
+drop_all (_ ∷ rest) (suc n) long = drop_all rest n (omega only long)

@@ -1,0 +1,1069 @@
+-- On one core with interrupt handlers, the program that the specializer makes does only what the
+-- source does.
+--
+-- The contexts of the two cores are matched as the threads of two machines are, and only the
+-- innermost one is settled: the others may owe steps, which they take when their turn comes back.
+-- What contexts have released, and what handlers have seen that have returned, is put aside
+-- (`Beside`): no store that a context still recalls is in it, so a handler may learn it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleBaremetal.Platform use device_events, device_view, same_name
+from RattleBaremetalClaim.Claim use HasEnded
+from RattleBaremetalHandlers.Awake use AwakeSteps, LeavesAwake, first_awake_step, no_awake_steps
+from RattleBaremetalSpecialized.Hides use leeway, specialized_refines
+from RattleBaremetalSpecialized.Sound use any_config
+use RattleBaremetalSpecialized.Traces
+from RattleBaremetalSpecialized.Traces use at_start
+from RattleBaremetalSpecialized.Views use
+    ListsIn, SameLists, both_appended, both_joined, lacked_by_both, lacked_by_first,
+    lacked_by_second, renumber_lists
+from RattleBehavior.Budget use RuntimeConfig, Usage
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, Exchange, replied
+from RattleDenotation.Program use Program
+from RattleInstances.Behavior use as_loaded
+from RattleInstances.Declaring use plain
+use RattleInstances.Program as OwnProgram
+from RattleInstances.Program use bare, no_instances, own_tree
+use RattleInstances.Proofs.FromMir
+use RattleInstances.Proofs.ToMir
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, CoreSteps, Frame, MayEndOnCore, StartsOnCore, Vectors, acquire,
+    after_step, entered, enters, enters_unhandled, exited, exits, first_core_step, join_all,
+    last_reply, may_take_in, no_core_steps, on_core, pauses, pended, pends, reply_after, runs,
+    view_in
+from RattleInterrupts.Nvic use level_of, pending_from
+from RattleLanguage.Value use Value
+from RattleMachine.History use History, View, learn
+from RattleMachine.Machine use
+    Outcome, Starts, State, StepBy, aborted, calls_platform, cleans_up, exhausts, faulted, halted,
+    halts, is_asleep, misuses_platform, moves, performs, running, spawn_fails, spawns, start,
+    stopped, trace_of, violates
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use Thread, at_node, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Proofs.BlockIds.Foreign use tame_ignores_ids
+from RattleMirOptimizer.Proofs.Declaring use Change, ProgramSetting, after_change
+from RattleMirOptimizer.Proofs.Hiding.Confined use CallsAreConfined, calls_are_confined
+from RattleMirOptimizer.Proofs.Hiding.Fixed use fixed_operation
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within
+from RattleMirOptimizer.Proofs.Hiding.Later use at_first
+from RattleMirOptimizer.Proofs.Hiding.Relation use Known, Secrets, knowing, no_secrets, recalling
+from RattleMirOptimizer.Proofs.Lists use found_below, set_keeps_length, snoc_length
+from RattleMirOptimizer.Proofs.Programs.Basics use Anyone, IsAsleep
+from RattleMirOptimizer.Proofs.Programs.Histories use Agree, SameView, agree_learn, with_floor
+from RattleMirOptimizer.Proofs.Programs.Moods use Decides, excuses_all
+from RattleMirOptimizer.Proofs.Programs.Private use with_both
+from RattleMirOptimizer.Proofs.Programs.Quiet use
+    Alone, HasAccesses, IsSafeAlone, not_yet, one_alone, own_entry
+from RattleMirOptimizer.Proofs.Programs.States use
+    Beside, Matched, Shadow, all_excused, both_halted, both_ran_out, both_running, changes_secrets,
+    excuse_all, first_matched, seen_by, settle_one, shadow_after, shadow_beside, shadow_learns,
+    with_child, with_secrets
+from RattleMirOptimizer.Proofs.Programs.Statics use
+    HoldsStatics, holds_after, holds_at_start, holds_expected, holds_in
+use RattleMirOptimizer.Proofs.Programs.Steps as Steps
+from RattleMirOptimizer.Proofs.Programs.Threads use Aligned, Settled
+from RattleMirOptimizer.Proofs.Programs.Unseen use recalls_nothing
+from RattleSpecializer.Specialized use AreSpecialized
+from RattleTrees.Node use ret
+from native.Bool use eqb
+from native.List use drop, drop_left, get_elem?, length, set, take
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The two states
+
+record Opened (setting : ProgramSetting) (target : OwnProgram.Program) (aside : View)
+    (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage) (ts : List Thread) (w : World)
+    (state : State) : Type 1 where
+  threads : List Thread
+  memory : Memory
+  history : History
+  known : Known
+  secrets : ℕ → Secrets
+  is : state ≡ running threads (with_both w memory history)
+  matched : Matched setting (Unit {0}) target secrets (Behind w) (is_asleep w) ts threads ut us
+  agree : Agree e 0 w.history history
+  shadow : Shadow aside known secrets w.memory memory history
+
+-- Where the one runs, so does the other.
+opens :
+    {setting : ProgramSetting} {target : OwnProgram.Program} {aside : View}
+    {Behind : World → ℕ → Type 0} {e : ℕ → ℕ} {ut us : Usage} {a b : State} {ts : List Thread}
+    {w : World}
+    → Beside setting (Unit {0}) target aside Behind e ut us a b
+    → a ≡ running ts w
+    → Opened setting target aside Behind e ut us ts w b
+opens {setting} {target} {aside} {Behind} {e} {ut} {us} {b} similar is =
+    subst (λ x. IfRunning x b) is (by_state similar)
+  where
+    IfRunning : State → State → Type 1
+    IfRunning (running ts w) b = Opened setting target aside Behind e ut us ts w b
+    IfRunning (halted _ _) _ = Unit
+
+    by_state :
+        {a b : State} → Beside setting (Unit {0}) target aside Behind e ut us a b → IfRunning a b
+    by_state (both_running ts ss w m k known secrets matched agree shadow) = record {
+      threads = ss;
+      memory = m;
+      history = k;
+      known = known;
+      secrets = secrets;
+      is = refl;
+      matched = matched;
+      agree = agree;
+      shadow = shadow;
+    }
+    by_state (both_halted _ _) = tt
+    by_state (both_ran_out _ _ _ _) = tt
+
+-- ## The core's own parts
+
+-- What a context may learn although no context has seen it.
+abbrev pub aside_of : Core → View
+aside_of core = join_all (core.released ++ core.completed)
+
+abbrev pub HasContexts : ℕ → State → Type 0
+HasContexts count (running threads _) = count < length threads
+HasContexts _ (halted _ _) = Unit
+
+no_reply_to_nothing : (trace : List Event) (state : State) (me : ℕ)
+    → trace_of state ≡ trace
+    → reply_after trace state me ≡ none
+no_reply_to_nothing trace (running threads world) me same =
+    ap (last_reply me)
+      (ap (drop (length trace)) (same ∙ sym (append_nil trace)) ∙ drop_left trace [])
+  where
+    append_nil : (l : List Event) → l ++ [] ≡ l
+    append_nil [] = refl
+    append_nil (a ∷ l) = ap (λ x. a ∷ x) (append_nil l)
+no_reply_to_nothing _ (halted _ _) _ _ = refl
+
+-- A reply is the trace's new end.
+reply_ends : (trace : List Event) (state : State) (me : ℕ) (it : Exchange)
+    → reply_after trace state me ≡ some it
+    → (id : ℕ) × (own : Exchange) × (drop (length trace) (trace_of state) ≡ [ replied id own ])
+reply_ends trace (running _ world) me it is = by_end (drop (length trace) world.trace) is
+  where
+    by_end : (new : List Event)
+        → last_reply me new ≡ some it
+        → (id : ℕ) × (own : Exchange) × (new ≡ [ replied id own ])
+    by_end [ replied id own ] _ = (id, own, refl)
+    by_end _ never = absurd (none-ne-some it never)
+reply_ends _ (halted _ _) _ it never = absurd (none-ne-some it never)
+
+view_is_seen : (state : State) (me : ℕ) → view_in state me ≡ seen_by state me
+view_is_seen (running _ _) _ = refl
+view_is_seen (halted _ _) _ = refl
+
+count_kept : (count : ℕ) (threads : List Thread) (me : ℕ) (thread : Thread)
+    → count < length threads
+    → count < length (set threads me thread)
+count_kept count threads me thread below = omega only (below, set_keeps_length threads me thread)
+
+keeps_contexts :
+    {program : Program} {threads : List Thread} {world : World} {me : ℕ} {thread : Thread}
+    {after : State} (count : ℕ)
+    → StepBy program threads world me thread after
+    → count < length threads
+    → HasContexts count after
+keeps_contexts {threads} {me} count (moves _) below = count_kept count threads me _ below
+keeps_contexts _ (halts _ _ _) _ = tt
+keeps_contexts {threads} {me} count (performs _ _ _ _ _ _ _) below =
+    count_kept count threads me _ below
+keeps_contexts _ (violates _ _ _ _ _) _ = tt
+keeps_contexts {threads} {me} count (calls_platform _ _ _ _ _ it _ _) below =
+    unless_exiting it.row.exits (count_kept count threads me _ below)
+  where
+    unless_exiting : {trace : List Event} {after : List Thread} {world : World} (exits : Bool)
+        → count < length after
+        → HasContexts count (cond exits (halted stopped trace) (running after world))
+    unless_exiting true _ = tt
+    unless_exiting false kept = kept
+keeps_contexts _ (misuses_platform _ _ _ _ _ _) _ = tt
+keeps_contexts _ (exhausts _ _) _ = tt
+keeps_contexts {threads} {me} count (cleans_up _ _ _ _) below = count_kept count threads me _ below
+keeps_contexts {threads} {me} count (spawns invocation _ _) below =
+    omega only
+      (count_kept count threads me _ below, snoc_length (set threads me _) (new_thread invocation))
+keeps_contexts {threads} {me} count (spawn_fails _ _ _) below = count_kept count threads me _ below
+
+-- Learning changes only what the context has seen.
+acquires : (P : State → Type 0)
+    → ((threads : List Thread) (world : World) (history : History)
+        → length history.accesses ≡ length world.history.accesses
+        → P (running threads world)
+        → P (running threads (record world { history = history })))
+    → (me : ℕ) (views : List View) (state : State) → P state
+    → P (acquire me views state)
+acquires _ _ _ [] _ it = it
+acquires _ keeps me (view ∷ rest) (running threads world) it =
+    keeps threads world (learn me (join_all (view ∷ rest)) world.history) refl it
+acquires _ _ _ (_ ∷ _) (halted _ _) it = it
+
+still_listed : (before after : State) (e e' : ℕ → ℕ)
+    → ((i : ℕ) → e i ≤ e' i)
+    → ((count : ℕ)
+        → HasAccesses count before
+        → HasAccesses count after × ((i : ℕ) → e i < count → e' i ≡ e i))
+    → (a b : List View) → ListsIn e before a b
+    → ListsIn e' after a b
+still_listed (running _ v) (running _ w) e e' later keeps a b same =
+    let count = length v.history.accesses in
+    let (longer, old) = keeps count (omega only (refl {a = count})) in
+    renumber_lists e count e' (length w.history.accesses) longer old later a b same
+still_listed _ (halted _ _) _ _ _ _ _ _ _ = tt
+still_listed (halted _ _) (running _ w) _ _ _ keeps _ _ _ =
+    absurd (omega only ((keeps (suc (length w.history.accesses)) tt).0))
+
+grown_lists : (e : ℕ → ℕ) (count : ℕ) (after : State) (a b : List View)
+    → HasAccesses count after
+    → SameLists e count a b
+    → ListsIn e after a b
+grown_lists e count (running _ w) a b longer same =
+    renumber_lists e count e (length w.history.accesses) longer (λ _ _. refl)
+      (λ i. omega only (refl {a = e i})) a b same
+grown_lists _ _ (halted _ _) _ _ _ _ = tt
+
+lists_with : (e : ℕ → ℕ) (state : State) (a b c d : List View)
+    → ListsIn e state a b
+    → ListsIn e state c d
+    → ListsIn e state (a ++ c) (b ++ d)
+lists_with e (running _ w) a b c d left right =
+    both_appended e (length w.history.accesses) a b c d left right
+lists_with _ (halted _ _) _ _ _ _ _ _ = tt
+
+mod _ {setting : ProgramSetting} {target : OwnProgram.Program} {e : ℕ → ℕ} {ut us : Usage} where
+  both_see : {aside : View} {Behind : World → ℕ → Type 0} {a b : State}
+      → Beside setting (Unit {0}) target aside Behind e ut us a b
+      → (me : ℕ) → ListsIn e b [ view_in a me ] [ view_in b me ]
+  both_see (both_running _ _ _ _ _ _ _ _ agree _) me = (agree.same.views me, tt)
+  both_see (both_halted _ _) _ = tt
+  both_see (both_ran_out _ _ _ _) _ = tt
+
+  same_reply : {aside : View} {Behind : World → ℕ → Type 0} {a b : State}
+      → Beside setting (Unit {0}) target aside Behind e ut us a b
+      → (trace : List Event) (me : ℕ) → reply_after trace a me ≡ reply_after trace b me
+  same_reply (both_running _ _ _ _ _ _ _ _ _ _) _ _ = refl
+  same_reply (both_halted _ _) _ _ = refl
+  same_reply (both_ran_out _ _ _ _) _ _ = refl
+
+  both_acquire : {aside : View} {a b : State} (me : ℕ) (theirs ours : List View)
+      → Beside setting (Unit {0}) target aside Anyone e ut us a b
+      → ListsIn e b theirs ours
+      → ((j : ℕ) → aside j ≡ false → join_all ours j ≡ false)
+      → Beside setting
+          (Unit {0})
+          target aside Anyone e ut us
+          (acquire me theirs a)
+          (acquire me ours b)
+  both_acquire _ [] [] similar _ _ = similar
+  both_acquire me (view ∷ theirs) (own ∷ ours)
+        (both_running ts ss w m k known secrets matched agree shadow) same lacks =
+      both_running ts ss (record w { history = learn me (join_all (view ∷ theirs)) w.history }) m
+        (learn me (join_all (own ∷ ours)) k) known secrets matched
+        (agree_learn agree me (both_joined e (length k.accesses) (view ∷ theirs) (own ∷ ours) same))
+        (shadow_learns me (join_all (own ∷ ours)) shadow lacks)
+  both_acquire _ [] (_ ∷ _) (both_running _ _ _ _ _ _ _ _ _ _) never _ = absurd never
+  both_acquire _ (_ ∷ _) [] (both_running _ _ _ _ _ _ _ _ _ _) never _ = absurd never
+  both_acquire _ (_ ∷ _) (_ ∷ _) (both_halted outcome trace) _ _ = both_halted outcome trace
+  both_acquire _ [] (_ ∷ _) (both_halted outcome trace) _ _ = both_halted outcome trace
+  both_acquire _ (_ ∷ _) [] (both_halted outcome trace) _ _ = both_halted outcome trace
+  both_acquire _ (_ ∷ _) (_ ∷ _) (both_ran_out kind other trace same) _ _ =
+      both_ran_out kind other trace same
+  both_acquire _ [] (_ ∷ _) (both_ran_out kind other trace same) _ _ =
+      both_ran_out kind other trace same
+  both_acquire _ (_ ∷ _) [] (both_ran_out kind other trace same) _ _ =
+      both_ran_out kind other trace same
+
+either_state : (P : State → Type 0) (test : Bool) {a b : State} → P a → P b → P (cond test a b)
+either_state _ true it _ = it
+either_state _ false _ it = it
+
+take_length : {A : Type 0} (count : ℕ) (list : List A)
+    → count ≤ length list
+    → length (take count list) ≡ count
+take_length zero _ _ = refl
+take_length (suc count) (_ ∷ rest) below = ap suc (take_length count rest (omega only below))
+take_length (suc _) [] below = absurd (omega only below)
+
+-- ## The simulation
+
+mod _ (source : Program) (functions : Functions) (specialized : AreSpecialized source functions)
+    (ignore_ids : CallsIgnoreIds source.system_calls) (config : RuntimeConfig) (chip : Chip)
+    (vectors : Vectors) (main : Invocation) where
+  abbrev pub setting : ProgramSetting
+  setting = record { source = plain source; leeway = leeway specialized; begins = none }
+
+  abbrev pub change : Change
+  change = record { functions = functions; instance = no_instances }
+
+  abbrev pub target : OwnProgram.Program
+  target = after_change (plain source) change
+
+  abbrev pub new : Program
+  new = with_functions source functions
+
+  -- No run from here faults.
+  abbrev pub IsSafeOnCore : Core → Type 0
+  IsSafeOnCore core =
+      (last : Core) (trace : List Event)
+      → CoreSteps source chip vectors core last
+      → ¬ (last.state ≡ halted faulted trace)
+
+  joined : {a b c : Core}
+      → CoreSteps source chip vectors a b
+      → CoreSteps source chip vectors b c
+      → CoreSteps source chip vectors a c
+  joined (no_core_steps _) more = more
+  joined (first_core_step step rest) more = first_core_step step (joined rest more)
+
+  safe_after_steps :
+      {a b : Core} → CoreSteps source chip vectors a b → IsSafeOnCore a → IsSafeOnCore b
+  safe_after_steps steps safe last trace more = safe last trace (joined steps more)
+
+  -- Steps of the innermost context that show nothing are steps of the core.
+  lifted : (core : Core) {a b : State}
+      → Alone setting.source (length core.active) a b
+      → CoreSteps source chip vectors (record core { state = a }) (record core { state = b })
+  lifted core (not_yet a) = no_core_steps (record core { state = a })
+  lifted core (one_alone threads world thread {after} found awake step same more) =
+      let here = record core { state = running threads world } in
+      let me = length core.active in
+      let stepped : CoreStep source chip vectors here
+          (after_step chip here me (reply_after world.trace after me) after) =
+        runs here threads world thread after refl found awake (ToMir.step_by step) in
+      first_core_step
+        (subst (λ reply. CoreStep source chip vectors here (after_step chip here me reply after))
+          (no_reply_to_nothing world.trace after me same) stepped)
+        (lifted core more)
+
+  confined : CallsAreConfined (own_tree setting.source)
+  confined =
+      calls_are_confined (bare setting.source)
+        (tame_ignores_ids (bare setting.source) specialized.are_instances.is_tame)
+
+  decides : Decides setting (Unit {0}) target
+  decides = (excuses_all setting target, λ _ _ _ _ never. absurd (none-ne-some _ never.1))
+
+  mod _ (placement : Placement source.declarations.target) where
+    abbrev Holds : State → Type 0
+    Holds = HoldsStatics setting.source config main placement
+
+    holds_alone : {me : ℕ} {a b : State} → Alone setting.source me a b → Holds a → Holds b
+    holds_alone (not_yet _) it = it
+    holds_alone (one_alone _ _ _ _ _ step _ more) it =
+        holds_alone more (holds_after setting.source config main placement step it)
+
+    safe_alone_on : (core : Core)
+        → IsSafeOnCore core
+        → Holds core.state
+        → IsSafeAlone setting.begins setting.source (length core.active) core.state
+    safe_alone_on core safe holds = record {
+      never = λ trace more.
+          safe (record core { state = halted faulted trace }) trace (lifted core more) refl;
+      expected = λ threads world more.
+          holds_expected setting.source config main placement none threads world tt
+            (holds_alone more holds);
+    }
+
+    -- Two cores whose contexts are matched, up to those that `Behind` excuses.
+    pub record Related (Behind : World → ℕ → Type 0) (a b : Core) : Type 1 where
+      pub numbering : ℕ → ℕ
+      pub ut : Usage
+      pub us : Usage
+      pub similar :
+          Beside setting (Unit {0}) target (aside_of b) Behind numbering ut us a.state b.state
+      pub same_active : a.active ≡ b.active
+      pub same_pending : a.pending ≡ b.pending
+      pub released : ListsIn numbering b.state a.released b.released
+      pub completed : ListsIn numbering b.state a.completed b.completed
+      pub has_contexts : HasContexts (length b.active) a.state
+      pub safe : IsSafeOnCore b
+      pub holds : Holds b.state
+
+    -- The innermost context is settled.
+    abbrev pub Stage : Core → Core → Type 1
+    Stage a b = Related (λ w id. id ≡ length b.active → IsAsleep w id) a b
+
+    abbrev Loose : Core → Core → Type 1
+    Loose = Related Anyone
+
+    -- The source's innermost context catches up.
+    settled_again :
+        {a b : Core} → Loose a b → (d : Core) × CoreSteps source chip vectors b d × Stage a d
+    settled_again {a} {b} it =
+        let me = length b.active in
+        let settles =
+          settle_one config specialized.are_instances.is_tame confined
+            (specialized_refines specialized) decides me Anyone (λ w id. id ≡ me → IsAsleep w id)
+            (λ _ _ differs _ same. absurd (differs same)) (λ _ asleep _. asleep) it.similar
+            (safe_alone_on b it.safe it.holds) in
+        let reached = settles.reached in
+        let steps = lifted b settles.alone in
+        (record b { state = reached.state }, steps,
+          record {
+            numbering = reached.numbering;
+            ut = it.ut;
+            us = reached.used;
+            similar = reached.similar;
+            same_active = it.same_active;
+            same_pending = it.same_pending;
+            released =
+                still_listed b.state reached.state it.numbering reached.numbering reached.later
+                  settles.keeps a.released b.released it.released;
+            completed =
+                still_listed b.state reached.state it.numbering reached.numbering reached.later
+                  settles.keeps a.completed b.completed it.completed;
+            has_contexts = it.has_contexts;
+            safe = safe_after_steps steps it.safe;
+            holds = holds_alone settles.alone it.holds;
+          })
+
+    -- ### A device asserts a line
+    line_pends : {a b : Core} (threads : List Thread) (world : World) (line : ℕ)
+        → Stage a b
+        → a.state ≡ running threads world
+        → chip.raises (device_view world.trace) line ≡ true
+        → (d : Core) × CoreSteps source chip vectors b d × Stage (pended a line) d
+    line_pends {b} threads world line it is raised =
+        let opened = opens it.similar is in
+        let step : CoreStep source chip vectors b (pended b line) =
+          pends b opened.threads (with_both world opened.memory opened.history) line opened.is
+            raised in
+        let steps = first_core_step step (no_core_steps _) in
+        (pended b line, steps,
+          record {
+            numbering = it.numbering;
+            ut = it.ut;
+            us = it.us;
+            similar = it.similar;
+            same_active = it.same_active;
+            same_pending =
+                ap (λ pending other. cond (eqb other line) true (pending other)) it.same_pending;
+            released = it.released;
+            completed = it.completed;
+            has_contexts = it.has_contexts;
+            safe = safe_after_steps steps it.safe;
+            holds = it.holds;
+          })
+
+    -- ### The innermost context takes a step
+    after_reply :
+        {a b : Core} (me : ℕ) (reply : Option Exchange) {x y : State} {e : ℕ → ℕ} {ut us : Usage}
+        → Beside setting (Unit {0}) target (aside_of b) Anyone e ut us x y
+        → ((it : Exchange)
+            → reply ≡ some it
+            → (aside : View)
+            → ((j : ℕ) → aside_of b j ≡ false → view_in y me j ≡ false → aside j ≡ false)
+            → Beside setting (Unit {0}) target aside Anyone e ut us x y)
+        → a.active ≡ b.active
+        → a.pending ≡ b.pending
+        → ListsIn e y a.released b.released
+        → ListsIn e y a.completed b.completed
+        → HasContexts (length b.active) x
+        → IsSafeOnCore (after_step chip b me reply y)
+        → Holds y
+        → Loose (after_step chip a me reply x) (after_step chip b me reply y)
+    after_reply _ none {e} {ut} {us} similar _ active pending released completed contexts safe
+          holds =
+        record {
+          numbering = e;
+          ut = ut;
+          us = us;
+          similar = similar;
+          same_active = active;
+          same_pending = pending;
+          released = released;
+          completed = completed;
+          has_contexts = contexts;
+          safe = safe;
+          holds = holds;
+        }
+    after_reply {a} {b} me (some it) {x} {y} {e} {ut} {us} similar releases active pending released
+          completed contexts safe holds =
+        let masks = same_name it.request.name "mask_interrupts" in
+        let unmasks = same_name it.request.name "restore_interrupts" in
+        let (beside, now_released) = by_unmasking unmasks in
+        record {
+          numbering = e;
+          ut = ut;
+          us = us;
+          similar =
+              by_masking masks (after_unmasking unmasks)
+                (λ j. lacked_by_second j (ours unmasks) b.completed) beside;
+          same_active = active;
+          same_pending = ap (λ lines. pending_from chip.nvic lines (device_events it)) pending;
+          released =
+              either_state (λ state. ListsIn e state (theirs unmasks) (ours unmasks)) masks
+                (still_same (theirs unmasks) (ours unmasks) now_released) now_released;
+          completed =
+              either_state (λ state. ListsIn e state a.completed b.completed) masks
+                (still_same a.completed b.completed completed) completed;
+          has_contexts =
+              either_state (HasContexts (length b.active)) masks
+                (acquires (HasContexts (length b.active)) (λ _ _ _ _ below. below) me a.completed x
+                  contexts)
+                contexts;
+          safe = safe;
+          holds =
+              either_state Holds masks
+                (acquires Holds
+                  (λ threads world history _ kept.
+                    holds_in setting.source config main placement {threads = threads}
+                      {others = threads} world (record world { history = history }) refl kept)
+                  me b.completed y holds)
+                holds;
+        }
+      where
+        theirs : Bool → List View
+        theirs unmasks = cond unmasks (a.released ++ [ view_in x me ]) a.released
+
+        ours : Bool → List View
+        ours unmasks = cond unmasks (b.released ++ [ view_in y me ]) b.released
+
+        after_unmasking : Bool → View
+        after_unmasking unmasks = join_all (ours unmasks ++ b.completed)
+
+        by_unmasking : (unmasks : Bool)
+            → Beside setting (Unit {0}) target (after_unmasking unmasks) Anyone e ut us x y
+              × ListsIn e y (theirs unmasks) (ours unmasks)
+        by_unmasking false = (similar, released)
+        by_unmasking true =
+            (releases it refl (after_unmasking true) λ j apart unseen.
+                lacked_by_both j (b.released ++ [ view_in y me ]) b.completed
+                  (lacked_by_both j b.released [ view_in y me ]
+                    (lacked_by_first j b.released b.completed apart) (grind_qf only unseen))
+                  (lacked_by_second j b.released b.completed apart),
+              lists_with e y a.released b.released _ _ released (both_see similar me))
+
+        still_same : (l r : List View) → ListsIn e y l r → ListsIn e (acquire me b.completed y) l r
+        still_same l r =
+            acquires (λ state. ListsIn e state l r)
+              (λ _ _ _ same. subst (λ count. SameLists e count l r) (sym same)) me b.completed y
+
+        by_masking : (masks : Bool) (aside : View)
+            → ((j : ℕ) → aside j ≡ false → join_all b.completed j ≡ false)
+            → Beside setting (Unit {0}) target aside Anyone e ut us x y
+            → Beside setting
+                (Unit {0})
+                target aside Anyone e ut us
+                (cond masks (acquire me a.completed x) x)
+                (cond masks (acquire me b.completed y) y)
+        by_masking true _ lacks beside =
+            both_acquire me a.completed b.completed beside completed lacks
+        by_masking false _ _ beside = beside
+
+    loosened : {a b : Core} → Stage a b → Loose a b
+    loosened it = record {
+      numbering = it.numbering;
+      ut = it.ut;
+      us = it.us;
+      similar = excuse_all it.similar;
+      same_active = it.same_active;
+      same_pending = it.same_pending;
+      released = it.released;
+      completed = it.completed;
+      has_contexts = it.has_contexts;
+      safe = it.safe;
+      holds = it.holds;
+    }
+
+    -- What answers a step of the new program's core.
+    abbrev Answered : (after b : Core) → Type 1
+    Answered after b = (d : Core) × CoreSteps source chip vectors b d × Loose after d
+
+    settled_in :
+        {secrets : ℕ → Secrets} {w : World} {ts ss : List Thread} {ut us : Usage} (me : ℕ)
+        {t s : Thread}
+        → Matched setting
+            (Unit {0})
+            target secrets
+            (λ id. id ≡ me → IsAsleep w id)
+            (is_asleep w)
+            ts ss ut us
+        → is_asleep w me ≡ false
+        → get_elem? ts me ≡ some t
+        → get_elem? ss me ≡ some s
+        → Settled setting (Unit {0}) target (secrets me) t s
+    settled_in me {t} {s} matched awake p q = elim (matched.paired me t s p q) [
+      | inl it ↦ it
+      | inr (sleeps, _) ↦ absurd (false≢true (sym awake ∙ sleeps refl))
+    ]
+
+    context_steps :
+        {a b : Core} (threads : List Thread) (world : World) (thread : Thread) (after : State)
+        → Stage a b
+        → a.state ≡ running threads world
+        → (me : ℕ) → me ≡ length b.active
+        → get_elem? threads me ≡ some thread
+        → is_asleep world me ≡ false
+        → StepBy new threads world me thread after
+        → Answered (after_step chip a me (reply_after world.trace after me) after) b
+    context_steps {a} {b} ts w t after it is me same_me found awake step =
+        let o = opens it.similar is in
+        let e = it.numbering in
+        let v = with_both w o.memory o.history in
+        let count = length o.history.accesses in
+        let contexts : length b.active < length ts =
+          subst (HasContexts (length b.active)) is it.has_contexts in
+        let (s, has_s) =
+          found_below o.threads me (omega only (contexts, same_me, o.matched.same_count)) in
+        let matched =
+          subst⁻¹
+            (λ n.
+              Matched setting (Unit {0}) target o.secrets (λ id. id ≡ n → IsAsleep w id)
+                (is_asleep w) ts o.threads it.ut it.us)
+            same_me o.matched in
+        let turn =
+          Steps.after_step setting (Unit {0}) change config ignore_ids w o.memory o.history o.known
+            o.secrets matched (with_floor o.agree count (omega only (refl {a = count}))) o.shadow me
+            (subst⁻¹ (λ n. IsSafeAlone setting.begins setting.source n (running o.threads v))
+              same_me
+              (subst (IsSafeAlone setting.begins setting.source (length b.active)) o.is
+                (safe_alone_on b it.safe it.holds)))
+            s has_s awake (FromMir.step_by step) found
+            (settled_in {w = w} me matched awake found has_s) in
+        let y = turn.reply.state in
+        elim turn.turn [
+          | inl (own, has_own, moved) ↦
+              let reply = reply_after w.trace after me in
+              let stepped : CoreStep source chip vectors b (after_step chip b me reply y) =
+                subst⁻¹ (λ r. CoreStep source chip vectors b (after_step chip b me r y))
+                  (same_reply turn.reply.similar w.trace me)
+                  (subst⁻¹
+                    (λ n.
+                      CoreStep source chip vectors b
+                        (after_step chip b n (reply_after w.trace y n) y))
+                    same_me
+                    (runs b o.threads v own y o.is
+                      (subst (λ n. get_elem? o.threads n ≡ some own) same_me has_own)
+                      (subst (λ n. is_asleep w n ≡ false) same_me awake)
+                      (subst (λ n. StepBy source o.threads v n own y) same_me
+                        (ToMir.step_by moved)))) in
+              let steps = first_core_step stepped (no_core_steps _) in
+              let grown = λ (l r : List View) (lists : ListsIn e b.state l r).
+                grown_lists e count y l r turn.grows
+                  (subst (λ state. ListsIn e state l r) o.is lists) in
+              (after_step chip b me reply y, steps,
+                after_reply {a = a} {b = b} me reply turn.reply.similar
+                  (λ own is aside lacks.
+                    let (id, back, ends) = reply_ends w.trace after me own is in
+                    turn.releases id back ends aside λ j apart unseen.
+                      lacks j apart (ap (λ (x : View). x j) (view_is_seen y me) ∙ unseen))
+                  it.same_active it.same_pending (grown a.released b.released it.released)
+                  (grown a.completed b.completed it.completed)
+                  (keeps_contexts (length b.active) step contexts) (safe_after_steps steps it.safe)
+                  (holds_after setting.source config main placement moved
+                    (subst Holds o.is it.holds)))
+          | inr (stays, silent) ↦
+              let back : y ≡ b.state = stays ∙ sym o.is in
+              (b, no_core_steps b,
+                subst⁻¹ (λ r. Loose (after_step chip a me r after) b)
+                  (no_reply_to_nothing w.trace after me silent)
+                  (record {
+                    numbering = e;
+                    ut = _;
+                    us = _;
+                    similar =
+                        subst (Beside setting (Unit {0}) target (aside_of b) Anyone e _ _ after)
+                          back turn.reply.similar;
+                    same_active = it.same_active;
+                    same_pending = it.same_pending;
+                    released = it.released;
+                    completed = it.completed;
+                    has_contexts = keeps_contexts (length b.active) step contexts;
+                    safe = it.safe;
+                    holds = it.holds;
+                  }))
+        ]
+
+    -- ### A handler starts
+    joins_lists : {a b : Core} (e : ℕ → ℕ) (count : ℕ)
+        → SameLists e count a.released b.released
+        → SameLists e count a.completed b.completed
+        → SameView e count (join_all (a.released ++ a.completed)) (aside_of b)
+    joins_lists {a} {b} e count released completed =
+        both_joined e count (a.released ++ a.completed) (b.released ++ b.completed)
+          (both_appended e count a.released b.released a.completed b.completed released completed)
+
+    takes_too : {a b : Core} (w : World) (line : ℕ)
+        → a.active ≡ b.active
+        → a.pending ≡ b.pending
+        → may_take_in chip w a line ≡ true
+        → may_take_in chip w b line ≡ true
+    takes_too {a} w line active pending takes =
+        coe 0 1
+          (i. may_take_in chip w (record a { active = active i; pending = pending i }) line ≡ true)
+          takes
+
+    handler_starts :
+        {a b : Core} (threads : List Thread) (world : World) (line : ℕ) (handler : Invocation)
+        → HasNoIds handler
+        → Stage a b
+        → a.state ≡ running threads world
+        → may_take_in chip world a line ≡ true
+        → vectors line ≡ some handler
+        → Answered (entered chip a threads world line handler) b
+    handler_starts {a} {b} ts w line handler no_ids it is takes handles =
+        let o = opens it.similar is in
+        let e = it.numbering in
+        let v = with_both w o.memory o.history in
+        let count = length o.history.accesses in
+        let steps =
+          first_core_step
+            (enters b o.threads v line handler o.is
+              (takes_too {a = a} {b = b} w line it.same_active it.same_pending takes) handles)
+            (no_core_steps _) in
+        let contexts : length b.active < length ts =
+          subst (HasContexts (length b.active)) is it.has_contexts in
+        let released = subst (λ state. ListsIn e state a.released b.released) o.is it.released in
+        let completed =
+          subst (λ state. ListsIn e state a.completed b.completed) o.is it.completed in
+        let fresh = recalling none o.known in
+        let views = joins_lists {a = a} {b = b} e count released completed in
+        let start = λ (n : ℕ).
+          let outer = first_matched (suc n) (all_excused o.matched) in
+          let before = shadow_learns (suc n) (aside_of b) o.shadow λ _ p. p in
+          let begun : Beside setting (Unit {0}) target (aside_of b) Anyone e it.ut it.us _ _ =
+            both_running (take (suc n) ts ++ [ new_thread handler ])
+              (take (suc n) o.threads ++ [ new_thread handler ])
+              (record w {
+                history = learn (suc n) (join_all (a.released ++ a.completed)) w.history;
+              })
+              o.memory (learn (suc n) (aside_of b) o.history) o.known
+              (with_secrets o.secrets (length (take (suc n) ts)) (no_secrets fresh))
+              (with_child fresh handler
+                (fixed_operation fresh (inr handler) λ f _ _. (ap inr (no_ids f), tt)) outer)
+              (agree_learn o.agree (suc n) views)
+              (shadow_after (length (take (suc n) ts)) (no_secrets fresh) before
+                (omega only (refl {a = count})) before.same before.tidy (λ _ p. p)
+                (λ _ p. p, λ _ x never. absurd (none-ne-some x never))
+                (λ id _. (before.held id, λ _ x _ never _. none-ne-some x never))
+                (recalls_nothing (aside_of b) _ o.known o.memory _) λ id _. before.recalled id) in
+          begun in
+        (entered chip b o.threads v line handler, steps,
+          record {
+            numbering = e;
+            ut = it.ut;
+            us = it.us;
+            similar =
+                coe 0 1
+                  (i.
+                    Beside setting (Unit {0}) target (aside_of b) Anyone e it.ut it.us
+                      (entered chip a ts w line handler).state
+                      (entered chip (record b { active = it.same_active i }) o.threads v line
+                        handler).state)
+                  (start (length a.active));
+            same_active =
+                ap
+                  (λ active.
+                    record { line = line; level = level_of chip.nvic (device_view w.trace) line }
+                    ∷ active)
+                  it.same_active;
+            same_pending =
+                ap (λ pending other. cond (eqb other line) false (pending other)) it.same_pending;
+            released = released;
+            completed = completed;
+            has_contexts =
+                omega only (snoc_length (take (suc (length a.active)) ts) (new_thread handler),
+                  take_length (suc (length a.active)) ts
+                    (omega only (contexts, ap length it.same_active)),
+                  ap length it.same_active);
+            safe = safe_after_steps steps it.safe;
+            holds =
+                holds_in setting.source config main placement v _ refl (subst Holds o.is it.holds);
+          })
+
+    -- ### The innermost handler has returned
+    handler_leaves :
+        {a b : Core} (threads : List Thread) (world : World) (frame : Frame) (rest : List Frame)
+        (value : Value)
+        → Stage a b
+        → is_asleep world (length b.active) ≡ false
+        → a.state ≡ running threads world
+        → a.active ≡ frame ∷ rest
+        → get_elem? threads (length a.active) ≡ some (at_node (ret value) [])
+        → Answered (exited a world rest) b
+    handler_leaves {a} {b} ts w frame rest value it awake is outer returned =
+        let o = opens it.similar is in
+        let e = it.numbering in
+        let v = with_both w o.memory o.history in
+        let count = length o.history.accesses in
+        let me = length b.active in
+        let active : b.active ≡ frame ∷ rest = sym it.same_active ∙ outer in
+        let contexts : me < length ts = subst (HasContexts me) is it.has_contexts in
+        let (s, has_s) = found_below o.threads me (omega only (contexts, o.matched.same_count)) in
+        let has_t : get_elem? ts me ≡ some (at_node (ret value) []) =
+          subst (λ (l : List Frame). get_elem? ts (length l) ≡ some (at_node (ret value) []))
+            it.same_active returned in
+        let settled = settled_in {w = w} me o.matched awake has_t has_s in
+        let own : at_node (ret value) [] ≡ s = settled.aligned.0 in
+        let steps =
+          first_core_step
+            (exits b o.threads v frame rest value o.is active
+              (has_s ∙ sym (ap {B = Option Thread} some own)))
+            (no_core_steps _) in
+        let fresh = recalling none o.known in
+        let now = knowing (o.secrets me) fresh in
+        let matched =
+          changes_secrets me now
+            (λ x y p q. record {
+              aligned =
+                  coe 0 1
+                    (i.
+                      Aligned setting (Unit {0}) target now
+                        (some-injective (at_node (ret value) []) x (sym has_t ∙ p) i)
+                        (some-injective s y (sym has_s ∙ q) i))
+                    (own,
+                      value_within (o.secrets me).known fresh (o.shadow.within me) value
+                        settled.aligned.1,
+                      tt);
+            })
+            (all_excused o.matched) in
+        let shadow : Shadow (aside_of b) o.known (with_secrets o.secrets me now) w.memory o.memory
+            o.history =
+          shadow_after me now o.shadow (omega only (refl {a = count})) o.shadow.same o.shadow.tidy
+            (λ _ p. p) (λ _ p. p, o.shadow.held me)
+            (λ id differs. (o.shadow.held id, o.shadow.apart me id λ same. differs (sym same)))
+            (recalls_nothing (aside_of b) me o.known o.memory o.history)
+            λ id _. o.shadow.recalled id in
+        let seen = o.agree.same.views me in
+        let after = exited b v rest in
+        let beside =
+          shadow_beside me (aside_of after) shadow
+            (ap (λ (all : Secrets). all.known.stored)
+              (sym (own_entry me me now (o.secrets me) refl)))
+            seen.bounded
+            λ j apart unseen.
+              lacked_by_both j b.released (b.completed ++ [ o.history.views me ])
+                (lacked_by_first j b.released b.completed apart)
+                (lacked_by_both j b.completed [ o.history.views me ]
+                  (lacked_by_second j b.released b.completed apart) (grind_qf only unseen)) in
+        let running_on =
+          both_running ts o.threads w o.memory o.history o.known _ matched o.agree beside in
+        let released = subst (λ state. ListsIn e state a.released b.released) o.is it.released in
+        let completed =
+          subst (λ state. ListsIn e state a.completed b.completed) o.is it.completed in
+        (after, steps,
+          record {
+            numbering = e;
+            ut = it.ut;
+            us = it.us;
+            similar =
+                coe 1 0
+                  (i.
+                    Beside setting (Unit {0}) target (aside_of after) Anyone e it.ut it.us (is i)
+                      (o.is i))
+                  running_on;
+            same_active = refl;
+            same_pending = it.same_pending;
+            released = it.released;
+            completed =
+                subst⁻¹
+                  (λ state.
+                    ListsIn e state (a.completed ++ [ w.history.views (length a.active) ])
+                      (b.completed ++ [ o.history.views me ]))
+                  o.is
+                  (both_appended e count a.completed b.completed _ _ completed
+                    (subst⁻¹
+                        (λ (l : List Frame).
+                          SameView e count (w.history.views (length l)) (o.history.views me))
+                        it.same_active seen,
+                      tt));
+            has_contexts =
+                subst⁻¹ (HasContexts (length rest)) is (omega only (contexts, ap length active));
+            safe = safe_after_steps steps it.safe;
+            holds = it.holds;
+          })
+
+    -- The source answers any step of the new program's core.
+    answers_step : {a a' b : Core}
+        → ((line : ℕ) (handler : Invocation) → vectors line ≡ some handler → HasNoIds handler)
+        → Stage a b
+        → (step : CoreStep new chip vectors a a') → LeavesAwake step
+        → Answered a' b
+    answers_step _ it (runs _ threads world thread after is found awake step) _ =
+        context_steps threads world thread after it is _ (ap length it.same_active) found awake step
+    answers_step _ it (pends _ threads world line is raised) _ =
+        let (d, steps, now) = line_pends threads world line it is raised in (d, steps, loosened now)
+    answers_step no_ids it (enters _ threads world line handler is takes handles) _ =
+        handler_starts threads world line handler (no_ids line handler handles) it is takes handles
+    answers_step {a} {b} _ it (enters_unhandled _ threads world line is takes unhandled) _ =
+        let o = opens it.similar is in
+        absurd (
+          it.safe _ world.trace
+            (first_core_step
+              (enters_unhandled b o.threads (with_both world o.memory o.history) line o.is
+                (takes_too {a = a} {b = b} world line it.same_active it.same_pending takes)
+                unhandled)
+              (no_core_steps _))
+            refl)
+    answers_step _ it (exits _ threads world frame rest value is outer returned) awake =
+        handler_leaves threads world frame rest value it
+          (subst (λ (active : List Frame). is_asleep world (length active) ≡ false) it.same_active
+            awake)
+          is outer returned
+    answers_step {b} _ it (pauses _) _ = (b, no_core_steps b, loosened it)
+
+    -- And any of its runs.
+    answers_run : {a a' b : Core}
+        → ((line : ℕ) (handler : Invocation) → vectors line ≡ some handler → HasNoIds handler)
+        → Loose a b
+        → AwakeSteps new chip vectors a a'
+        → (d : Core) × CoreSteps source chip vectors b d × Stage a' d
+    answers_run _ it (no_awake_steps _) = settled_again it
+    answers_run no_ids it (first_awake_step step awake rest) =
+        let (c, caught_up, stage) = settled_again it in
+        let (d, answered, loose) = answers_step no_ids stage step awake in
+        let (e, went, last) = answers_run no_ids loose rest in
+        (e, joined caught_up (joined answered went), last)
+
+beside_trace :
+    {setting : ProgramSetting} {target : OwnProgram.Program} {aside : View}
+    {Behind : World → ℕ → Type 0} {e : ℕ → ℕ} {ut us : Usage} {a b : State}
+    → Beside setting (Unit {0}) target aside Behind e ut us a b
+    → trace_of a ≡ trace_of b
+beside_trace (both_running _ _ _ _ _ _ _ _ _ _) = refl
+beside_trace (both_halted _ _) = refl
+beside_trace (both_ran_out _ _ _ _) = refl
+
+faulted_beside :
+    {setting : ProgramSetting} {target : OwnProgram.Program} {aside : View}
+    {Behind : World → ℕ → Type 0} {e : ℕ → ℕ} {ut us : Usage} {a b : State}
+    → Beside setting (Unit {0}) target aside Behind e ut us a b
+    → (trace : List Event) → a ≡ halted faulted trace
+    → b ≡ halted faulted trace
+faulted_beside (both_running _ _ _ _ _ _ _ _ _ _) _ never = absurd (halts_or_not never)
+  where
+    halts_or_not : {ts : List Thread} {w : World} {outcome : Outcome} {trace : List Event}
+        → ¬ (running ts w ≡ halted outcome trace)
+    halts_or_not p =
+        subst (λ (it : State). elim it [ running _ _ ↦ Unit {0} | halted _ _ ↦ ⊥ ]) p tt
+faulted_beside (both_halted _ _) _ is = is
+faulted_beside (both_ran_out kind _ _ _) trace never =
+    absurd (subst (λ (it : State). elim it [ halted (aborted _) _ ↦ Unit {0} | _ ↦ ⊥ ]) never tt)
+
+-- ## From the start
+
+no_lists : (e : ℕ → ℕ) (state : State) → ListsIn e state [] []
+no_lists _ (running _ _) = tt
+no_lists _ (halted _ _) = tt
+
+starts_with_one : (main : Invocation) (a : State) (memory : Result Memory)
+    → start main memory ≡ some a
+    → HasContexts 0 a
+starts_with_one main a (done _) is = subst (HasContexts 0) (some-injective _ a is) omega
+starts_with_one main a undefined is = subst (HasContexts 0) (some-injective _ a is) tt
+starts_with_one main a impossible never = absurd (none-ne-some a never)
+
+-- What the source's core shows at the end of a run that stands for one of the new program's.
+pub record StandsFor (source : Program) (last mine : Core) : Type 0 where
+  pub same_trace : trace_of last.state ≡ trace_of mine.state
+  pub faulted_too :
+      (trace : List Event) → last.state ≡ halted faulted trace → mine.state ≡ halted faulted trace
+  pub ended_too : HasEnded last.state → HasEnded mine.state
+  pub same_active : last.active ≡ mine.active
+  -- Where the innermost context has returned, so has the source's.
+  pub returned_too : (threads : List Thread) (world : World) (value : Value)
+      → last.state ≡ running threads world
+      → is_asleep world (length last.active) ≡ false
+      → get_elem? threads (length last.active) ≡ some (at_node (ret value) [])
+      → (own : List Thread) × (now : World) × (mine.state ≡ running own now)
+        × (get_elem? own (length mine.active) ≡ some (at_node (ret value) []))
+        × (now.trace ≡ world.trace)
+
+mod _ {source : Program} {functions : Functions} (specialized : AreSpecialized source functions)
+    (ignore_ids : CallsIgnoreIds source.system_calls) (chip : Chip) (vectors : Vectors)
+    (main : Invocation) (no_ids : HasNoIds main)
+    (handlers_have_none : (line : ℕ) (handler : Invocation)
+      → vectors line ≡ some handler
+      → HasNoIds handler)
+    (never_faulted : (trace : List Event)
+      → MayEndOnCore source chip vectors main faulted trace
+      → ⊥) where
+  pub run_on_core :
+      {first last : Core}
+      (starts : StartsOnCore (with_functions source functions) chip vectors main first)
+      → AwakeSteps (with_functions source functions) chip vectors first last
+      → (mine : Core) × StartsOnCore source chip vectors main first
+        × CoreSteps source chip vectors first mine
+        × StandsFor source last mine
+  run_on_core {first} {last} (a, starts, is) steps =
+      let (mine, went, stage) =
+        answers_run source functions specialized ignore_ids any_config chip vectors main starts.0
+          handlers_have_none (subst (λ core. Begun starts.0 core) is (begins a starts)) steps in
+      (mine, (a, starts, is), went,
+        record {
+          same_trace = beside_trace stage.similar;
+          faulted_too = λ trace. faulted_beside stage.similar trace;
+          ended_too = Traces.ended_too stage.similar;
+          same_active = stage.same_active;
+          returned_too = λ threads world value is awake returned.
+              let o = opens stage.similar is in
+              let me = length mine.active in
+              let has_t : get_elem? threads me ≡ some (at_node (ret value) []) =
+                subst
+                  (λ (active : List Frame).
+                    get_elem? threads (length active) ≡ some (at_node (ret value) []))
+                  stage.same_active returned in
+              let contexts : me < length threads = subst (HasContexts me) is stage.has_contexts in
+              let (s, has_s) =
+                found_below o.threads me (omega only (contexts, o.matched.same_count)) in
+              let settled =
+                settled_in source functions specialized ignore_ids any_config chip vectors main
+                  starts.0 {w = world} me o.matched
+                  (subst (λ (active : List Frame). is_asleep world (length active) ≡ false)
+                    stage.same_active awake)
+                  has_t has_s in
+              (o.threads, with_both world o.memory o.history, o.is,
+                has_s ∙ sym (ap {B = Option Thread} some settled.aligned.0), refl);
+        })
+    where
+      Begun : (placement : Placement source.declarations.target) → Core → Type 1
+      Begun placement core =
+          Related source functions specialized ignore_ids any_config chip vectors main placement
+            Anyone core core
+
+      begins : (a : State) (starts : Starts source main a) → Begun starts.0 (on_core a)
+      begins a starts =
+          let safe : IsSafeOnCore source functions specialized ignore_ids any_config chip vectors
+              main (on_core a) =
+            λ end trace more faults.
+              never_faulted trace (on_core a, end, (a, starts, refl), more, faults) in
+          let holds = holds_at_start (plain source) any_config main starts.0 a starts.1 in
+          let alone =
+            safe_alone_on source functions specialized ignore_ids any_config chip vectors main
+              starts.0 (on_core a) safe holds in
+          let its : ProgramSetting =
+            setting source functions specialized ignore_ids any_config chip vectors main in
+          let loaded : OwnProgram.Program =
+            target source functions specialized ignore_ids any_config chip vectors main in
+          record {
+            numbering = λ i. i;
+            ut = λ _. 0;
+            us = λ _. 0;
+            similar = excuse_all (
+                at_start its (Unit {0})
+                  (change source functions specialized ignore_ids any_config chip vectors main)
+                  any_config specialized.are_instances.is_tame ignore_ids
+                  (specialized_refines specialized)
+                  (decides source functions specialized ignore_ids any_config chip vectors main)
+                  main no_ids a (OwnProgram.initial_memory (as_loaded any_config loaded) starts.0)
+                  (at_first (bare (as_loaded any_config loaded)) starts.0) starts.1 alone);
+            same_active = refl;
+            same_pending = refl;
+            released = no_lists _ a;
+            completed = no_lists _ a;
+            has_contexts = starts_with_one main a (initial_memory source starts.0) starts.1;
+            safe = safe;
+            holds = holds;
+          }

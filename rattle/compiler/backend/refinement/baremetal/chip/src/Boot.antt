@@ -1,0 +1,321 @@
+-- The start code's two parts of a run of the chip. Out of reset, the core runs the start code to
+-- `main`'s entry (`Booting`), which is where the simulation of `main` starts, with MIR one step into
+-- its run. Once `main` has returned, or the thread has panicked, the core runs the start code to the
+-- hook (`end-done`, `end-panic`). Neither part makes a device access, and the core stays in the code
+-- until the hook, which is outside it.
+
+use ChipThumb.Chip.{Resets, State as ChipState, Step as ChipStep, chip}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalChip.End use
+    Ending, Quietly, ToHook, leads-map, mir-panics, mir-returns, panicked-ended, returned-ended
+from RattleBaremetalChip.Follow use Code, Rules, Track
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalChip.InCode use QuietIn, lift-code
+from RattleBaremetalChip.Settle use Bare, P, steps-then
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalClaim.Claim use IsExplained
+from RattleBaremetalH5.Boot use CodeInFlash, Flashed, code-fixed, reset-agrees, reset-pc, thumb-leads
+from RattleBaremetalH5.Leads use Leads, arrives, steps
+from RattleBaremetalH5.Lift use Agrees, Lifted, lift
+from RattleBaremetalH5.Start use
+    Laid, calls-main, first, is-entry, is-valid, main_site, only-statics, start, world
+from RattleBaremetalH5.Statics use above-zero
+from RattleBaremetalRuntime.Boot use Entered, Fits, Grants, Hooked, small
+use RattleBaremetalH5.Boot as H
+use RattleBaremetalH5.Ends as L
+from RattleCoreRefinement.Convention use HasReturned
+from RattleBaremetalRuntime.Steps use read-word
+use RattleCoreMachine.Isa as I
+use RattleThumbMachine.Step as TS
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Ops use sp, word_bytes
+from native.Nat use mod-eq_of_lt
+from RattleMachine.World use World
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleCoreMachine.Machine use Listing, program_counter, view
+from RattleFunction.Function use IsEntry, IsExit, routine_of
+from RattleFunction.Operations use IsPanicking
+from RattleFunction.Processor use Cpu, Setting, panic, plain, program_in
+from RattleFunction.Proofs.Compose use WholeSimulation
+from RattleFunction.Simulation use IsAt, State, encoding
+use RattleInstances.Machine as Own
+use RattleInstances.Proofs.ToMir as ToMir
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleMachine.Machine use aborted, halted, returned, running
+use RattleMachine.Machine as Mir
+from RattleMemory.Memory use Memory
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use code_bytes
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (rev : Revision) (setting : Setting) (bare : Bare thumb setting) (layout : Layout setting) where
+  abbrev Q : RattleFunction.Processor.Processor
+  Q = P thumb setting bare layout
+
+  -- The chip's bytes hold the image's code where MIR's machine is beside the core.
+  pub agrees-of : (bytes : ℕ → ℕ)
+      → ((a n : ℕ) → setting.image.bytes a ≡ some n → bytes a ≡ n)
+      → Agrees setting.image bytes
+  unfolding code_bytes
+  agrees-of bytes has a k h lt =
+      elim (setting.image.bytes (a + k)) as
+          (λ o. setting.image.bytes (a + k) ≡ o → RattleLanguage.Options.is_some o ≡ true
+            → bytes (a + k) ≡ code_bytes setting.image (a + k)) [
+        | none ↦ λ _ never. absurd (grind_qf never)
+        | some n ↦ λ found _. rw (found) (has (a + k) n found)
+      ] refl (layout.code_window a k h lt)
+
+  mod _ (main : FunctionId) (flash : ℕ → Option ℕ) (listing : Listing) (at : ℕ → ℕ)
+      (settings : Settings) (readable writable : ℕ → Bool)
+      (placed : Placed thumb listing setting.image at settings) (fits : Fits thumb settings)
+      (grants : Grants thumb settings readable writable) (rights : InMemory readable writable)
+      (inside : CodeInFlash setting.image) (flashed : Flashed setting.image flash (at 0))
+      (statics : Memory) (laid : Laid settings setting main flash statics) where
+    abbrev AtMain : (ℕ → ℕ) → Cpu Registers → Type 0
+    AtMain orig = Entered thumb listing setting.image at settings readable writable placed orig
+
+    abbrev AtHook : (ℕ → ℕ) → Cpu Registers → Type 0
+    AtHook left = Hooked thumb listing setting.image at settings readable writable placed left
+
+    -- Where a run of `main` began: the reset state, and the core at `main`'s entry.
+    pub record Entry : Type 0 where
+      pub s0 : ChipState rev
+      pub reset : Resets rev flash s0
+      pub c : Cpu Registers
+      pub entered : AtMain s0.cpu.bytes c
+
+    abbrev pub startOf : Entry → State Q
+    startOf e = start setting main statics e.c
+
+    abbrev pub DoneOf : Entry → State Q → Type 0
+    DoneOf e = IsExit Q setting (main_site main) (startOf e)
+
+    pub entry-of : (e : Entry) → IsEntry Q setting (main_site main) (startOf e)
+    entry-of e =
+        is-entry setting main statics rev flash e.s0 e.reset listing setting.image at settings readable writable
+          placed fits laid e.c e.entered
+
+    abbrev Ends : Cpu Registers → Type 0
+    Ends c = AtHook c.bytes c
+
+    abbrev Lends : ℕ → Type 0
+    Lends = L.Lends listing setting.image at settings readable writable placed
+
+    -- What the start code's end needs: the panic routine at `at 25`, the link to `at 19` a word,
+    -- the hook it calls the one the claim names, and `mask_interrupts` where the start code calls it,
+    -- with room for its call from the stack's top.
+    pub record Finish (hook : ℕ) : Type 0 where
+      pub panic_at : setting.image.entry panic ≡ some (at 25)
+      pub link_fits : thumb.link (at 19) < W.modulus thumb.word
+      pub even : at 19 % 2 ≡ 0
+      pub hook_is : settings.hook ≡ hook
+      pub masks :
+          L.Masks listing setting.image at settings
+      pub lends_top : Lends settings.stack_top
+
+    -- When the chip gets to the panic routine, that routine's call of `mask_interrupts` may use the 8
+    -- bytes below the `sp` the program left.
+    abbrev pub PanicRoom : (hook : ℕ) → Type 0
+    PanicRoom hook = (s : ChipState rev) (made : List DeviceEvent) → RunsTo (chip rev) flash hook s made
+        → setting.image.entry panic ≡ some s.cpu.registers.pc
+        → Lends (view thumb s.cpu.registers sp)
+
+    mod _ (hook : ℕ) (rules : Rules rev setting bare layout setting.program main hook (first main statics))
+        (wholeOf : (entry : Entry) → WholeSimulation Q setting (startOf entry) (DoneOf entry)) where
+      abbrev CodeAt : List DeviceEvent → ChipState rev → Type 0
+      CodeAt = Code rev setting bare layout setting.program main hook (first main statics) rules Entry startOf DoneOf
+        wholeOf
+
+      abbrev TrackAt : List DeviceEvent → ChipState rev → State Q → World → Type 0
+      TrackAt = Track rev setting bare layout setting.program main hook (first main statics) rules Entry startOf
+        DoneOf wholeOf
+
+      abbrev ExplainedAt : List DeviceEvent → ChipState rev → Type 0
+      ExplainedAt made s = ∥ IsExplained setting.program main made (eqb s.cpu.registers.pc hook) ∥₁
+
+      abbrev Along : List DeviceEvent → List DeviceEvent → ChipState rev → Type 0
+      Along = QuietIn setting.image
+
+      abbrev Arrived : (ℕ → ℕ) → List DeviceEvent → ChipState rev → Type 0
+      Arrived orig = Lifted setting.image (AtMain orig) []
+
+      -- ## Out of reset
+
+      -- The start code is under way, out of the reset state `s0`.
+      pub record Booting (made : List DeviceEvent) (s : ChipState rev) : Type 0 where
+        pub s0 : ChipState rev
+        pub reset : Resets rev flash s0
+        pub along : Along [] made s
+        pub go : (accesses : List DeviceEvent) (t : ChipState rev) → ChipStep rev s accesses t
+            → Leads (chip rev) (Along []) (Arrived s0.cpu.bytes) (made ++ accesses) t
+
+      -- At `main`'s entry: MIR has called `main`, and the simulation starts here.
+      pub enter-main : (s0 : ChipState rev) (reset : Resets rev flash s0) (made : List DeviceEvent)
+          (t : ChipState rev) → Arrived s0.cpu.bytes made t → CodeAt made t
+      enter-main s0 reset made t goal =
+          let e : Entry = record { s0 = s0; reset = reset; c = t.cpu; entered = goal.1 } in
+          record {
+            origin = (e, startOf e);
+            now = startOf e;
+            world = world statics;
+            reaches = (wholeOf e).is_kept (startOf e) (wholeOf e).at_start;
+            track = record {
+              beside = record {
+                mirrors = record {
+                  same_memory = refl;
+                  alone = record {
+                    sees_all = λ n lt. absurd (omega lt);
+                    latest = λ _. tt;
+                  };
+                  no_sleepers = refl;
+                };
+                well_formed =
+                  (is-valid setting main statics rev flash s0 reset listing setting.image at settings readable
+                    writable placed fits laid t.cpu goal.1).0;
+                inside = record {
+                  reads = laid.statics_in_memory;
+                  writes = laid.writable_in_sram;
+                  placed = above-zero _ _ statics (
+                      only-statics setting main statics rev flash s0 reset listing setting.image at settings
+                        readable writable placed fits laid t.cpu goal.1);
+                  touched_writes = λ a never _. absurd (grind_qf never);
+                };
+                tables = refl;
+              };
+              cpu = refl;
+              mir = Own.first_step (calls-main setting main statics t.cpu) (Own.no_steps _);
+              view = sym goal.0;
+            };
+          }
+
+      pub from-leads : (s0 : ChipState rev) (reset : Resets rev flash s0) (made : List DeviceEvent)
+          (t : ChipState rev)
+          → Leads (chip rev) (Along []) (Arrived s0.cpu.bytes) made t
+          → Booting made t ⊎ CodeAt made t
+      from-leads s0 reset made t (arrives goal) = inr (enter-main s0 reset made t goal)
+      from-leads s0 reset made t (steps along go) =
+          inl (record { s0 = s0; reset = reset; along = along; go = go })
+
+      pub boot-reset : (s : ChipState rev) → Resets rev flash s → Booting [] s ⊎ CodeAt [] s
+      unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+      boot-reset s reset =
+          from-leads s reset [] s (
+            lift-code setting.image readable writable rights
+              (code-fixed setting.image readable writable rights inside)
+              (thumb-leads listing setting.image (plain readable writable)
+                (RattleBaremetalRuntime.Boot.boot thumb listing setting.image at settings readable writable
+                  placed fits grants s.cpu
+                  (reset-pc setting.image flash (at 0) flashed s reset)))
+              [] s refl (reset-agrees setting.image flash (at 0) inside flashed s reset))
+
+      pub boot-explained : {made : List DeviceEvent} {s : ChipState rev} → Booting made s
+          → ExplainedAt made s
+      boot-explained {made} {s} b = ∣ record {
+        first = first main statics;
+        last = first main statics;
+        starts = rules.starts;
+        steps = Mir.no_steps _;
+        same_accesses = sym b.along.0;
+        has_ended = λ at.
+          let at_hook : s.cpu.registers.pc ≡ hook = (eqb-eq-true_iff _ _).0 at in
+          absurd (grind_qf (rules.hook_off_code,
+            subst (λ x. in_range setting.image.code x ≡ true) at_hook b.along.1));
+      } ∣₁
+
+      pub boot-step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+          (t : ChipState rev)
+          → Booting made s → ChipStep rev s accesses t
+          → Booting (made ++ accesses) t ⊎ CodeAt (made ++ accesses) t
+      boot-step {made} accesses t b st = from-leads b.s0 b.reset (made ++ accesses) t (b.go accesses t st)
+
+      -- ## To the hook
+
+      abbrev pub EndingAt : List DeviceEvent → ChipState rev → Type 0
+      EndingAt = Ending rev setting.program main hook (first main statics) rules.starts
+
+      mod _ (finish : Finish hook) (panic_room : PanicRoom hook) where
+        -- The start code's run to the hook, on the chip, with the accesses so far `m`.
+        pub to-hook : (made m : List DeviceEvent) (s : ChipState rev) → made ≡ m
+            → Agrees setting.image s.cpu.bytes
+            → I.Leads TS.chip setting.image (plain readable writable) Ends s.cpu
+            → Leads (chip rev) (Quietly rev setting.program main hook (first main statics) rules.starts m)
+              (ToHook rev setting.program main hook (first main statics) rules.starts m) made s
+        unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+        to-hook made m s same ag leads =
+            leads-map (λ now t q. q ∙ same) (λ now t goal. (goal.0 ∙ same, goal.1.0 ∙ finish.hook_is))
+              (lift setting.image readable writable rights
+                (code-fixed setting.image readable writable rights inside) leads made s refl ag)
+
+        agrees-at : {made : List DeviceEvent} {s : ChipState rev} {here : State Q} {there : World}
+            → TrackAt made s here there → Agrees setting.image s.cpu.bytes
+        agrees-at {s = s} track =
+            agrees-of s.cpu.bytes λ a n found.
+              ap (λ (c : Cpu Registers). c.bytes a) track.cpu ∙ track.beside.well_formed.has_image a n found
+
+        pub end-panic : {made : List DeviceEvent} {s : ChipState rev} (here : State Q) (there : World)
+            → RunsTo (chip rev) flash hook s made
+            → TrackAt made s here there → IsAt Q setting panic here → IsPanicking here.thread
+            → EndingAt made s
+        unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+        end-panic {made} {s} here there run track is_at why =
+            let pc : s.cpu.registers.pc ≡ at 25 =
+              ap (λ (c : Cpu Registers). c.registers.pc) track.cpu
+                ∙ sym (some-injective _ _ (sym finish.panic_at ∙ is_at)) in
+            let lends : Lends (view thumb s.cpu.registers sp) = panic_room s made run
+              (is_at ∙ ap (λ (c : Cpu Registers). some c.registers.pc) (sym track.cpu)) in
+            let mir = steps-then track.mir (mir-panics there here.thread track.beside.mirrors.no_sleepers why) in
+            record {
+              last = halted (aborted user_abort) there.trace;
+              steps = ToMir.steps (subst (λ q. Own.Steps q (first main statics) (halted (aborted user_abort) there.trace))
+                rules.plain_program mir);
+              ended = panicked-ended there.trace;
+              leads = to-hook made (device_view there.trace) s (sym track.view) (agrees-at track)
+                (H.panics-cpu {rev = rev} listing setting.image at settings readable writable placed fits grants
+                  rights inside finish.masks s.cpu pc lends);
+            }
+
+        pub end-done : {made : List DeviceEvent} {s : ChipState rev} (entry : Entry) (here : State Q)
+            (there : World)
+            → TrackAt made s here there → DoneOf entry here → EndingAt made s
+        unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+        end-done {made} {s} entry here there track done =
+            let c = entry.c in
+            let entered = entry.entered in
+            let r = done.result in
+            let back : W.read c.bytes (view thumb c.registers sp) (word_bytes thumb.word) ≡ thumb.link (at 19) =
+              rw (entered.1) (read-word thumb.word c.bytes _ _ entered.4 ∙ mod-eq_of_lt finish.link_fits) in
+            let back_at : HasReturned thumb setting c (encoding Q setting here) (routine_of (main_site main))
+                [] r here.cpu = done.is_return.returns in
+            let sum : settings.stack_top - word_bytes thumb.word + word_bytes thumb.word ≡ settings.stack_top =
+              omega only (fits.below_stack) in
+            let same_cpu : s.cpu ≡ here.cpu = track.cpu in
+            let pc : program_counter thumb s.cpu ≡ at 19 =
+              ap (program_counter thumb) same_cpu ∙ back_at.is_back
+                ∙ rw (back) (thumb.links_back (at 19) finish.even) in
+            let top : view thumb s.cpu.registers sp ≡ settings.stack_top =
+              ap (λ (x : Cpu Registers). view thumb x.registers sp) same_cpu ∙ back_at.pops
+                ∙ rw (entered.1, sum) (small thumb settings fits settings.stack_top (omega)) in
+            let ret_steps =
+              subst (λ th. Own.Steps (program_in setting) (running [ th ] there) (halted (returned r) there.trace))
+                (sym done.is_returning) (mir-returns there r track.beside.mirrors.no_sleepers) in
+            let mir = steps-then track.mir ret_steps in
+            record {
+              last = halted (returned r) there.trace;
+              steps = ToMir.steps (subst (λ q. Own.Steps q (first main statics) (halted (returned r) there.trace))
+                rules.plain_program mir);
+              ended = returned-ended r there.trace;
+              leads = to-hook made (device_view there.trace) s (sym track.view) (agrees-at track)
+                (H.done-cpu {rev = rev} listing setting.image at settings readable writable placed fits grants
+                  rights inside finish.masks finish.lends_top s.cpu pc top);
+            }

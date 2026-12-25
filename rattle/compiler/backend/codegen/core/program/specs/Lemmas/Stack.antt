@@ -1,0 +1,353 @@
+-- Lemmas about the stack check's specs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cm_program.specs.Stack use
+    Distinct, at_index, bump, calls_in, entry_of, frame_in, frames, frames_of, ids, index_of,
+    is_listed, knows, rank_of, shift, step, steps, value_in, value_of
+from Rattle.cm_program.types use stack-Entry as Entry
+from RattleBaremetalStack.Frames use
+    Frames, all_of, deepest, deepest-cong, fits, is_ranked, larger, larger_is, need, need_at
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Finding an id
+
+pub shift-bump : (n : ℕ) (x : Option ℕ) → shift n (bump x) ≡ shift (n + 1) x
+shift-bump n none = refl
+shift-bump n (some i) = ap some omega
+
+-- One entry on: the first is a hit, or the index is one more than in the rest.
+pub index_of-cons : (e : Entry) (es : List Entry) (id j : ℕ) → index_of (e ∷ es) id ≡ some j
+    → ((e.id ≡ id) × (j ≡ 0)) ⊎ ((k : ℕ) × (index_of es id ≡ some k) × (j ≡ suc k))
+index_of-cons e es id j found = go (eqb e.id id) refl (index_of es id) refl
+  where
+    go : (hit : Bool) → eqb e.id id ≡ hit → (rest : Option ℕ) → index_of es id ≡ rest
+        → ((e.id ≡ id) × (j ≡ 0)) ⊎ ((k : ℕ) × (index_of es id ≡ some k) × (j ≡ suc k))
+    go true hit rest r = inl (grind, grind)
+    go false miss none r = absurd grind
+    go false miss (some k) r = inr (k, r, grind)
+
+pub index_of-below : (xs : List Entry) (id j : ℕ) → index_of xs id ≡ some j → j < length xs
+unfolding length
+index_of-below [] id j found = absurd grind
+index_of-below (e ∷ es) id j found = elim (index_of-cons e es id j found) [
+  | inl hit ↦ omega
+  | inr (k, rest, same) ↦ omega (index_of-below es id k rest)
+]
+
+pub index_of-at : (xs : List Entry) (id j : ℕ) → index_of xs id ≡ some j
+    → (e : Entry) × (get_elem? xs j ≡ some e) × (e.id ≡ id)
+unfolding get_elem?
+index_of-at [] id j found = absurd grind
+index_of-at (e ∷ es) id j found = elim (index_of-cons e es id j found) [
+  | inl (hit, zero_j) ↦ (e, rw zero_j refl, hit)
+  | inr (k, rest, same) ↦
+      let it = index_of-at es id k rest in
+      (it.0, rw same it.1, it.2)
+]
+
+-- An entry at its own index.
+pub entry_of-distinct : (xs : List Entry) → Distinct xs → (i : ℕ) (e : Entry)
+    → get_elem? xs i ≡ some e → entry_of xs e.id ≡ some e
+entry_of-distinct xs distinct i e found = rw (distinct i e found) found
+
+pub entry_of-index : (xs : List Entry) (id j : ℕ) → index_of xs id ≡ some j
+    → entry_of xs id ≡ get_elem? xs j
+entry_of-index xs id j found = rw found refl
+
+pub entry_of-none : (xs : List Entry) (id : ℕ) → index_of xs id ≡ none → entry_of xs id ≡ none
+entry_of-none xs id missing = rw missing refl
+
+-- ## Larger
+
+pub larger-assoc : (a b c : ℕ) → larger a (larger b c) ≡ larger (larger a b) c
+larger-assoc a b c =
+    let x = larger_is b c in
+    let y = larger_is a (larger b c) in
+    let z = larger_is a b in
+    let w = larger_is (larger a b) c in
+    omega
+
+pub larger-zero : (a : ℕ) → larger a 0 ≡ a
+larger-zero a = let x = larger_is a 0 in omega
+
+pub zero-larger : (a : ℕ) → larger 0 a ≡ a
+zero-larger a = let x = larger_is 0 a in omega
+
+-- ## Lists from an index on
+
+pub drop-cons : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → drop i xs ≡ x ∷ drop (suc i) xs
+unfolding drop get_elem?
+drop-cons [] i x found = absurd grind
+drop-cons (y ∷ ys) zero x found = grind
+drop-cons (y ∷ ys) (suc i) x found = drop-cons ys i x found
+
+pub drop-cons-next : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x → drop i xs ≡ x ∷ drop (i + 1) xs
+drop-cons-next xs i x found =
+    drop-cons xs i x found
+    ∙ ap (λ n. x ∷ drop n xs) (let one : suc i ≡ i + 1 = omega in one)
+
+pub snoc-append : {A : Type 0} (xs : List A) (x : A) (ys : List A) → (xs ++ [ x ]) ++ ys ≡ xs ++ (x ∷ ys)
+snoc-append [] x ys = refl
+snoc-append (y ∷ rest) x ys = ap (λ l. y ∷ l) (snoc-append rest x ys)
+
+pub append-empty : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+append-empty [] = refl
+append-empty (y ∷ rest) = ap (λ l. y ∷ l) (append-empty rest)
+
+pub drop-end : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+unfolding drop length
+drop-end [] zero _ = refl
+drop-end [] (suc i) _ = refl
+drop-end (y ∷ ys) zero short = absurd omega
+drop-end (y ∷ ys) (suc i) short = drop-end ys i omega
+
+pub get-below : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+unfolding get_elem? length
+get-below [] i below = absurd omega
+get-below (y ∷ ys) zero below = (y, refl)
+get-below (y ∷ ys) (suc i) below = get-below ys i omega
+
+pub deepest-drop : (need : ℕ → ℕ) (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ some x
+    → deepest need (drop k xs) ≡ larger (need x) (deepest need (drop (suc k) xs))
+unfolding larger deepest
+deepest-drop need xs k x found = rw (drop-cons xs k x found) refl
+
+pub all_of-drop : (test : ℕ → Bool) (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ some x
+    → all_of test (drop k xs) ≡ (test x && all_of test (drop (suc k) xs))
+unfolding all_of
+all_of-drop test xs k x found = rw (drop-cons xs k x found) refl
+
+pub ids-drop : (xs : List Entry) (i : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → ids (drop i xs) ≡ e.id ∷ ids (drop (suc i) xs)
+ids-drop xs i e found = rw (drop-cons xs i e found) refl
+
+pub knows-drop : (all xs : List Entry) (i : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → knows all (drop i xs)
+      ≡ cond (all_of (is_listed all) e.calls) (knows all (drop (suc i) xs)) false
+knows-drop all xs i e found = rw (drop-cons xs i e found) refl
+
+-- ## The rounds
+
+pub frames-at : (xs : List Entry) (i : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → (d : ℕ) → get_or (frames xs) i d ≡ e.frame
+unfolding get_elem? get_or
+frames-at [] i e found d = absurd grind
+frames-at (y ∷ ys) zero e found d = grind
+frames-at (y ∷ ys) (suc i) e found d = frames-at ys i e found d
+
+pub steps-at : (link : ℕ) (all : List Entry) (values : List ℕ) (xs : List Entry) (i : ℕ) (e : Entry)
+    → get_elem? xs i ≡ some e
+    → (d : ℕ) → get_or (steps link all values xs) i d ≡ step link all values e
+unfolding get_elem? get_or
+steps-at link all values [] i e found d = absurd grind
+steps-at link all values (y ∷ ys) zero e found d = grind
+steps-at link all values (y ∷ ys) (suc i) e found d = steps-at link all values ys i e found d
+
+pub frames-length : (xs : List Entry) → length (frames xs) ≡ length xs
+unfolding length
+frames-length [] = refl
+frames-length (y ∷ ys) = ap suc (frames-length ys)
+
+pub steps-length : (link : ℕ) (all : List Entry) (values : List ℕ) (xs : List Entry)
+    → length (steps link all values xs) ≡ length xs
+unfolding length
+steps-length link all values [] = refl
+steps-length link all values (y ∷ ys) = ap suc (steps-length link all values ys)
+
+-- Before any round, each function needs its frame.
+pub frames-need : (link : ℕ) (xs : List Entry) (g : ℕ)
+    → value_of link xs (frames xs) g ≡ need_at (frames_of link xs) 0 g
+unfolding need_at
+frames-need link xs g = go (index_of xs g) refl
+  where
+    go : (found : Option ℕ) → index_of xs g ≡ found
+        → value_of link xs (frames xs) g ≡ need_at (frames_of link xs) 0 g
+    go none missing = rw missing refl
+    go (some j) found =
+        let it = index_of-at xs g j found in
+        rw (found, it.1) (frames-at xs j it.0 it.1 link)
+
+-- Each round adds a level of calls.
+pub steps-need : (link : ℕ) (xs : List Entry) (values : List ℕ) (d : ℕ)
+    → ((g : ℕ) → value_of link xs values g ≡ need_at (frames_of link xs) d g)
+    → (g : ℕ) → value_of link xs (steps link xs values xs) g ≡ need_at (frames_of link xs) (suc d) g
+unfolding need_at deepest
+steps-need link xs values d same g = go (index_of xs g) refl
+  where
+    go : (found : Option ℕ) → index_of xs g ≡ found
+        → value_of link xs (steps link xs values xs) g ≡ need_at (frames_of link xs) (suc d) g
+    go none missing = rw missing (let z : link ≡ link + 0 = omega in z)
+    go (some j) found =
+        let it = index_of-at xs g j found in
+        let deep =
+          deepest-cong (value_of link xs values) (λ h. need_at (frames_of link xs) d h) it.0.calls
+            λ h _. same h in
+        rw (found, it.1, steps-at link xs values xs j it.0 it.1 link)
+          (ap (λ n. it.0.frame + n) deep)
+
+-- ## Steps of the loops
+
+pub index_of-hit : (xs : List Entry) (i id : ℕ) (e : Entry) → get_elem? xs i ≡ some e → e.id ≡ id
+    → shift i (index_of (drop i xs) id) ≡ some i
+index_of-hit xs i id e found hit =
+    rw (drop-cons xs i e found) (unfold index_of shift in grind)
+
+pub index_of-miss : (xs : List Entry) (i id : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → ¬ (e.id ≡ id)
+    → shift i (index_of (drop i xs) id) ≡ shift (i + 1) (index_of (drop (i + 1) xs) id)
+index_of-miss xs i id e found miss =
+    let next : drop (i + 1) xs ≡ drop (suc i) xs = ap (λ n. drop n xs) (let one : i + 1 ≡ suc i = omega in one) in
+    let skip : index_of (e ∷ drop (suc i) xs) id ≡ bump (index_of (drop (suc i) xs) id) =
+      unfold index_of in grind in
+    rw (drop-cons xs i e found, skip, next) (shift-bump i (index_of (drop (suc i) xs) id))
+
+pub index_of-end : (xs : List Entry) (i id : ℕ) → length xs ≤ i → shift i (index_of (drop i xs) id) ≡ none
+index_of-end xs i id short = rw (drop-end xs i short) refl
+
+pub all_of-pass : (test : ℕ → Bool) (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ some x
+    → test x ≡ true → all_of test (drop k xs) ≡ all_of test (drop (k + 1) xs)
+all_of-pass test xs k x found passes =
+    let next : drop (k + 1) xs ≡ drop (suc k) xs = ap (λ n. drop n xs) (let one : k + 1 ≡ suc k = omega in one) in
+    rw (all_of-drop test xs k x found, passes, next) refl
+
+pub all_of-fail : (test : ℕ → Bool) (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ some x
+    → test x ≡ false → all_of test (drop k xs) ≡ false
+all_of-fail test xs k x found fails = rw (all_of-drop test xs k x found, fails) refl
+
+pub all_of-end : (test : ℕ → Bool) (xs : List ℕ) (k : ℕ) → length xs ≤ k → all_of test (drop k xs) ≡ true
+unfolding all_of
+all_of-end test xs k short = rw (drop-end xs k short) refl
+
+pub knows-pass : (all xs : List Entry) (i : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → all_of (is_listed all) e.calls ≡ true
+    → knows all (drop i xs) ≡ knows all (drop (i + 1) xs)
+knows-pass all xs i e found passes =
+    let next : drop (i + 1) xs ≡ drop (suc i) xs = ap (λ n. drop n xs) (let one : i + 1 ≡ suc i = omega in one) in
+    rw (knows-drop all xs i e found, passes, next) refl
+
+pub knows-fail : (all xs : List Entry) (i : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → all_of (is_listed all) e.calls ≡ false
+    → knows all (drop i xs) ≡ false
+knows-fail all xs i e found fails = rw (knows-drop all xs i e found, fails) refl
+
+pub knows-end : (all xs : List Entry) (i : ℕ) → length xs ≤ i → knows all (drop i xs) ≡ true
+knows-end all xs i short = rw (drop-end xs i short) refl
+
+pub not_listed : (all : List Entry) (g : ℕ) → index_of all g ≡ none → is_listed all g ≡ false
+not_listed all g missing = rw missing refl
+
+pub listed : (all : List Entry) (g j : ℕ) → index_of all g ≡ some j → is_listed all g ≡ true
+listed all g j found = rw found refl
+
+pub get_or-at : {A : Type 0} (xs : List A) (i : ℕ) (x d : A) → get_elem? xs i ≡ some x → get_or xs i d ≡ x
+unfolding get_elem? get_or
+get_or-at [] i x d found = absurd grind
+get_or-at (y ∷ ys) zero x d found = grind
+get_or-at (y ∷ ys) (suc i) x d found = get_or-at ys i x d found
+
+-- What `is_ranked` asks of the entry at `i`, once the ids are distinct.
+pub ranked-drop : (link : ℕ) (all : List Entry) (ranks : List ℕ) → Distinct all
+    → (i : ℕ) (e : Entry) (mine : ℕ) → get_elem? all i ≡ some e → get_elem? ranks i ≡ some mine
+    → is_ranked (frames_of link all) (rank_of all ranks) (ids (drop i all))
+      ≡ (all_of (λ g. ltb (rank_of all ranks g) mine) e.calls
+          && is_ranked (frames_of link all) (rank_of all ranks) (ids (drop (i + 1) all)))
+unfolding is_ranked all_of
+ranked-drop link all ranks distinct i e mine found ranked =
+    let own : index_of all e.id ≡ some i = distinct i e found in
+    let entry : entry_of all e.id ≡ some e = entry_of-distinct all distinct i e found in
+    let rank : rank_of all ranks e.id ≡ mine = rw own (get_or-at ranks i mine 0 ranked) in
+    rw (drop-cons-next all i e found, entry, rank) refl
+
+pub ranked-end : (link : ℕ) (all : List Entry) (ranks : List ℕ) (i : ℕ) → length all ≤ i
+    → is_ranked (frames_of link all) (rank_of all ranks) (ids (drop i all)) ≡ true
+unfolding is_ranked all_of
+ranked-end link all ranks i short = rw (drop-end all i short) refl
+
+pub frames-drop : (xs : List Entry) (i : ℕ) (e : Entry) → get_elem? xs i ≡ some e
+    → frames (drop i xs) ≡ e.frame ∷ frames (drop (i + 1) xs)
+frames-drop xs i e found =
+    let next : drop (i + 1) xs ≡ drop (suc i) xs = ap (λ n. drop n xs) (let one : i + 1 ≡ suc i = omega in one) in
+    rw (drop-cons xs i e found, next) refl
+
+pub steps-drop : (link : ℕ) (all : List Entry) (values : List ℕ) (xs : List Entry) (i : ℕ) (e : Entry)
+    → get_elem? xs i ≡ some e
+    → steps link all values (drop i xs)
+      ≡ step link all values e ∷ steps link all values (drop (i + 1) xs)
+steps-drop link all values xs i e found =
+    let next : drop (i + 1) xs ≡ drop (suc i) xs = ap (λ n. drop n xs) (let one : i + 1 ≡ suc i = omega in one) in
+    rw (drop-cons xs i e found, next) refl
+
+pub deepest-step : (need : ℕ → ℕ) (xs : List ℕ) (k x most : ℕ) → get_elem? xs k ≡ some x
+    → larger most (deepest need (drop k xs))
+      ≡ larger (larger most (need x)) (deepest need (drop (k + 1) xs))
+deepest-step need xs k x most found =
+    let next : drop (k + 1) xs ≡ drop (suc k) xs = ap (λ n. drop n xs) (let one : k + 1 ≡ suc k = omega in one) in
+    rw (deepest-drop need xs k x found, next) (larger-assoc most (need x) (deepest need (drop (suc k) xs)))
+
+pub deepest-end : (need : ℕ → ℕ) (xs : List ℕ) (k most : ℕ) → length xs ≤ k
+    → larger most (deepest need (drop k xs)) ≡ most
+unfolding deepest
+deepest-end need xs k most short = rw (drop-end xs k short) (larger-zero most)
+
+pub fits-of : (frames : Frames) (rank : ℕ → ℕ) (functions : List ℕ) (main stack_size : ℕ)
+    → is_ranked frames rank functions ≡ true
+    → need frames rank main ≤ stack_size
+    → fits frames rank functions main stack_size ≡ true
+unfolding fits
+fits-of frames rank functions main stack_size ranked fits_in = rw ranked grind
+
+-- ## Lists that grow at the back
+
+pub length-snoc : {A : Type 0} (xs : List A) (v : A) → length (xs ++ [ v ]) ≡ length xs + 1
+unfolding length
+length-snoc [] v = refl
+length-snoc (y ∷ ys) v = let rest = length-snoc ys v in omega
+
+pub get-snoc-old : {A : Type 0} (xs : List A) (v : A) (j : ℕ) → j < length xs
+    → get_elem? (xs ++ [ v ]) j ≡ get_elem? xs j
+unfolding get_elem? length
+get-snoc-old [] v j below = absurd omega
+get-snoc-old (y ∷ ys) v zero below = refl
+get-snoc-old (y ∷ ys) v (suc j) below = get-snoc-old ys v j omega
+
+pub get-snoc-new : {A : Type 0} (xs : List A) (v : A) (j : ℕ) → j ≡ length xs
+    → get_elem? (xs ++ [ v ]) j ≡ some v
+unfolding get_elem? length
+get-snoc-new [] v zero at = refl
+get-snoc-new [] v (suc j) at = absurd omega
+get-snoc-new (y ∷ ys) v zero at = absurd omega
+get-snoc-new (y ∷ ys) v (suc j) at = get-snoc-new ys v j omega
+
+pub snoc-cases : {A : Type 0} (xs : List A) (v : A) (j : ℕ) (x : A) → get_elem? (xs ++ [ v ]) j ≡ some x
+    → ((get_elem? xs j ≡ some x) × (j < length xs)) ⊎ ((j ≡ length xs) × (x ≡ v))
+unfolding get_elem? length
+snoc-cases [] v zero x found = inr (refl, cc)
+snoc-cases [] v (suc j) x found = absurd grind
+snoc-cases (y ∷ ys) v zero x found = inl (found, omega)
+snoc-cases (y ∷ ys) v (suc j) x found = elim (snoc-cases ys v j x found) [
+  | inl (old, below) ↦ inl (old, omega)
+  | inr (at, same) ↦ inr (omega, same)
+]
+
+pub below-or-at : (j i : ℕ) → j < i + 1 → (j < i) ⊎ (j ≡ i)
+below-or-at zero zero _ = inr refl
+below-or-at zero (suc i) _ = inl omega
+below-or-at (suc j) zero lt = absurd (omega only lt)
+below-or-at (suc j) (suc i) lt = elim (below-or-at j i (omega only lt)) [
+  | inl below ↦ inl (omega only below)
+  | inr at ↦ inr (ap suc at)
+]
+
+pub found-below : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
+unfolding get_elem? length
+found-below [] i x found = absurd (cc only found)
+found-below (y ∷ ys) zero x found = omega
+found-below (y ∷ ys) (suc i) x found = let rest = found-below ys i x found in omega

@@ -1,0 +1,97 @@
+-- What the innermost context knows of bytes that are neither its own nor in a block of MIR's may be
+-- anything, and so may what it knows below `sp`. So once a handler has returned, the context it
+-- preempted knows exactly what it did before (`shared_restored`).
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Scene use
+    Global, HasBytes, HasImage, Local, Present, Shared, is_dead_for, on_stack
+from RattleFunction.Agreement use has_byte, is_private
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off, never_both
+from RattleThreads.Proofs.Sharing.Blocks use block_at
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) {g : Global}
+    {locals : Locals target setting Describes} {me : ThreadId} {own : Local}
+    (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+    (sp : ℕ) (bytes : (address : ℕ) → ℕ) where
+  abbrev pub restored : Local
+  restored = record own { sp = sp; bytes = bytes }
+
+  -- Nothing of the context's, nor of MIR's.
+  abbrev pub IsNobodys : (address : ℕ) → Type 0
+  IsNobodys address =
+      (is_private (on_stack setting own.stack) own.memory address ≡ false)
+      × ((block : BlockId) → ¬ (has_byte address (block_at g.memory block) ≡ true))
+
+  mod _ (higher : own.sp ≤ sp) (has_bytes : HasBytes bytes) (has_image : HasImage setting bytes)
+      (same : (address : ℕ)
+        → (bytes address ≡ own.bytes address)
+          ⊎ (is_dead_for target setting Describes g restored address ≡ true)
+          ⊎ IsNobodys address) where
+    abbrev old : Present target setting Describes g me own
+    old = shared.present me own is_own_local
+
+    -- What was below `sp` still is.
+    still_dead : (address : ℕ)
+        → is_dead_for target setting Describes g own address ≡ true
+        → is_dead_for target setting Describes g restored address ≡ true
+    still_dead address dead = grind only (dead, higher)
+
+    restored_present : Present target setting Describes g me restored
+    restored_present = record {
+      has_stack = old.has_stack;
+      has_held = old.has_held;
+      formed = old.formed;
+      really_formed = old.really_formed;
+      laid_out = old.laid_out;
+      has_bytes = has_bytes;
+      has_image = has_image;
+      shorter = old.shorter;
+      places = old.places;
+      views = old.views;
+      same_private = λ address private alive. elim (same address) [
+        | inl it ↦ old.same_private address private (grind only (alive, higher)) ∙ sym it
+        | inr (inl dead) ↦ absurd (never_both dead alive)
+        | inr (inr nobodys) ↦ absurd (never_both private nobodys.0)
+      ];
+      statics = old.statics;
+      contents = λ block address has real. elim (old.contents block address has real) [
+        | inl missed ↦ inl missed
+        | inr (current, inl dead) ↦ inr (current, inl (still_dead address dead))
+        | inr (current, inr known) ↦ elim (same address) [
+          | inl it ↦ inr (current, inr (it ∙ known))
+          | inr (inl dead) ↦ inr (current, inl dead)
+          | inr (inr nobodys) ↦ absurd (nobodys.1 block has)
+        ]
+      ];
+      constants = old.constants;
+      claimed = old.claimed;
+      touched_visible = old.touched_visible;
+      rests = λ id stack nested has. absurd (omega only (nested, shared.is_innermost id stack has));
+    }
+
+    pub shared_restored : Shared target setting Describes g me (assigned locals me (some restored))
+    shared_restored = record {
+      core = shared.core;
+      present = λ id it found.
+          by_equality id me
+            (λ here.
+              subst (λ index. Present target setting Describes g index it) (sym here)
+                (subst (Present target setting Describes g me)
+                  (some-injective restored it
+                    (sym (assigned_at locals (some restored) here) ∙ found))
+                  restored_present))
+            λ differs.
+              shared.present id it (sym (assigned_off locals (some restored) differs) ∙ found);
+      is_innermost = shared.is_innermost;
+    }

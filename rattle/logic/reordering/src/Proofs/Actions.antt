@@ -2,7 +2,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- No rvalue, store or vector operation awaits a reply, and only one intrinsic makes a system call.
+-- A spawn or a wait needs a target with threads, and a thread-local one with those. Either gives
+-- `Threaded`.
 
+mod Actions (Threaded : Type 0) where
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
 from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading, transfer_of
 from RattleDenotation.Context use
@@ -14,7 +17,8 @@ from RattleDenotation.Expressions use
     with_bits, with_field, with_place
 from RattleDenotation.Intrinsics use
     as_callee, as_struct, as_word, atomic_layout, fetched, in_one_block, intrinsic_action
-from RattleDenotation.Operations use Builtin, Invocation, await_reply, find_thread_local, on_world
+from RattleDenotation.Operations use
+    Builtin, Invocation, await_reply, find_thread_local, on_world, wait
 from RattleDenotation.Vectors use
     Plan, Vector, as_all_ones, as_index, as_vector, build, fold_from, for_lanes, in_lane, is_active,
     just, lane_of, lane_pointer, loads, plan_for, read_lane, read_lane_as, read_vector, read_words,
@@ -29,7 +33,7 @@ from RattleLanguage.Options use bind, is_some, only_if, traverse
 from RattleLanguage.Syntax use
     BulkOp, Intrinsic, Mask, Mode, Operand, Place, Rvalue, Ty, VectorOp, can_fetch, type_overflow,
     u32, u64, works_on_lanes
-from RattleLanguage.Target use big_endian, has_intrinsic, signed_word
+from RattleLanguage.Target use Target, big_endian, has_intrinsic, signed_word
 from RattleLanguage.Types use Concrete, as_const, instantiate, lookup, same_type, variants_of
 from RattleLanguage.Value use
     Pointer, Value, byte, eqb_IntTy, from_values, has_nan, no_provenance, ptr
@@ -40,9 +44,13 @@ from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, ◌⊎◌
 from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
 
 abbrev pub IsOrdinary : Builtin ⊎ Invocation → Type 0
 IsOrdinary (inl (on_world (await_reply _))) = ⊥
+IsOrdinary (inl (on_world (wait _ _ _))) = Threaded
+IsOrdinary (inl (Builtin.spawn _ _)) = Threaded
+IsOrdinary (inl (on_world (find_thread_local _ _ _))) = Threaded
 IsOrdinary _ = Unit {0}
 
 abbrev pub IsNoIo : Builtin ⊎ Invocation → Type 0
@@ -93,8 +101,9 @@ giving : (value : Value) → Ordinary (gives value)
 giving _ = present tt
 
 a_thread_local : (id size align : ℕ)
+    → Threaded
     → Ordinary (performs (on_world (find_thread_local id size align)) λ pointer. some (ptr pointer))
-a_thread_local _ _ _ = present tt
+a_thread_local _ _ _ may = present may
 
 any_bits : (value : Value) → Ordinary (with_bits value)
 any_bits (Value.maybe_nan _ (some _)) = present tt
@@ -105,7 +114,28 @@ in_mode : (mode : Mode) (value : Value) → Ordinary (gives_in mode value)
 in_mode Mode.any_nan value = any_bits value
 in_mode _ _ = present tt
 
-mod _ (context : Context) where
+abbrev pub AsksOfThreads : Target → Type 0
+AsksOfThreads target = target.has_threads || target.has_thread_locals ≡ true → Threaded
+
+abbrev pub HasItsThreads : Context → Type 0
+HasItsThreads context = AsksOfThreads context.declarations.target
+
+or_locals : (a b : Bool) → a ≡ true → a || b ≡ true
+or_locals true _ _ = refl
+or_locals false _ never = absurd cc
+
+or_threads : (a b : Bool) → b ≡ true → a || b ≡ true
+or_threads true _ _ = refl
+or_threads false _ is = is
+
+if_supported :
+    {A B : Type 0} {Fact : B → Type 0} (b : Bool) (found : Option A) {next : A → Option B}
+    → ((a : A) → b ≡ true → IfAny Fact (next a))
+    → IfAny Fact (bind (cond b found none) next)
+if_supported true found each = after found λ a. each a refl
+if_supported false _ _ = absent
+
+mod _ (context : Context) (threaded : HasItsThreads context) where
   laid_out : (ty : Concrete) (next : Layout → Option Action)
       → ((it : Layout) → Ordinary (next it))
       → Ordinary (with_layout context ty next)
@@ -117,78 +147,85 @@ mod _ (context : Context) where
         ])) [ some it ↦ each it | none ↦ present tt ]
 
   an_intrinsic : (name : Intrinsic) (operands : List Value)
+      → has_intrinsic context.declarations.target name ≡ true
       → UnlessIo (Rvalue.intrinsic name []) (Ordinary (intrinsic_action context name operands))
-  an_intrinsic (Intrinsic.wide how pair) operands =
+  an_intrinsic (Intrinsic.wide how pair) operands _ =
       after (bind (concrete context pair) (as_struct context))
         λ _. after (wide_values how operands) λ _. present tt
-  an_intrinsic Intrinsic.funnel_shl operands = after (funnel_value true operands) giving
-  an_intrinsic Intrinsic.funnel_shr operands = after (funnel_value false operands) giving
-  an_intrinsic (Intrinsic.select ty) [ Value.bool _, a, b ] =
+  an_intrinsic Intrinsic.funnel_shl operands _ = after (funnel_value true operands) giving
+  an_intrinsic Intrinsic.funnel_shr operands _ = after (funnel_value false operands) giving
+  an_intrinsic (Intrinsic.select ty) [ Value.bool _, a, b ] _ =
       if_so (has_type context a ty && has_type context b ty) (present tt)
-  an_intrinsic (Intrinsic.repeat ty) [ value ] = after (concrete context ty) (elim [
+  an_intrinsic (Intrinsic.repeat ty) [ value ] _ = after (concrete context ty) (elim [
     | Concrete.array_of element _ ↦
         after (layout_of context.declarations element)
           λ layout. after (layout.encode 0 value) λ _. present tt
     | _ ↦ absent
   ])
-  an_intrinsic (Intrinsic.transmute from to) [ value ] = after (type_layout context from) λ old.
+  an_intrinsic (Intrinsic.transmute from to) [ value ] _ = after (type_layout context from) λ old.
       after (type_layout context to) λ new.
         both (has_nan value) (present tt)
           (after (cond (eqb old.size new.size) (bind (old.encode 0 value) new.decode) none) giving)
-  an_intrinsic (Intrinsic.black_box ty) [ value ] = if_so (has_type context value ty) (present tt)
-  an_intrinsic Intrinsic.prefetch [ ptr _ ] = present tt
-  an_intrinsic Intrinsic.spin_loop [] = present tt
-  an_intrinsic Intrinsic.offset [ ptr _, Value.int ty _ ] =
+  an_intrinsic (Intrinsic.black_box ty) [ value ] _ = if_so (has_type context value ty) (present tt)
+  an_intrinsic Intrinsic.prefetch [ ptr _ ] _ = present tt
+  an_intrinsic Intrinsic.spin_loop [] _ = present tt
+  an_intrinsic Intrinsic.offset [ ptr _, Value.int ty _ ] _ =
       if_so (eqb_IntTy ty (signed_word context.declarations.target)) (present tt)
-  an_intrinsic Intrinsic.distance [ ptr to, ptr from ] =
+  an_intrinsic Intrinsic.distance [ ptr to, ptr from ] _ =
       if_so (in_one_block to.provenance from.provenance || eqb to.address from.address) (present tt)
-  an_intrinsic Intrinsic.addr [ ptr _ ] = present tt
-  an_intrinsic Intrinsic.with_addr [ ptr _, value ] = after (as_usize context value) λ _. present tt
-  an_intrinsic Intrinsic.expose_provenance [ ptr _ ] = present tt
-  an_intrinsic Intrinsic.with_exposed_provenance [ value ] =
+  an_intrinsic Intrinsic.addr [ ptr _ ] _ = present tt
+  an_intrinsic Intrinsic.with_addr [ ptr _, value ] _ =
       after (as_usize context value) λ _. present tt
-  an_intrinsic Intrinsic.map_pages [ value ] = after (as_usize context value) λ _. present tt
-  an_intrinsic Intrinsic.unmap_pages [ ptr _, value ] =
+  an_intrinsic Intrinsic.expose_provenance [ ptr _ ] _ = present tt
+  an_intrinsic Intrinsic.with_exposed_provenance [ value ] _ =
       after (as_usize context value) λ _. present tt
-  an_intrinsic Intrinsic.remap_pages [ ptr _, old, new ] =
+  an_intrinsic Intrinsic.map_pages [ value ] _ = after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.unmap_pages [ ptr _, value ] _ =
+      after (as_usize context value) λ _. present tt
+  an_intrinsic Intrinsic.remap_pages [ ptr _, old, new ] _ =
       after (as_usize context old) λ _. after (as_usize context new) λ _. present tt
-  an_intrinsic (Intrinsic.atomic_load _ ty) [ ptr _ ] =
+  an_intrinsic (Intrinsic.atomic_load _ ty) [ ptr _ ] _ =
       after (atomic_layout context ty) λ _. present tt
-  an_intrinsic (Intrinsic.atomic_store _ ty) [ ptr _, value ] =
+  an_intrinsic (Intrinsic.atomic_store _ ty) [ ptr _, value ] _ =
       after (atomic_layout context ty) λ layout. after (layout.encode 0 value) λ _. present tt
-  an_intrinsic (Intrinsic.swap _ ty) [ ptr _, value ] =
+  an_intrinsic (Intrinsic.swap _ ty) [ ptr _, value ] _ =
       after (atomic_layout context ty) λ layout. after (layout.encode 0 value) λ _. present tt
-  an_intrinsic (Intrinsic.compare_exchange _ ty) [ ptr _, old, new ] =
+  an_intrinsic (Intrinsic.compare_exchange _ ty) [ ptr _, old, new ] _ =
       after (atomic_layout context ty) λ layout.
         after
           (bind (layout.encode 0 old)
             (read_number context.declarations.target.endianness layout.size))
           λ _. after (layout.encode 0 new) λ _. present tt
-  an_intrinsic (Intrinsic.fetch how _ ty) [ ptr _, value ] =
+  an_intrinsic (Intrinsic.fetch how _ ty) [ ptr _, value ] _ =
       after (atomic_layout context ty) λ layout.
         let old = layout.decode λ _. byte 0 no_provenance in
         after
           (cond (can_fetch how)
             (bind (bind old λ it. fetched context how it value) (layout.encode 0)) none)
           λ _. present tt
-  an_intrinsic Intrinsic.fence [] = present tt
-  an_intrinsic Intrinsic.spawn [ entry, ptr _, size ] =
-      after (as_callee entry) λ _. after (as_number u64 size) λ _. present tt
-  an_intrinsic Intrinsic.wait [ ptr _, expected ] = after (as_number u32 expected) λ _. present tt
-  an_intrinsic Intrinsic.wait [ ptr _, expected, time ] =
-      after (as_number u64 time) λ _. after (as_number u32 expected) λ _. present tt
-  an_intrinsic Intrinsic.wake [ ptr _ ] = present tt
-  an_intrinsic Intrinsic.wake [ ptr _, count ] = after (as_number u32 count) λ _. present tt
-  an_intrinsic (Intrinsic.system_call _) _ = tt
-  an_intrinsic _ _ = absent
+  an_intrinsic Intrinsic.fence [] _ = present tt
+  an_intrinsic Intrinsic.spawn [ entry, ptr _, size ] has =
+      after (as_callee entry)
+        λ _. after (as_number u64 size) λ _. present (threaded (or_locals _ _ has))
+  an_intrinsic Intrinsic.wait [ ptr _, expected ] has =
+      after (as_number u32 expected) λ _. present (threaded (or_locals _ _ has))
+  an_intrinsic Intrinsic.wait [ ptr _, expected, time ] has =
+      after (as_number u64 time)
+        λ _. after (as_number u32 expected) λ _. present (threaded (or_locals _ _ has))
+  an_intrinsic Intrinsic.wake [ ptr _ ] _ = present tt
+  an_intrinsic Intrinsic.wake [ ptr _, count ] _ = after (as_number u32 count) λ _. present tt
+  an_intrinsic (Intrinsic.system_call _) _ _ = tt
+  an_intrinsic _ _ _ = absent
 
   once_read :
       (name : Intrinsic) (sources : List Operand) (has_it : Bool) (found : Option (List Value))
+      → (has_it ≡ true → has_intrinsic context.declarations.target name ≡ true)
       → UnlessIo
           (Rvalue.intrinsic name sources)
           (Ordinary (cond has_it (bind found (intrinsic_action context name)) none))
-  once_read (Intrinsic.system_call _) _ _ _ = tt
-  once_read name _ has_it found = if_so has_it (after found (an_intrinsic name))
+  once_read (Intrinsic.system_call _) _ _ _ _ = tt
+  once_read _ _ false _ _ = absent
+  once_read name _ true found has = after found λ operands. an_intrinsic name operands (has refl)
 
   mod _ (locals : Locals) where
     abbrev value_of : Operand → Option Value
@@ -287,16 +324,16 @@ mod _ (context : Context) where
         after (lookup context.environment index) λ _. present tt
     an_rvalue (Rvalue.static_pointer _) = present tt
     an_rvalue (Rvalue.thread_local_pointer id) =
-        after
-          (cond context.declarations.target.has_thread_locals
-            (context.declarations.thread_locals id) none)
-          λ item.
+        if_supported context.declarations.target.has_thread_locals
+          (context.declarations.thread_locals id)
+          λ item has.
             after
               (instantiate context.declarations (record { parameter_count = 0; terms = item.terms })
                 [])
               λ environment.
                 after (type_layout (record context { environment = environment }) item.type)
-                  λ layout. a_thread_local id layout.size layout.align
+                  λ layout.
+                    a_thread_local id layout.size layout.align (threaded (or_threads _ _ has))
     an_rvalue (Rvalue.const_value index) =
         after (bind (lookup context.environment index) as_const) λ _. present tt
     an_rvalue (Rvalue.is_same left right) = both (part_too_deep context locals left) (present tt) (
@@ -305,7 +342,7 @@ mod _ (context : Context) where
             (after (read_any context locals right) λ _. present tt))
     an_rvalue (Rvalue.intrinsic name sources) =
         once_read name sources (has_intrinsic context.declarations.target name)
-          (traverse value_of sources)
+          (traverse value_of sources) λ has. has
 
     pub a_store : (place : Place) (source : Operand) (nans : ℕ)
         → Ordinary (store_action context locals place source nans)
@@ -377,7 +414,8 @@ all_ones : (ty : Ty) (action : Action) → Ordinary (as_all_ones ty action)
 all_ones (Ty.int _) (ret (Value.bool _)) = present tt
 all_ones _ _ = absent
 
-mod _ (context : Context) (locals : Locals) (destination : Ty) (nans : ℕ) where
+mod _ (context : Context) (threaded : HasItsThreads context) (locals : Locals) (destination : Ty)
+    (nans : ℕ) where
   abbrev vector_of : Operand → Option Vector
   vector_of = read_vector context locals destination nans
 
@@ -431,7 +469,7 @@ mod _ (context : Context) (locals : Locals) (destination : Ty) (nans : ℕ) wher
   pub a_plan : (it : VectorOp) → OrdinaryPlan (plan_for context locals destination nans it)
   a_plan (VectorOp.each_lane it) = built _ λ _ count lane.
       let in_this_lane = λ (local : ℕ). bind (locals local) (lane_of count lane) in
-      if_on_lanes it (evaluate context in_this_lane it) (an_rvalue context in_this_lane it)
+      if_on_lanes it (evaluate context in_this_lane it) (an_rvalue context threaded in_this_lane it)
   a_plan (VectorOp.all_ones_if test) =
       built _ λ ty count lane.
         after (in_lane context locals destination nans test count lane) (all_ones ty)

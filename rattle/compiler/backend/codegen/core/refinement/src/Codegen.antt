@@ -1,0 +1,195 @@
+-- The code that the core emits for scalars, homes and copies: the core's counterpart of baseline's
+-- `specs/Internal/Codegen.antt`.
+--
+-- A scalar's home holds a whole word, extended by its sign or by zeros, as baseline's homes hold
+-- 64 bits. A two-word number's home holds its low word, then its high one. `r0` carries values,
+-- `r3` and `r4` the addresses of copies, as in the CM's register table.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleCoreMachine.Ops use
+    Register, Width, WordSize, bits16, bits32, bits64, bits8, constant, fp, load, r0, store,
+    width_bytes, word32, word64, word_bits, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Fragments use Fragment, Given, Is, IsWith, Never, Nothing, When, ◌▹◌
+from RattleCoreRefinement.Frame use
+    Home, Plan, Repr, Scalar, a_bool, above, an_int, below, fixed_repr, home, local_repr,
+    long_repr, no_repr, repr_of, scalar_repr, unit_repr
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, StaticId, Ty, constant as const, copy, i16, i32, i64, i8, u16, u32, u64,
+    u8
+from RattleFunction.Processor use function
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, is_signed
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## Words
+
+abbrev pub word_width : WordSize → Width
+word_width word32 = bits32
+word_width word64 = bits64
+
+abbrev pub int_bits : IntTy → ℕ
+int_bits u8 = 8
+int_bits i8 = 8
+int_bits u16 = 16
+int_bits i16 = 16
+int_bits u32 = 32
+int_bits i32 = 32
+int_bits u64 = 64
+int_bits i64 = 64
+int_bits _ = 128
+
+abbrev pub scalar_bits : Scalar → ℕ
+scalar_bits a_bool = 8
+scalar_bits (an_int ty) = int_bits ty
+
+abbrev pub bits_width : ℕ → Width
+bits_width bits = cond (leb bits 8) bits8 (cond (leb bits 16) bits16 (cond (leb bits 32) bits32 bits64))
+
+abbrev pub scalar_width : Scalar → Width
+scalar_width kind = bits_width (scalar_bits kind)
+
+abbrev pub has_sign : Scalar → Bool
+has_sign (an_int ty) = is_signed ty
+has_sign _ = false
+
+abbrev pub as_scalar : Repr → Scalar
+as_scalar (scalar_repr kind) = kind
+as_scalar _ = a_bool
+
+abbrev pub IsScalar : Repr → Type 0
+IsScalar repr = repr ≡ scalar_repr (as_scalar repr)
+
+-- A scalar's bits, extended to a word.
+abbrev pub extended : WordSize → Scalar → (bits : ℕ) → ℕ
+extended w kind bits =
+    let sign_bit = 2 ^ (scalar_bits kind - 1) in
+    cond (has_sign kind && ltb (scalar_bits kind) (word_bits w) && leb sign_bit bits)
+      (W.wrap w (bits + W.modulus w - 2 * sign_bit)) bits
+
+-- ## Addresses
+
+-- A register and an offset from it, as a word.
+pub record Address : Type 0 where
+  pub base : Register
+  pub offset : ℕ
+
+abbrev pub at_home : WordSize → Home → Address
+at_home w (above offset) = record { base = fp; offset = W.wrap w offset }
+at_home w (below offset) = record { base = fp; offset = W.negate w offset }
+
+abbrev pub plus : WordSize → Address → (bytes : ℕ) → Address
+plus w address bytes = record address { offset = W.wrap w (address.offset + bytes) }
+
+mod _ {p : Plugin} where
+  abbrev pub Load : Width → Register → Address → Fragment p
+  Load width to from = Is (load width to from.base from.offset)
+
+  abbrev pub Store : Width → Address → Register → Fragment p
+  Store width to from = Is (store width to.base to.offset from)
+
+  abbrev pub LoadWord : Register → (word : ℕ) → Fragment p
+  LoadWord to word = Is (constant to (W.wrap p.word word))
+
+  -- A static's address, where the image put it.
+  abbrev pub StaticAddress : Register → StaticId → Fragment p
+  StaticAddress to id = IsWith λ at. constant to (W.wrap p.word (at.image.static_address id))
+
+  -- The address that a pointer to this function holds: its code, which every result type shares.
+  abbrev pub FunctionAddress : Register → Callee → Fragment p
+  FunctionAddress to callee at from next =
+      (address : ℕ)
+      × ((result : Concrete) → at.image.entry (function callee result 1) ≡ some address)
+      × Is (constant to address) at from next
+
+  -- ## Copies
+
+  abbrev pub widest : (left : ℕ) → Width
+  widest left =
+      cond (ltb left 2) bits8
+        (cond (ltb left 4) bits16
+          (cond (ltb left 8) bits32 (cond (leb (word_bytes p.word) 4) bits32 bits64)))
+
+  -- Copies the bytes from `done` up to `size`, in at most `count` moves through `r0`.
+  abbrev pub CopyFrom : (to from : Address) (size count done : ℕ) → Fragment p
+  CopyFrom _ _ size zero done = Given (size ≤ done) Nothing
+  CopyFrom to from size (suc count) done =
+      let width = widest (size - done) in
+      When (ltb done size) (
+        Load width r0 (plus p.word from done)
+        ▹ Store width (plus p.word to done) r0
+        ▹ CopyFrom to from size count (done + width_bytes width))
+
+  abbrev pub CopyFixed : (to from : Address) (size : ℕ) → Fragment p
+  CopyFixed to from size = CopyFrom to from size size 0
+
+  -- A two-word number's words, low first.
+  abbrev pub low_word : (number : ℕ) → ℕ
+  low_word number = W.wrap p.word number
+
+  abbrev pub high_word : (number : ℕ) → ℕ
+  high_word number = W.wrap p.word (number / W.modulus p.word)
+
+  abbrev pub WriteLong : (to : Address) (number : ℕ) → Fragment p
+  WriteLong to number =
+      LoadWord r0 (low_word number)
+      ▹ Store (word_width p.word) to r0
+      ▹ LoadWord r0 (high_word number)
+      ▹ Store (word_width p.word) (plus p.word to (word_bytes p.word)) r0
+
+  mod _ (plan : Plan) where
+    abbrev pub home_of : Local → Address
+    home_of local = at_home p.word (home plan local)
+
+    -- The code has the part of the frame down to `depth`.
+    abbrev pub Using : (depth : ℕ) → Fragment p → Fragment p
+    Using depth = Given (depth ≤ plan.greatest_depth)
+
+    abbrev pub operand_repr : Operand → Repr
+    operand_repr (copy local) = local_repr plan local
+    operand_repr (const ty _) = repr_of plan.word plan.shapes ty
+
+    abbrev pub constant_word : Ty → (bits : ℕ) → ℕ
+    constant_word ty bits = extended p.word (as_scalar (repr_of plan.word plan.shapes ty)) bits
+
+    abbrev pub LoadScalar : Register → Operand → Fragment p
+    LoadScalar to (copy local) =
+        Given (IsScalar (local_repr plan local)) (Load (word_width p.word) to (home_of local))
+    LoadScalar to (const ty bits) =
+        Given (IsScalar (repr_of plan.word plan.shapes ty)) (LoadWord to (constant_word ty bits))
+
+    abbrev pub StoreScalar : Local → Register → Fragment p
+    StoreScalar local from =
+        Given (IsScalar (local_repr plan local)) (Store (word_width p.word) (home_of local) from)
+
+    -- Reads a value of the local's type from memory into its home.
+    abbrev pub ReadAs : Repr → Local → (from : Address) → Fragment p
+    ReadAs unit_repr _ _ = Nothing
+    ReadAs (scalar_repr kind) local from =
+        Load (scalar_width kind) r0 from
+        ▹ When (has_sign kind && ltb (scalar_bits kind) (word_bits p.word))
+            (Is (RattleCoreMachine.Ops.extend true (scalar_width kind) r0))
+        ▹ Store (word_width p.word) (home_of local) r0
+    ReadAs (long_repr _) local from = CopyFixed (home_of local) from (2 * word_bytes p.word)
+    ReadAs (fixed_repr size _) local from = CopyFixed (home_of local) from size
+    ReadAs no_repr _ _ = Never
+
+    abbrev pub Read : Local → (from : Address) → Fragment p
+    Read local = ReadAs (local_repr plan local) local
+
+    -- Writes an operand's value to memory.
+    abbrev pub WriteAs : Repr → (to : Address) → Operand → Fragment p
+    WriteAs no_repr _ _ = Never
+    WriteAs unit_repr _ _ = Nothing
+    WriteAs (scalar_repr kind) to source = LoadScalar r0 source ▹ Store (scalar_width kind) to r0
+    WriteAs (long_repr _) to (copy local) = CopyFixed to (home_of local) (2 * word_bytes p.word)
+    WriteAs (long_repr _) to (const _ bits) = WriteLong to bits
+    WriteAs (fixed_repr size _) to (copy local) = CopyFixed to (home_of local) size
+    WriteAs (fixed_repr _ _) _ (const _ _) = Never
+
+    abbrev pub Write : (to : Address) → Operand → Fragment p
+    Write to source = WriteAs (operand_repr source) to source

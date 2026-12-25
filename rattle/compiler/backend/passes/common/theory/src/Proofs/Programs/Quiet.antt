@@ -3,7 +3,7 @@
 
 -- On the machine, a source thread's extra steps only add reads to the history.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, usage_after
 from RattleDenotation.Context use gives
 from RattleDenotation.Operations use Request, RequestAnswer, on_memory, on_world, plain
@@ -18,7 +18,7 @@ from RattleLanguage.Options use bind
 from RattleLanguage.Target use Target
 from RattleLanguage.Value use Pointer
 from RattleMachine.History use Access, History, Location, learn, record_access, sees_conflicts
-from RattleMachine.Machine use State, faulted, halted, is_asleep, running
+from RattleMachine.Machine use State, faulted, halted, is_asleep, running, trace_of
 from RattleMachine.Thread use Thread, at_node
 from RattleMachine.World use RequestChoice, World, perform, perform_plain, plain_access, reads
 from RattleMemory.Memory use
@@ -88,19 +88,23 @@ Later e e' = (i : ℕ) → e i ≤ e' i
 
 pub record AddsReads (k k' : History) : Type 0 where
   pub longer : length k.accesses ≤ length k'.accesses
-  pub keeps :
-      (e : ℕ → ℕ) (h : History) → Agree e 0 h k → (e' : ℕ → ℕ) × Later e e' × Agree e' 0 h k'
+  pub keeps : (e : ℕ → ℕ) (h : History)
+      → Agree e 0 h k
+      → (e' : ℕ → ℕ) × Later e e'
+        × Agree e' 0 h k'
+        × ((i : ℕ) → e i < length k.accesses → e' i ≡ e i)
 
 pub no_reads : (k : History) → AddsReads k k
-no_reads k = record { longer = omega; keeps = λ e _ agree. (e, λ i. omega, agree) }
+no_reads k = record { longer = omega; keeps = λ e _ agree. (e, λ i. omega, agree, λ _ _. refl) }
 
 pub more_reads : {a b c : History} → AddsReads a b → AddsReads b c → AddsReads a c
 more_reads first second = record {
   longer = omega only (first.longer, second.longer);
   keeps = λ e h agree.
-      let (e', later, between) = first.keeps e h agree in
-      let (e'', latest, last) = second.keeps e' h between in
-      (e'', λ i. omega only (later i, latest i), last);
+      let (e', later, between, kept) = first.keeps e h agree in
+      let (e'', latest, last, still) = second.keeps e' h between in
+      (e'', λ i. omega only (later i, latest i), last,
+        λ i early. still i (omega only (kept i early, early, first.longer)) ∙ kept i early);
 }
 
 one_read : (me : ℕ) (place : Location) (k : History)
@@ -126,7 +130,8 @@ one_read me place k =
     by_races true k' longer mirrors = record {
       longer = longer;
       keeps = λ e h agree. (skipping (length k.accesses) e, λ i. grind_qf only longer,
-          with_floor (agreed (mirrors e h agree)) 0 (omega only longer));
+          with_floor (agreed (mirrors e h agree)) 0 (omega only longer),
+          λ i early. grind_qf only early);
     }
 
 abbrev pub OnlyReads : World → World → Type 0
@@ -139,6 +144,10 @@ loads memory pointer size align = possible _ grind_qf
 frees : (memory : Memory) (pointer : Pointer) (size : ℕ)
     → Gives (λ _. Unit {0}) (deallocate memory pointer size is_stack)
 frees memory pointer size = possible _ grind_qf
+
+-- Nobody woke, and nothing was shown.
+abbrev pub IsAsAsleep : World → {A : Type 0} → A × World → Type 0
+IsAsAsleep w it = (it.1.sleepers ≡ w.sleepers) × (it.1.trace ≡ w.trace)
 
 mod _ (target : Target) (me : ℕ) (w : World) where
   pub optional_reads : (o : MemoryOp)
@@ -194,9 +203,7 @@ mod _ (target : Target) (me : ℕ) (w : World) where
   optional_reads _ never = absurd (false≢true never)
 
   pub free_wakes_nobody : (pointer : Pointer) (size : ℕ)
-      → Gives
-          (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
-          (perform_plain target me (free_stack pointer size) tt w)
+      → Gives (IsAsAsleep w) (perform_plain target me (free_stack pointer size) tt w)
   free_wakes_nobody pointer size =
       by_end (deallocate w.memory pointer size is_stack) (frees w.memory pointer size)
         (plain_access (free_stack pointer size) tt)
@@ -204,23 +211,20 @@ mod _ (target : Target) (me : ℕ) (w : World) where
       by_end : (r : Result Memory)
           → Gives (λ _. Unit {0}) r
           → (found : Option Access)
-          → Gives
-              (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
-              do
-                result ← ◌>>=◌ {B = Unit {0} × Memory} r λ changed. done (tt, changed)
-                history ← elim found as (λ _. Result History) [
-                  | some new ↦ record_access me new w.history
-                  | none ↦ done w.history
-                ]
-                done (result.0, record w { memory = result.1; history = history })
+          → Gives (IsAsAsleep w) do
+            result ← ◌>>=◌ {B = Unit {0} × Memory} r λ changed. done (tt, changed)
+            history ← elim found as (λ _. Result History) [
+              | some new ↦ record_access me new w.history
+              | none ↦ done w.history
+            ]
+            done (result.0, record w { memory = result.1; history = history })
       by_end undefined _ _ = tt
       by_end impossible never _ = never
-      by_end (done _) _ none = refl
+      by_end (done _) _ none = (refl, refl)
       by_end (done changed) _ (some new) =
-          gives_bind (λ _. Unit {0}) (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
-            (record_access me new w.history)
+          gives_bind (λ _. Unit {0}) (IsAsAsleep w) (record_access me new w.history)
             (λ history. done (tt, record w { memory = changed; history = history }))
-            (possible _ grind_qf) λ _ _. refl
+            (possible _ grind_qf) λ _ _. (refl, refl)
 
 abbrev pub AnswersAsExpected : Begins → Program → World → Type 0
 AnswersAsExpected begins program w =
@@ -235,6 +239,25 @@ pub record NeverFaults (begins : Begins) (program : Program) (state : State) : T
   pub never : (trace : List Event) → ¬ (Steps program state (halted faulted trace))
   pub expected : (threads : List Thread) (w : World)
       → Steps program state (running threads w)
+      → AnswersAsExpected begins program w
+
+-- Steps of one thread that show nothing.
+pub data Alone (program : Program) (me : ℕ) : State → State → Type 0 where
+  not_yet : (a : State) → Alone program me a a
+  one_alone : (threads : List Thread) (w : World) (thread : Thread) {after c : State}
+      → get_elem? threads me ≡ some thread
+      → is_asleep w me ≡ false
+      → StepBy program threads w me thread after
+      → trace_of after ≡ w.trace
+      → Alone program me after c
+      → Alone program me (running threads w) c
+
+-- What a thread needs of the source to catch up: its own steps don't fault while they show nothing.
+-- That is all that is known on a core, where no other thread may step meanwhile.
+pub record IsSafeAlone (begins : Begins) (program : Program) (me : ℕ) (state : State) : Type 0 where
+  pub never : (trace : List Event) → ¬ (Alone program me state (halted faulted trace))
+  pub expected : (threads : List Thread) (w : World)
+      → Alone program me state (running threads w)
       → AnswersAsExpected begins program w
 
 -- The state has made this many accesses, unless it has halted.
@@ -269,6 +292,53 @@ mod _ {begins : Begins} {program : Program} where
       → NeverFaults begins program a
       → ¬ (Step program a (halted faulted trace))
   never_faults {trace} safe step = safe.never trace (first_step step (Steps.no_steps _))
+
+mod _ {program : Program} {me : ℕ} where
+  pub alone_steps : {a b : State} → Alone program me a b → Steps program a b
+  alone_steps (not_yet a) = Steps.no_steps a
+  alone_steps (one_alone threads w thread found awake step _ more) =
+      first_step (schedules threads w me thread found awake step) (alone_steps more)
+
+  pub alone_trans :
+      {a b c : State} → Alone program me a b → Alone program me b c → Alone program me a c
+  alone_trans (not_yet _) second = second
+  alone_trans (one_alone threads w thread found awake step same more) second =
+      one_alone threads w thread found awake step same (alone_trans more second)
+
+  mod _ {begins : Begins} where
+    pub safe_alone : {a : State} → NeverFaults begins program a → IsSafeAlone begins program me a
+    safe_alone safe = record {
+      never = λ trace more. safe.never trace (alone_steps more);
+      expected = λ threads w more. safe.expected threads w (alone_steps more);
+    }
+
+    pub safe_later : {a b : State}
+        → Alone program me a b
+        → IsSafeAlone begins program me a
+        → IsSafeAlone begins program me b
+    safe_later steps safe = record {
+      never = λ trace more. safe.never trace (alone_trans steps more);
+      expected = λ threads w more. safe.expected threads w (alone_trans steps more);
+    }
+
+    pub expected_alone : {threads : List Thread} {w : World}
+        → IsSafeAlone begins program me (running threads w)
+        → AnswersAsExpected begins program w
+    expected_alone {threads} {w} safe = safe.expected threads w (not_yet _)
+
+    mod _ {threads : List Thread} {w : World} {thread : Thread}
+        (safe : IsSafeAlone begins program me (running threads w))
+        (found : get_elem? threads me ≡ some thread) (awake : is_asleep w me ≡ false) where
+      pub never_alone : ¬ (StepBy program threads w me thread (halted faulted w.trace))
+      never_alone step =
+          safe.never w.trace (one_alone threads w thread found awake step refl (not_yet _))
+
+      pub safe_next : {after : State}
+          → StepBy program threads w me thread after
+          → trace_of after ≡ w.trace
+          → IsSafeAlone begins program me after
+      safe_next step same =
+          safe_later (one_alone threads w thread found awake step same (not_yet _)) safe
 
 mod _ {program : Program} {config : RuntimeConfig} where
   abbrev pub as_steps :
@@ -315,6 +385,10 @@ mod _ (program : Program) (config : RuntimeConfig) (P : Thread → Type 1) (me :
           u
           (running (set threads me thread) (with_history w history))
           used
+    pub alone :
+        Alone program me
+          (running threads w)
+          (running (set threads me thread) (with_history w history))
 
   one_more :
       (threads : List Thread) (w : World) (u : Usage) (before after : Thread) (k : History)
@@ -344,13 +418,19 @@ mod _ (program : Program) (config : RuntimeConfig) (P : Thread → Type 1) (me :
                 (usage_after config (some (me, before)) u)
                 (running it (with_history w later.history)) later.used)
             (set-set threads me after later.thread) later.steps);
+    alone = one_alone threads w before found awake step refl (
+        subst
+          (λ it.
+            Alone program me (running (set threads me after) (with_history w k))
+              (running it (with_history w later.history)))
+          (set-set threads me after later.thread) later.alone);
   }
 
   pub catches_up : {begins : Begins} {may_arrive : Bool} {thread : Thread}
       → Leads program P may_arrive thread
       → (threads : List Thread) (w : World) (u : Usage) → get_elem? threads me ≡ some thread
       → is_asleep w me ≡ false
-      → NeverFaults begins program (running threads w)
+      → IsSafeAlone begins program me (running threads w)
       → (may_arrive ≡ true) × CaughtUp threads w u
   catches_up (arrived thread holds) threads w u found _ _ = (refl,
       record {
@@ -363,15 +443,17 @@ mod _ (program : Program) (config : RuntimeConfig) (P : Thread → Type 1) (me :
         steps =
             subst (λ it. Quiet program config (running threads w) u (running it w) u)
               (set_unchanged threads me thread found) (still _ u);
+        alone =
+            subst (λ it. Alone program me (running threads w) (running it w))
+              (set_unchanged threads me thread found) (not_yet _);
       })
-  catches_up (faulting callers) threads w _ found awake safe = absurd (
-      never_faults safe
-        (schedules threads w me _ found awake (halts (at_node fault callers) faulted refl)))
+  catches_up (faulting callers) threads w _ found awake safe =
+      absurd (never_alone safe found awake (halts (at_node fault callers) faulted refl))
   catches_up (silently {before} {after} move later) threads w u found awake safe =
       let (arrives, rest) =
         catches_up later (set threads me after) w (usage_after config (some (me, before)) u)
           (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake (moves move)) safe) in
+          (safe_next safe found awake (moves move) refl) in
       (arrives,
         one_more threads w u before after w.history found awake (moves move) refl (no_reads _) rest)
   catches_up (reading o next callers optional later) threads w u found awake safe =
@@ -381,10 +463,7 @@ mod _ (program : Program) (config : RuntimeConfig) (P : Thread → Type 1) (me :
       let (result, performed, reads) =
         unless_undefined (λ (it : MemoryAnswer o × World). OnlyReads w it.1)
           (perform_plain target me o choice w) gives
-          λ wrong.
-            never_faults safe (
-              schedules threads w me _ found awake
-                (violates (plain o) next callers choice wrong)) in
+          λ wrong. never_alone safe found awake (violates (plain o) next callers choice wrong) in
       let k = result.1.history in
       let after = running_in (next result.0) callers in
       let step : StepBy program threads w me before _ =
@@ -394,25 +473,21 @@ mod _ (program : Program) (config : RuntimeConfig) (P : Thread → Type 1) (me :
       let (arrives, rest) =
         catches_up (later result.0) (set threads me after) (with_history w k)
           (usage_after config (some (me, before)) u) (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake step) safe) in
+          (safe_next safe found awake step refl) in
       (arrives, one_more threads w u before after k found awake step refl reads.1 rest)
   catches_up (freeing pointer size next callers later) threads w u found awake safe =
       let o = free_stack pointer size in
       let target = program.declarations.target in
       let before : Thread = at_node (op (inl (on_memory o)) next) callers in
       let (result, performed, still_asleep) =
-        unless_undefined (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
-          (perform_plain target me o tt w) (free_wakes_nobody target me w pointer size)
-          λ wrong.
-            never_faults safe
-              (schedules threads w me _ found awake (violates (plain o) next callers tt wrong)) in
+        unless_undefined (IsAsAsleep w) (perform_plain target me o tt w)
+          (free_wakes_nobody target me w pointer size)
+          λ wrong. never_alone safe found awake (violates (plain o) next callers tt wrong) in
       let after = running_in (next tt) callers in
       absurd (
         false≢true
           (catches_up later (set threads me after) result.1
             (usage_after config (some (me, before)) u) (element_of_set threads me _ after found)
-            (ap (λ it. is_asleep (record w { sleepers = it }) me) still_asleep ∙ awake)
-            (safe_after
-              (schedules threads w me before found awake
-                (performs (plain o) next callers tt tt result.1 performed))
-              safe)).0)
+            (ap (λ it. is_asleep (record w { sleepers = it }) me) still_asleep.0 ∙ awake)
+            (safe_next safe found awake (performs (plain o) next callers tt tt result.1 performed)
+              still_asleep.1)).0)

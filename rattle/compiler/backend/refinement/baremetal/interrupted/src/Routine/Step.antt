@@ -1,0 +1,210 @@
+-- An instruction of a routine beside MIR, whose core stands still. The routine writes only the
+-- result's word, which is private to the context, so what every context knows of memory still holds
+-- (`shared_moved`). The routine relies on the image and on its call's frame (`kept`), which are on
+-- the chip as the context knows them.
+
+use ChipThumb.Exceptions.{XState}
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalH5.Script use in_frame, in_lent, lent-frame
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Instructions use
+    Moves, readable_is_known, refreshed, shared_moved
+from RattleBaremetalHandlers.Sharing.Renewal use clear_below
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, Shared, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, low, program
+from RattleBaremetalInterrupted.Scene use Pictures
+from RattleBaremetalPreempted.Follows use Disturbed, Own
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use Agree, Encodes, has_byte, is_private
+from RattleFunction.Operations use is_readable
+from RattleFunction.Processor use Cpu, Setting
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Sharing.Blocks use block_found_at
+use RattleThumb.Inst as T
+from RattleThumbMachine.State use Registers, value
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sp-is : (registers : Registers) → thumb_sp registers ≡ value registers T.sp
+unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+sp-is _ = refl
+
+mod _ (b : Build) (before : Cpu Registers) (words : ℕ) where
+  abbrev pub kept : (address : ℕ) → Bool
+  kept address = is_some (b.setting.image.bytes address) || in_frame before words address
+
+  -- The call's frame is out of MIR's reach.
+  abbrev pub HasFrame : Local → Type 0
+  HasFrame own =
+      (address : ℕ)
+      → in_frame before words address ≡ true
+      → is_private (on_stack b.setting own.stack) own.memory address ≡ true
+
+  mod _ {g : Global} {me : ThreadId} {locals : Pictures b} {own : Local}
+      (shared : Shared (program b).declarations.target b.setting (Describes b) g me locals)
+      (is_own_local : locals me ≡ some own) (has_frame : HasFrame own) where
+    abbrev inner : Setting
+    inner = on_stack b.setting own.stack
+
+    abbrev is_dead : (address : ℕ) → Bool
+    is_dead = is_dead_for (program b).declarations.target b.setting (Describes b) g own
+
+    known : (address : ℕ)
+        → kept address ≡ true
+        → is_dead address ≡ false
+        → own.bytes address ≡ g.ram address
+    known address keeps =
+        let readable : is_readable inner own.memory own.touched address ≡ true =
+          by_test (is_some (b.setting.image.bytes address)) (λ in_image. grind_qf only in_image)
+            λ outside.
+              let private = has_frame address (grind_qf only (keeps, outside)) in
+              grind_qf only private in
+        readable_is_known (program b).declarations.target b.setting (Describes b) shared
+          is_own_local address readable
+
+    -- The chip is where the undisturbed core is, if what the context knows is.
+    pub chip-beside : (c : Cpu Registers) (s : XState b.rev)
+        → own.stack.start ≡ low b
+        → own.sp ≡ thumb_sp c.registers
+        → g.ram ≡ s.core.cpu.bytes
+        → Disturbed (low b) kept c (record { registers = s.core.cpu.registers; bytes = own.bytes })
+        → Disturbed (low b) kept c s.core.cpu
+    chip-beside c s starts has_sp same near = record {
+      registers = near.registers;
+      bytes = λ address keeps out.
+          let at_sp : own.sp ≡ value c.registers T.sp = has_sp ∙ sp-is c.registers in
+          let alive : is_dead address ≡ false = elim out [
+            | inl under ↦ grind only (under, starts)
+            | inr over ↦ grind only (over, at_sp)
+          ] in
+          sym (λ i. same i address)
+          ∙ sym (known address keeps alive)
+          ∙ near.bytes address keeps out;
+    }
+
+    mod _ {s t : XState b.rev} {accesses : List DeviceEvent} {d : Cpu Registers} (one : 1 ≤ words)
+        (same : g.ram ≡ s.core.cpu.bytes)
+        (went : Own before words (low b) kept accesses d s t) where
+      abbrev new_bytes : (address : ℕ) → ℕ
+      new_bytes address = cond (in_lent before words address) (t.core.cpu.bytes address) (
+          refreshed (program b).declarations.target b.setting (Describes b) shared is_own_local
+            address)
+
+      stays : (address : ℕ)
+          → in_lent before words address ≡ false
+          → t.core.cpu.bytes address ≡ g.ram address
+      stays address outside = went.writes.elsewhere address outside ∙ sym λ i. same i address
+
+      moves :
+          Moves
+            (program b).declarations.target
+            b.setting
+            (Describes b)
+            shared is_own_local new_bytes t.core.cpu.bytes
+      moves address =
+          by_test (in_lent before words address)
+            (λ lent.
+              let private = has_frame address (lent-frame before words one address lent) in
+              inr (grind_qf only private, rw lent refl))
+            λ outside. inl (rw outside refl, stays address outside)
+
+      refreshed_small : (address : ℕ)
+          → refreshed
+              (program b).declarations.target
+              b.setting
+              (Describes b)
+              shared is_own_local address
+            < 256
+      refreshed_small address =
+          by_test (is_dead address) (λ dead. rw dead (shared.core.has_bytes address))
+            λ alive. rw alive ((shared.present me own is_own_local).has_bytes address)
+
+      small : (address : ℕ) → t.core.cpu.bytes address < 256
+      small =
+          went.writes.small λ address.
+            subst (λ (ram : ℕ → ℕ). ram address < 256) same (shared.core.has_bytes address)
+
+      new_small : (address : ℕ) → new_bytes address < 256
+      new_small address =
+          by_test (in_lent before words address) (λ lent. rw lent (small address))
+            λ outside. rw outside (refreshed_small address)
+
+      -- What the context knows after it.
+      pub stepped : Local
+      stepped = record own { sp = thumb_sp d.registers; bytes = new_bytes }
+
+      pub stepped-is : stepped ≡ record own { sp = thumb_sp d.registers; bytes = stepped.bytes }
+      unfolding stepped
+      stepped-is = refl
+
+      pub shared-stepped :
+          Shared
+            (program b).declarations.target
+            b.setting
+            (Describes b)
+            (record g { ram = t.core.cpu.bytes })
+            me
+            (assigned locals me (some stepped))
+      unfolding stepped
+      shared-stepped =
+          shared_moved (program b).declarations.target b.setting (Describes b) shared is_own_local
+            (thumb_sp d.registers) moves new_small small
+
+      as_chip : (address : ℕ) → kept address ≡ true → new_bytes address ≡ t.core.cpu.bytes address
+      as_chip address keeps =
+          by_test (in_lent before words address) (λ lent. rw lent refl)
+            λ outside. rw outside (
+              by_test (is_dead address) (λ dead. rw dead (sym (stays address outside)))
+                λ alive. rw alive (known address keeps alive ∙ sym (stays address outside)))
+
+      pub beside-stepped :
+          Disturbed
+            (low b)
+            kept d
+            (record { registers = t.core.cpu.registers; bytes = stepped.bytes })
+      unfolding stepped
+      beside-stepped = record {
+        registers = went.beside.registers;
+        bytes = λ address keeps out. as_chip address keeps ∙ went.beside.bytes address keeps out;
+      }
+
+      -- Only the result's word and what lies below sp have changed.
+      pub stepped-elsewhere : (address : ℕ)
+          → in_lent before words address ≡ false
+          → own.sp ≤ address
+          → stepped.bytes address ≡ own.bytes address
+      unfolding stepped
+      stepped-elsewhere address outside over =
+          let alive : is_dead address ≡ false = grind only over in rw (outside, alive) refl
+
+      pub stepped-agrees :
+          IsShieldedAt inner own.memory own.sp
+          → Agree (Describes b) own.memory own.bytes
+          → Agree (Describes b) own.memory stepped.bytes
+      unfolding stepped
+      stepped-agrees shielded agrees id block address found has =
+          let outside : in_lent before words address ≡ false =
+            by_test (in_lent before words address)
+              (λ lent.
+                let private = has_frame address (lent-frame before words one address lent) in
+                let taken = any_at (has_byte address) own.memory id block found has in
+                absurd (grind_qf only (private, taken)))
+              λ it. it in
+          let alive : is_dead address ≡ false =
+            by_test (is_dead address)
+              (λ dead. absurd (
+                clear_below (program b).declarations.target b.setting (Describes b)
+                  {memory = own.memory} {other = own.memory} {own = own}
+                  (shared.present me own is_own_local).formed (λ _. refl) shielded g id address dead
+                  (ap (has_byte address) (block_found_at own.memory id found) ∙ has)))
+              λ it. it in
+          let unchanged : new_bytes address ≡ own.bytes address = rw (outside, alive) refl in
+          subst (Encodes (Describes b) own.memory (block.contents address)) (sym unchanged)
+            (agrees id block address found has)

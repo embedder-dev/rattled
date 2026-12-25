@@ -1,0 +1,262 @@
+use base::ItemId;
+use cm_backend::listing::{Callee, Condition, Routine, Service};
+use cm_backend::{Compiled, Listing, Op, Register};
+use cm_program::Entry;
+use cm_program_thumb::lay::{emit_program, lay_program, Laid};
+use cm_program_thumb::ops::{Routines, StaticPlace};
+use mir::Ty;
+
+const BASE: u64 = 0x200;
+
+const ROUTINES: Routines = Routines {
+    panic: 0x100,
+    overflow: 0x180,
+    report: 0x1a0,
+    device_read: 0x1b0,
+    device_write: 0x1c0,
+    mask_interrupts: 0x1d0,
+    restore_interrupts: 0x1e0,
+};
+
+fn function(listing: Listing, calls: &[u64]) -> Compiled {
+    Compiled {
+        listing,
+        depth: 0,
+        frame_size: 0,
+        calls: calls.iter().map(|id| Callee::Function(ItemId::from_bits(*id))).collect(),
+    }
+}
+
+fn entry(id: u64, calls: &[u64]) -> Entry {
+    Entry { id, frame: 0, calls: calls.to_vec() }
+}
+
+/// `0` sets `r0` and calls `1`, which returns.
+fn caller_and_callee() -> (Vec<Compiled>, Vec<Entry>) {
+    let mut caller = Listing::new();
+    caller.emit(Op::Constant(Register::R0, 5));
+    caller.emit(Op::Call(ItemId::from_bits(1), Ty::Unit));
+    caller.emit(Op::Return);
+    let mut callee = Listing::new();
+    callee.emit(Op::Return);
+    (vec![function(caller, &[1]), function(callee, &[])], vec![entry(0, &[1]), entry(1, &[])])
+}
+
+/// A loop with `count` constants in its body, a branch out of it and a jump back.
+fn long_loop(count: u64) -> Compiled {
+    let mut listing = Listing::new();
+    let out = listing.new_label();
+    let top = listing.label_here();
+    listing.emit(Op::BranchIf(Condition::Eq, Register::R0, Register::R1, out.label()));
+    let mut k = 0;
+    while k < count {
+        listing.emit(Op::Constant(Register::R2, 0x1234_5678 + k));
+        k += 1;
+    }
+    listing.emit(Op::Jump(top));
+    listing.bind(out);
+    listing.emit(Op::JumpTo(Routine::Panic));
+    function(listing, &[])
+}
+
+/// Each function follows on from the one before, each op from the op before, and the bytes are
+/// all of them.
+fn check(functions: &[Compiled], laid: &Laid) {
+    check_from(BASE, functions, laid);
+}
+
+fn check_from(base: u64, functions: &[Compiled], laid: &Laid) {
+    assert_eq!(laid.at.len(), functions.len());
+    assert_eq!(laid.starts.len(), functions.len());
+    assert_eq!(laid.placements.len(), functions.len());
+    let mut cursor = base;
+    for (i, code) in functions.iter().enumerate() {
+        let row = &laid.at[i];
+        assert_eq!(row.len(), code.listing.ops().len() + 1);
+        assert_eq!(laid.starts[i], cursor);
+        assert_eq!(row[0], cursor);
+        assert_eq!(laid.placements[i].len(), code.listing.ops().len());
+        for (k, placement) in laid.placements[i].iter().enumerate() {
+            assert_eq!(placement.start, row[k]);
+            assert_eq!(placement.end, row[k + 1]);
+            assert!(placement.end > placement.start);
+            assert_eq!(placement.start % 2, 0);
+        }
+        cursor = row[row.len() - 1];
+    }
+    assert_eq!(laid.bytes.len() as u64, cursor - base);
+}
+
+/// Where the `B.W` at `pc`, the last 4 bytes of a call's expansion, goes.
+fn branch_target(bytes: &[u8], pc: u64) -> u64 {
+    let at = (pc - BASE) as usize;
+    let first = bytes[at] as u64 | (bytes[at + 1] as u64) << 8;
+    let second = bytes[at + 2] as u64 | (bytes[at + 3] as u64) << 8;
+    assert_eq!(first & 0xf800, 0xf000);
+    assert_eq!(second & 0xd000, 0x9000);
+    let s = (first >> 10) & 1;
+    let i1 = 1 - (((second >> 13) & 1) ^ s);
+    let i2 = 1 - (((second >> 11) & 1) ^ s);
+    let offset = s << 24 | i1 << 23 | i2 << 22 | (first & 0x3ff) << 12 | (second & 0x7ff) << 1;
+    let signed = if s == 1 { offset as i64 - (1 << 25) } else { offset as i64 };
+    (pc as i64 + 4 + signed) as u64
+}
+
+/// The caller's call, its second op, branches to where `callee` starts.
+fn calls(laid: &Laid, callee: usize) -> bool {
+    let call = &laid.placements[0][1];
+    branch_target(&laid.bytes, call.end - 4) == laid.starts[callee]
+}
+
+#[test]
+fn a_caller_and_its_callee_follow_on() {
+    let (functions, entries) = caller_and_callee();
+    let laid = lay_program(&functions, &entries, &[], ROUTINES, BASE).unwrap();
+    check(&functions, &laid);
+    assert_eq!(laid.starts[0], BASE);
+    assert_eq!(laid.starts[1], laid.at[0][3]);
+    assert!(calls(&laid, 1));
+}
+
+#[test]
+fn the_bytes_are_those_of_emit_program() {
+    let (functions, entries) = caller_and_callee();
+    let laid = lay_program(&functions, &entries, &[], ROUTINES, BASE).unwrap();
+    let bytes = emit_program(&functions, &laid.at, &entries, &laid.starts, &[], ROUTINES, BASE).unwrap();
+    assert_eq!(bytes, laid.bytes);
+}
+
+#[test]
+fn far_branches_settle() {
+    for count in [1u64, 20, 60, 200, 2000] {
+        let functions = vec![long_loop(count)];
+        let laid = lay_program(&functions, &[entry(0, &[])], &[], ROUTINES, BASE).unwrap();
+        check(&functions, &laid);
+    }
+}
+
+#[test]
+fn branches_in_flash_settle() {
+    let flash = 0x0800_0000;
+    let routines = Routines {
+        panic: flash - 0x100,
+        overflow: flash - 0x80,
+        report: flash - 0x60,
+        device_read: flash - 0x50,
+        device_write: flash - 0x40,
+        mask_interrupts: flash - 0x30,
+        restore_interrupts: flash - 0x20,
+    };
+    for count in [1u64, 200] {
+        let functions = vec![long_loop(count)];
+        let laid = lay_program(&functions, &[entry(0, &[])], &[], routines, flash).unwrap();
+        check_from(flash, &functions, &laid);
+    }
+}
+
+#[test]
+fn a_far_callee_settles() {
+    let (mut functions, mut entries) = caller_and_callee();
+    functions.insert(1, long_loop(3000));
+    entries.insert(1, entry(2, &[]));
+    let laid = lay_program(&functions, &entries, &[], ROUTINES, BASE).unwrap();
+    check(&functions, &laid);
+    assert!(laid.starts[2] - laid.starts[0] > 4096);
+    assert!(calls(&laid, 2));
+}
+
+#[test]
+fn rows_that_do_not_follow_on_are_refused() {
+    let (functions, entries) = caller_and_callee();
+    let laid = lay_program(&functions, &entries, &[], ROUTINES, BASE).unwrap();
+    let mut at = laid.at.clone();
+    at[1][0] += 2;
+    assert_eq!(emit_program(&functions, &at, &entries, &laid.starts, &[], ROUTINES, BASE), None);
+    let mut starts = laid.starts.clone();
+    starts[1] += 2;
+    assert_eq!(emit_program(&functions, &laid.at, &entries, &starts, &[], ROUTINES, BASE), None);
+    let mut short = laid.at.clone();
+    short[0].pop();
+    assert_eq!(emit_program(&functions, &short, &entries, &laid.starts, &[], ROUTINES, BASE), None);
+    assert_eq!(emit_program(&functions, &laid.at[..1], &entries, &laid.starts, &[], ROUTINES, BASE), None);
+}
+
+#[test]
+fn an_address_past_four_gigabytes_is_refused() {
+    let (functions, entries) = caller_and_callee();
+    assert!(lay_program(&functions, &entries, &[], ROUTINES, 0xffff_fff0).is_none());
+}
+
+#[test]
+fn no_functions_lay_to_no_bytes() {
+    let laid = lay_program(&[], &[], &[], ROUTINES, BASE).unwrap();
+    assert!(laid.bytes.is_empty());
+    assert!(laid.at.is_empty());
+}
+
+/// A function that masks interrupts, then restores them, through their routines.
+fn masks_and_restores() -> Compiled {
+    let mut listing = Listing::new();
+    listing.emit(Op::CallService(Service::MaskInterrupts));
+    listing.emit(Op::CallService(Service::RestoreInterrupts));
+    listing.emit(Op::Return);
+    function(listing, &[])
+}
+
+#[test]
+fn a_system_call_calls_its_routine() {
+    let functions = vec![masks_and_restores()];
+    let laid = lay_program(&functions, &[entry(0, &[])], &[], ROUTINES, BASE).unwrap();
+    check(&functions, &laid);
+    let mask = &laid.placements[0][0];
+    let restore = &laid.placements[0][1];
+    assert_eq!(branch_target(&laid.bytes, mask.end - 4), ROUTINES.mask_interrupts);
+    assert_eq!(branch_target(&laid.bytes, restore.end - 4), ROUTINES.restore_interrupts);
+}
+
+/// The value that the `MOVW` and `MOVT` at the start of `bytes` put in a register.
+fn moved_value(bytes: &[u8]) -> u64 {
+    let half = |at: usize| bytes[at] as u64 | (bytes[at + 1] as u64) << 8;
+    let immediate = |at: usize| {
+        let (first, second) = (half(at), half(at + 2));
+        (first & 0xf) << 12
+            | ((first >> 10) & 1) << 11
+            | ((second >> 12) & 7) << 8
+            | (second & 0xff)
+    };
+    assert_eq!(half(0) & 0xfbf0, 0xf240);
+    assert_eq!(half(4) & 0xfbf0, 0xf2c0);
+    immediate(4) << 16 | immediate(0)
+}
+
+#[test]
+fn a_static_is_where_its_place_says() {
+    let mut listing = Listing::new();
+    listing.emit(Op::StaticAddress(Register::R0, ItemId::from_bits(4)));
+    listing.emit(Op::Return);
+    let functions = vec![function(listing, &[])];
+    let statics = [
+        StaticPlace { id: 3, address: 0x2000_0000 },
+        StaticPlace { id: 4, address: 0x2000_1234 },
+        StaticPlace { id: 4, address: 0x2000_5678 },
+    ];
+    let laid = lay_program(&functions, &[entry(0, &[])], &statics, ROUTINES, BASE).unwrap();
+    check(&functions, &laid);
+    assert_eq!(moved_value(&laid.bytes), 0x2000_1234);
+}
+
+#[test]
+fn a_function_pointer_is_the_functions_start() {
+    let mut caller = Listing::new();
+    caller.emit(Op::FunctionAddress(Register::R0, ItemId::from_bits(1)));
+    caller.emit(Op::CallRegister(Register::R0));
+    caller.emit(Op::Return);
+    let mut callee = Listing::new();
+    callee.emit(Op::Return);
+    let mut caller = function(caller, &[]);
+    caller.calls.push(Callee::Pointer);
+    let functions = vec![caller, function(callee, &[])];
+    let laid = lay_program(&functions, &[entry(0, &[1]), entry(1, &[])], &[], ROUTINES, 0x0800_0200).unwrap();
+    check_from(0x0800_0200, &functions, &laid);
+    assert_eq!(moved_value(&laid.bytes), laid.starts[1]);
+}

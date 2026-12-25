@@ -17,6 +17,7 @@ ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from RattleUsable.Conditions use Each, In };
 
+use crate::arch::Arch;
 use crate::concrete::Concrete;
 use crate::error::{Error, Missing, unless_missing};
 use crate::memo::{Measured, Memo};
@@ -108,7 +109,7 @@ impl Item {
             id,
             declaration,
             root: None,
-            memo: Memo::with_capacity(0),
+            memo: Memo::with_capacity(Arch::X86_64, 0),
             stop: None,
         }
     }
@@ -118,8 +119,26 @@ impl Item {
     ///
     /// The only types that this reads are ones that every instance holds by value. So if it leads
     /// back to itself, the type is infinite.
+    ///
+    /// On x86-64. `lay_out_on` takes the target.
     #[partial]
     pub fn lay_out<'a, S: Items<'a>>(&mut self, items: &mut S) -> Result<(), Missing>
+        ensures precedes { S-Items.source.precedes items.old items.new }
+        ensures id { self.new.id ≡ self.old.id }
+        ensures declaration { self.new.declaration ≡ self.old.declaration }
+        ensures holds {
+            (program : Declarations)
+            → S-Items.source.is_in items.new program
+            → Has program self.old
+            → Has program self.new
+        }
+    {
+        self.lay_out_on(Arch::X86_64, items)
+    }
+
+    /// `lay_out`, for the target that `arch` stands for.
+    #[partial]
+    pub fn lay_out_on<'a, S: Items<'a>>(&mut self, arch: Arch, items: &mut S) -> Result<(), Missing>
         ensures precedes { S-Items.source.precedes items.old items.new }
         ensures id { self.new.id ≡ self.old.id }
         ensures declaration { self.new.declaration ≡ self.old.declaration }
@@ -136,6 +155,7 @@ impl Item {
 
         let parameter_count = definition.generics.parameter_count;
         let mut table: Table<'a> = Table::with_capacity(
+            arch,
             definition.generics.terms.len().saturating_add(1),
         );
         let Some((ty, measured)) = unless_missing(table.lay_out_generic(
@@ -196,19 +216,24 @@ impl Item {
         }
     }
 
-    /// The kept layout, if it applies to this many arguments and its fields nest within `depth`.
+    /// The kept layout, if it was worked out for this target, applies to this many arguments and its
+    /// fields nest within `depth`.
     #[inline]
-    pub(crate) fn shared_layout(&self, argument_count: u32, depth: u64) -> Option<Measured>
+    pub(crate) fn shared_layout(&self, arch: Arch, argument_count: u32, depth: u64) -> Option<Measured>
         ensures {
             IfSome result λ measured.
               (root : Root) × (self.now.root ≡ Some root)
               × (root.measured ≡ measured)
               × (root.parameter_count ≡ argument_count)
               × (measured.height ≤ depth + 1)
+              × (self.now.memo.arch ≡ arch)
         }
     {
         let root = self.root?;
-        if root.parameter_count == argument_count && root.measured.height() - 1 <= depth {
+        if self.memo.arch == arch
+            && root.parameter_count == argument_count
+            && root.measured.height() - 1 <= depth
+        {
             Some(root.measured)
         } else {
             None

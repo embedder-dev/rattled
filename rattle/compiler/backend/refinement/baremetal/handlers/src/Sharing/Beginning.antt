@@ -1,0 +1,229 @@
+-- Before its first step `main` knows all of memory, and nothing has been accessed.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afresh use Afresh, afresh
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Laws use AllKnow
+from RattleBaremetalHandlers.Sharing.Renewal use Settled, new_picture, picture_present
+from RattleBaremetalHandlers.Sharing.Scene use Core, Global, Local, Present, Shared, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use
+    Keeps, Known, Source, of_completed, of_context, of_fence, of_message, of_released, view_from
+from RattleBaremetalHandlers.Sharing.Valid use from_well_formed
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Agree, IsWellFormedOn
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleInterrupts.Core use Chip, Vectors, on_core
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use State, running
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Block, Memory, ThreadId, is_stack
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off
+from RattleThreads.Proofs.Sharing.Blocks use agree_at
+from native.List use get_elem?
+from std.Bool use false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub nothing_known : Known
+nothing_known = record { history = empty_history; released = []; completed = [] }
+
+abbrev no_stacks : ThreadId → Option Range
+no_stacks _ = none
+
+abbrev no_pictures : ThreadId → Option Local
+no_pictures _ = none
+
+keeps_nothing : Keeps nothing_known λ _. []
+keeps_nothing = record {
+  hides = λ _ index it found. absurd (none-ne-some it found);
+  bounded = λ source number sees. absurd (false≢true (sym (unseen source number) ∙ sees));
+}
+  where
+    unseen : (source : Source) (number : ℕ) → view_from nothing_known source number ≡ false
+    unseen (of_context _) _ = refl
+    unseen of_fence _ = refl
+    unseen (of_released _) _ = refl
+    unseen (of_completed _) _ = refl
+    unseen (of_message _ _) _ = refl
+
+-- What MIR's core and the processor have, with `main` on this stack.
+abbrev pub beginning : Memory → (ram : (address : ℕ) → ℕ) (stack : Range) → Global
+beginning memory ram stack = record {
+  memory = memory;
+  known = nothing_known;
+  ram = ram;
+  held = λ _. [];
+  stacks = assigned no_stacks 0 (some stack);
+}
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) (memory : Memory)
+    (ram : (address : ℕ) → ℕ) (stack : Range) (sp : ℕ)
+    (valid : IsWellFormedOn target (on_stack setting stack) memory ram)
+    (whole : IsWellFormedOn target setting memory ram) (has_page : 0 < target.page_size)
+    (writable : (id : BlockId) (block : Block)
+      → get_elem? memory id ≡ some block
+      → is_stack block.kind ≡ true
+      → block.writable ≡ true)
+    (agrees : Agree Describes memory ram)
+    (shielded : IsShieldedAt (on_stack setting stack) memory sp) where
+  abbrev pub main_starts : Local
+  main_starts = record { stack = stack; sp = sp; memory = memory; touched = []; bytes = ram }
+
+  core_begins : Core target setting Describes (beginning memory ram stack)
+  core_begins = record {
+    layout = (from_well_formed target setting whole has_page writable).0;
+    encodes = λ block address has. inr (agree_at Describes memory ram agrees block address has);
+    has_bytes = whole.has_bytes;
+    has_image = whole.has_image;
+    keeps = keeps_nothing;
+    latest = λ _ first found. absurd (none-ne-some first found);
+    held_writable = λ _ _ _ never. absurd (false≢true never);
+    apart = λ _ _ _ _ _ never. absurd (false≢true never);
+    unborn = λ _ _. refl;
+  }
+
+  settled_begins : Settled target setting Describes (beginning memory ram stack) 0 main_starts
+  settled_begins =
+      let parts = from_well_formed target (on_stack setting stack) valid has_page writable in
+      record {
+        has_stack = refl;
+        holds_nothing = refl;
+        formed = parts.1;
+        laid_out = parts.0;
+        has_bytes = valid.has_bytes;
+        has_image = valid.has_image;
+        places = λ _ _. record {
+          kind = refl;
+          addresses = refl;
+          writable = refl;
+          live = λ it. it;
+          holes = λ _ it. it;
+        };
+        views = λ _. refl;
+        same_private = λ _ _ _. refl;
+        shielded = shielded;
+      }
+
+  only_main : (id : ThreadId) (theirs : Range)
+      → (beginning memory ram stack).stacks id ≡ some theirs
+      → id ≤ 0
+  only_main id theirs has =
+      by_equality id 0 (λ same. omega only same)
+        λ differs.
+          absurd (none-ne-some theirs (sym (assigned_off no_stacks (some stack) differs) ∙ has))
+
+  shared_begins : Shared target setting Describes (beginning memory ram stack) 0 (
+      assigned
+        (λ _. none)
+        0
+        (some (new_picture target setting Describes core_begins settled_begins)))
+  shared_begins =
+      let first = new_picture target setting Describes core_begins settled_begins in
+      record {
+        core = core_begins;
+        present = λ id it found.
+            by_equality id 0
+              (λ same.
+                subst
+                  (λ index. Present target setting Describes (beginning memory ram stack) index it)
+                  (sym same)
+                  (subst (Present target setting Describes (beginning memory ram stack) 0)
+                    (some-injective first it
+                      (sym (assigned_at (λ _. none) (some first) same) ∙ found))
+                    (picture_present target setting Describes core_begins settled_begins
+                      only_main)))
+              λ differs.
+                absurd
+                  (none-ne-some it (sym (assigned_off no_pictures (some first) differs) ∙ found));
+        is_innermost = only_main;
+      }
+
+  pub main_begins :
+      Afresh target setting Describes (beginning memory ram stack) 0 (λ _. none) main_starts
+  main_begins = afresh target setting Describes core_begins settled_begins shared_begins
+
+  -- `main` knows memory as it is.
+  main_present : Present target setting Describes (beginning memory ram stack) 0 main_starts
+  main_present = record {
+    has_stack = refl;
+    has_held = refl;
+    formed = settled_begins.formed;
+    really_formed = settled_begins.formed;
+    laid_out = settled_begins.laid_out;
+    has_bytes = settled_begins.has_bytes;
+    has_image = settled_begins.has_image;
+    shorter = omega;
+    places = settled_begins.places;
+    views = λ _. inl refl;
+    same_private = λ _ _ _. refl;
+    statics = λ _ _. refl;
+    contents = λ _ _ _ _. inr (refl, inr refl);
+    constants = λ _ _ has _. has;
+    claimed = λ _ _ _ never. absurd (false≢true never);
+    touched_visible = λ _ _ never. absurd (false≢true never);
+    rests = λ inner theirs nested has. absurd (omega only (nested, only_main inner theirs has));
+  }
+
+  pub main_knows :
+      Shared target setting Describes
+        (beginning memory ram stack)
+        0
+        (assigned (λ _. none) 0 (some main_starts))
+  main_knows = record {
+    core = core_begins;
+    present = λ id it found.
+        by_equality id 0
+          (λ same.
+            subst (λ index. Present target setting Describes (beginning memory ram stack) index it)
+              (sym same)
+              (subst (Present target setting Describes (beginning memory ram stack) 0)
+                (some-injective main_starts it
+                  (sym (assigned_at (λ _. none) (some main_starts) same) ∙ found))
+                main_present))
+          λ differs.
+            absurd
+              (none-ne-some it (sym (assigned_off no_pictures (some main_starts) differs) ∙ found));
+    is_innermost = only_main;
+  }
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) (setting : Setting)
+    (Describes : Provenance → Type 0) (main : Invocation) (memory : Memory) where
+  -- MIR's core out of reset (`StartsOnCore`).
+  abbrev pub first_state : State
+  first_state =
+      running [ new_thread main ]
+        (record { memory = memory; history = empty_history; sleepers = []; trace = [] })
+
+  pub all_begin :
+      {ram : (address : ℕ) → ℕ} {stack : Range}
+      {locals : Locals program.declarations.target setting Describes}
+      → Shared program.declarations.target setting Describes (beginning memory ram stack) 0 locals
+      → AllKnow program chip vectors setting Describes
+          (on_core first_state)
+          (beginning memory ram stack)
+          (λ _. new_thread main)
+          locals []
+  all_begin shared = record {
+    on = record {
+      threads = [ new_thread main ];
+      world = record { memory = memory; history = empty_history; sleepers = []; trace = [] };
+      state = refl;
+      finds = λ id less. ap (get_elem? [ new_thread main ]) {x = id} {y = 0} (omega only less);
+      awake = refl;
+      memory = refl;
+      history = refl;
+      released = refl;
+      completed = refl;
+      same_trace = refl;
+    };
+    shared = shared;
+  }

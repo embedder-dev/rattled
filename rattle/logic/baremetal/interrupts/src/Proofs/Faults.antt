@@ -1,0 +1,153 @@
+-- On the core too, a program none of whose completed accesses faults asks a device for no access that
+-- does (`RattleBaremetal.Proofs.Faults`). No handler starts between a request and its reply, but
+-- the context that made the request may always take the reply next.
+from Prim.Native.String use String
+from RattleBaremetal.Platform use accesses_fault, device_view, faults_from, faults_in, same_name
+from RattleBaremetal.Proofs.Faults use first_clear, of_calls_in, step_clear, view_of_calls_in
+from RattleBaremetal.Verified use RulesOutFaults, chip_calls, without_device_faults
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, calls_in, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, CoreSteps, MayHaveTraceOnCore, Vectors, acquire, after_step, enters,
+    enters_unhandled, exits, first_core_step, last_reply, no_core_steps, pauses, pends, reply_after,
+    runs
+from RattleInterrupts.Preemptive use IsCorrectOnCore
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.History use View
+from RattleMachine.Machine use State, halted, running, trace_of
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from native.List use drop, length
+from std.Bool use Bool, Bool-set, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_map
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+trace-acquire : (me : ThreadId) (views : List View) (state : State)
+    → trace_of (acquire me views state) ≡ trace_of state
+trace-acquire me [] state = refl
+trace-acquire me (view ∷ views) (running threads world) = refl
+trace-acquire me (view ∷ views) (halted outcome trace) = refl
+
+pub trace-after :
+    (chip : Chip) (core : Core) (me : ThreadId) (reply : Option Exchange) (after : State)
+    → trace_of (after_step chip core me reply after).state ≡ trace_of after
+trace-after chip core me none after = refl
+trace-after chip core me (some it) after = by_name (same_name it.request.name "mask_interrupts")
+  where
+    by_name :
+        (b : Bool) → trace_of (cond b (acquire me core.completed after) after) ≡ trace_of after
+    by_name true = trace-acquire me core.completed after
+    by_name false = refl
+
+past_start : (a b : List Event) → drop (length a) (a ++ b) ≡ b
+past_start [] b = refl
+past_start (_ ∷ rest) b = past_start rest b
+
+-- After a request alone, no reply has come.
+no_reply :
+    (before : List Event) (me : ThreadId) (request : SystemRequest) (after : State)
+    (threads : List Thread) (w : World)
+    → after ≡ running threads w
+    → w.trace ≡ before ++ [ requested me request ]
+    → reply_after before after me ≡ none
+no_reply before me request after threads w is traced =
+    ap (λ s. reply_after before s me) is
+    ∙ ap (λ t. last_reply me (drop (length before) t)) traced
+    ∙ ap (last_reply me) (past_start before [ requested me request ])
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors)
+    (rows : (name : String) → program.system_calls name ≡ chip_calls chip.model name) where
+  Clear : Core → Type 0
+  Clear core = faults_from chip.model [] (trace_of core.state) ≡ false
+
+  Said : Core → Type 0
+  Said core =
+      (last : Core)
+      → CoreSteps program chip vectors core last
+      → accesses_fault chip.model [] (device_view (trace_of last.state)) ≡ false
+
+  by_step : {before after : Core}
+      → CoreStep program chip vectors before after
+      → Said before
+      → Clear before
+      → Clear after
+  unfolding Clear Said
+  by_step (runs core threads w thread after is found awake step) said old =
+      let me = length core.active in
+      subst (λ t. faults_from chip.model [] t ≡ false)
+        (sym (trace-after chip core me (reply_after w.trace after me) after))
+        (step_clear chip.model program rows found awake step
+          (λ last it.
+            let waiting = record core { state = after } in
+            let first : CoreStep program chip vectors core waiting =
+              subst
+                (λ reply. CoreStep program chip vectors core (after_step chip core me reply after))
+                (no_reply w.trace me it.request after it.threads it.world it.is_after it.its_trace)
+                (runs core threads w thread after is found awake step) in
+            let second =
+              runs waiting it.threads it.world it.thread last it.is_after it.found it.awake
+                it.step in
+            subst (λ t. accesses_fault chip.model [] (device_view t) ≡ false)
+              (trace-after chip waiting me (reply_after it.world.trace last me) last)
+              (said _ (first_core_step first (first_core_step second (no_core_steps _)))))
+          (subst (λ s. faults_from chip.model [] (trace_of s) ≡ false) is old))
+  by_step (enters core threads w line handler is _ _) _ old =
+      subst (λ s. faults_from chip.model [] (trace_of s) ≡ false) is old
+  by_step (enters_unhandled core threads w line is _ _) _ old =
+      subst (λ s. faults_from chip.model [] (trace_of s) ≡ false) is old
+  by_step (pends _ _ _ _ _ _) _ old = old
+  by_step (exits _ _ _ _ _ _ _ _ _) _ old = old
+  by_step (pauses _) _ old = old
+
+  steps_clear : {before after : Core}
+      → CoreSteps program chip vectors before after
+      → Said before
+      → Clear before
+      → Clear after
+  unfolding Said
+  steps_clear (no_core_steps _) _ old = old
+  steps_clear (first_core_step step rest) said old =
+      steps_clear rest (λ last more. said last (first_core_step step more)) (by_step step said old)
+
+  pub never_faults_on_core : (main : Invocation)
+      → ((trace : List Event)
+          → MayHaveTraceOnCore program chip vectors main trace
+          → accesses_fault chip.model [] (device_view trace) ≡ false)
+      → (trace : List Event) → MayHaveTraceOnCore program chip vectors main trace
+      → faults_in chip.model (calls_in trace) ≡ false
+  unfolding Clear Said
+  never_faults_on_core main said trace (first, last, starts, steps, is) =
+      of_calls_in chip.model [] trace
+      ∙ subst (λ t. faults_from chip.model [] t ≡ false) is
+          (steps_clear steps
+            (λ later more. said (trace_of later.state) (first, later, starts, more, refl))
+            (subst (λ (c : Core). faults_from chip.model [] (trace_of c.state) ≡ false) starts.2
+              (first_clear chip.model program rows main (initial_memory program starts.1.0) starts.0
+                starts.1.1)))
+
+-- So a claim that rules out the chip's faults, of every run on the core, says that no access faults.
+pub without_faults_on_core {κ μ} :
+    {program : Program} {chip : Chip} {vectors : Vectors} {main : FunctionId} {claim : Claim {κ, μ}}
+    → ((name : String) → program.system_calls name ≡ chip_calls chip.model name)
+    → RulesOutFaults chip.model claim
+    → IsCorrectOnCore program chip vectors main claim
+    → IsCorrectOnCore program chip vectors main (without_device_faults chip.model claim)
+without_faults_on_core {program} {chip} {vectors} rows rules_out it = record {
+  starts = it.starts;
+  always = λ trace runs.
+      let never =
+        never_faults_on_core program chip vectors rows _
+          (λ earlier ran. ∥∥₁_elim (it.always earlier ran) (Bool-set _ _) λ holds.
+            ap (accesses_fault chip.model []) (sym (view_of_calls_in earlier))
+            ∙ rules_out (calls_in earlier) holds)
+          trace runs in
+      ∥∥₁_map (it.always trace runs) λ holds. (holds, record { lower = never });
+  ends_well = it.ends_well;
+  terminates = it.terminates;
+}

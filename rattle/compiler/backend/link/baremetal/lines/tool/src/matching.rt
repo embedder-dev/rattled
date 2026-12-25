@@ -1,0 +1,147 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Walks a typed body beside the MIR that it was lowered to. A statement with no bodies is lowered
+//! again on its own, and that has to be what the MIR has next. One with bodies has to be next by its
+//! kind, and the walk goes on inside. What lowering adds between statements is only updates of drop
+//! flags, and memory around the rest of a scope.
+
+use crate::nodes::{Node, Shape, nodes_of, starts_with};
+use base::Span;
+use body::{Body, Home, Point, Ranged, Statement};
+use known::Function;
+use lower::{Context, Erasure};
+
+/// The first MIR statement of each typed one, with the typed one's span, or `None` if the two
+/// don't match.
+pub fn matched(admitted: Function<'_>, mir: mir::Body<'_>) -> Option<(usize, Vec<(usize, Span)>)> {
+    let nodes = nodes_of(mir);
+    let erasure = Erasure::of_function(admitted).ok()?;
+    let mut walk = Walk {
+        admitted,
+        typed: admitted.body(),
+        erasure: &erasure,
+        nodes: &nodes,
+        at: 0,
+        end: nodes.len(),
+        found: Vec::new(),
+    };
+    walk.body(walk.typed.body())?;
+    Some((nodes.len(), walk.found))
+}
+
+struct Walk<'a, 'n> {
+    admitted: Function<'a>,
+    typed: Ranged<'a>,
+    erasure: &'n Erasure,
+    nodes: &'n [Node],
+    /// The next statement of the MIR body that the walk is in, and that body's end.
+    at: usize,
+    end: usize,
+    found: Vec<(usize, Span)>,
+}
+
+impl Walk<'_, '_> {
+    fn body(&mut self, body: Body) -> Option<()> {
+        let mut point = body.start();
+        while point < body.end() {
+            self.statement(point)?;
+            point = self.typed.end_of(point);
+        }
+        Some(())
+    }
+
+    fn statement(&mut self, point: Point) -> Option<()> {
+        match *self.typed.statement(point) {
+            Statement::Scope(variables, body) => {
+                let after = (self.at, self.end);
+                let mut outermost = None;
+                for &variable in self.typed.variables(variables) {
+                    if self.typed.declaration(variable).home == Home::OnStack {
+                        let storage = self.next(Shape::Storage)?;
+                        outermost = outermost.or(Some(self.nodes[storage].end));
+                        self.enter(self.nodes[storage].bodies[0]);
+                    }
+                }
+                self.body(body)?;
+                if let Some(next) = outermost {
+                    (self.at, self.end) = (next, after.1);
+                }
+                Some(())
+            }
+            Statement::Branch(_, on_true, on_false) => self.inside(point, Shape::Cond, &[on_true, on_false]),
+            Statement::Switch(_, arms, otherwise) => {
+                let mut bodies: Vec<Body> = self.typed.arms(arms).iter().map(|it| it.body()).collect();
+                bodies.push(otherwise);
+                self.inside(point, Shape::Switch, &bodies)
+            }
+            Statement::Block(body) => self.inside(point, Shape::Block, &[body]),
+            Statement::Loop(body) => self.inside(point, Shape::Loop, &[body]),
+            _ => self.lowered_alone(point),
+        }
+    }
+
+    fn enter(&mut self, body: (usize, usize)) {
+        (self.at, self.end) = body;
+    }
+
+    /// The next statement with this shape. Only flag updates may come before it, or for a `Switch`,
+    /// what loads the enum's tag.
+    fn next(&self, shape: Shape) -> Option<usize> {
+        let mut at = self.at;
+        while at < self.end {
+            let node = &self.nodes[at];
+            if node.shape == shape {
+                return Some(at);
+            }
+            let is_before = node.shape == Shape::Flag || (shape == Shape::Switch && node.shape == Shape::Other);
+            if !is_before {
+                return None;
+            }
+            at = node.end;
+        }
+        None
+    }
+
+    fn inside(&mut self, point: Point, shape: Shape, bodies: &[Body]) -> Option<()> {
+        // A block or a loop is no code of its own.
+        if matches!(shape, Shape::Cond | Shape::Switch) {
+            self.note(point);
+        }
+        let (at, end) = (self.next(shape)?, self.end);
+        if self.nodes[at].bodies.len() != bodies.len() {
+            return None;
+        }
+        for (k, body) in bodies.iter().enumerate() {
+            self.enter(self.nodes[at].bodies[k]);
+            self.body(*body)?;
+        }
+        (self.at, self.end) = (self.nodes[at].end, end);
+        Some(())
+    }
+
+    fn lowered_alone(&mut self, point: Point) -> Option<()> {
+        let alone = Context::statement(self.admitted, self.erasure, point).ok()?;
+        let part = nodes_of(alone.as_body());
+        if part.is_empty() {
+            return Some(());
+        }
+        let mut at = self.at;
+        while at + part.len() <= self.end {
+            if starts_with(self.nodes, at, &part) {
+                self.note(point);
+                self.at = at + part.len();
+                return Some(());
+            }
+            if self.nodes[at].shape != Shape::Flag {
+                return None;
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn note(&mut self, point: Point) {
+        self.found.push((self.at, self.typed.site(point).span()));
+    }
+}

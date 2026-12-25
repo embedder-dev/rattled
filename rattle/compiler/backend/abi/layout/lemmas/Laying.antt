@@ -48,7 +48,7 @@ from RattleOwnership.References use RefValue as Bor
 from std.Bool use Bool, false
 from std.List use List
 from std.Logic use inl, inr
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub means_at : (m : Meaning) {nodes : List Node} {index : ℕ} {node : Node}
     → Explains m nodes
@@ -96,7 +96,8 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
       → LaysOut source shares now ty depth now known
   recalled (Ok _) it = record {
     within = it.within;
-    step = Step-stay λ m _ valid. (valid, it.measures m valid.entries);
+    arch = refl;
+    step = Step-stay λ m _ on valid. (valid, it.measures m on valid.entries);
     tends = λ _. Tends-stay;
     places = same_places;
     stored = it.stored;
@@ -104,7 +105,8 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
   }
   recalled (Err _) it = record {
     within = tt;
-    step = Step-stay λ m _ valid. (valid, it.measures m valid.entries);
+    arch = refl;
+    step = Step-stay λ m _ on valid. (valid, it.measures m on valid.entries);
     tends = λ _. Tends-stay;
     places = same_places;
     stored = tt;
@@ -113,12 +115,14 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
 
   mod _ {Given : Meaning → Type 0} {old : Seen S} {ty : Concrete} {depth : ℕ} where
     failed : {new : Seen S} (error : Error)
+        → new.kept.memo.arch ≡ old.kept.memo.arch
         → Moves source old new (λ m. Given m → IsEntryFor m depth ty (Err error))
         → (Meant source old new → TendsParts shares old.nodes new.nodes old.kept.memo new.kept.memo)
         → KeepPlaces old.kept.shared new.kept.shared
         → WorksOut source shares Given old ty depth new (Err error)
-    failed _ step tends places = record {
+    failed _ arch step tends places = record {
       is_for = tt;
+      arch = arch;
       place = tt;
       named = tt;
       step = step;
@@ -134,7 +138,8 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → WorksOut source shares Given old ty depth new after
     admitted _ it (inl same) = rw same it
     admitted _ it (inr refused) = rw refused (
-        failed _ (Step-so it.step λ _ _ step valid. ((step valid).0, λ _ never. absurd never))
+        failed _ it.arch
+          (Step-so it.step λ _ _ step on valid. ((step on valid).0, λ _ never. absurd never))
           it.tends it.places)
 
     proceeded :
@@ -142,6 +147,7 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         (result : Result Progress Error)
         → Proceeds new.kept.memo ty depth Named Full Holds height result
         → Allows source old.items (suc depth)
+        → new.kept.memo.arch ≡ old.kept.memo.arch
         → Moves source old new (λ m. Given m → Holds m)
         → (Meant source old new → TendsParts shares old.nodes new.nodes old.kept.memo new.kept.memo)
         → KeepPlaces old.kept.shared new.kept.shared
@@ -149,33 +155,40 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → (Meant source old new → Full new.nodes)
         → AddsBelow height old.kept.memo new.kept.memo
         → WorksOut source shares Given old ty depth new result
-    proceeded (Ok next) it allows step tends places named full adds = record {
+    proceeded (Ok next) it allows arch step tends places named full adds = record {
       is_for = it.is_for;
+      arch = arch;
       place = has_place _ next it.place;
       named = it.named _ named;
-      step = Step-so (Step-knowing allows.1 step) λ m _ (limit, later) valid. ((later valid).0,
-          λ given. it.nears m (later valid).0.entries (omega only limit) ((later valid).1 given));
+      step = Step-so (Step-knowing allows.1 step) λ m _ (limit, later) on valid.
+          ((later on valid).0,
+            λ given.
+              it.nears m (on ∙ sym arch) (later on valid).0.entries (omega only limit)
+                ((later on valid).1 given));
       tends = tends;
       places = places;
       full = λ meant. is_full_anyway shares _ _ next (it.full _ named (full meant));
       adds = Adds-then adds Adds-none (it.higher, it.higher);
     }
-    proceeded (Err error) it allows step tends places _ _ _ =
-        failed error
-          (Step-so (Step-knowing allows.1 step) λ m _ (limit, later) valid. ((later valid).0,
-            λ given. it.nears m (later valid).0.entries (omega only limit) ((later valid).1 given)))
+    proceeded (Err error) it allows arch step tends places _ _ _ =
+        failed error arch
+          (Step-so (Step-knowing allows.1 step) λ m _ (limit, later) on valid.
+            ((later on valid).0,
+              λ given.
+                it.nears m (on ∙ sym arch) (later on valid).0.entries (omega only limit)
+                  ((later on valid).1 given)))
           tends places
 
     -- Nothing has been laid out yet.
     mod _ {items : S} {nodes : List Node} (closed : unknowns_in nodes ≡ unknowns_in old.nodes) where
       pub fails_early : (error : Error)
           → steps.Step source old.items items old.nodes nodes
-              (λ m. Given m → IsEntryFor m depth ty (Err error))
+              (λ m. m.arch ≡ old.kept.memo.arch → Given m → IsEntryFor m depth ty (Err error))
           → WorksOut source shares Given old ty depth
               (record { items = items; nodes = nodes; kept = old.kept })
               (Err error)
       fails_early error step =
-          failed error (Step-so step λ _ _ it valid. (valid, it))
+          failed error refl (Step-so step λ _ _ it on valid. (valid, it on))
             (λ _. Tends-grow step.keeps closed) same_places
 
       pub begins :
@@ -183,14 +196,15 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
           (result : Result Progress Error)
           → Proceeds old.kept.memo ty depth Named Full Holds 0 result
           → Allows source old.items (suc depth)
-          → steps.Step source old.items items old.nodes nodes (λ m. Given m → Holds m)
+          → steps.Step source old.items items old.nodes nodes
+              (λ m. m.arch ≡ old.kept.memo.arch → Given m → Holds m)
           → Named nodes
           → Full nodes
           → WorksOut source shares Given old ty depth
               (record { items = items; nodes = nodes; kept = old.kept })
               result
       begins result it allows step named full =
-          proceeded result it allows (Step-so step λ _ _ holds valid. (valid, holds))
+          proceeded result it allows refl (Step-so step λ _ _ holds on valid. (valid, holds on))
             (λ _. Tends-grow step.keeps closed) same_places named (λ _. full) Adds-none
 
     pub after_reading :
@@ -200,11 +214,12 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → WorksOut source shares Given old ty depth new result
     after_reading read it = record {
       is_for = it.is_for;
+      arch = it.arch;
       place = it.place;
       named = it.named;
       step =
           Step-so (Step-then read it.step)
-            λ _ _ (found, later) valid. ((later valid).0, λ _. (later valid).1 found);
+            λ _ _ (found, later) on valid. ((later on valid).0, λ _. (later on valid).1 found);
       tends = it.tends;
       places = it.places;
       full = it.full;
@@ -220,12 +235,13 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         → Resumes now.kept.memo it outcome result
         → WorksOut source shares Given old it.ty it.depth now result
     goes_on (Ok _) result held resumes =
-        let after = meant_after waits.step held.step in
+        let after = meant_after waits.step held.step waits.arch in
         let keeps = held.step.keeps in
-        proceeded result resumes allows
-          (Step-so (Step-then waits.step held.step) λ _ _ (earlier, later) valid.
-            let (between, expects) = earlier valid in
-            ((later between).0, λ given. (expects given, (later between).1)))
+        proceeded result resumes allows (held.arch ∙ waits.arch)
+          (Step-so (Step-then waits.step held.step) λ _ _ (earlier, later) on valid.
+            let (between, expects) = earlier on valid in
+            let still = on ∙ sym waits.arch in
+            ((later still between).0, λ given. (expects given, (later still between).1)))
           (λ meant.
             Tends-then (waits.tends (meant_before held.step meant)) (held.tends (after meant)))
           (then_places waits.places held.places)
@@ -236,16 +252,17 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
               held.stored))
           (Adds-then waits.adds held.adds (omega only))
     goes_on (Err error) _ held resumes = rw resumes (
-        failed error
-          (Step-so (Step-then waits.step held.step) λ m _ (earlier, later) valid.
-            let (between, expects) = earlier valid in
-            ((later between).0,
+        failed error (held.arch ∙ waits.arch)
+          (Step-so (Step-then waits.step held.step) λ m _ (earlier, later) on valid.
+            let (between, expects) = earlier on valid in
+            let still = on ∙ sym waits.arch in
+            ((later still between).0,
               λ given.
                 holder_fails m it.ty it.depth error it.held it.holder (expects given)
-                  (later between).1))
+                  (later still between).1))
           (λ meant.
             Tends-then (waits.tends (meant_before held.step meant))
-              (held.tends (meant_after waits.step held.step meant)))
+              (held.tends (meant_after waits.step held.step waits.arch meant)))
           (then_places waits.places held.places))
 
   pub resumed :
@@ -283,19 +300,21 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
             height = omega only (low, new.room);
             scalar = λ own is. absurd (omega only (scalar_is_low task.ty own is, new.node));
           };
-          step = Step-so it.step λ m _ step valid.
-              let (_, _, right) = (step valid).1 tt in
+          arch = inserts.arch ∙ it.arch;
+          step = Step-so it.step λ m _ step on valid.
+              let (_, _, right) = (step on valid).1 tt in
               (record {
                 entries =
                     rw inserts.entries
-                      (each_with_last (IsRight m) _ entry (step valid).0.entries right);
-                items = rw inserts.shared (step valid).0.items;
+                      (each_with_last (IsRight m) _ entry (step on valid).0.entries right);
+                items = rw inserts.shared (step on valid).0.items;
+                arches = rw inserts.shared (step on valid).0.arches;
               },
                 (omega only (low, new.room),
                 subst (λ ty. HasLayout m.program (value_of m ty) entry.measured) same right.0));
           tends = λ meant.
               let m = meant.meaning in
-              let step = (it.step.at m meant.is_in meant.explains).1 meant.valid in
+              let step = (it.step.at m meant.is_in meant.explains).1 meant.on meant.valid in
               let (_, _, right) = step.1 tt in
               let is_new =
                 has_no_entry m _ _ task.ty entry.measured task.depth step.0.entries
@@ -306,7 +325,8 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
                   (inserts.stays (rw same is_new)));
           places = rw inserts.shared it.places;
           stored =
-              (inr (record { entry = entry; found = found }), kept_has_size _ task.ty entry found);
+              (inr (record { entry = entry; found = found }),
+                kept_has_size kept.memo task.ty entry found);
           adds = Adds-then it.adds inserts.adds (omega only);
         }
 
@@ -328,10 +348,11 @@ mod _ {S : Type 0} {source : Source S} {shares : Bool} where
         rw (same, is)
           (record {
             within = tt;
-            step = Step-so it.step λ m _ step valid. ((step valid).0,
+            arch = it.arch;
+            step = Step-so it.step λ m _ step on valid. ((step on valid).0,
                 λ definite.
                   ap (λ depth. layout_within m.program depth (value_of m task.ty)) deeper
-                  ∙ (step valid).1 tt definite);
+                  ∙ (step on valid).1 tt definite);
             tends = it.tends;
             places = it.places;
             stored = tt;

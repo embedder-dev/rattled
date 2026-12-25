@@ -1,0 +1,164 @@
+-- A layout of three statics that meets `Laid`: a byte that starts as 7 in `.data`, a word that starts
+-- as 0 in `.bss`, and a read-only 9 in `.rodata`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetalH5.Start use Laid, Left, copied, untouched, zeroed
+from RattleBaremetalRuntime.Start use Settings
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleCoreRefinement.Convention use PointsToCode
+from RattleFunction.Agreement use Encodes, has_byte
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use unknown_block
+from RattleInstances.Program use no_instances
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use Static, Ty, int, scalar_constant, u32, u8
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Value use BlockId
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Result use Result, done
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev holding : (id : ℕ) → Ty → (n : ℕ) → (writable : Bool) → Static
+holding id type n writable = record {
+  id = id;
+  terms = [];
+  type = type;
+  initial = scalar_constant type n;
+  writable = writable;
+}
+
+abbrev program : Program
+program = record {
+  declarations = record {
+    target = thumbv8m_main;
+    limits = record { max_type_depth = 8 };
+    types = λ _. none;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  functions = λ _. none;
+  statics = [ holding 3 (int u8) 7 true, holding 4 (int u32) 0 true, holding 5 (int u8) 9 false ];
+  system_calls = λ _. none;
+  foreign = no_foreign_code;
+}
+
+-- 0x2000_0000, 0x2000_0004 and 0x0800_1000.
+abbrev address : ℕ → ℕ
+address id = cond (eqb id 3) 536870912 (cond (eqb id 4) 536870916 (cond (eqb id 5) 134221824 0))
+
+-- `.rodata` is at 0x0800_1000, and `.data`'s first values are right after it.
+abbrev flash : ℕ → Option ℕ
+flash a = cond (eqb a 134221824) (some 9) (cond (eqb a 134221825) (some 7) none)
+
+abbrev setting : Setting
+setting = record {
+  program = program;
+  image = record {
+    bytes = λ a. cond (eqb a 134221824) (some 9) none;
+    code = range 134217792 64;
+    entry = λ _. some 134217792;
+    static_address = address;
+    thread_local_offset = λ _ _ _. none;
+    cache_words = range 0 0;
+    table_space = range 0 0;
+    instance = no_instances;
+  };
+  stack = range 536871936 1024;
+  thread_pointer = 0;
+}
+
+abbrev settings : Settings
+settings = record {
+  stack_top = 536872952;
+  load = 134221825;
+  data_start = 536870912;
+  data_end = 536870913;
+  bss = 536870916;
+  bss_end = 536870920;
+  main = 134217792;
+  hook = 134217856;
+  mask = 134217858;
+}
+
+abbrev placement : Placement thumbv8m_main
+placement = record {
+  of_static = address;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, native.Nat.zero-lt-suc _);
+  of_table = λ _ _. (0, native.Nat.zero-lt-suc _);
+}
+
+abbrev memory_of : Result Memory → Memory
+memory_of (done memory) = memory
+memory_of _ = []
+
+abbrev statics : Memory
+statics = memory_of (initial_memory program placement)
+
+-- What `Laid.statics_left` asks of a byte.
+abbrev Good : Block → ℕ → Type 0
+Good block a =
+    (n : ℕ) × Left settings flash a n
+    × Encodes (PointsToCode setting.image) statics (block.contents a) n
+
+abbrev block_of : BlockId → Block
+block_of id = get_or statics id unknown_block
+
+good : (id : BlockId) (block : Block) (a : ℕ)
+    → get_elem? statics id ≡ some block
+    → has_byte a block ≡ true
+    → Good block a
+good zero block a found has =
+    subst (λ it. Good it a) (some-injective (block_of 0) _ found) (
+      let at : a ≡ 536870912 =
+        grind only (subst (λ it. has_byte a it ≡ true) (sym (some-injective (block_of 0) _ found)) has) in
+      subst (Good (block_of 0)) (sym at) (7, copied omega omega refl refl, (refl, tt)))
+good (suc zero) block a found has =
+    subst (λ it. Good it a) (some-injective (block_of 1) _ found) (
+      let within : 536870916 ≤ a × a < 536870920 =
+        grind only (subst (λ it. has_byte a it ≡ true) (sym (some-injective (block_of 1) _ found)) has) in
+      let same : 536870916 + (a - 536870916) ≡ a = omega only within in
+      subst (Good (block_of 1)) same (each (a - 536870916) (omega only within)))
+  where
+    each : (i : ℕ) → i < 4 → Good (block_of 1) (536870916 + i)
+    each zero _ = (0, zeroed omega omega refl, (refl, tt))
+    each (suc zero) _ = (0, zeroed omega omega refl, (refl, tt))
+    each (suc (suc zero)) _ = (0, zeroed omega omega refl, (refl, tt))
+    each (suc (suc (suc zero))) _ = (0, zeroed omega omega refl, (refl, tt))
+    each (suc (suc (suc (suc _)))) never = absurd (omega only never)
+good (suc (suc zero)) block a found has =
+    subst (λ it. Good it a) (some-injective (block_of 2) _ found) (
+      let at : a ≡ 134221824 =
+        grind only (subst (λ it. has_byte a it ≡ true) (sym (some-injective (block_of 2) _ found)) has) in
+      subst (Good (block_of 2)) (sym at) (9, untouched refl refl, (refl, tt)))
+good (suc (suc (suc _))) block a found has = absurd (none-ne-some block found)
+
+laid : Laid settings setting 0 flash statics
+laid = record {
+  on_target = refl;
+  placement = placement;
+  places = λ _. refl;
+  has_statics = refl;
+  statics_off_stack = λ a h. grind;
+  statics_in_memory = λ a h. grind;
+  writable_in_sram = λ a h. grind;
+  statics_left = good;
+  no_instances = refl;
+  enters_main = refl;
+  link_in_stack = omega;
+  result_in_stack = omega;
+  stack_in_sram = λ a h. grind;
+  data_in_sram = λ a low high. grind;
+  bss_in_sram = λ a low high. grind;
+  image_flashed = λ a n h. grind;
+  code_in_flash = λ a h. grind;
+  no_cache_words = refl;
+  no_table_space = refl;
+}

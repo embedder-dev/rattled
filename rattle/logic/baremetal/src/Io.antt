@@ -1,0 +1,82 @@
+-- How an `io` clause names device accesses (D4). A clause sees a function's system calls as
+-- exchanges, and a device access is one of them, so these read the calls as device events.
+-- `io.old` is the caller's calls before the function and `io.new` the same once it returns, so a
+-- driver's contract states the exact accesses that it appends:
+--
+--     ensures io { Does io.old io.new [ device_write (bsrr PORT) 4 (2 ^ pin) ] }
+--
+-- and the abstract change of the peripheral's state follows from the chip model, once, not in
+-- each caller (`docs/ws5/mmio-contracts.md`).
+
+from RattleBaremetal.Device use DeviceEvent
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Platform use device_events, same_name
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from RattleLanguage.Target use is_device_access
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The device events of some calls, in order. Other calls show none.
+abbrev pub devices_of : List Exchange → List DeviceEvent
+devices_of [] = []
+devices_of (it ∷ rest) = device_events it ++ devices_of rest
+
+abbrev pub only_device_calls : List Exchange → Bool
+only_device_calls [] = true
+only_device_calls (it ∷ rest) = is_device_access it.request.name && only_device_calls rest
+
+-- The calls were exactly these device accesses, and no other system call.
+abbrev pub Did : List Exchange → List DeviceEvent → Type 0
+Did calls events = (only_device_calls calls ≡ true) × (devices_of calls ≡ events)
+
+abbrev pub masks : Exchange → Bool
+masks it = same_name it.request.name "mask_interrupts"
+
+abbrev pub gives_back : ℤ → List ℕ → Bool
+gives_back replied [ value ] = eqb_ℤ replied (pos value)
+gives_back _ _ = false
+
+-- A call to `restore_interrupts` that puts back what the mask replied, so that a section nested
+-- in another leaves interrupts masked.
+abbrev pub restores : Exchange → Exchange → Bool
+restores mask it =
+    same_name it.request.name "restore_interrupts" && gives_back mask.result it.request.arguments
+
+abbrev pub ends_restoring : Exchange → List Exchange → Bool
+ends_restoring _ [] = false
+ends_restoring mask [ it ] = restores mask it
+ends_restoring mask (_ ∷ rest) = ends_restoring mask rest
+
+abbrev pub but_last : List Exchange → List Exchange
+but_last [] = []
+but_last [ _ ] = []
+but_last (it ∷ rest) = it ∷ but_last rest
+
+abbrev pub is_critical : List Exchange → Bool
+is_critical [] = false
+is_critical (mask ∷ rest) = masks mask && ends_restoring mask rest
+
+abbrev pub inside : List Exchange → List Exchange
+inside [] = []
+inside (_ ∷ rest) = but_last rest
+
+-- A critical section around exactly these device accesses: `mask_interrupts`, the accesses, and
+-- a `restore_interrupts` of what the mask replied. A read-modify-write of a register that other
+-- drivers share, such as RCC's AHB2ENR, states this, so that no handler runs between its read
+-- and its write once interrupts are modeled (D10).
+abbrev pub DidMasked : List Exchange → List DeviceEvent → Type 0
+DidMasked calls events = (is_critical calls ≡ true) × Did (inside calls) events
+
+-- A function's own calls, after its caller's, were exactly these device accesses.
+pub record Does (old new : List Exchange) (events : List DeviceEvent) : Type 0 where
+  pub calls : List Exchange
+  pub appended : old ++ calls ≡ new
+  pub did : Did calls events
+
+-- The same in a critical section.
+pub record DoesMasked (old new : List Exchange) (events : List DeviceEvent) : Type 0 where
+  pub calls : List Exchange
+  pub appended : old ++ calls ≡ new
+  pub did : DidMasked calls events

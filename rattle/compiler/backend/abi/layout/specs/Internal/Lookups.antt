@@ -4,6 +4,7 @@
 -- What the smaller lookups return.
 
 from Prim.Native.Nat use ℕ, ◌/◌
+from Rattle.layout.specs.Arch use signed_int, target_of, unsigned_int
 from Rattle.layout.specs.Handles use scalars
 from Rattle.layout.specs.Types.Memo use Memo
 from Rattle.layout.specs.Types.MemoContents use Contents
@@ -12,7 +13,7 @@ from Rattle.layout.specs.Types.Shape use Shape
 from Rattle.layout.specs.Types.ShapeElements use Elements
 from Rattle.layout.specs.Types.ShapeParts use Parts
 from Rattle.layout.types use
-    concrete-Concrete as Concrete, error-Error as Error, layout-Layout as Layout,
+    arch-Arch as Arch, concrete-Concrete as Concrete, error-Error as Error, layout-Layout as Layout,
     layouts-Kind as Kind, memo-Contents as Contents-variants, shape-Parts as Parts-variants
 from Rattle.mir.specs.Meaning use int_ty_of, ty_of
 from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
@@ -20,7 +21,7 @@ from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Layout use extent_of, scalar_layout
 from RattleLanguage.Layout.Rules use Extent
 from RattleLanguage.Layout.Scalars use unit_layout
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target, word_bytes, x86_64
 from RattleLanguage.Value use width
 from RattleLemmas.Options use and_then
 from native.Bool use eqb
@@ -72,6 +73,12 @@ scalar_extent ty = elim (scalar_layout x86_64 (ty_of ty)) [
   | none ↦ no_extent
 ]
 
+unfoldable pub scalar_extent_on : Target → Ty → Extent
+scalar_extent_on target ty = elim (scalar_layout target (ty_of ty)) [
+  | some layout ↦ extent_of layout
+  | none ↦ no_extent
+]
+
 -- The one layout with this extent whose niche hasn't wrapped.
 abbrev pub layout_with : Extent → Layout
 layout_with it = record {
@@ -98,10 +105,16 @@ scalar_size (Ty.Float Format.Binary32) = 4
 scalar_size (Ty.MaybeNan Format.Binary32) = 4
 scalar_size _ = 8
 
+-- A pointer has the target's word size.
+abbrev pub scalar_size_on : Target → Ty → ℕ
+scalar_size_on target Ty.RawPointer = word_bytes target
+scalar_size_on target Ty.NonNull = word_bytes target
+scalar_size_on _ ty = scalar_size ty
+
 -- The size of a scalar, or of a type that is laid out.
 abbrev pub size_for : Memo → Concrete → Option ℕ
 size_for memo ty = elim (scalar_at ty) [
-  | Some own ↦ Some (scalar_size own)
+  | Some own ↦ Some (scalar_size_on (target_of memo.arch) own)
   | None ↦ map (λ (it : Entry). it.measured.layout.size) (entry_for memo ty)
 ]
 
@@ -143,9 +156,22 @@ resolved Ty.Usize = Ty.Int IntTy.U64
 resolved Ty.Isize = Ty.Int IntTy.I64
 resolved ty = ty
 
+-- `usize` and `isize` are the target's words.
+abbrev pub resolved_on : Arch → Ty → Ty
+resolved_on arch Ty.Usize = Ty.Int (unsigned_int arch)
+resolved_on arch Ty.Isize = Ty.Int (signed_int arch)
+resolved_on _ ty = ty
+
+abbrev pub scalar_index_on : Arch → Ty → ℕ
+scalar_index_on arch ty = scalar_index (resolved_on arch ty)
+
 abbrev pub value_at : List (Result Concrete Error) → (index : ℕ) → Result Concrete Error
 value_at values index = get_or (get_elem? values index) (Err Error.Malformed)
 
 abbrev pub handle_for : List (Result Concrete Error) → Ty → Result Concrete Error
 handle_for values (Ty.Term index) = value_at values index
 handle_for _ ty = Ok (record { index = scalar_index ty })
+
+abbrev pub handle_for_on : Arch → List (Result Concrete Error) → Ty → Result Concrete Error
+handle_for_on _ values (Ty.Term index) = value_at values index
+handle_for_on arch _ ty = Ok (record { index = scalar_index_on arch ty })

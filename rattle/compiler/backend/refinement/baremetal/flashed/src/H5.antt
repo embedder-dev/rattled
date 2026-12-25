@@ -1,0 +1,219 @@
+-- From a verdict to the STM32H5 that runs the program's HEX file.
+--
+-- `IsImageFor` is what the build proves of a HEX file, with no word of a claim. `VerifiedOnTheH5` is what
+-- a verdict then says of every such file. `on_the_h5` and `on_the_h5_with` prove the second from what
+-- `rattle verdict` states (`IsVerifiedOnEveryChip`, or `IsVerifiedOnEveryCore` with handlers) and what the
+-- claim has to say of the chip.
+--
+-- Two steps around these theorems are trusted. One is the run of the proved tool that wrote the HEX file:
+-- its theorem is about every run of its machine code, and that this run had those bytes for its input and
+-- output is what the build system says. The other is that the MIR file is the same when the verdict writes it
+-- and when the tool reads it.
+
+use ChipThumb.Exceptions.{XState, xchip}
+use ChipThumb.Nvic.{h5_nvic, xmodel}
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use device_view
+from RattleBaremetal.Proofs.OnTheChip use on_the_chip
+from RattleBaremetal.Verified use IsVerifiedOnEveryChip, RulesOutFaults, without_device_faults
+from RattleBaremetalBuilt.Verdict use correct_of_verified, h5_chip
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalClaim.Claim use IsExplained, KeepsClaim
+from RattleBaremetalClaim.Handlers use IsExplainedOnCore
+from RattleBaremetalFlashed.Weaker use only_always, weaken, weaken_on_core
+from RattleBaremetalLoading.Hex use runs_of_hex
+from RattleBaremetalLoading.Runs use Run, placed
+from RattleBaremetalSpecialized.Explained use keeps_claim
+from RattleBaremetalSpecialized.Handled use keeps_claim_on_core
+from RattleBaremetalSpecialized.Sound use checked
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, with_id
+from RattleGuarantees.Guarantee use Claim, IsCorrect
+from RattleInterrupts.EveryCore use HandlesAll, IsVerifiedOnEveryCore
+from RattleInterrupts.Nvic use is_enabled, raises_of_machine
+from RattleInterrupts.Preemptive use IsCorrectOnCore, ReturnsUnmasked, handler_calls
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- The devices leave the NMI alone after these calls.
+abbrev pub IsCalm : Revision → List Event → Type 0
+IsCalm rev events = raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false
+
+-- And no line is enabled.
+abbrev pub IsIdle : Revision → List Event → Type 0
+IsIdle rev events =
+    IsCalm rev events × ((line : ℕ) → is_enabled h5_nvic (device_view events) line ≡ false)
+
+mod _ (limits : CompilationConfig) (crates : List CrateCode) (main : FunctionId)
+    (handlers : List (ℕ × FunctionId)) where
+  -- The crates' own program on this chip.
+  abbrev pub program_on : Revision → Program
+  program_on rev = checked limits (of_machine (xmodel rev)) crates
+
+  -- This HEX file is an image of the crates' program: whatever an STM32H5 flashed with it does, up to
+  -- `hook`, where the image puts the chip in its safe state, the crates' MIR may do too. That is so for a
+  -- program that is correct at all, keeps the NMI quiet and has no device fault, and that enables no
+  -- line if it has no handlers.
+  pub record IsImageFor (hook : ℕ) (hex : List ℕ) : Type 0 where
+    pub segments : List Run
+    pub reads : runs_of_hex hex ≡ some segments
+    pub explains :
+        handlers ≡ []
+        → (rev : Revision)
+        → IsCorrect
+            (program_on rev)
+            main
+            (without_device_faults (of_machine (xmodel rev)) (only_always (IsIdle rev)))
+        → (now : XState rev) (accesses : List DeviceEvent)
+        → RunsTo (xchip rev) (placed segments) hook now accesses
+        → ∥ IsExplained
+            (program_on rev)
+            main accesses
+            (eqb ((xchip rev).program_counter now) hook) ∥₁
+    pub explains_on_core : (rev : Revision)
+        → IsCorrect
+            (program_on rev)
+            main
+            (without_device_faults (of_machine (xmodel rev)) (only_always (IsCalm rev)))
+        → IsCorrectOnCore
+            (program_on rev)
+            (h5_chip rev)
+            (handler_calls (with_id handlers))
+            main
+            (without_device_faults (of_machine (xmodel rev)) (only_always (IsCalm rev)))
+        → ReturnsUnmasked (program_on rev) (h5_chip rev) (handler_calls (with_id handlers)) main
+        → (now : XState rev) (accesses : List DeviceEvent)
+        → RunsTo (xchip rev) (placed segments) hook now accesses
+        → ∥ IsExplainedOnCore
+            (program_on rev)
+            (h5_chip rev)
+            (handler_calls (with_id handlers))
+            main accesses
+            (eqb ((xchip rev).program_counter now) hook) ∥₁
+
+  -- The crates' MIR has a run with these device accesses, which has ended if the chip is at the hook: on
+  -- MIR's machine for a program with no handlers, and else on a core that takes interrupts.
+  abbrev pub MirDoes : Revision → List DeviceEvent → (at_hook : Bool) → Type 0
+  MirDoes rev accesses at_hook = elim handlers [
+    | [] ↦ IsExplained (program_on rev) main accesses at_hook
+    | first ∷ others ↦
+        IsExplainedOnCore (program_on rev) (h5_chip rev) (handler_calls (with_id (first ∷ others)))
+          main accesses at_hook
+  ]
+
+  -- On each `good` revision of the STM32H5, flashed with any image of these crates, at every point of
+  -- every run from reset up to the safe-state hook: the crates' MIR may do the same device accesses, and
+  -- they keep the claim and have no device fault.
+  --
+  -- Two steps are trusted to get from here to a board: the run of the proved tool that says that the HEX
+  -- file is an image (`IsImageFor`), and that the MIR file is unchanged between the verdict and that run.
+  pub record VerifiedOnTheH5 {κ μ} (good : Revision → Type 0) (claim : Claim {κ, μ})
+      : Type (κ ⊔ μ) where
+    pub explained : (hook : ℕ) (hex : List ℕ) (image : IsImageFor hook hex) (rev : Revision)
+        → good rev
+        → (now : XState rev) (accesses : List DeviceEvent)
+        → RunsTo (xchip rev) (placed image.segments) hook now accesses
+        → ∥ MirDoes rev accesses (eqb ((xchip rev).program_counter now) hook) ∥₁
+    pub keeps : (hook : ℕ) (hex : List ℕ) (image : IsImageFor hook hex) (rev : Revision)
+        → good rev
+        → (now : XState rev) (accesses : List DeviceEvent)
+        → RunsTo (xchip rev) (placed image.segments) hook now accesses
+        → KeepsClaim
+            (without_device_faults (of_machine (xmodel rev)) claim)
+            accesses
+            (eqb ((xchip rev).program_counter now) hook)
+
+-- What the claim of a program with no handlers has to say of the chip.
+pub record SuitsTheH5 {κ μ} (rev : Revision) (claim : Claim {κ, μ}) : Type κ where
+  pub enables_none : (events : List Event)
+      → claim.always events
+      → (line : ℕ) → is_enabled h5_nvic (device_view events) line ≡ false
+  pub calm : (events : List Event) → claim.always events → IsCalm rev events
+  pub rules_out_faults : RulesOutFaults (of_machine (xmodel rev)) claim
+
+pub on_the_h5 {κ μ} :
+    {good : Revision → Type 0} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} (claim : Claim {κ, μ})
+    → ((rev : Revision) → good rev → SuitsTheH5 rev claim)
+    → IsVerifiedOnEveryChip limits crates main (λ _. claim)
+    → VerifiedOnTheH5 limits crates main [] good claim
+on_the_h5 {good} {limits} {crates} {main} claim suits verified = record {
+  explained = explained;
+  keeps = λ hook hex image rev is_good now accesses runs.
+      keeps_claim (correct rev is_good) (explained hook hex image rev is_good now accesses runs);
+}
+  where
+    correct : (rev : Revision)
+        → good rev
+        → IsCorrect
+            (program_on limits crates main [] rev)
+            main
+            (without_device_faults (of_machine (xmodel rev)) claim)
+    correct rev is_good =
+        correct_of_verified (
+          on_the_chip claim verified (of_machine (xmodel rev)) (suits rev is_good).rules_out_faults)
+
+    explained :
+        (hook : ℕ) (hex : List ℕ) (image : IsImageFor limits crates main [] hook hex)
+        (rev : Revision)
+        → good rev
+        → (now : XState rev) (accesses : List DeviceEvent)
+        → RunsTo (xchip rev) (placed image.segments) hook now accesses
+        → ∥ IsExplained
+            (program_on limits crates main [] rev)
+            main accesses
+            (eqb ((xchip rev).program_counter now) hook) ∥₁
+    explained hook hex image rev is_good now accesses runs =
+        let suit = suits rev is_good in
+        image.explains refl rev
+          (weaken (of_machine (xmodel rev))
+            (λ events always. (suit.calm events always, suit.enables_none events always))
+            (correct rev is_good))
+          now accesses runs
+
+-- The same with handlers. `IsVerifiedOnEveryCore` says already what the claim has to say of the chip.
+pub on_the_h5_with {κ μ} :
+    {good : Revision → Type 0} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} (first : ℕ × FunctionId) (others : List (ℕ × FunctionId))
+    (claim : Claim {κ, μ})
+    → ((rev : Revision) → good rev → HandlesAll claim (h5_chip rev) (with_id (first ∷ others)))
+    → ((rev : Revision) → good rev → RulesOutFaults (h5_chip rev).model claim)
+    → IsVerifiedOnEveryCore limits crates main (first ∷ others) (λ _. claim)
+    → VerifiedOnTheH5 limits crates main (first ∷ others) good claim
+on_the_h5_with {good} {limits} {crates} {main} first others claim handles no_faults verified =
+    record {
+      explained = explained;
+      keeps = λ hook hex image rev is_good now accesses runs.
+          keeps_claim_on_core
+            (verified (h5_chip rev) (handles rev is_good) (no_faults rev is_good)).0.correct
+            (explained hook hex image rev is_good now accesses runs);
+    }
+  where
+    explained :
+        (hook : ℕ) (hex : List ℕ) (image : IsImageFor limits crates main (first ∷ others) hook hex)
+        (rev : Revision)
+        → good rev
+        → (now : XState rev) (accesses : List DeviceEvent)
+        → RunsTo (xchip rev) (placed image.segments) hook now accesses
+        → ∥ IsExplainedOnCore
+            (program_on limits crates main (first ∷ others) rev)
+            (h5_chip rev)
+            (handler_calls (with_id (first ∷ others)))
+            main accesses
+            (eqb ((xchip rev).program_counter now) hook) ∥₁
+    explained hook hex image rev is_good now accesses runs =
+        let handled = handles rev is_good in
+        let (on_core, unmasked) = verified (h5_chip rev) handled (no_faults rev is_good) in
+        image.explains_on_core rev
+          (weaken (of_machine (xmodel rev)) handled.no_nmi (correct_of_verified on_core.bare))
+          (weaken_on_core (of_machine (xmodel rev)) handled.no_nmi on_core.correct) unmasked now
+          accesses runs

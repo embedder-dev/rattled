@@ -1,0 +1,147 @@
+-- What calls and returns use of the places leaf: an operand's value written to memory outside the
+-- homes (an argument below `sp`, the result into the caller's place), and a value read from memory
+-- into a local's home (a call's result), and an argument passed as the convention says. Calls and
+-- returns take these as `Moves`, which `moves` fills from the places leaf's `Passing`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Ops use fp, r0, sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, HoldsIn, Shared, the_context, the_declarations, word
+from RattleCoreRefinement.Call use PassAs
+from RattleCoreRefinement.Codegen use Address, Read, Write, operand_repr
+from RattleCoreRefinement.Continuations use at
+from RattleCoreRefinement.Convention use bytes_from, padded, type_of, type_size
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use IsHoused, home_size, local_repr, local_ty, no_repr
+from RattleCoreRefinement.Values use AsWord
+from RattleCoreRefinement.Invariant use CanHold, IsOwn, IsScratch, Ready, Scope
+use RattleCoreRefinement.Passing as P
+from RattleCoreRefinement.Running use Core
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Expressions use Locals, read, update
+from RattleFunction.Agreement use is_private
+from RattleLanguage.Syntax use Local, Operand, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from std.Bool use true
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ (this : Activation) where
+  -- The bytes that the code writes for an operand.
+  abbrev pub operand_room : Operand → ℕ
+  operand_room source = home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+
+  pub record Moves : Type 1 where
+    -- `Write` puts the operand's value at `address`, and changes no byte past its room there. The
+    -- bytes are MIR's nobody's, and none of the function's own, so the operand stays where it was.
+    pub writes_out :
+          {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+          {locals : Locals} {pc next : ℕ} {s : Core}
+          (labels : Label → ℕ) (to : Address) (source : Operand) (value : Value) (address : ℕ)
+          → Write {p = this.host.plugin} this.plan to source (at labels this) pc next
+          → Ready scope at_sp locals h.shared s
+          → read (the_context this) locals source ≡ some value
+          → ¬ (to.base ≡ r0)
+          → W.wrap this.host.plugin.word (s.view to.base + to.offset) ≡ address
+          → ((a : ℕ)
+              → address ≤ a
+              → a < address + operand_room source
+              → (is_private this.host.setting h.shared.memory a ≡ true) × ¬ (IsOwn scope a))
+          → ((t : Core)
+              → t.view sp ≡ s.view sp
+              → t.view fp ≡ s.view fp
+              → ((a : ℕ)
+                  → (t.bytes a ≡ s.bytes a) ⊎ ((address ≤ a) × (a < address + operand_room source)))
+              → HoldsIn this h.shared value (bytes_from address t.bytes)
+              → At aim tree h next t)
+          → At aim tree h pc s
+
+    -- `PassAs` puts an argument at `address` as the convention passes it: its bytes, and a scalar
+    -- extended to its whole word. Both stay as long as its room there does.
+    pub passes_out :
+          {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+          {locals : Locals} {pc next : ℕ} {s : Core}
+          (labels : Label → ℕ) (to : Address) (source : Operand) (value : Value) (address : ℕ)
+          → PassAs {p = this.host.plugin} this.plan
+              (operand_repr {p = this.host.plugin} this.plan source) to source (at labels this)
+              pc next
+          → Ready scope at_sp locals h.shared s
+          → read (the_context this) locals source ≡ some value
+          → ¬ (to.base ≡ r0)
+          → W.wrap this.host.plugin.word (s.view to.base + to.offset) ≡ address
+          → ((a : ℕ)
+              → address ≤ a
+              → a < address + operand_room source
+              → (is_private this.host.setting h.shared.memory a ≡ true) × ¬ (IsOwn scope a))
+          → ((t : Core)
+              → t.view sp ≡ s.view sp
+              → t.view fp ≡ s.view fp
+              → ((a : ℕ)
+                  → (t.bytes a ≡ s.bytes a) ⊎ ((address ≤ a) × (a < address + operand_room source)))
+              → ((bytes : ℕ → ℕ)
+                  → ((a : ℕ) → address ≤ a → a < address + operand_room source → bytes a ≡ t.bytes a)
+                  → HoldsIn this h.shared value (bytes_from address bytes)
+                    × AsWord this.host.plugin.word (W.read bytes address (word this)) value)
+              → At aim tree h next t)
+          → At aim tree h pc s
+
+    -- `Read` takes the value at `address`, in the scope's scratch, into the local's home.
+    pub reads_in :
+        {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+        {locals : Locals} {pc next : ℕ} {s : Core} (labels : Label → ℕ) (local : Local)
+        (from : Address) (value : Value) (address : ℕ)
+        → Read {p = this.host.plugin} this.plan local from (at labels this) pc next
+        → Ready scope at_sp locals h.shared s
+        → CanHold this local value
+        → ¬ (from.base ≡ r0)
+        → W.wrap this.host.plugin.word (s.view from.base + from.offset) ≡ address
+        → HoldsIn this h.shared value (bytes_from address s.bytes)
+        → ((a : ℕ)
+            → address ≤ a
+            → a < address + home_size this.plan.word (local_repr this.plan local)
+            → IsScratch scope a)
+        → s.view sp ≤ address
+        → ((t : Core)
+            → t.view sp ≡ s.view sp
+            → t.view fp ≡ s.view fp
+            → Ready scope at_sp (update locals local value) h.shared t
+            → At aim tree h next t)
+        → At aim tree h pc s
+    -- An operand's room is its value's size, padded: where the convention puts the next argument.
+    pub has_room :
+          {scope : Scope this} {at_sp : ℕ} {locals : Locals} {shared : Shared} {s : Core}
+          (source : Operand) (value : Value)
+          → Ready scope at_sp locals shared s
+          → read (the_context this) locals source ≡ some value
+          → ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr)
+          → operand_room source
+            ≡ padded this.host.plugin.word (type_size (the_declarations this) (type_of value))
+
+    -- A value that has a type is no larger than that type.
+    pub fits_type :
+          (value : Value) (ty : Ty) (own : Concrete)
+          → has_type (the_context this) value ty ≡ true
+          → concrete (the_context this) ty ≡ some own
+          → type_size (the_declarations this) (type_of value) ≤ type_size (the_declarations this) own
+
+    -- A call's target has room for the callee's result.
+    pub result_fits :
+          (local : Local) (own : Concrete)
+          → IsHoused this.plan local
+          → concrete (the_context this) (local_ty this.plan local) ≡ some own
+          → padded this.host.plugin.word (type_size (the_declarations this) own)
+            ≤ home_size this.plan.word (local_repr this.plan local)
+
+-- The places leaf proves each of them.
+pub moves : (this : Activation) → Moves this
+moves this = record {
+    writes_out = P.writes_out this;
+    passes_out = P.passes_out this;
+    reads_in = P.reads_in this;
+    has_room = P.has_room this;
+    fits_type = P.fits_type this;
+    result_fits = P.result_fits this }

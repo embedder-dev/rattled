@@ -1,0 +1,60 @@
+-- One chip's statement (`IsVerifiedBareMetal`) from what the compiler checks of every chip, and a
+-- claim that rules out that chip's faults.
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Platform use accesses_fault
+from RattleBaremetal.Proofs.Faults use never_faults, view_of_calls_in
+from RattleBaremetal.Verified use
+    IsVerifiedBareMetal, IsVerifiedOnEveryChip, RulesOutFaults, chip_calls, without_device_faults
+from RattleDenotation.Platform use calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use Claim, IsCorrect
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from std.Bool use Bool-set
+from std.List use List, []
+from std.Logic use ∥∥₁_elim, ∥∥₁_map
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub without_faults {κ μ} :
+    (model : DeviceModel) {program : Program} {main : FunctionId} {claim : Claim {κ, μ}}
+    → ((name : String) → program.system_calls name ≡ chip_calls model name)
+    → RulesOutFaults model claim
+    → IsCorrect program main claim
+    → IsCorrect program main (without_device_faults model claim)
+without_faults model {program} {main} rows rules_out it = record {
+  starts = it.starts;
+  always = λ trace runs.
+      let never =
+        never_faults model program rows _
+          (λ earlier ran. ∥∥₁_elim (it.always earlier ran) (Bool-set _ _) λ holds.
+            ap (accesses_fault model []) (sym (view_of_calls_in earlier))
+            ∙ rules_out (calls_in earlier) holds)
+          trace runs in
+      ∥∥₁_map (it.always trace runs) λ holds. (holds, record { lower = never });
+  ends_well = it.ends_well;
+  terminates = it.terminates;
+  threads_return = it.threads_return;
+  keeps_limit = it.keeps_limit;
+}
+
+pub on_the_chip {κ μ} :
+    {limits : CompilationConfig} {crates : List CrateCode} {main : FunctionId}
+    (claim : Claim {κ, μ})
+    → IsVerifiedOnEveryChip limits crates main (λ _. claim)
+    → (model : DeviceModel) → RulesOutFaults model claim
+    → IsVerifiedBareMetal limits model crates main claim
+on_the_chip _ verified model rules_out =
+    let it = verified model in
+    record {
+      verified = record {
+        typed = it.typed;
+        loads = it.loads;
+        correct = record {
+          starts = it.correct.starts;
+          given = λ input starts.
+              without_faults model (λ _. refl) rules_out (it.correct.given input starts);
+        };
+      };
+    }

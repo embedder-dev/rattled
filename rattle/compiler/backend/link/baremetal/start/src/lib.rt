@@ -1,0 +1,161 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The start code's bytes, for the Cortex-M plug-in: the 30 ops of `RattleBaremetalRuntime.Start`,
+//! each expanded at its address, one after another. `lay` finds the addresses and `emit_start`
+//! writes the bytes, proved to be `specs.laid`.
+
+#![total]
+
+use armv8m_emit::{AluOp, Condition, Op, Placement, Register, Width, emit};
+
+ghost { from Rattle.link_baremetal_start.specs use settings_of, at_of, laid };
+ghost { from Rattle.armv8m_emit.specs use op_of };
+ghost { use RattleBaremetalRuntime.Start as S };
+ghost { from std.Option use none, some };
+ghost { from native.List use get_or };
+
+/// Where the linker put things, as `RattleBaremetalRuntime.Start.Settings` says.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub stack_top: u64,
+    pub load: u64,
+    pub data_start: u64,
+    pub data_end: u64,
+    pub bss: u64,
+    pub bss_end: u64,
+    pub main: u64,
+    pub hook: u64,
+    pub mask: u64,
+}
+
+/// How many ops the start code has, with the panic routine.
+pub const SIZE: usize = 30;
+
+/// Where the panic routine starts.
+pub const PANIC: usize = 25;
+
+/// The `k`th op, with the `j`th op at `at[j]`.
+pub fn start_op(k: usize, at: &[u64], s: &Settings) -> Op
+    requires { (k < 30) × (length at.now ≡ 31) }
+    ensures { S.op (at_of at.now) (settings_of s.now) k ≡ some (op_of result) }
+{
+    match k {
+        0 => Op::Constant { d: Register::R0, n: s.stack_top },
+        1 => Op::Mov { d: Register::Sp, s: Register::R0 },
+        2 => Op::Constant { d: Register::R0, n: s.load },
+        3 => Op::Constant { d: Register::R1, n: s.data_start },
+        4 => Op::Constant { d: Register::R2, n: s.data_end },
+        5 => Op::BranchIf { c: Condition::Uge, a: Register::R1, b: Register::R2, target: at[11] },
+        6 => Op::Load { width: Width::Bits8, d: Register::R3, b: Register::R0, offset: 0 },
+        7 => Op::Store { width: Width::Bits8, b: Register::R1, offset: 0, s: Register::R3 },
+        8 => Op::AluImm { op: AluOp::Add, d: Register::R0, n: 1 },
+        9 => Op::AluImm { op: AluOp::Add, d: Register::R1, n: 1 },
+        10 => Op::Jump { target: at[5] },
+        11 => Op::Constant { d: Register::R1, n: s.bss },
+        12 => Op::Constant { d: Register::R2, n: s.bss_end },
+        13 => Op::Constant { d: Register::R3, n: 0 },
+        14 => Op::BranchIf { c: Condition::Uge, a: Register::R1, b: Register::R2, target: at[18] },
+        15 => Op::Store { width: Width::Bits8, b: Register::R1, offset: 0, s: Register::R3 },
+        16 => Op::AluImm { op: AluOp::Add, d: Register::R1, n: 1 },
+        17 => Op::Jump { target: at[14] },
+        18 => Op::Call { target: s.main },
+        19 => Op::AluImm { op: AluOp::Sub, d: Register::Sp, n: 4 },
+        20 => Op::Call { target: s.mask },
+        21 => Op::AluImm { op: AluOp::Add, d: Register::Sp, n: 4 },
+        22 => Op::Call { target: s.hook },
+        23 => Op::Wfi,
+        24 => Op::Jump { target: at[23] },
+        25 => Op::AluImm { op: AluOp::Sub, d: Register::Sp, n: 4 },
+        26 => Op::Call { target: s.mask },
+        27 => Op::Constant { d: Register::R0, n: s.stack_top },
+        28 => Op::Mov { d: Register::Sp, s: Register::R0 },
+        _ => Op::Jump { target: at[22] },
+    }
+}
+
+/// The start code's bytes, with the `k`th op at `at[k]` and its expansion ending at `at[k + 1]`, or
+/// `None` if an op has no expansion there or doesn't end there.
+pub fn emit_start(at: &[u64], s: &Settings) -> Option<Vec<u8>>
+    requires { length at.now ≡ 31 }
+    ensures { elim result [ None ↦ ⊤ | Some bytes ↦ laid (at_of at.now) (settings_of s.now) 30 ≡ some bytes ] }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < SIZE {
+        let here = at[k];
+        if here >= 4294967296 {
+            return None;
+        }
+        let before = out.len();
+        if !emit(here, &start_op(k, at, s), &mut out) {
+            return None;
+        }
+        if here + (out.len() - before) as u64 != at[k + 1] {
+            return None;
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
+/// Each op's address, from `base`: each expansion right after the one before, and where the last
+/// ends. A branch's size can depend on where its target is, so this lays the ops out again at the
+/// addresses it found until they stay the same, and gives up after a few rounds.
+pub fn lay(base: u64, s: &Settings) -> Option<[u64; 31]> {
+    let mut at = [base; 31];
+    let mut round: usize = 0;
+    while round < 4 {
+        let mut next = [base; 31];
+        let mut k = 0;
+        while k < SIZE {
+            let here = next[k];
+            if here >= 4294967296 {
+                return None;
+            }
+            let mut scratch = Vec::new();
+            if !emit(here, &start_op(k, &at, s), &mut scratch) || scratch.len() > 64 {
+                return None;
+            }
+            next[k + 1] = here + scratch.len() as u64;
+            k += 1;
+        }
+        if next == at {
+            return Some(at);
+        }
+        at = next;
+        round += 1;
+    }
+    None
+}
+
+/// The start code at `base`: its bytes, and where each op went.
+#[derive(Drop)]
+pub struct StartCode {
+    /// The `k`th op's address, and where the last one ends.
+    pub at: [u64; 31],
+    pub bytes: Vec<u8>,
+    pub placements: Vec<Placement>,
+}
+
+/// The start code at `base`, if each op has an expansion there.
+pub fn start_code(base: u64, s: &Settings) -> Option<StartCode>
+    ensures {
+        elim result [
+          None ↦ ⊤
+        | Some code ↦ (get_or code.at 0 0 ≡ base) × (laid (at_of code.at) (settings_of s.now) 30 ≡ some code.bytes) ]
+    }
+{
+    let at = lay(base, s)?;
+    if at[0] != base {
+        return None;
+    }
+    let bytes = emit_start(&at, s)?;
+    let mut placements = Vec::new();
+    let mut k = 0;
+    while k < SIZE {
+        placements.push(Placement { op: start_op(k, &at, s), start: at[k], end: at[k + 1] });
+        k += 1;
+    }
+    Some(StartCode { at, bytes, placements })
+}

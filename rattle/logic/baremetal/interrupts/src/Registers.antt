@@ -1,0 +1,50 @@
+-- The claim of a program whose interrupt handlers access registers, on one core. No handler starts
+-- before `main` has enabled a line. So where `main`'s clauses say what it does before that, such as
+-- turning on a peripheral's clock, a claim that leaves out the handlers' accesses can say that all of
+-- them come after it.
+--
+-- `RattleGuarantees.Handlers` says which accesses are a handler's, and leaves them out in any order,
+-- since a program that is not on a core has no lines.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent, device_write
+from RattleBaremetal.Platform use device_events
+from RattleDenotation.Platform use Event, replied
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Handlers use IsHandledEvent, Registers, beside_handlers
+from RattleInterrupts.Nvic use hits, iser
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- A write that sets some line's enable bit.
+abbrev pub Enables : DeviceEvent → Type 0
+Enables (device_write address size value) = (line : ℕ) × (hits iser address size value line ≡ true)
+Enables _ = ⊥
+
+abbrev pub HasEnabled : (seen : List DeviceEvent) → Type 0
+HasEnabled [] = ⊥
+HasEnabled (event ∷ rest) = Enables event ⊎ HasEnabled rest
+
+-- What the devices have seen after one more event of the trace.
+abbrev pub seen_after : (seen : List DeviceEvent) → Event → List DeviceEvent
+seen_after seen (replied _ it) = seen ++ device_events it
+seen_after seen _ = seen
+
+-- What is left of a trace without some of the handlers' accesses, each of which comes after a line
+-- was enabled.
+abbrev pub KeptAfter : Registers → (seen : List DeviceEvent) (trace kept : List Event) → Type 0
+KeptAfter _ _ [] kept = kept ≡ []
+KeptAfter registers seen (event ∷ trace) kept =
+    ((rest : List Event) × (kept ≡ event ∷ rest)
+      × KeptAfter registers (seen_after seen event) trace rest)
+    ⊎ (IsHandledEvent registers event
+        × HasEnabled seen
+        × KeptAfter registers (seen_after seen event) trace kept)
+
+-- `main`'s claim holds of what is left, at each point of the run.
+abbrev pub once_enabled {κ μ} : Registers → Claim {κ, μ} → Claim {κ, μ}
+once_enabled registers claim = record (beside_handlers registers claim) {
+  always = λ events. (kept : List Event) × KeptAfter registers [] events kept × claim.always kept;
+}

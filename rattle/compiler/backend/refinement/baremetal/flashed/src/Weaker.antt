@@ -1,0 +1,73 @@
+-- A program that meets a claim meets any weaker one that says only what holds at every moment.
+--
+-- An image's theorem has to be stated before anyone picks a claim, and a record can't speak of claims in
+-- every universe. So it asks only for the two facts of the chip that the build relies on, as claims
+-- (`H5`), and any claim that implies them will do.
+
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Verified use without_device_faults
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs
+from RattleInterrupts.Core use Chip, Vectors
+from RattleInterrupts.Preemptive use IsCorrectOnCore
+from RattleLanguage.Syntax use
+    FunctionId, heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
+from RattleMachine.Machine use Outcome, aborted, faulted, returned, stopped
+from std.Bool use true
+from std.List use List
+from std.Logic use ∥∥₁_map
+from std.Option use none, none-ne-some
+from std.Path use refl
+
+-- The claim that this holds at every moment, and nothing else.
+abbrev pub only_always : (List Event → Type 0) → Claim {0, 0}
+only_always always = record {
+  always = always;
+  ensures = λ _ _. Unit {0};
+  may_panic = true;
+  total = none;
+  detaches = true;
+  limit = none;
+}
+
+mod _ {κ μ} (model : DeviceModel) {claim : Claim {κ, μ}} {always : List Event → Type 0}
+    (implies : (events : List Event) → claim.always events → always events) where
+  weaker : (events : List Event)
+      → (without_device_faults model claim).always events
+      → (without_device_faults model (only_always always)).always events
+  weaker events (holds, no_fault) = (implies events holds, record { lower = no_fault.lower })
+
+  ends : (outcome : Outcome) (trace : List Event)
+      → MayEndAs (without_device_faults model claim) outcome trace
+      → MayEndAs (without_device_faults model (only_always always)) outcome trace
+  ends (returned _) _ (status, small, is, _) = (status, small, is, tt)
+  ends stopped _ (earlier, last, status, is, exits, _) = (earlier, last, status, is, exits, tt)
+  ends (aborted user_abort) _ _ = record { lower = refl }
+  ends (aborted stack_overflow) _ _ = tt
+  ends (aborted heap_overflow) _ _ = tt
+  ends (aborted type_overflow) _ _ = tt
+  ends (aborted table_overflow) _ _ = tt
+  ends faulted _ never = absurd never.lower
+
+  pub weaken : {program : Program} {main : FunctionId}
+      → IsCorrect program main (without_device_faults model claim)
+      → IsCorrect program main (without_device_faults model (only_always always))
+  weaken it = record {
+    starts = it.starts;
+    always = λ trace ran. ∥∥₁_map (it.always trace ran) (weaker _);
+    ends_well = λ outcome trace ran. ∥∥₁_map (it.ends_well outcome trace ran) (ends outcome trace);
+    terminates = λ _ never. absurd (none-ne-some _ never);
+    threads_return = λ _ never _. absurd (none-ne-some _ never);
+    keeps_limit = tt;
+  }
+
+  pub weaken_on_core : {program : Program} {chip : Chip} {vectors : Vectors} {main : FunctionId}
+      → IsCorrectOnCore program chip vectors main (without_device_faults model claim)
+      → IsCorrectOnCore program chip vectors main (without_device_faults model (only_always always))
+  weaken_on_core it = record {
+    starts = it.starts;
+    always = λ trace ran. ∥∥₁_map (it.always trace ran) (weaker _);
+    ends_well = λ outcome trace ran. ∥∥₁_map (it.ends_well outcome trace ran) (ends outcome trace);
+    terminates = λ _ never. absurd (none-ne-some _ never);
+  }

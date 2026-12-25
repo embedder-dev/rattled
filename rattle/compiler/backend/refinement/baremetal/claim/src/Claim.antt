@@ -1,0 +1,68 @@
+-- The bare-metal claim: on the chip, from reset, the image does only what the program's MIR
+-- allows. Every point of every run, up to the safe-state hook, is a point of a run of MIR with the
+-- same reads and writes of devices, in the same order. The core gets to the hook only once MIR has
+-- returned from `main` or panicked. So `main`'s claim holds of what the devices see.
+--
+-- Every run, and not only every fair one: on one core with no interrupts, the program's thread is
+-- the only one, and a device always answers.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalClaim.Chip use Chip, RunsTo
+from RattleBaremetalLoading.Elf use runs_of_elf
+from RattleBaremetalLoading.Runs use Run, disjoint, placed
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Starts, State, Steps, aborted, halted, returned, trace_of
+from native.Bool use eqb
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- MIR returned from `main`, or panicked.
+pub data HasEnded : State → Type 0 where
+  has_returned : (value : Value) (trace : List Event) → HasEnded (halted (returned value) trace)
+  has_panicked : (trace : List Event) → HasEnded (halted (aborted user_abort) trace)
+
+-- A run of MIR got to `last` with these device accesses, and it has ended if the core is at the
+-- safe-state hook.
+pub record IsExplained (program : Program) (main : FunctionId) (accesses : List DeviceEvent)
+    (at_hook : Bool) : Type 0 where
+  pub first : State
+  pub last : State
+  pub starts : Starts program (main_call main) first
+  pub steps : Steps program first last
+  pub same_accesses : device_view (trace_of last) ≡ accesses
+  pub has_ended : at_hook ≡ true → HasEnded last
+
+-- What `main`'s claim says of these accesses: they are those of a trace that it allows, and, if the
+-- core is at the hook, of one that it allows to end. The chip doesn't show `main`'s status, so any
+-- status will do.
+pub record KeepsClaim {κ μ} (claim : Claim {κ, μ}) (accesses : List DeviceEvent) (at_hook : Bool)
+    : Type (κ ⊔ μ) where
+  pub always : ∥ ((trace : List Event) × (device_view trace ≡ accesses) × claim.always trace) ∥₁
+  pub ends_well :
+      at_hook ≡ true
+      → ∥ (
+          (trace : List Event) × (device_view trace ≡ accesses)
+          × ((claim.may_panic ≡ true) ⊎ ((status : ℕ) × claim.ensures status trace))) ∥₁
+
+-- The file's loaded segments are apart, and flashing it puts each one's bytes at its address. The
+-- core starts from any state that the chip may reset to with that flash, and every run counts.
+pub record IsCompiledForChip {κ μ} (chip : Chip) (program : Program) (main : FunctionId)
+    (claim : Claim {κ, μ}) (file : List ℕ) (hook : ℕ) : Type (κ ⊔ μ) where
+  pub segments : List Run
+  pub reads : runs_of_elf file ≡ some segments
+  pub apart : disjoint segments ≡ true
+  pub explained : (now : chip.State) (accesses : List DeviceEvent)
+      → RunsTo chip (placed segments) hook now accesses
+      → ∥ IsExplained program main accesses (eqb (chip.program_counter now) hook) ∥₁
+  pub keeps : (now : chip.State) (accesses : List DeviceEvent)
+      → RunsTo chip (placed segments) hook now accesses
+      → KeepsClaim claim accesses (eqb (chip.program_counter now) hook)

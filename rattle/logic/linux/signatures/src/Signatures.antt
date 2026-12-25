@@ -4,14 +4,15 @@
 -- What a crate assumes of each call. The link checks it against the table that comes from the x86
 -- model, which crates can't import.
 
-from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from RattleGuarantees.Calls use is_named
 from RattleLanguage.Options use all, any, bind, find
 from RattleLinuxSignatures.Commands use commands
 from RattleLinuxSignatures.Shapes use Test, shapes
 from RattleSpecs.SystemCalls use
-    CallSignature, returns_count, returns_number, sends_bytes, starts_as, stops_program
+    CallSignature, returns_count, returns_number, returns_word, sends_bytes, starts_as, stops_program,
+    takes_usize
 from native.Bool use eqb, leb, ltb
 use native.List as Lists
 from native.List use drop, length, take
@@ -221,9 +222,27 @@ start_of name = get_or (look_up starts name) λ _. true
 abbrev pub all_shapes : List (String × (Test → CallSignature))
 all_shapes = shapes ++ [ ("report", λ _. returns_count [ sends_bytes ]) ]
 
+-- A chip's calls (`logic/baremetal`), which aren't in Linux's table either. Which registers exist
+-- is the chip model's: an access to one that it doesn't own faults through the bare-metal claim.
+-- So a crate only promises a size of 1, 2 or 4 bytes, a write's value that fits it, and a
+-- restore of what a mask replied.
+abbrev pub is_access_size : ℕ → Bool
+is_access_size size = eqb size 1 || eqb size 2 || eqb size 4
+
+abbrev pub chip_shapes : List (String × (Test → CallSignature))
+chip_shapes = [
+  ("device_read", λ _. returns_word [ takes_usize, takes_usize ] λ argument. is_access_size (argument 1)),
+  ("device_write",
+      λ _.
+        returns_word [ takes_usize, takes_usize, takes_usize ]
+          λ argument. is_access_size (argument 1) && ltb (argument 2) (256 ^ argument 1)),
+  ("mask_interrupts", λ _. returns_word [] λ _. true),
+  ("restore_interrupts", λ _. returns_word [ takes_usize ] λ argument. leb (argument 0) 1),
+]
+
 abbrev pub signature_of : (name : String) → Option CallSignature
 signature_of name =
-    bind (look_up all_shapes name)
+    bind (look_up (all_shapes ++ chip_shapes) name)
       λ shape. some (with_start (look_up starts name) (shape (test_of name)))
 
 -- The link refuses a name that has no signature.

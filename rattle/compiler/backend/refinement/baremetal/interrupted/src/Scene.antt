@@ -1,0 +1,165 @@
+-- The chip while the program runs, beside MIR's core: what holds of the two at every step
+-- (`Scene`), whatever the innermost context is doing. What it is doing is an `Activity`, which
+-- speaks only of that context's MIR thread, of what it knows of memory (`Local`), and of the chip's
+-- registers as an instruction finds them. So it still holds when a handler has come and gone.
+--
+-- Each kind of activity has its own module, and gives the same things (`Carries`): where a handler
+-- may start (`Rests`), that the core is in the image's code, and what a step of the chip leads to
+-- (`After`). `Tower` stacks the contexts, and doesn't look inside an activity.
+
+use ChipThumb.Exceptions.{XState, XStep}
+use ChipThumb.Memory.{readable_mem, writable_mem}
+use ChipThumb.Nvic.{xmodel}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use has_any, possible
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Laws use AllKnow
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Reached, low, program, vectors
+from RattleBaremetalPreempted.Access use Intervenes
+from RattleBaremetalPreempted.Matches use Matches
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleDenotation.Platform use Event
+from RattleFunction.Agreement use has_byte
+from RattleInterrupts.Core use Core
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Value use BlockId
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Sharing.Blocks use block_at
+from RattleThumbMachine.State use Registers
+from native.List use length
+from std.Bool use true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- What a context is doing.
+abbrev pub Activity : Type 1
+Activity = Thread → Local → Registers → Type 0
+
+-- Every real byte of MIR's memory is in flash or SRAM, and one that MIR may write is in SRAM.
+pub record IsPlaced (memory : Memory) : Type 0 where
+  pub reads : (block : BlockId) (address : ℕ)
+      → has_byte address (block_at memory block) ≡ true
+      → readable_mem address ≡ true
+  pub writes : (block : BlockId) (address : ℕ)
+      → has_byte address (block_at memory block) && (block_at memory block).writable ≡ true
+      → writable_mem address ≡ true
+
+mod _ (b : Build) where
+  abbrev pub Contexts : Type 0
+  Contexts = ThreadId → Thread
+
+  abbrev pub Pictures : Type 0
+  Pictures = ThreadId → Option Local
+
+  pub record Scene (s : XState b.rev) (core : Core) (g : Global) (contexts : Contexts)
+      (locals : Pictures) : Type 0 where
+    pub trace : List Event
+    pub reached : Reached b core
+    pub all :
+        AllKnow (program b) b.chip (vectors b) b.setting (Describes b) core g contexts locals trace
+    pub same_bytes : g.ram ≡ s.core.cpu.bytes
+    pub matches : Matches s.core.cpu.registers.primask s.exc core
+    pub placed : IsPlaced g.memory
+
+  -- The scene goes on at `t`. Only the innermost context has changed.
+  pub record Goes (core : Core) (contexts : Contexts) (locals : Pictures) (own : Local)
+      (Doing : Activity) (t : XState b.rev) : Type 0 where
+    pub core' : Core
+    pub g' : Global
+    pub thread : Thread
+    pub own' : Local
+    pub same_active : core'.active ≡ core.active
+    pub same_stack : own'.stack ≡ own.stack
+    pub scene :
+        Scene t core' g'
+          (assigned contexts (length core.active) thread)
+          (assigned locals (length core.active) (some own'))
+    pub doing : Doing thread own' t.core.cpu.registers
+
+  -- What a step of the chip from `s` did. `Leaves` is for an activity that ends without another of
+  -- the same context.
+  pub data After (s : XState b.rev) (core : Core) (contexts : Contexts) (locals : Pictures)
+      (own : Local) (Doing : Activity) (Leaves : XState b.rev → Type 0)
+      (accesses : List DeviceEvent) (t : XState b.rev) : Type 0 where
+    -- A device raised a line, or a handler starts.
+    intervened :
+        accesses ≡ [] → Intervenes s t → After s core contexts locals own Doing Leaves accesses t
+    goes :
+        Goes core contexts locals own Doing t
+        → After s core contexts locals own Doing Leaves accesses t
+    leaves : Leaves t → After s core contexts locals own Doing Leaves accesses t
+
+  -- The context's code left `sp` at least 8 bytes above what it leaves for handlers. MIR has
+  -- nothing below `sp`, so a handler may start here.
+  pub record Rests (stack : Range) (spare : ℕ) (own : Local) (registers : Registers) : Type 0 where
+    pub same_stack : own.stack ≡ stack
+    pub has_sp : own.sp ≡ thumb_sp registers
+    pub has_spare : low b + spare ≤ own.sp + 8
+    pub shielded : IsShieldedAt (on_stack b.setting stack) own.memory own.sp
+
+  -- The model of the devices allows what the chip has done so far, as in every run (`xallowed`).
+  abbrev pub IsAllowed : XState b.rev → Type 0
+  IsAllowed t = has_any (possible (xmodel b.rev) t.exc.accesses) ≡ true
+
+  -- An activity of a context with this stack, which leaves `spare` bytes of it for handlers.
+  pub record Carries (stack : Range) (spare : ℕ) (Doing Next : Activity)
+      (Leaves : XState b.rev → Type 0) : Type 0 where
+    pub rests : {thread : Thread} {own : Local} {registers : Registers}
+        → Doing thread own registers
+        → Rests stack spare own registers
+    pub stays : {thread : Thread} {own : Local} {registers other : Registers}
+        → Alike other registers
+        → Doing thread own registers
+        → Doing thread own other
+    -- So it isn't at the hook.
+    pub in_code :
+        {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts} {locals : Pictures}
+        {own : Local}
+        → Scene s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Doing (contexts (length core.active)) own s.core.cpu.registers
+        → in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+    pub steps :
+        {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts} {locals : Pictures}
+        {own : Local}
+        → Scene s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Doing (contexts (length core.active)) own s.core.cpu.registers
+        → (accesses : List DeviceEvent) (t : XState b.rev) → IsAllowed t
+        → XStep b.rev s accesses t
+        → After s core contexts locals own Next Leaves accesses t
+
+  -- `Carries`, for an activity of the context at this depth: 0 is `main`.
+  pub record CarriesAt (depth : ℕ) (stack : Range) (spare : ℕ) (Doing Next : Activity)
+      (Leaves : XState b.rev → Type 0) : Type 0 where
+    pub rests : {thread : Thread} {own : Local} {registers : Registers}
+        → Doing thread own registers
+        → Rests stack spare own registers
+    pub stays : {thread : Thread} {own : Local} {registers other : Registers}
+        → Alike other registers
+        → Doing thread own registers
+        → Doing thread own other
+    pub in_code :
+        {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts} {locals : Pictures}
+        {own : Local}
+        → length core.active ≡ depth
+        → Scene s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Doing (contexts (length core.active)) own s.core.cpu.registers
+        → in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+    pub steps :
+        {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts} {locals : Pictures}
+        {own : Local}
+        → length core.active ≡ depth
+        → Scene s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Doing (contexts (length core.active)) own s.core.cpu.registers
+        → (accesses : List DeviceEvent) (t : XState b.rev) → IsAllowed t
+        → XStep b.rev s accesses t
+        → After s core contexts locals own Next Leaves accesses t

@@ -1,0 +1,85 @@
+//! Little-endian numbers, LEB128 numbers and strings that end in a zero.
+
+pub fn number_at(bytes: &[u8], at: usize, size: usize) -> Option<u32> {
+    let field = slice(bytes, at, size)?;
+    Some(field.iter().rev().fold(0, |number, byte| number << 8 | *byte as u32))
+}
+
+pub fn slice(bytes: &[u8], at: usize, size: usize) -> Option<&[u8]> {
+    bytes.get(at..at.checked_add(size)?)
+}
+
+pub fn string_at(bytes: &[u8], at: usize) -> Option<&str> {
+    let rest = bytes.get(at..)?;
+    let length = rest.iter().position(|byte| *byte == 0)?;
+    std::str::from_utf8(&rest[..length]).ok()
+}
+
+#[derive(Default)]
+pub struct Out {
+    pub bytes: Vec<u8>,
+}
+
+impl Out {
+    pub fn copy_of(bytes: &[u8]) -> Out {
+        Out { bytes: bytes.to_vec() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    pub fn number(&mut self, size: usize, number: u64) {
+        self.raw(&number.to_le_bytes()[..size]);
+    }
+
+    pub fn set(&mut self, at: usize, size: usize, number: u64) {
+        self.bytes[at..at + size].copy_from_slice(&number.to_le_bytes()[..size]);
+    }
+
+    /// As an unsigned LEB128.
+    pub fn unsigned(&mut self, mut number: u64) {
+        while number >= 0x80 {
+            self.bytes.push((number % 0x80 + 0x80) as u8);
+            number /= 0x80;
+        }
+        self.bytes.push(number as u8);
+    }
+
+    /// As a signed LEB128.
+    pub fn signed(&mut self, mut number: i64) {
+        loop {
+            let low = (number & 0x7f) as u8;
+            number >>= 7;
+            let done = (number == 0 && low & 0x40 == 0) || (number == -1 && low & 0x40 != 0);
+            if done {
+                self.bytes.push(low);
+                return;
+            }
+            self.bytes.push(low | 0x80);
+        }
+    }
+
+    /// Gives where it starts.
+    pub fn string(&mut self, text: &str) -> usize {
+        let start = self.len();
+        self.raw(text.as_bytes());
+        self.bytes.push(0);
+        start
+    }
+
+    /// Leaves room for a 32-bit length of what follows, which `close` writes.
+    pub fn open(&mut self) -> usize {
+        self.number(4, 0);
+        self.len() - 4
+    }
+
+    pub fn close(&mut self, start: usize) {
+        let length = self.len() - start - 4;
+        self.set(start, 4, length as u64);
+    }
+}

@@ -1,0 +1,272 @@
+//! Each listing op as the plug-in's op, with its labels, callee and routine at their addresses.
+
+ghost { use Rattle.cm_backend.specs.Listing as L };
+ghost { use Rattle.armv8m_emit.specs as E };
+ghost { from Rattle.cm_program_thumb.specs use entry_at, label_at, placed_op, routine_at, service_at, static_at };
+
+use armv8m_emit as emit;
+use cm_backend::listing as cm;
+use cm_program::stack::{index_of, Entry};
+
+/// Where the runtime's routines are: those that the code goes to, and those for system calls,
+/// which it calls.
+#[derive(Clone, Copy)]
+pub struct Routines {
+    pub panic: u64,
+    pub overflow: u64,
+    pub report: u64,
+    pub device_read: u64,
+    pub device_write: u64,
+    pub mask_interrupts: u64,
+    pub restore_interrupts: u64,
+}
+
+/// Where the image puts a static.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticPlace {
+    pub id: u64,
+    pub address: u64,
+}
+
+fn register(r: cm::Register) -> emit::Register
+    ensures { E.register_of result ≡ L.register_of r }
+{
+    match r {
+        cm::Register::R0 => emit::Register::R0,
+        cm::Register::R1 => emit::Register::R1,
+        cm::Register::R2 => emit::Register::R2,
+        cm::Register::R3 => emit::Register::R3,
+        cm::Register::R4 => emit::Register::R4,
+        cm::Register::R5 => emit::Register::R5,
+        cm::Register::Fp => emit::Register::Fp,
+        cm::Register::Sp => emit::Register::Sp,
+    }
+}
+
+fn width(w: cm::Width) -> emit::Width
+    ensures { E.width_of result ≡ L.width_of w }
+{
+    match w {
+        cm::Width::Bits8 => emit::Width::Bits8,
+        cm::Width::Bits16 => emit::Width::Bits16,
+        cm::Width::Bits32 => emit::Width::Bits32,
+        cm::Width::Bits64 => emit::Width::Bits64,
+    }
+}
+
+fn alu(op: cm::AluOp) -> emit::AluOp
+    ensures { E.alu_of result ≡ L.alu_of op }
+{
+    match op {
+        cm::AluOp::Add => emit::AluOp::Add,
+        cm::AluOp::Sub => emit::AluOp::Sub,
+        cm::AluOp::And => emit::AluOp::And,
+        cm::AluOp::Or => emit::AluOp::Or,
+        cm::AluOp::Xor => emit::AluOp::Xor,
+        cm::AluOp::Mul => emit::AluOp::Mul,
+    }
+}
+
+fn pair(op: cm::PairOp) -> emit::PairOp
+    ensures { E.pair_of result ≡ L.pair_of op }
+{
+    match op {
+        cm::PairOp::AddPair => emit::PairOp::AddPair,
+        cm::PairOp::SubPair => emit::PairOp::SubPair,
+    }
+}
+
+fn shift(op: cm::ShiftOp) -> emit::ShiftOp
+    ensures { E.shift_of result ≡ L.shift_of op }
+{
+    match op {
+        cm::ShiftOp::Shl => emit::ShiftOp::Shl,
+        cm::ShiftOp::Shr => emit::ShiftOp::Shr,
+        cm::ShiftOp::Sar => emit::ShiftOp::Sar,
+    }
+}
+
+fn divide(op: cm::DivideOp) -> emit::DivideOp
+    ensures { E.divide_of result ≡ L.divide_of op }
+{
+    match op {
+        cm::DivideOp::Udiv => emit::DivideOp::Udiv,
+        cm::DivideOp::Sdiv => emit::DivideOp::Sdiv,
+        cm::DivideOp::Urem => emit::DivideOp::Urem,
+        cm::DivideOp::Srem => emit::DivideOp::Srem,
+    }
+}
+
+fn count(op: cm::CountOp) -> emit::CountOp
+    ensures { E.count_of result ≡ L.count_of op }
+{
+    match op {
+        cm::CountOp::Clz => emit::CountOp::Clz,
+        cm::CountOp::Ctz => emit::CountOp::Ctz,
+        cm::CountOp::Popcount => emit::CountOp::Popcount,
+    }
+}
+
+fn condition(c: cm::Condition) -> emit::Condition
+    ensures { E.condition_of result ≡ L.condition_of c }
+{
+    match c {
+        cm::Condition::Eq => emit::Condition::Eq,
+        cm::Condition::Ne => emit::Condition::Ne,
+        cm::Condition::Ult => emit::Condition::Ult,
+        cm::Condition::Ule => emit::Condition::Ule,
+        cm::Condition::Ugt => emit::Condition::Ugt,
+        cm::Condition::Uge => emit::Condition::Uge,
+        cm::Condition::Slt => emit::Condition::Slt,
+        cm::Condition::Sle => emit::Condition::Sle,
+        cm::Condition::Sgt => emit::Condition::Sgt,
+        cm::Condition::Sge => emit::Condition::Sge,
+    }
+}
+
+/// Where a label is: the address of the op that it is bound before, or 0 if it isn't bound.
+pub fn label_address(label: usize, labels: &[Option<usize>], at: &[u64]) -> u64
+    ensures { result ≡ label_at labels.now at.now label }
+{
+    if label >= labels.len() {
+        return 0;
+    }
+    match labels[label] {
+        Some(k) => {
+            if k < at.len() {
+                at[k]
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Where a function starts: the address with its entry's index, or 0 if it isn't listed.
+pub fn entry_address(id: u64, entries: &[Entry], starts: &[u64]) -> u64
+    ensures { result ≡ entry_at entries.now starts.now id }
+{
+    match index_of(entries, id) {
+        Some(j) => {
+            if j < starts.len() {
+                starts[j]
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Where a static is: the address of the first place with this id, or 0 if it isn't listed.
+pub fn static_address(id: u64, statics: &[StaticPlace]) -> u64
+    ensures { result ≡ static_at statics.now id }
+{
+    let mut i = 0;
+    while i < statics.len() {
+        if statics[i].id == id {
+            return statics[i].address;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// The plug-in's op for a listing op, with the function's ops at `at`, its labels bound as
+/// `labels` says, each listed function starting at `starts` of its entry's index, each
+/// static where `statics` says, and the routines, those for system calls too, at `routines`.
+pub fn translate(
+    op: cm::Op,
+    at: &[u64],
+    labels: &[Option<usize>],
+    entries: &[Entry],
+    starts: &[u64],
+    statics: &[StaticPlace],
+    routines: Routines,
+) -> emit::Op
+    ensures {
+        E.op_of result
+        ≡ placed_op (label_at labels.now at.now) (entry_at entries.now starts.now) (static_at statics.now)
+            (routine_at routines) (service_at routines) op
+    }
+{
+    match op {
+        cm::Op::Mov(d, s) => emit::Op::Mov { d: register(d), s: register(s) },
+        cm::Op::Constant(d, n) => emit::Op::Constant { d: register(d), n },
+        cm::Op::Address(d, b, offset) => emit::Op::Address { d: register(d), b: register(b), offset },
+        cm::Op::Load(w, d, b, offset) => {
+            emit::Op::Load { width: width(w), d: register(d), b: register(b), offset }
+        }
+        cm::Op::Store(w, b, offset, s) => {
+            emit::Op::Store { width: width(w), b: register(b), offset, s: register(s) }
+        }
+        cm::Op::Extend(signed, w, d) => emit::Op::Extend { signed, width: width(w), d: register(d) },
+        cm::Op::Alu(o, d, s) => emit::Op::Alu { op: alu(o), d: register(d), s: register(s) },
+        cm::Op::AluImm(o, d, n) => emit::Op::AluImm { op: alu(o), d: register(d), n },
+        cm::Op::AluPair(o, dh, dl, sh, sl) => emit::Op::AluPair {
+            op: pair(o),
+            dh: register(dh),
+            dl: register(dl),
+            sh: register(sh),
+            sl: register(sl),
+        },
+        cm::Op::MultiplyWide(signed, dh, dl, s) => emit::Op::MultiplyWide {
+            signed,
+            dh: register(dh),
+            dl: register(dl),
+            s: register(s),
+        },
+        cm::Op::Shift(o, d, s) => emit::Op::Shift { op: shift(o), d: register(d), s: register(s) },
+        cm::Op::ShiftImm(o, d, n) => emit::Op::ShiftImm { op: shift(o), d: register(d), n },
+        cm::Op::Divide(o, d, s) => emit::Op::Divide { op: divide(o), d: register(d), s: register(s) },
+        cm::Op::Count(o, d) => emit::Op::Count { op: count(o), d: register(d) },
+        cm::Op::Set(c, d, a, b) => emit::Op::Set {
+            c: condition(c),
+            d: register(d),
+            a: register(a),
+            b: register(b),
+        },
+        cm::Op::Select(c, d, s, a, b) => emit::Op::Select {
+            c: condition(c),
+            d: register(d),
+            s: register(s),
+            a: register(a),
+            b: register(b),
+        },
+        cm::Op::Jump(label) => emit::Op::Jump { target: label_address(label.index(), labels, at) },
+        cm::Op::BranchIf(c, a, b, label) => emit::Op::BranchIf {
+            c: condition(c),
+            a: register(a),
+            b: register(b),
+            target: label_address(label.index(), labels, at),
+        },
+        cm::Op::JumpRegister(r) => emit::Op::JumpRegister { r: register(r) },
+        cm::Op::StaticAddress(d, id) => {
+            emit::Op::Constant { d: register(d), n: static_address(id.to_bits(), statics) }
+        }
+        cm::Op::FunctionAddress(d, id) => {
+            emit::Op::Constant { d: register(d), n: entry_address(id.to_bits(), entries, starts) }
+        }
+        cm::Op::Call(callee, _) => emit::Op::Call { target: entry_address(callee.to_bits(), entries, starts) },
+        cm::Op::CallRegister(r) => emit::Op::CallRegister { r: register(r) },
+        cm::Op::Return => emit::Op::Return,
+        cm::Op::Trap => emit::Op::Trap,
+        cm::Op::Hint => emit::Op::Hint,
+        cm::Op::JumpTo(routine) => emit::Op::Jump {
+            target: match routine {
+                cm::Routine::Panic => routines.panic,
+                cm::Routine::Overflow => routines.overflow,
+            },
+        },
+        cm::Op::CallService(service) => emit::Op::Call {
+            target: match service {
+                cm::Service::Report => routines.report,
+                cm::Service::DeviceRead => routines.device_read,
+                cm::Service::DeviceWrite => routines.device_write,
+                cm::Service::MaskInterrupts => routines.mask_interrupts,
+                cm::Service::RestoreInterrupts => routines.restore_interrupts,
+            },
+        },
+    }
+}

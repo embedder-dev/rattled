@@ -1,0 +1,403 @@
+-- What a routine does, instruction by instruction, said once for a chip that nothing preempts and
+-- for one whose core a handler may take between any two instructions. `Script` follows the routine
+-- alone: each constructor is one instruction, with where its bytes lie, what it reads and writes,
+-- and what the core is after it. It asks that the instruction lies in the routine's code, that it
+-- reads only the call's frame and writes only the word lent for the result, and that sp only goes
+-- up, by the link's word at most. An interrupt overwrites what lies below sp, so a word that the
+-- routine has popped isn't read again.
+--
+-- A routine does one thing that the rest of the chip can see: it sets PRIMASK (to `sets`), or it
+-- loads from or stores to a device. `did` says whether it has. Everything else that it does is to
+-- its own registers and its frame.
+--
+-- `leads` turns a script into every run of the chip with no exceptions. The runs with them are in
+-- `RattleBaremetalPreempted`.
+
+use ChipThumb.Chip.{State, chip}
+use ChipThumb.Memory.{readable-of-writable, readable_mem, writable_mem}
+use ChipThumb.View.{all-mono}
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Machine use both_true, not_true
+from RattleBaremetalH5.Code use drop_n, lies-piece, take_n
+from RattleBaremetalH5.Leads use Leads, arrives
+from RattleBaremetalH5.Mask use execute-mask, sets_mask
+from RattleBaremetalH5.Steps use by-load, by-memory, by-store
+from RattleCoreMachine.Machine use count_bytes
+from RattleFunction.Processor use Cpu
+from RattleThumb.Encode use encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable, lies_at
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The call
+
+-- How the routine was called: sp at the link, and the link and `words` words above it in SRAM, apart
+-- from the routine's `size` bytes of code, all below 2^32.
+pub record Called (c : Cpu Registers) (size words : ℕ) : Type 0 where
+  pub in_sram : (i : ℕ) → i < 4 * words → writable_mem (value c.registers T.sp + i) ≡ true
+  pub room : value c.registers T.sp + 4 * words ≤ 4294967296
+  pub fits : c.registers.pc + size ≤ 4294967296
+  pub apart :
+      (value c.registers T.sp + 4 * words ≤ c.registers.pc)
+      ⊎ (c.registers.pc + size ≤ value c.registers T.sp)
+
+-- The call's frame: the link, the arguments' words and the word lent for the result, which is the
+-- last.
+abbrev pub in_frame : Cpu Registers → (words address : ℕ) → Bool
+in_frame c words a = leb (value c.registers T.sp) a && ltb a (value c.registers T.sp + 4 * words)
+
+abbrev pub in_lent : Cpu Registers → (words address : ℕ) → Bool
+in_lent c words a =
+    leb (value c.registers T.sp + 4 * words) (a + 4) && ltb a (value c.registers T.sp + 4 * words)
+
+-- What is left of the frame when the core is at `regs`: the part from sp up.
+abbrev pub in_rest : Cpu Registers → (words : ℕ) → Registers → (address : ℕ) → Bool
+in_rest c words regs a = leb (value regs T.sp) a && ltb a (value c.registers T.sp + 4 * words)
+
+-- An instruction from `regs` to `next` leaves sp or raises it, and a routine only ever pops its link.
+-- So sp never passes the caller's blocks, which may lie from the end of the arguments up.
+pub record Raises (c : Cpu Registers) (words : ℕ) (regs next : Registers) : Type 0 where
+  pub up : value regs T.sp ≤ value next T.sp
+  pub within : value next T.sp ≤ value c.registers T.sp + 4
+
+pub frame-memory : (c : Cpu Registers) (size words : ℕ)
+    → Called c size words
+    → (a : ℕ) → in_frame c words a ≡ true
+    → writable_mem a ≡ true
+frame-memory c size words called a h =
+    let s = value c.registers T.sp in
+    let low : s ≤ a = grind h in
+    let high : a < s + 4 * words = grind h in
+    subst (λ x. writable_mem x ≡ true) {x = s + (a - s)} {y = a} (omega low)
+      (called.in_sram (a - s) (omega (low, high)))
+
+-- `within` is what `Raises` keeps. sp is never below where it was at the call, `low`.
+pub rest-frame : (c : Cpu Registers) (words : ℕ) (regs : Registers)
+    → value c.registers T.sp ≤ value regs T.sp
+    → (a : ℕ) → in_rest c words regs a ≡ true
+    → in_frame c words a ≡ true
+rest-frame c words regs low a h = grind (h, low)
+
+pub lent-frame : (c : Cpu Registers) (words : ℕ)
+    → 1 ≤ words
+    → (a : ℕ) → in_lent c words a ≡ true
+    → in_frame c words a ≡ true
+lent-frame c words one a h = grind (h, one)
+
+-- ## Where an instruction lies
+
+-- These bytes lie at the program counter, inside the routine's `N` bytes of code.
+pub record Lies (before : Cpu Registers) (N : ℕ) (c : Cpu Registers) (ys : List ℕ) : Type 0 where
+  pub lies : lies_at c.bytes c.registers.pc ys
+  pub low : before.registers.pc ≤ c.registers.pc
+  pub high : c.registers.pc + count_bytes ys ≤ before.registers.pc + N
+
+-- The bytes `k` on, once the core is there.
+pub lies-on :
+    (before : Cpu Registers) (N : ℕ) (c d : Cpu Registers) (xs : List ℕ) (k : ℕ) (ys : List ℕ)
+    → Lies before N c xs
+    → d.bytes ≡ c.bytes
+    → take_n (count_bytes ys) (drop_n k xs) ≡ ys
+    → d.registers.pc ≡ c.registers.pc + k
+    → k + count_bytes ys ≤ count_bytes xs
+    → Lies before N d ys
+lies-on before N c d xs k ys code bytes cut here inside = record {
+  lies =
+      lies-piece c.bytes d.bytes c.registers.pc xs k ys d.registers.pc code.lies
+        (λ j _. rw bytes refl) cut here;
+  low = rw here (omega code.low);
+  high = rw here (omega (code.high, inside));
+}
+
+pub lies-as : (before : Cpu Registers) (N : ℕ) (c d : Cpu Registers) (ys : List ℕ)
+    → d ≡ c
+    → Lies before N c ys
+    → Lies before N d ys
+lies-as before N c d ys same code = subst (λ x. Lies before N x ys) (sym same) code
+
+-- An instruction that the encoder has, and that leaves PRIMASK as it was.
+abbrev pub straight : Inst → Bool
+straight i = encodable i && not (sets_mask i)
+
+-- ## The script
+
+pub data Script {rev : Revision} (before : Cpu Registers) (N words : ℕ) (sets : Option Bool)
+    (Along Goal : List DeviceEvent → State rev → Type 0)
+    : (did : Bool) → List DeviceEvent → State rev → Type 0 where
+  ends : {made : List DeviceEvent} {s : State rev}
+      → Goal made s
+      → Script before N words sets Along Goal true made s
+  -- An instruction that reads and writes only memory, and leaves PRIMASK as it was.
+  runs : {did : Bool} {made : List DeviceEvent} {s : State rev} (i : Inst) (e : Effect)
+      → encodable i ≡ true
+      → Lies before N s.cpu (encode i)
+      → execute i (entry_of i).size s.cpu.registers s.cpu.bytes ≡ some e
+      → e.registers.primask ≡ s.cpu.registers.primask
+      → Raises before words s.cpu.registers e.registers
+      → all (in_rest before words s.cpu.registers) e.reads ≡ true
+      → all (in_lent before words) e.writes ≡ true
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ after_effect e
+          → Script before N words sets Along Goal did made t)
+      → Script before N words sets Along Goal did made s
+  -- The one that sets PRIMASK.
+  masks : {made : List DeviceEvent} {s : State rev} (i : Inst) (e : Effect) (to : Bool)
+      → encodable i ≡ true
+      → Lies before N s.cpu (encode i)
+      → execute i (entry_of i).size s.cpu.registers s.cpu.bytes ≡ some e
+      → sets ≡ some to
+      → e.registers.primask ≡ to
+      → Raises before words s.cpu.registers e.registers
+      → all (in_rest before words s.cpu.registers) e.reads ≡ true
+      → all (in_lent before words) e.writes ≡ true
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ after_effect e
+          → Script before N words sets Along Goal true made t)
+      → Script before N words sets Along Goal false made s
+  -- A load through ip of a device, which may answer anything that fits.
+  loads : {made : List DeviceEvent} {s : State rev} (w : T.Width)
+      → Lies before N s.cpu (encode (T.load w T.r12 T.r12 0))
+      → readable_mem (value s.cpu.registers T.r12) ≡ false
+      → Along made s
+      → ((v : ℕ) (t : State rev)
+          → v < 256 ^ E.width_size w
+          → t.cpu ≡ record {
+            registers = assign (with_pc s.cpu.registers (s.cpu.registers.pc + 4)) T.r12 v;
+            bytes = s.cpu.bytes;
+          }
+          → Script before N words sets Along Goal true
+              (made ++ [ device_read (value s.cpu.registers T.r12) (E.width_size w) v ])
+              t)
+      → Script before N words sets Along Goal false made s
+  -- A store of r0 through ip to a device.
+  stores : {made : List DeviceEvent} {s : State rev} (w : T.Width)
+      → Lies before N s.cpu (encode (T.store w T.r0 T.r12 0))
+      → readable_mem (value s.cpu.registers T.r12) ≡ false
+      → value s.cpu.registers T.r0 < 256 ^ E.width_size w
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ record {
+            registers = with_pc s.cpu.registers (s.cpu.registers.pc + 4);
+            bytes = s.cpu.bytes;
+          }
+          → Script before N words sets Along Goal true
+              (made
+                ++ [ device_write
+                      (value s.cpu.registers T.r12)
+                      (E.width_size w)
+                      (value s.cpu.registers T.r0) ])
+              t)
+      → Script before N words sets Along Goal false made s
+
+-- A load through ip leaves sp, and so does a store.
+pub ip-level :
+    (regs : Registers) (p v : ℕ) → value (assign (with_pc regs p) T.r12 v) T.sp ≡ value regs T.sp
+unfolding value assign with_pc reg_number
+ip-level regs p v = refl
+
+pub pc-level : (regs : Registers) (p : ℕ) → value (with_pc regs p) T.sp ≡ value regs T.sp
+unfolding value with_pc
+pc-level regs p = refl
+
+-- With no exceptions, every run of the chip follows the script.
+mod _ {rev : Revision} {before : Cpu Registers} {N words : ℕ} (called : Called before N words)
+    (one : 1 ≤ words) where
+  readable-rest : (regs : Registers)
+      → value before.registers T.sp ≤ value regs T.sp
+      → (a : ℕ) → in_rest before words regs a ≡ true
+      → readable_mem a ≡ true
+  readable-rest regs low a h =
+      readable-of-writable a
+        (frame-memory before N words called a (rest-frame before words regs low a h))
+
+  writable-lent : (a : ℕ) → in_lent before words a ≡ true → writable_mem a ≡ true
+  writable-lent a h = frame-memory before N words called a (lent-frame before words one a h)
+
+  pub leads :
+      {sets : Option Bool} {Along Goal : List DeviceEvent → State rev → Type 0} {did : Bool}
+      {made : List DeviceEvent} {s : State rev}
+      → value before.registers T.sp ≤ value s.cpu.registers T.sp
+      → Script before N words sets Along Goal did made s
+      → Leads (chip rev) Along Goal made s
+  leads low (ends goal) = arrives goal
+  leads {made = made} {s = s} low (runs i e ok code ran _ raises reads writes along go) =
+      by-memory made s i e ok code.lies ran
+        (all-mono (in_rest before words s.cpu.registers) readable_mem
+          (readable-rest s.cpu.registers low) e.reads reads)
+        (all-mono (in_lent before words) writable_mem writable-lent e.writes writes) along
+        λ t is. leads (rw is (omega (low, raises.up))) (go t is)
+  leads {made = made} {s = s} low (masks i e _ ok code ran _ _ raises reads writes along go) =
+      by-memory made s i e ok code.lies ran
+        (all-mono (in_rest before words s.cpu.registers) readable_mem
+          (readable-rest s.cpu.registers low) e.reads reads)
+        (all-mono (in_lent before words) writable_mem writable-lent e.writes writes) along
+        λ t is. leads (rw is (omega (low, raises.up))) (go t is)
+  leads {made = made} {s = s} low (loads w code away along go) =
+      by-load made s w code.lies away along λ v t fits is.
+        leads (rw (is, ip-level s.cpu.registers (s.cpu.registers.pc + 4) v) low) (go v t fits is)
+  leads {made = made} {s = s} low (stores w code away fits along go) =
+      by-store made s w code.lies away fits along
+        λ t is. leads (rw (is, pc-level s.cpu.registers (s.cpu.registers.pc + 4)) low) (go t is)
+
+-- ## The same, from a state whose core is known only up to a path
+
+mod _ {rev : Revision} {before : Cpu Registers} {N words : ℕ} {sets : Option Bool}
+    {Along Goal : List DeviceEvent → State rev → Type 0} where
+  pub by-mask-at :
+      (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (i : Inst) (e : Effect)
+      → s.cpu ≡ c
+      → encodable i ≡ true
+      → sets ≡ some e.registers.primask
+      → Lies before N c (encode i)
+      → execute i (entry_of i).size c.registers c.bytes ≡ some e
+      → value c.registers T.sp ≡ value before.registers T.sp
+      → value e.registers T.sp ≡ value before.registers T.sp
+      → all (in_frame before words) e.reads ≡ true
+      → all (in_lent before words) e.writes ≡ true
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ after_effect e
+          → Script before N words sets Along Goal true made t)
+      → Script before N words sets Along Goal false made s
+  by-mask-at made s c i e is ok to code ran level stays reads writes along go =
+      masks i e e.registers.primask ok (lies-as before N c s.cpu (encode i) is code)
+        (subst (λ d. execute i (entry_of i).size d.registers d.bytes ≡ some e) (sym is) ran) to refl
+        (subst (λ d. Raises before words d.registers e.registers) (sym is)
+          (record { up = omega (level, stays); within = omega stays }))
+        (subst (λ d. all (in_rest before words d.registers) e.reads ≡ true) (sym is)
+          (all-mono (in_frame before words) (in_rest before words c.registers)
+            (λ a h. grind (h, level)) e.reads reads))
+        writes along go
+
+  -- An instruction that may raise sp.
+  pub by-raise-at :
+      {did : Bool} (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (i : Inst)
+      (e : Effect)
+      → s.cpu ≡ c
+      → straight i ≡ true
+      → Lies before N c (encode i)
+      → execute i (entry_of i).size c.registers c.bytes ≡ some e
+      → Raises before words c.registers e.registers
+      → all (in_rest before words c.registers) e.reads ≡ true
+      → all (in_lent before words) e.writes ≡ true
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ after_effect e
+          → Script before N words sets Along Goal did made t)
+      → Script before N words sets Along Goal did made s
+  by-raise-at made s c i e is ok code ran raises reads writes along go =
+      let parts = both_true (encodable i) (not (sets_mask i)) ok in
+      runs i e parts.0 (lies-as before N c s.cpu (encode i) is code)
+        (subst (λ d. execute i (entry_of i).size d.registers d.bytes ≡ some e) (sym is) ran)
+        (execute-mask i (entry_of i).size c.registers c.bytes e (not_true (sets_mask i) parts.1) ran
+          ∙ ap (λ d. d.registers.primask) (sym is))
+        (subst (λ d. Raises before words d.registers e.registers) (sym is) raises)
+        (subst (λ d. all (in_rest before words d.registers) e.reads ≡ true) (sym is) reads) writes
+        along go
+
+  -- One that leaves sp where it was at the call.
+  pub by-memory-at :
+      {did : Bool} (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (i : Inst)
+      (e : Effect)
+      → s.cpu ≡ c
+      → straight i ≡ true
+      → Lies before N c (encode i)
+      → execute i (entry_of i).size c.registers c.bytes ≡ some e
+      → value c.registers T.sp ≡ value before.registers T.sp
+      → value e.registers T.sp ≡ value before.registers T.sp
+      → all (in_frame before words) e.reads ≡ true
+      → all (in_lent before words) e.writes ≡ true
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ after_effect e
+          → Script before N words sets Along Goal did made t)
+      → Script before N words sets Along Goal did made s
+  by-memory-at made s c i e is ok code ran level stays reads writes along go =
+      by-raise-at made s c i e is ok code ran
+        (record { up = omega (level, stays); within = omega stays })
+        (all-mono (in_frame before words) (in_rest before words c.registers)
+          (λ a h. grind (h, level)) e.reads reads)
+        writes along go
+
+  pub by-load-at : (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (w : T.Width)
+      → s.cpu ≡ c
+      → Lies before N c (encode (T.load w T.r12 T.r12 0))
+      → readable_mem (value c.registers T.r12) ≡ false
+      → Along made s
+      → ((v : ℕ) (t : State rev)
+          → v < 256 ^ E.width_size w
+          → t.cpu ≡ record {
+            registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v;
+            bytes = c.bytes;
+          }
+          → Script before N words sets Along Goal true
+              (made ++ [ device_read (value c.registers T.r12) (E.width_size w) v ])
+              t)
+      → Script before N words sets Along Goal false made s
+  by-load-at made s c w is code away along go =
+      subst
+        (λ d.
+          s.cpu ≡ d
+          → Lies before N d (encode (T.load w T.r12 T.r12 0))
+          → readable_mem (value d.registers T.r12) ≡ false
+          → ((v : ℕ) (t : State rev)
+              → v < 256 ^ E.width_size w
+              → t.cpu ≡ record {
+                registers = assign (with_pc d.registers (d.registers.pc + 4)) T.r12 v;
+                bytes = d.bytes;
+              }
+              → Script before N words sets Along Goal true
+                  (made ++ [ device_read (value d.registers T.r12) (E.width_size w) v ]) t)
+          → Script before N words sets Along Goal false made s)
+        is (λ _ h a g. loads w h a along g) is code away go
+
+  pub by-store-at : (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (w : T.Width)
+      → s.cpu ≡ c
+      → Lies before N c (encode (T.store w T.r0 T.r12 0))
+      → readable_mem (value c.registers T.r12) ≡ false
+      → value c.registers T.r0 < 256 ^ E.width_size w
+      → Along made s
+      → ((t : State rev)
+          → t.cpu ≡ record { registers = with_pc c.registers (c.registers.pc + 4); bytes = c.bytes }
+          → Script before N words sets Along Goal true
+              (made
+                ++ [ device_write
+                      (value c.registers T.r12)
+                      (E.width_size w)
+                      (value c.registers T.r0) ])
+              t)
+      → Script before N words sets Along Goal false made s
+  by-store-at made s c w is code away fits along go =
+      subst
+        (λ d.
+          s.cpu ≡ d
+          → Lies before N d (encode (T.store w T.r0 T.r12 0))
+          → readable_mem (value d.registers T.r12) ≡ false
+          → value d.registers T.r0 < 256 ^ E.width_size w
+          → ((t : State rev)
+              → t.cpu ≡ record {
+                registers = with_pc d.registers (d.registers.pc + 4);
+                bytes = d.bytes;
+              }
+              → Script before N words sets Along Goal true
+                  (made
+                    ++ [ device_write (value d.registers T.r12) (E.width_size w)
+                          (value d.registers T.r0) ])
+                  t)
+          → Script before N words sets Along Goal false made s)
+        is (λ _ h a f g. stores w h a f along g) is code away fits go

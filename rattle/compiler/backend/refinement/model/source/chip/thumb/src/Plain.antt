@@ -1,0 +1,324 @@
+-- Where the chip is plain: flash and SRAM answer as memory, and nothing that the clock tree
+-- settles on its own is pending (chip-model's `State.plain`). It holds out of reset, and every
+-- step that writes none of RCC, PWR and FLASH keeps it: the devices' own steps, inputs and
+-- outputs, the core's memory steps, and its reads and writes of other devices. So from reset
+-- to the first such write, every step of the processor is a step of the chip (`progress`).
+--
+-- chip-model proves in Lean that each of the platform's trees keeps it (`step_plain` and the
+-- others, translated); `ensures-results` turns such a proof into one about each way the tree
+-- ends under the profile, which is what the device machine's `after` lists.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌, map
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Chip.Config.Profile use Policy-admits
+from ChipBridge.Bridge use inputs, pop, reading, settle, size_of
+use ChipBridge.H5.{h5, wiring, zeros}
+from ChipBridge.Results use results, upto
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write, is_access
+from RattleBaremetal.Machine use false≢true
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use decode
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use code_bytes, step
+use ChipThumb.Chip.{Among, Core, Idle, Resets, State, Step, done, event, load, memory, store}
+use ChipThumb.Memory.{readable_mem}
+use ChipThumb.View.{InMemory, progress}
+from Stm32h5.Platform use
+    Lean-Tree, of_policy, of_size, of_tree, platform, power_on, profile, to_word
+from Stm32h5Lean.Base.Explicit use El, Ω, ∀ᵖ_elim, ≡ᵖ_elim
+from Stm32h5Lean.Base.Data use Bool-coded
+from Stm32h5Lean.Base.Logic use Eqᵖ
+from Stm32h5Lean.Base.NatLaws use ble_of_le
+from Stm32h5Lean.Chip.Config.Profile use Policy-always-con, Policy-may-con, Policy-never-con
+from Stm32h5Lean.Chip.Machine.Device use
+    DevTree-Yields, DevTree-Yields-any, DevTree-Yields-choice, DevTree-Yields-emit, DevTree-Yields-ret
+from Stm32h5Lean.Chip.Machine.Ensures use DevTree-Ensures
+from Stm32h5Lean.Chip.Machine.Request use DevReq-any-con, DevReq-choice-con, DevReq-emit-con
+from Stm32h5Lean.Chip.Machine.Tree use Tree-ask-con, Tree-ret-con, Tree-stuck-con
+from Stm32h5Lean.Init.Prelude use
+    BitVec-of_nat-nat, BitVec-to_nat, BitVec-to_nat-nat, BitVec-to_nat-nat_eq, List-cons-con,
+    List-nil-con, Nat-le_of_ble-eq_true, PUnit-unit
+from Stm32h5Lean.Stm32h5.Config use Choice, Choice-coded, Revision, Revision-profile-nat
+from Stm32h5Lean.Stm32h5.Platform.Platform use platform-nat_eq
+from Stm32h5Lean.Stm32h5.Platform.State use
+    Event, Event-coded, Input, Stm32h5-State, closed-6a083793ede6, reset-nat_eq
+from Stm32h5Lean.Stm32h5.Proofs.Plain use
+    State-in_clock_regs, State-in_clock_regs-nat, State-in_clock_regs-nat_eq, State-input-plain,
+    State-load-plain, State-mem_ok_of_plain, State-plain,
+    State-plain-reset, State-step_plain, State-store-plain
+
+-- ## Lists
+
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every P [] = Unit
+Every P (x ∷ xs) = P x × Every P xs
+
+pub every-among : {A : Type 0} (P : A → Type 0) (xs : List A) (x : A) → Every P xs → Among x xs → P x
+every-among P [] x e m = absurd m
+every-among P (y ∷ ys) x e (inl same) = subst P same e.0
+every-among P (y ∷ ys) x e (inr m) = every-among P ys x e.1 m
+
+pub every-append : {A : Type 0} (P : A → Type 0) (xs ys : List A) → Every P xs → Every P ys
+    → Every P (xs ++ ys)
+every-append P [] ys e f = f
+every-append P (x ∷ xs) ys e f = (e.0, every-append P xs ys e.1 f)
+
+pub among-append : {A : Type 0} (x : A) (xs ys : List A) → Among x (xs ++ ys)
+    → Among x xs ⊎ Among x ys
+among-append x [] ys m = inr m
+among-append x (y ∷ ys') ys (inl same) = inl (inl same)
+among-append x (y ∷ ys') ys (inr m) =
+  elim (among-append x ys' ys m) [ | inl here ↦ inl (inr here) | inr there ↦ inr there ]
+
+every-upto : {A : Type 0} (P : A → Type 0) (n : ℕ) (g : ℕ → List A)
+    → ((m : ℕ) → m ≤ n → Every P (g m)) → Every P (upto n g)
+every-upto P zero g h = h zero omega
+every-upto P (suc n) g h =
+  every-append P (upto n g) (g (suc n)) (every-upto P n g (λ m le. h m omega)) (h (suc n) omega)
+
+every-cond : {A : Type 0} (P : A → Type 0) (b : Bool) (xs : List A) → (b ≡ true → Every P xs)
+    → Every P (cond b xs [])
+every-cond P true xs h = h refl
+every-cond P false xs h = tt
+
+-- ## From the Lean model's `Ensures` to each way that a tree ends
+
+-- A way of ending that some result `a` of the Lean tree gives, which satisfies `Q`.
+abbrev pub Got : {α β : Type 0} → (α → β) → (α → Ω) → List Event × β → Type 0
+Got f Q r = (a : _) × (f a ≡ r.1) × El (Q a)
+
+every-map : {α β : Type 0} (f : α → β) (Q : α → Ω) (e : Event) (xs : List (List Event × β))
+    → Every (Got f Q) xs → Every (Got f Q) (map (λ r. (e ∷ r.0, r.1)) xs)
+every-map f Q e [] h = tt
+every-map f Q e (x ∷ xs) h = (h.0, every-map f Q e xs h.1)
+
+admits-same : (x : Stm32h5Lean.Chip.Config.Profile.Policy) (b : Bool)
+    → Policy-admits (of_policy x) b ≡ Stm32h5Lean.Chip.Config.Profile.Policy-admits x b
+unfolding Policy-admits
+admits-same Policy-never-con false = refl
+admits-same Policy-never-con true = refl
+admits-same Policy-may-con false = refl
+admits-same Policy-may-con true = refl
+admits-same Policy-always-con false = refl
+admits-same Policy-always-con true = refl
+
+abbrev pub Yields : {α : Type 0} → Revision → Lean-Tree α → Stm32h5Lean.Init.Prelude.List Event → α
+    → Type 0
+Yields {α} rev t es a =
+  DevTree-Yields {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄
+  {α = α} (Revision-profile-nat rev) t es a
+
+pub ensures-every : {α β : Type 0} (rev : Revision) (f : α → β) (Q : α → Ω) (t : Lean-Tree α)
+    → ((es : _) (a : α) → Yields rev t es a → El (Q a))
+    → Every (Got f Q) (results (profile rev) (of_tree f t))
+ensures-every rev f Q (Tree-ret-con a) h = ((a, refl, h List-nil-con a
+  (DevTree-Yields-ret {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄)), tt)
+ensures-every rev f Q (Tree-stuck-con w) h = tt
+ensures-every rev f Q (Tree-ask-con (DevReq-any-con bound) k) h =
+  every-upto (Got f Q) bound (λ n. results (profile rev) (of_tree f (k n)))
+    (λ n le. ensures-every rev f Q (k n)
+      (λ es a y. h es a
+        (DevTree-Yields-any {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄
+          (Nat-le_of_ble-eq_true n bound (ble_of_le le)) y)))
+ensures-every rev f Q (Tree-ask-con (DevReq-choice-con c) k) h =
+  let side : (b : Bool) → Every (Got f Q) (cond (Policy-admits (profile rev c) b)
+      (results (profile rev) (of_tree f (k b))) []) =
+    λ b. every-cond (Got f Q) (Policy-admits (profile rev c) b)
+      (results (profile rev) (of_tree f (k b)))
+      (λ ok. ensures-every rev f Q (k b)
+        (λ es a y. h es a
+          (DevTree-Yields-choice {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄
+            (sym (admits-same (Revision-profile-nat rev c) b) ∙ ok) y))) in
+  every-append (Got f Q) _ _ (side false) (side true)
+ensures-every rev f Q (Tree-ask-con (DevReq-emit-con e) k) h =
+  every-map f Q e (results (profile rev) (of_tree f (k PUnit-unit)))
+    (ensures-every rev f Q (k PUnit-unit)
+      (λ es a y. h (List-cons-con e es) a
+        (DevTree-Yields-emit {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄ y)))
+
+pub ensures-results : {α β : Type 0} (rev : Revision) (f : α → β) (Q : α → Ω) (t : Lean-Tree α)
+    → DevTree-Ensures {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄ {α = α}
+        (Revision-profile-nat rev) t Q
+    → Every (Got f Q) (results (profile rev) (of_tree f t))
+ensures-results rev f Q t h =
+  ensures-every rev f Q t (λ es a y. ∀ᵖ_elim _ _ (∀ᵖ_elim _ _ (∀ᵖ_elim _ _ h.out es) a) y.out)
+
+-- ## Each event keeps the devices plain
+
+abbrev pub Calm : Stm32h5-State × List ℕ → Type 0
+Calm d = State-plain d.0 ≡ true
+
+abbrev Stays : Stm32h5-State → Ω
+Stays d = Eqᵖ Bool (State-plain d) true
+
+calm-of-got : (r : List Event × Stm32h5-State) → Got (λ d. d) Stays r → State-plain r.1 ≡ true
+calm-of-got r g =
+  subst (λ x. State-plain x ≡ true) g.1 (≡ᵖ_elim Bool Bool-coded (State-plain g.0) true g.2)
+
+settle-calm : (rev : Revision) (q : List ℕ) (rs : List (List Event × Stm32h5-State))
+    (mid : Stm32h5-State × List ℕ) → Every (Got (λ d. d) Stays) rs
+    → Among mid (settle platform (profile rev) (wiring rev) q rs) → Calm mid
+settle-calm rev q [] mid e m = absurd m
+settle-calm rev q (r ∷ rs) mid e (inl same) =
+  subst (λ x. State-plain x ≡ true) (ap (λ x. x.0) same) (calm-of-got r e.0)
+settle-calm rev q (r ∷ rs) mid e (inr m) = settle-calm rev q rs mid e.1 m
+
+tick-calm : (rev : Revision) (d mid : (h5 rev).State) → Calm d
+    → Among mid ((h5 rev).after d device_tick) → Calm mid
+tick-calm rev d mid h m =
+  let ensures = subst (λ P. DevTree-Ensures {C = Choice} ⦃cC = Choice-coded⦄ {E = Event}
+      ⦃cE = Event-coded⦄ {α = Stm32h5-State} (Revision-profile-nat rev) (P.step d.0) Stays)
+    platform-nat_eq (State-step_plain (Revision-profile-nat rev) d.0 h) in
+  settle-calm rev d.1 _ mid (ensures-results rev (λ x. x) Stays _ ensures) m
+
+inputs-calm : (rev : Revision) (d mid : (h5 rev).State) (xs : List Input) → Calm d
+    → Among mid (inputs platform (profile rev) (wiring rev) d.0 d.1 xs) → Calm mid
+inputs-calm rev d mid [] h m = absurd m
+inputs-calm rev d mid (x ∷ xs) h m =
+  let ensures = subst (λ P. DevTree-Ensures {C = Choice} ⦃cC = Choice-coded⦄ {E = Event}
+      ⦃cE = Event-coded⦄ {α = Stm32h5-State} (Revision-profile-nat rev) (P.input d.0 x) Stays)
+    platform-nat_eq (State-input-plain (Revision-profile-nat rev) d.0 h x) in
+  elim (among-append mid _ _ m) [
+    | inl here ↦ settle-calm rev d.1 _ mid (ensures-results rev (λ y. y) Stays _ ensures) here
+    | inr there ↦ inputs-calm rev d mid xs h there
+  ]
+
+cond-among : {A : Type 0} (b : Bool) (xs : List A) (x : A) → Among x (cond b xs []) → Among x xs
+cond-among true xs x m = m
+cond-among false xs x m = absurd m
+
+one-calm : (s : Stm32h5-State) (q : List ℕ) (mid : Stm32h5-State × List ℕ) → State-plain s ≡ true
+    → Among mid [ (s, q) ] → Calm mid
+one-calm s q mid h (inl same) = subst (λ x. State-plain x ≡ true) (ap (λ x. x.0) same) h
+one-calm s q mid h (inr m) = absurd m
+
+pop-calm : (rev : Revision) (s : Stm32h5-State) (c : ℕ) (q : List ℕ) (mid : (h5 rev).State)
+    → State-plain s ≡ true → Among mid (pop platform (profile rev) (wiring rev) s c q) → Calm mid
+pop-calm rev s c [] mid h m = absurd m
+pop-calm rev s c (x ∷ rest) mid h m = one-calm s rest mid h (cond-among (eqb x c) _ mid m)
+
+abbrev Loaded : Type 0
+Loaded = closed-6a083793ede6
+
+reading-calm : (rev : Revision) (z v : ℕ) (q : List ℕ)
+    (rs : List (List Event × (ℕ × Stm32h5-State))) (mid : (h5 rev).State)
+    → Every (Got {α = Loaded} (λ r. (BitVec-to_nat r.0, r.1)) (λ x. Stays x.1)) rs
+    → Among mid (reading platform (profile rev) (wiring rev) z v q rs) → Calm mid
+reading-calm rev z v q [] mid e m = absurd m
+reading-calm rev z v q (r ∷ rs) mid e m =
+  elim (among-append mid _ _ m) [
+    | inl here ↦
+      let g = e.0 in
+      let calm : State-plain r.1.1 ≡ true =
+          subst (λ x. State-plain x ≡ true) (ap (λ x. x.1) g.1)
+            (≡ᵖ_elim Bool Bool-coded (State-plain g.0.1) true g.2) in
+      one-calm r.1.1 (q ++ map (wiring rev).encode r.0) mid calm
+        (cond-among (eqb (r.1.0 % 256 ^ z) v) [ (r.1.1, q ++ map (wiring rev).encode r.0) ] mid
+          here)
+    | inr there ↦ reading-calm rev z v q rs mid e.1 there
+  ]
+
+read-calm : (rev : Revision) (d mid : (h5 rev).State) (a z v : ℕ) → Calm d
+    → Among mid ((h5 rev).after d (device_read a z v)) → Calm mid
+read-calm rev d mid a z v h m =
+  let ensures = subst (λ P. DevTree-Ensures {C = Choice} ⦃cC = Choice-coded⦄ {E = Event}
+      ⦃cE = Event-coded⦄ {α = Loaded} (Revision-profile-nat rev)
+      (P.load d.0 (to_word a) (of_size (size_of z)))
+      (λ x. Stays x.1))
+    platform-nat_eq
+    (State-load-plain (Revision-profile-nat rev) d.0 h (to_word a) (of_size (size_of z))) in
+  reading-calm rev z v d.1 _ mid
+    (ensures-results {α = Loaded} rev (λ r. (BitVec-to_nat r.0, r.1)) (λ x. Stays x.1) _ ensures)
+    (cond-among _ _ mid m)
+
+-- A write keeps the devices plain if its address is none of the registers that `plain` reads.
+abbrev pub leaves_clocks : ℕ → Type 0
+leaves_clocks a = State-in_clock_regs-nat (BitVec-to_nat-nat (to_word a)) ≡ false
+
+leaves-lean : (a : ℕ) → leaves_clocks a → State-in_clock_regs (BitVec-to_nat (to_word a)) ≡ false
+leaves-lean a free =
+  subst (λ g. State-in_clock_regs (g 32 (to_word a)) ≡ false) (sym BitVec-to_nat-nat_eq)
+    (subst (λ f. f (BitVec-to_nat-nat (to_word a)) ≡ false) (sym State-in_clock_regs-nat_eq) free)
+
+write-calm : (rev : Revision) (d mid : (h5 rev).State) (a z v : ℕ) → leaves_clocks a → Calm d
+    → Among mid ((h5 rev).after d (device_write a z v)) → Calm mid
+write-calm rev d mid a z v free h m =
+  let ensures = subst (λ P. DevTree-Ensures {C = Choice} ⦃cC = Choice-coded⦄ {E = Event}
+      ⦃cE = Event-coded⦄ {α = Stm32h5-State} (Revision-profile-nat rev)
+      (P.store d.0 (to_word a) (of_size (size_of z)) (to_word v)) Stays)
+    platform-nat_eq
+    (State-store-plain (Revision-profile-nat rev) d.0 h (to_word a) (of_size (size_of z))
+      (to_word v) (leaves-lean a free)) in
+  settle-calm rev d.1 _ mid (ensures-results rev (λ x. x) Stays _ ensures) (cond-among _ _ mid m)
+
+event-calm : (rev : Revision) (e : DeviceEvent) → is_access e ≡ false → (d mid : (h5 rev).State)
+    → Calm d → Among mid ((h5 rev).after d e) → Calm mid
+event-calm rev (device_read a z v) na d mid h m = absurd (false≢true (sym na))
+event-calm rev (device_write a z v) na d mid h m = absurd (false≢true (sym na))
+event-calm rev device_tick na d mid h m = tick-calm rev d mid h m
+event-calm rev (device_input c) na d mid h m = inputs-calm rev d mid ((wiring rev).decode c) h m
+event-calm rev (device_output c) na d mid h m = pop-calm rev d.0 c d.1 mid h m
+
+pub idle-calm : (rev : Revision) (d last : (h5 rev).State) → Idle rev d last → Calm d → Calm last
+idle-calm rev d last done h = h
+idle-calm rev d last (event e na m rest) h = idle-calm rev _ last rest (event-calm rev e na d _ h m)
+
+-- ## The chip
+
+abbrev pub Plain : {rev : Revision} → State rev → Type 0
+Plain s = Calm s.dev
+
+-- Accesses none of which writes RCC, PWR or FLASH.
+abbrev pub LeavesClocks : List DeviceEvent → Type 0
+LeavesClocks [] = Unit
+LeavesClocks (device_write a z v ∷ rest) = leaves_clocks a × LeavesClocks rest
+LeavesClocks (_ ∷ rest) = LeavesClocks rest
+
+core-calm : (rev : Revision) (s : State rev) (accesses : List DeviceEvent) (t : State rev)
+    → Calm s.dev → LeavesClocks accesses → Core rev s accesses t → Calm t.dev
+core-calm rev s accesses t h free (memory m same acc) = subst Calm (sym same) h
+core-calm rev s accesses t h free (load a z v l acc) =
+  read-calm rev s.dev t.dev a z v h l.after
+core-calm rev s accesses t h free (store a z v l acc) =
+  write-calm rev s.dev t.dev a z v (subst LeavesClocks acc free).0 h l.after
+
+-- Every step that writes none of RCC, PWR and FLASH keeps the chip plain.
+pub step-plain : {rev : Revision} (s : State rev) (accesses : List DeviceEvent) (t : State rev)
+    → Plain s → LeavesClocks accesses → Step rev s accesses t → Plain t
+step-plain {rev} s accesses t h free st =
+  core-calm rev (record { cpu = s.cpu; dev = st.settled }) accesses t
+    (idle-calm rev s.dev st.settled st.idles h) free st.core
+
+pub power_on-calm : (rev : Revision) → State-plain (power_on rev zeros zeros) ≡ true
+power_on-calm rev =
+  subst (λ R. State-plain (R rev (λ a. BitVec-of_nat-nat 8 (zeros a)) (λ a. BitVec-of_nat-nat 8 (zeros a))
+      (λ _. false)) ≡ true)
+    reset-nat_eq
+    (State-plain-reset rev (λ a. BitVec-of_nat-nat 8 (zeros a)) (λ a. BitVec-of_nat-nat 8 (zeros a))
+      (λ _. false))
+
+reset-calm : (rev : Revision) (d : (h5 rev).State) → Among d [ (power_on rev zeros zeros, []) ]
+    → Calm d
+reset-calm rev d m = one-calm (power_on rev zeros zeros) [] d (power_on-calm rev) m
+
+-- The chip is plain out of reset.
+pub reset-plain : {rev : Revision} (flash : ℕ → Option ℕ) (s : State rev) → Resets rev flash s
+    → Plain s
+reset-plain {rev} flash s r = reset-calm rev s.dev r.devices
+
+-- WS2's progress from a plain state: the chip takes the processor's step, with no access.
+pub progress-plain : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → ((a : ℕ) → in_range image.code a ≡ true → readable_mem a ≡ true)
+    → (s : State rev) → Plain s
+    → decode (code_bytes image) s.cpu.registers.pc ≡ decode s.cpu.bytes s.cpu.registers.pc
+    → (c' : Cpu Registers) → step image (plain readable writable) s.cpu ≡ some c'
+    → Step rev s [] (record { cpu = c'; dev = s.dev })
+progress-plain image readable writable rights code s h same c' ran =
+  progress image readable writable rights code s (State-mem_ok_of_plain s.dev.0 h) same c' ran

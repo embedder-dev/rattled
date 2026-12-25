@@ -1,0 +1,522 @@
+-- The routines' calls on the H5 chip as the shared core's calling convention sees them
+-- (`RattleCoreRefinement.Convention`, for the plug-in `thumb`). At entry, `IsStart` puts the
+-- arguments in the words above the link and the place for the result above them, inside the
+-- setting's stack. Where the stack is SRAM and the routine's code lies apart from it, that is the
+-- frame that `Device` and `Interrupts` ask for (`Called`), and the frame's words are the arguments.
+-- At the return, what a routine leaves (`Returned`) is `HasReturned` for an `i32` result whose
+-- little-endian bytes are the result's word, and memory may become it (`MayBecome`), since the only
+-- word that a routine writes is the result's, which the caller lent.
+--
+-- A system call answers with a signed word (`routine_result_on`), `i32` on `thumbv8m_main`. A device
+-- read's answer `v` is `from_bits i32 v`, whose bits give back `v` in the read's event.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Platform use device_view, fits_word, is_word_or_less, read_event
+from RattleBaremetalH5.Device use ReadAlong, ReadGoal, WriteAlong, WriteGoal, read-runs, write-runs
+from RattleBaremetalH5.Interrupts use MaskAlong, MaskGoal, RestoreAlong, RestoreGoal, mask-runs-chip, restore-runs-chip
+from RattleBaremetalH5.Leads use Leads
+from RattleBaremetalH5.Ways use Called
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use Returned, mask_insts, restore_insts
+from RattleCoreMachine.Machine use bytes_of
+from RattleCoreMachine.Ops use fp, sp, word32
+from RattleCoreMachine.Plugin use machine_of
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Convention use
+    HasReturned, Holds, IsStart, core_abi, padded, result_place, type_size
+from RattleCoreRefinement.Representing use FitsWord, byte_of, holds_of_represents, represented_size, written-inside
+from RattleCoreRefinement.Values use AsWord, IsWordSized, Represents
+from RattleFunction.Agreement use Encodes, IsPublic, MayBecome
+from RattleFunction.Processor use Cpu, Encoding, Routine, Setting, system_call
+from RattleFunction.Operations use routine_result_on
+from RattleFunction.Simulation use is_kept
+use RattleDenotation.Operations as O
+from RattleDenotation.Platform use Event, replied, requested
+from RattleIntegers.Integer use pos, positive_part
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLanguage.Proofs.Value use fits-from_bits, fits_iff, to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, Ty, i16, i32, i64, i8, i128, u128, u16, u32, u64, u8
+from RattleLanguage.Target use signed_word, thumbv8m_main
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Provenance, Value, fits, from_bits, int, max_value
+from RattleMemory.Memory use Memory
+from RattleThumb.RoundTrip use lies_at
+use RattleThumb.Inst as T
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.State use Registers, value
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.Chip.{State, chip}
+use ChipThumb.Memory.{readable_mem, writable_mem}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+-- ## The setting
+
+-- The stack is SRAM, below 2^32.
+pub record StackInSram (setting : Setting) : Type 0 where
+  pub writable : (address : ℕ) → in_range setting.stack address ≡ true → writable_mem address ≡ true
+  pub below : end_of setting.stack ≤ 4294967296
+
+-- A routine's `size` bytes of code from `at`: below 2^32 and apart from the stack.
+pub record CodeApart (setting : Setting) (at size : ℕ) : Type 0 where
+  pub fits : at + size ≤ 4294967296
+  pub apart : (end_of setting.stack ≤ at) ⊎ (at + size ≤ setting.stack.start)
+
+-- The target that WS1's Thumb verdict gives.
+abbrev pub OnThumb : Setting → Type 0
+OnThumb setting = setting.program.declarations.target ≡ thumbv8m_main
+
+pub signed-word-thumb : signed_word thumbv8m_main ≡ i32
+signed-word-thumb = refl
+
+pub fits-thumb : (setting : Setting) → OnThumb setting → FitsWord setting.program.declarations word32
+fits-thumb setting on = record {
+    is_little = ap (λ t. t.endianness) on;
+    pointer_is_word = ap RattleLanguage.Target.word_bytes on }
+
+-- ## Words of the frame
+
+-- An integer that fits a word takes a word of the frame.
+pub word-padded :
+    (declarations : Declarations) (ty : IntTy) → IsWordSized word32 ty
+    → padded word32 (type_size declarations (scalar (Ty.int ty))) ≡ 4
+word-padded declarations u8 _ = refl
+word-padded declarations u16 _ = refl
+word-padded declarations u32 _ = refl
+word-padded declarations i8 _ = refl
+word-padded declarations i16 _ = refl
+word-padded declarations i32 _ = refl
+word-padded declarations u64 never = absurd (grind_qf only never)
+word-padded declarations i64 never = absurd (grind_qf only never)
+word-padded declarations u128 never = absurd (grind_qf only never)
+word-padded declarations i128 never = absurd (grind_qf only never)
+
+-- An integer of a type that fits a word is below 2^32, as `read-call` and the others ask.
+pub max-word : (ty : IntTy) → IsWordSized word32 ty → positive_part (max_value ty) < 4294967296
+max-word u8 _ = omega
+max-word u16 _ = omega
+max-word u32 _ = omega
+max-word i8 _ = omega
+max-word i16 _ = omega
+max-word i32 _ = omega
+max-word u64 never = absurd (grind_qf only never)
+max-word i64 never = absurd (grind_qf only never)
+max-word u128 never = absurd (grind_qf only never)
+max-word i128 never = absurd (grind_qf only never)
+
+pub fits-word : (ty : IntTy) (n : ℕ) → IsWordSized word32 ty → fits ty (pos n) ≡ true → n < 4294967296
+fits-word ty n sized fit = omega (((fits_iff ty (pos n)).0 fit).1, max-word ty sized)
+
+-- A frame word that passes a whole number below 2^32 holds it.
+pub word-holds :
+    (ty : IntTy) (n word : ℕ) → AsWord word32 word (int ty (pos n)) → IsWordSized word32 ty → n < 4294967296
+    → word ≡ n
+word-holds ty n word passed sized small = passed sized ∙ omega (small)
+
+pub frame-at : (bytes : ℕ → ℕ) (n x y : ℕ) → W.read bytes x 4 ≡ n → x ≡ y → W.read bytes y 4 ≡ n
+frame-at bytes n x y h e = subst (λ a. W.read bytes a 4 ≡ n) e h
+
+-- The frame from the link to the top of the result's place, `words` words, is in SRAM and apart
+-- from the code.
+pub called-of :
+    (setting : Setting) (c : Cpu Registers) (size words : ℕ)
+    → StackInSram setting → CodeApart setting c.registers.pc size
+    → setting.stack.start ≤ value c.registers T.sp
+    → value c.registers T.sp + 4 * words ≤ end_of setting.stack
+    → Called c size words
+called-of setting c size words sram code low high =
+    let a = value c.registers T.sp in
+    record {
+      in_sram = λ i lt. sram.writable (a + i) (grind (low, high, lt));
+      room = omega (high, sram.below);
+      fits = code.fits;
+      apart =
+        elim code.apart [
+          inl below ↦ inl (omega (high, below))
+        | inr above ↦ inr (omega (low, above)) ] }
+
+-- ## Entries
+
+mod _ (setting : Setting) (Stands : Encoding) (is_private : ℕ → Bool) where
+  -- `device_read A z`: the link, `A`, `z` and the result's word.
+  pub read-entry :
+      (c : Cpu Registers) (ty ty' : IntTy) (A z : ℕ)
+      → IsStart thumb setting c Stands is_private (system_call "device_read") [ int ty (pos A), int ty' (pos z) ]
+      → IsWordSized word32 ty → IsWordSized word32 ty' → A < 4294967296 → z < 4294967296
+      → StackInSram setting → CodeApart setting c.registers.pc 70
+      → Called c 70 4
+        × (W.read c.bytes (value c.registers T.sp + 4) 4 ≡ A)
+        × (W.read c.bytes (value c.registers T.sp + 8) 4 ≡ z)
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  read-entry c ty ty' A z start sized sized' small small' sram code =
+      let d = setting.program.declarations in
+      let args = start.has_arguments in
+      let p1 = word-padded d ty sized in
+      let p2 = word-padded d ty' sized' in
+      let top = start.has_result_place.is_above.1 in
+      (called-of setting c 70 4 sram code start.is_in_stack (omega (top, p1, p2)),
+       word-holds ty A _ args.1 sized small,
+       frame-at c.bytes z _ _ (word-holds ty' z _ args.2.1 sized' small') (omega (p1)))
+
+  -- `device_write A z V`: the link, `A`, `z`, `V` and the result's word.
+  pub write-entry :
+      (c : Cpu Registers) (ty ty' ty'' : IntTy) (A z V : ℕ)
+      → IsStart thumb setting c Stands is_private (system_call "device_write")
+          [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+      → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+      → A < 4294967296 → z < 4294967296 → V < 4294967296
+      → StackInSram setting → CodeApart setting c.registers.pc 86
+      → Called c 86 5
+        × (W.read c.bytes (value c.registers T.sp + 4) 4 ≡ A)
+        × (W.read c.bytes (value c.registers T.sp + 8) 4 ≡ z)
+        × (W.read c.bytes (value c.registers T.sp + 12) 4 ≡ V)
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  write-entry c ty ty' ty'' A z V start sized sized' sized'' small small' small'' sram code =
+      let d = setting.program.declarations in
+      let args = start.has_arguments in
+      let p1 = word-padded d ty sized in
+      let p2 = word-padded d ty' sized' in
+      let p3 = word-padded d ty'' sized'' in
+      let top = start.has_result_place.is_above.1 in
+      (called-of setting c 86 5 sram code start.is_in_stack (omega (top, p1, p2, p3)),
+       word-holds ty A _ args.1 sized small,
+       frame-at c.bytes z _ _ (word-holds ty' z _ args.2.1 sized' small') (omega (p1)),
+       frame-at c.bytes V _ _ (word-holds ty'' V _ args.2.2.1 sized'' small'') (omega (p1, p2)))
+
+  -- `mask_interrupts`: the link and the result's word.
+  pub mask-entry :
+      (c : Cpu Registers)
+      → IsStart thumb setting c Stands is_private (system_call "mask_interrupts") []
+      → StackInSram setting → CodeApart setting c.registers.pc 24
+      → Called c 24 2
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  mask-entry c start sram code =
+      let top = start.has_result_place.is_above.1 in
+      called-of setting c 24 2 sram code start.is_in_stack (omega (top))
+
+  -- `restore_interrupts m`: the link, `m` and the result's word.
+  pub restore-entry :
+      (c : Cpu Registers) (ty : IntTy) (m : ℕ)
+      → IsStart thumb setting c Stands is_private (system_call "restore_interrupts") [ int ty (pos m) ]
+      → IsWordSized word32 ty → m < 4294967296
+      → StackInSram setting → CodeApart setting c.registers.pc 30
+      → Called c 30 3 × (W.read c.bytes (value c.registers T.sp + 4) 4 ≡ m)
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  restore-entry c ty m start sized small sram code =
+      let p1 = word-padded setting.program.declarations ty sized in
+      let top = start.has_result_place.is_above.1 in
+      (called-of setting c 30 3 sram code start.is_in_stack (omega (top, p1)),
+       word-holds ty m _ start.has_arguments.1 sized small)
+
+  -- ## The calls on the chip, from `IsStart`
+
+  pub read-call :
+      {rev : Revision} (s : State rev) (ty ty' : IntTy) (A z : ℕ)
+      → IsStart thumb setting s.cpu Stands is_private (system_call "device_read") [ int ty (pos A), int ty' (pos z) ]
+      → IsWordSized word32 ty → IsWordSized word32 ty' → A < 4294967296 → z < 4294967296
+      → StackInSram setting → CodeApart setting s.cpu.registers.pc 70
+      → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb read_insts)
+      → is_word_or_less z ≡ true → readable_mem A ≡ false
+      → Leads (chip rev) (ReadAlong s.cpu.registers.pc A z) (ReadGoal s.cpu A z) [] s
+  read-call {rev} s ty ty' A z start sized sized' small small' sram code here word away =
+      let e = read-entry s.cpu ty ty' A z start sized sized' small small' sram code in
+      subst (λ x. Leads (chip rev) (ReadAlong s.cpu.registers.pc x z) (ReadGoal s.cpu x z) [] s) e.1
+        (subst (λ y. Leads (chip rev) (ReadAlong s.cpu.registers.pc (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4) y)
+                   (ReadGoal s.cpu (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4) y) [] s) e.2
+           (read-runs s e.0 here (rw (e.2) word) (rw (e.1) away)))
+
+  pub write-call :
+      {rev : Revision} (s : State rev) (ty ty' ty'' : IntTy) (A z V : ℕ)
+      → IsStart thumb setting s.cpu Stands is_private (system_call "device_write")
+          [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+      → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+      → A < 4294967296 → z < 4294967296 → V < 4294967296
+      → StackInSram setting → CodeApart setting s.cpu.registers.pc 86
+      → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb write_insts)
+      → is_word_or_less z ≡ true → readable_mem A ≡ false → V < 256 ^ z
+      → Leads (chip rev) (WriteAlong s.cpu.registers.pc A z V) (WriteGoal s.cpu A z V) [] s
+  write-call {rev} s ty ty' ty'' A z V start sized sized' sized'' small small' small'' sram code here word away fits =
+      let e = write-entry s.cpu ty ty' ty'' A z V start sized sized' sized'' small small' small'' sram code in
+      let B = s.cpu.bytes in
+      let a = value s.cpu.registers T.sp in
+      subst (λ x. Leads (chip rev) (WriteAlong s.cpu.registers.pc x z V) (WriteGoal s.cpu x z V) [] s) e.1
+        (subst (λ y. Leads (chip rev) (WriteAlong s.cpu.registers.pc (W.read B (a + 4) 4) y V)
+                   (WriteGoal s.cpu (W.read B (a + 4) 4) y V) [] s) e.2
+           (subst (λ u. Leads (chip rev) (WriteAlong s.cpu.registers.pc (W.read B (a + 4) 4) (W.read B (a + 8) 4) u)
+                      (WriteGoal s.cpu (W.read B (a + 4) 4) (W.read B (a + 8) 4) u) [] s) e.3
+              (write-runs s e.0 here (rw (e.2) word) (rw (e.1) away) (rw (e.2, e.3) fits))))
+
+  pub mask-call :
+      {rev : Revision} (s : State rev)
+      → IsStart thumb setting s.cpu Stands is_private (system_call "mask_interrupts") []
+      → StackInSram setting → CodeApart setting s.cpu.registers.pc 24
+      → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb mask_insts)
+      → Leads (chip rev) (MaskAlong s.cpu.registers.pc) (MaskGoal s.cpu) [] s
+  mask-call s start sram code here = mask-runs-chip s (mask-entry s.cpu start sram code) here
+
+  pub restore-call :
+      {rev : Revision} (s : State rev) (ty : IntTy) (m : ℕ)
+      → IsStart thumb setting s.cpu Stands is_private (system_call "restore_interrupts") [ int ty (pos m) ]
+      → IsWordSized word32 ty → m < 4294967296
+      → StackInSram setting → CodeApart setting s.cpu.registers.pc 30
+      → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb restore_insts)
+      → Leads (chip rev) (RestoreAlong s.cpu.registers.pc) (RestoreGoal s.cpu) [] s
+  restore-call s ty m start sized small sram code here =
+      restore-runs-chip s (restore-entry s.cpu ty m start sized small sram code).0 here
+
+-- ## Returns
+
+-- The same value over bytes that agree where its layout has them.
+pub holds-on :
+    (declarations : Declarations) (Stands : Encoding) (v : Value) (f g : ℕ → ℕ)
+    → (held : Holds declarations Stands v f) → ((i : ℕ) → i < held.layout.size → f i ≡ g i)
+    → Holds declarations Stands v g
+holds-on declarations Stands v f g held same = record {
+    layout = held.layout;
+    nans = held.nans;
+    bytes = held.bytes;
+    has_layout = held.has_layout;
+    encodes = held.encodes;
+    each = λ i lt. subst (Stands (held.bytes i)) (same i lt) (held.each i lt) }
+
+-- What the devices see of a trace that goes on.
+pub device_view-append : (xs ys : List Event) → device_view (xs ++ ys) ≡ device_view xs ++ device_view ys
+device_view-append [] ys = refl
+device_view-append (replied t it ∷ rest) ys = rw (device_view-append rest ys) (grind)
+device_view-append (requested t it ∷ rest) ys = device_view-append rest ys
+device_view-append (other ∷ rest) ys = device_view-append rest ys
+
+-- A read's event, from MIR's answer `from_bits i32 v`, is the read that the chip made.
+pub read-answer : (A z v : ℕ) → v < 4294967296 → read_event [ A, z ] (from_bits i32 v) ≡ [ device_read A z v ]
+read-answer A z v small = rw (to_bits-from_bits i32 v small) refl
+
+-- After a routine whose memory is its start's with one word written (each goal's `Returned.writes`):
+-- every byte outside that word is as it was, and every byte is still below 256.
+pub word-only :
+    (bytes now : ℕ → ℕ) (q word : ℕ) → ((x : ℕ) → now x ≡ W.write bytes q 4 word x)
+    → ((x : ℕ) → (x < q) ⊎ (q + 4 ≤ x) → now x ≡ bytes x)
+      × ((x : ℕ) → bytes x < 256 → now x < 256)
+unfolding W.write
+word-only bytes now q word writes =
+    (λ x outside. writes x ∙ RattleBaremetalH5.Code.write-outside bytes q 4 word x outside,
+     λ x small. rw (writes x) (grind (small)))
+
+-- PRIMASK's bit as the answer of `mask_interrupts`.
+pub bit-represents :
+    (Describes : Provenance → Type 0) (memory : Memory) (m : Bool)
+    → Represents word32 (IsPublic Describes memory) (E.bit m) (int i32 (pos (E.bit m)))
+unfolding E.bit
+bit-represents Describes memory true = (refl, refl, refl)
+bit-represents Describes memory false = (refl, refl, refl)
+
+mod _ (setting : Setting) (on : OnThumb setting) (Describes : Provenance → Type 0) (memory : Memory) where
+  -- Back with `word` in the result's place, which `result` is as a word: the convention's return.
+  pub returns-word :
+      (routine : Routine) (arguments : List Value) (start now : Cpu Registers) (masked : Bool) (word : ℕ)
+      (result : Value)
+      → Represents word32 (IsPublic Describes memory) word result
+      → Returned start masked
+          (W.write start.bytes (result_place thumb setting start routine arguments).start 4 word) now
+      → HasReturned thumb setting start (Encodes Describes memory) routine arguments result now
+  unfolding
+      RattleArmv8m.Expand.reg RattleArmv8m.Plugin.code_address RattleThumbMachine.Step.program_counter
+      RattleCoreMachine.Machine.view value
+  returns-word routine arguments start now masked word result represents back =
+      let d = setting.program.declarations in
+      let q = (result_place thumb setting start routine arguments).start in
+      let held = holds_of_represents d word32 (fits-thumb setting on) Describes memory word result represents in
+      let small : held.layout.size ≤ 4 =
+          rw (held.has_layout) at (represented_size d (fits-thumb setting on) word result represents) in
+      record {
+        has_result =
+          holds-on d (Encodes Describes memory) result (byte_of word) _ held
+            (λ i lt. sym (back.writes (q + i) ∙ written-inside start.bytes q 4 word i (omega (lt, small))));
+        is_back = back.is_back;
+        pops = back.pops sp;
+        keeps_frame = back.pops fp;
+        keeps = back.keeps }
+
+  -- What memory may become: the routine wrote only the result's word, which the caller lent.
+  pub only-result :
+      (routine : Routine) (arguments : List Value) (start : Cpu Registers) (bytes : ℕ → ℕ) (word : ℕ)
+      → 4 ≤ (result_place thumb setting start routine arguments).size
+      → ((x : ℕ) → bytes x ≡ W.write start.bytes (result_place thumb setting start routine arguments).start 4 word x)
+      → MayBecome setting (is_kept (machine_of thumb (core_abi thumb)) setting routine arguments start)
+          memory start.bytes memory bytes
+  only-result routine arguments start bytes word wide writes = record {
+      same_addresses = λ id block found _. (block, found, refl, refl);
+      same_stack_blocks = λ id. refl;
+      same_private_bytes = λ x kept _.
+        let r = result_place thumb setting start routine arguments in
+        writes x ∙ RattleBaremetalH5.Code.write-outside start.bytes r.start 4 word x (grind (kept, wide)) }
+
+  -- ## Each routine's return
+
+  -- A read's answer, `from_bits i32 v`, in its word.
+  pub read-returns :
+      (start now : Cpu Registers) (ty ty' : IntTy) (A z v : ℕ)
+      → IsWordSized word32 ty → IsWordSized word32 ty' → v < 4294967296
+      → Returned start start.registers.primask (W.write start.bytes (value start.registers T.sp + 12) 4 v) now
+      → HasReturned thumb setting start (Encodes Describes memory) (system_call "device_read")
+          [ int ty (pos A), int ty' (pos z) ] (int i32 (from_bits i32 v)) now
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "device_read")
+               [ int ty (pos A), int ty' (pos z) ] start)
+            memory start.bytes memory now.bytes
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  read-returns start now ty ty' A z v sized sized' small back =
+      let d = setting.program.declarations in
+      let args = [ int ty (pos A), int ty' (pos z) ] in
+      let routine = system_call "device_read" in
+      let place : (result_place thumb setting start routine args).start ≡ value start.registers T.sp + 12 =
+          rw (word-padded d ty sized, word-padded d ty' sized') (omega) in
+      let back' = subst (λ q. Returned start start.registers.primask (W.write start.bytes q 4 v) now) (sym place) back in
+      let represents : Represents word32 (IsPublic Describes memory) v (int i32 (from_bits i32 v)) =
+          (fits-from_bits i32 v small, sym (to_bits-from_bits i32 v small), refl) in
+      (returns-word routine args start now _ v (int i32 (from_bits i32 v)) represents back',
+       only-result routine args start now.bytes v (omega) (λ x. back'.writes x))
+
+  -- A write's answer, 0.
+  pub write-returns :
+      (start now : Cpu Registers) (ty ty' ty'' : IntTy) (A z V : ℕ)
+      → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+      → Returned start start.registers.primask (W.write start.bytes (value start.registers T.sp + 16) 4 0) now
+      → HasReturned thumb setting start (Encodes Describes memory) (system_call "device_write")
+          [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ] (int i32 (pos 0)) now
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "device_write")
+               [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ] start)
+            memory start.bytes memory now.bytes
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  write-returns start now ty ty' ty'' A z V sized sized' sized'' back =
+      let d = setting.program.declarations in
+      let args = [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ] in
+      let routine = system_call "device_write" in
+      let place : (result_place thumb setting start routine args).start ≡ value start.registers T.sp + 16 =
+          rw (word-padded d ty sized, word-padded d ty' sized', word-padded d ty'' sized'') (omega) in
+      let back' = subst (λ q. Returned start start.registers.primask (W.write start.bytes q 4 0) now) (sym place) back in
+      (returns-word routine args start now _ 0 (int i32 (pos 0)) (refl, refl, refl) back',
+       only-result routine args start now.bytes 0 (omega) (λ x. back'.writes x))
+
+  -- Masking's answer, PRIMASK's old value.
+  pub mask-returns :
+      (start now : Cpu Registers)
+      → Returned start true (W.write start.bytes (value start.registers T.sp + 4) 4 (E.bit start.registers.primask)) now
+      → HasReturned thumb setting start (Encodes Describes memory) (system_call "mask_interrupts") []
+          (int i32 (pos (E.bit start.registers.primask))) now
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "mask_interrupts") [] start)
+            memory start.bytes memory now.bytes
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  mask-returns start now back =
+      let routine = system_call "mask_interrupts" in
+      let b = E.bit start.registers.primask in
+      let place : (result_place thumb setting start routine []).start ≡ value start.registers T.sp + 4 = omega in
+      let back' = subst (λ q. Returned start true (W.write start.bytes q 4 b) now) (sym place) back in
+      (returns-word routine [] start now true b (int i32 (pos b)) (bit-represents Describes memory start.registers.primask) back',
+       only-result routine [] start now.bytes b (omega) (λ x. back'.writes x))
+
+  -- Restoring's answer, 0.
+  pub restore-returns :
+      (start now : Cpu Registers) (ty : IntTy) (m : ℕ) (masked : Bool)
+      → IsWordSized word32 ty
+      → Returned start masked (W.write start.bytes (value start.registers T.sp + 8) 4 0) now
+      → HasReturned thumb setting start (Encodes Describes memory) (system_call "restore_interrupts")
+          [ int ty (pos m) ] (int i32 (pos 0)) now
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "restore_interrupts")
+               [ int ty (pos m) ] start)
+            memory start.bytes memory now.bytes
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  restore-returns start now ty m masked sized back =
+      let args = [ int ty (pos m) ] in
+      let routine = system_call "restore_interrupts" in
+      let place : (result_place thumb setting start routine args).start ≡ value start.registers T.sp + 8 =
+          rw (word-padded setting.program.declarations ty sized) (omega) in
+      let back' = subst (λ q. Returned start masked (W.write start.bytes q 4 0) now) (sym place) back in
+      (returns-word routine args start now masked 0 (int i32 (pos 0)) (refl, refl, refl) back',
+       only-result routine args start now.bytes 0 (omega) (λ x. back'.writes x))
+
+  -- ## From each routine's goal on the chip
+
+  -- Back from `read-call`: MIR's answer `from_bits i32 v`, whose event is the read made.
+  pub read-goal :
+      {rev : Revision} (start : Cpu Registers) (ty ty' : IntTy) (A z : ℕ) (made : List DeviceEvent) (s : State rev)
+      → IsWordSized word32 ty → IsWordSized word32 ty' → is_word_or_less z ≡ true
+      → ReadGoal start A z made s
+      → (v : ℕ) × (made ≡ read_event [ A, z ] (from_bits i32 v))
+        × HasReturned thumb setting start (Encodes Describes memory) (system_call "device_read")
+            [ int ty (pos A), int ty' (pos z) ]
+            (routine_result_on thumbv8m_main (O.system_call "device_read" [ int ty (pos A), int ty' (pos z) ])
+               (from_bits i32 v))
+            s.cpu
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "device_read")
+               [ int ty (pos A), int ty' (pos z) ] start)
+            memory start.bytes memory s.cpu.bytes
+  read-goal start ty ty' A z made s sized sized' word goal =
+      let v = goal.0 in
+      let small : v < 4294967296 = omega (fits_word z v word goal.1) in
+      let back = read-returns start s.cpu ty ty' A z v sized sized' small goal.3 in
+      (v, goal.2 ∙ sym (read-answer A z v small), back.0, back.1)
+
+  -- Back from `write-call`: MIR's answer 0.
+  pub write-goal :
+      {rev : Revision} (start : Cpu Registers) (ty ty' ty'' : IntTy) (A z V : ℕ) (made : List DeviceEvent)
+      (s : State rev)
+      → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+      → WriteGoal start A z V made s
+      → (made ≡ [ device_write A z V ])
+        × HasReturned thumb setting start (Encodes Describes memory) (system_call "device_write")
+            [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+            (routine_result_on thumbv8m_main
+               (O.system_call "device_write" [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]) (pos 0))
+            s.cpu
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "device_write")
+               [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ] start)
+            memory start.bytes memory s.cpu.bytes
+  write-goal start ty ty' ty'' A z V made s sized sized' sized'' goal =
+      let back = write-returns start s.cpu ty ty' ty'' A z V sized sized' sized'' goal.1 in
+      (goal.0, back.0, back.1)
+
+  -- Back from `mask-call`: MIR's answer PRIMASK's old value.
+  pub mask-goal :
+      {rev : Revision} (start : Cpu Registers) (made : List DeviceEvent) (s : State rev)
+      → MaskGoal start made s
+      → (made ≡ [])
+        × HasReturned thumb setting start (Encodes Describes memory) (system_call "mask_interrupts") []
+            (routine_result_on thumbv8m_main (O.system_call "mask_interrupts" [])
+               (pos (E.bit start.registers.primask)))
+            s.cpu
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "mask_interrupts") [] start)
+            memory start.bytes memory s.cpu.bytes
+        × (s.cpu.registers.primask ≡ true)
+  mask-goal start made s goal =
+      let back = mask-returns start s.cpu goal.1 in
+      (goal.0, back.0, back.1, goal.1.sets_mask)
+
+  -- Back from `restore-call`: MIR's answer 0.
+  pub restore-goal :
+      {rev : Revision} (start : Cpu Registers) (ty : IntTy) (m : ℕ) (made : List DeviceEvent) (s : State rev)
+      → IsWordSized word32 ty
+      → RestoreGoal start made s
+      → (made ≡ [])
+        × HasReturned thumb setting start (Encodes Describes memory) (system_call "restore_interrupts")
+            [ int ty (pos m) ]
+            (routine_result_on thumbv8m_main (O.system_call "restore_interrupts" [ int ty (pos m) ]) (pos 0))
+            s.cpu
+        × MayBecome setting
+            (is_kept (machine_of thumb (core_abi thumb)) setting (system_call "restore_interrupts")
+               [ int ty (pos m) ] start)
+            memory start.bytes memory s.cpu.bytes
+        × (s.cpu.registers.primask ≡ eqb (W.read start.bytes (value start.registers T.sp + 4) 4 % 2) 1)
+  restore-goal start ty m made s sized goal =
+      let back = restore-returns start s.cpu ty m _ sized goal.1 in
+      (goal.0, back.0, back.1, goal.1.sets_mask)

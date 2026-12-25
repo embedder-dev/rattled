@@ -1,0 +1,459 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Marks in MIR, which say where the code after them came from.
+//!
+//! The specializer and the core's generator are proved, and carry no positions. So the debug
+//! information comes from a second build of the program, whose crates' functions have marks between
+//! their statements. That build only gives positions: nothing of it goes in the image.
+//!
+//! In a crate's MIR a mark is storage of a type of its own, which has no fields. The specializer keeps
+//! all storage, and this has no size, so it changes little about what gets inlined. Once the program is
+//! specialized, each mark becomes an assignment of a static's address, which the generator makes into
+//! an op with the mark's id in it.
+
+use base::{ItemId, Name};
+use codegen::Named;
+use link_baremetal_lines::{Function as Lined, Place};
+use mir::{
+    ArmBuf, Body, BodyBuf, Declaration, Entry, Function, Generics, List, Local, Operand, PackedDeclaration,
+    PackedFunction, Repr, Rvalue, Statement, Term, TermBuf, Ty, TypeDefinition,
+};
+use std::collections::HashMap;
+
+/// Where the code after a mark came from: a function, by its number in the list of all that have
+/// lines, and a place in its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub function: usize,
+    pub place: Place,
+}
+
+#[derive(Default)]
+pub struct Marks {
+    ids: Vec<ItemId>,
+    all: HashMap<ItemId, Mark>,
+}
+
+impl Marks {
+    fn add(&mut self, mark: Mark) -> ItemId {
+        // No crate has this name, since it isn't an identifier.
+        let id = ItemId::root("a mark").child(&format!("{}", self.ids.len()));
+        self.ids.push(id);
+        self.all.insert(id, mark);
+        id
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn get(&self, id: ItemId) -> Option<Mark> {
+        self.all.get(&id).copied()
+    }
+
+    /// The marks' types.
+    pub fn declarations(&self) -> Vec<Named<PackedDeclaration>> {
+        let no_fields: [List<'_, Ty>; 1] = [List::empty()];
+        let definition = PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+            generics: Generics { parameter_count: 0, terms: List::empty() },
+            variants: List::new(&no_fields),
+            repr: Repr::default(),
+            hides_niche: false,
+        }));
+        self.ids.iter().map(|id| Named::new(*id, Name::new("a mark"), definition.clone())).collect()
+    }
+}
+
+/// The function with its marks, which are added to `marks`, or `None` if `lined` is for other MIR.
+/// `insists` says that it is inlined whatever it starts with.
+pub fn marked(
+    packed: &PackedFunction,
+    lined: &Lined,
+    number: usize,
+    insists: bool,
+    marks: &mut Marks,
+) -> Option<PackedFunction> {
+    let function = packed.get();
+    if !matches!(function.entry, Entry::Start) || lined.starts.is_empty() || count(function.body) != lined.statements {
+        return None;
+    }
+    let function = packed.get();
+    let Generics { parameter_count, terms } = function.generics;
+    let mut variables: Vec<Ty> = function.variables.collect();
+    let mut marker = Marker {
+        lined,
+        number,
+        pointer: (function.parameters.len() + variables.len()) as Local,
+        first_term: parameter_count + terms.len() as u32,
+        own: Vec::new(),
+        marks,
+        statement: 0,
+        run: 0,
+        is_due: true,
+        last: None,
+    };
+    let body = marker.body(function.body, !insists);
+
+    let mut all = TermBuf::new();
+    for term in terms {
+        all.push(&term);
+    }
+    for id in &marker.own {
+        all.push(&Term::Named(*id, List::empty()));
+    }
+    variables.push(Ty::NonNull);
+    Some(PackedFunction::new(&Function {
+        generics: Generics { parameter_count, terms: all.as_list() },
+        parameters: function.parameters,
+        result: function.result,
+        variables: List::new(&variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    }))
+}
+
+fn count(body: Body<'_>) -> u32 {
+    let mut total = 0;
+    for statement in body {
+        total += 1;
+        match statement {
+            Statement::WithStorage(_, _, inner)
+            | Statement::WithWitness(_, _, _, _, inner)
+            | Statement::Block(inner)
+            | Statement::Loop(inner) => total += count(inner),
+            Statement::Cond(_, first, second) => total += count(first) + count(second),
+            Statement::Switch(_, arms, last) => {
+                for arm in arms {
+                    total += count(arm.body);
+                }
+                total += count(last);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+struct Marker<'l, 'm> {
+    lined: &'l Lined,
+    number: usize,
+    /// The local that each mark's storage sets.
+    pointer: Local,
+    /// The term of the function's first mark, and all its marks.
+    first_term: u32,
+    own: Vec<ItemId>,
+    marks: &'m mut Marks,
+    /// The next statement's number, and that of its run in `lined.starts`.
+    statement: u32,
+    run: usize,
+    /// The code before may be another function's or from another line, so the next statement needs a mark.
+    is_due: bool,
+    last: Option<Place>,
+}
+
+impl Marker<'_, '_> {
+    fn body(&mut self, body: Body<'_>, may_ask: bool) -> BodyBuf {
+        let statements: Vec<Statement<'_>> = body.collect();
+        // The specializer sees a test of a call's result only if nothing comes between. It also inlines
+        // more of a function that starts with a test of its first parameter's variant. So nothing before
+        // `unmarked` gets a mark, and the test's bodies do. `may_ask` is for a function's own body.
+        let mut unmarked = if may_ask { test_end(&statements, 0, None) } else { 0 };
+        let mut ends = Vec::new();
+        for (k, statement) in statements.iter().enumerate() {
+            ends.push(match statement {
+                Statement::Call(result, ..) => test_end(&statements, k + 1, Some(*result)),
+                _ => 0,
+            });
+        }
+
+        let mut out = BodyBuf::new();
+        for (k, statement) in statements.into_iter().enumerate() {
+            let place = self.next_place();
+            let is_wanted = self.is_due || self.last != Some(place);
+            if is_wanted && k >= unmarked && !matches!(statement, Statement::Exit(_)) {
+                self.mark(place, &mut out);
+            }
+            unmarked = unmarked.max(ends[k]);
+            self.statement(statement, &mut out);
+        }
+        out
+    }
+
+    fn next_place(&mut self) -> Place {
+        let starts = &self.lined.starts;
+        while self.run + 1 < starts.len() && starts[self.run + 1].0 <= self.statement {
+            self.run += 1;
+        }
+        self.statement += 1;
+        starts[self.run].1
+    }
+
+    fn mark(&mut self, place: Place, out: &mut BodyBuf) {
+        let term = self.first_term + self.own.len() as u32;
+        self.own.push(self.marks.add(Mark { function: self.number, place }));
+        out.push(&Statement::WithStorage(self.pointer, Ty::Term(term), Body::empty()));
+        self.is_due = false;
+        self.last = Some(place);
+    }
+
+    /// A body that may not run right after the code before it.
+    fn apart(&mut self, body: Body<'_>) -> BodyBuf {
+        self.is_due = true;
+        self.body(body, false)
+    }
+
+    fn statement(&mut self, statement: Statement<'_>, out: &mut BodyBuf) {
+        match statement {
+            Statement::WithStorage(local, ty, inner) => {
+                let mut inner = self.body(inner, false);
+                out.push_storage(local, ty, &mut inner);
+            }
+            Statement::WithWitness(table, id, terms, variables, inner) => {
+                let inner = self.apart(inner);
+                out.push(&Statement::WithWitness(table, id, terms, variables, inner.as_body()));
+            }
+            Statement::Block(inner) => {
+                let mut inner = self.body(inner, false);
+                out.push_block(&mut inner);
+            }
+            Statement::Loop(inner) => {
+                let mut inner = self.apart(inner);
+                out.push_loop(&mut inner);
+            }
+            Statement::Cond(test, first, second) => {
+                let mut first = self.apart(first);
+                let mut second = self.apart(second);
+                out.push_cond(test, &mut first, &mut second);
+            }
+            Statement::Switch(test, arms, last) => {
+                let mut buffer = ArmBuf::new();
+                for arm in arms {
+                    let mut inner = self.apart(arm.body);
+                    buffer.push_arm(arm.keys, &mut inner);
+                }
+                let mut last = self.apart(last);
+                out.push_switch(test, &mut buffer, &mut last);
+            }
+            Statement::Call(..) => out.push(&statement),
+            other => {
+                out.push(&other);
+                return;
+            }
+        }
+        self.is_due = true;
+    }
+}
+
+/// If the statements from `start` on only test `result`, or a variant in memory, the index after the
+/// test, and otherwise 0.
+fn test_end(statements: &[Statement<'_>], start: usize, result: Option<Local>) -> usize {
+    let mut tested: Vec<Local> = result.into_iter().collect();
+    for k in start..statements.len() {
+        match &statements[k] {
+            Statement::Assign(to, Rvalue::Operand(Operand::Copy(it)) | Rvalue::VariantOf(Operand::Copy(it)))
+                if tested.contains(it) =>
+            {
+                tested.push(*to);
+            }
+            Statement::Assign(to, Rvalue::VariantAt(_)) => tested.push(*to),
+            Statement::Store(..) => {}
+            Statement::Cond(Operand::Copy(it), ..) | Statement::Switch(Operand::Copy(it), ..) if tested.contains(it) => {
+                return k + 1;
+            }
+            _ => return 0,
+        }
+    }
+    0
+}
+
+/// A specialized function with an assignment of a static's address in place of each mark, which has the
+/// mark's id.
+pub fn shown(packed: &PackedFunction, marks: &Marks) -> PackedFunction {
+    let function = packed.get();
+    let first = function.generics.parameter_count;
+    let mut ids = Vec::new();
+    for term in function.generics.terms {
+        ids.push(match term {
+            Term::Named(id, _) if marks.get(id).is_some() => Some(id),
+            _ => None,
+        });
+    }
+    let mark_of = |ty: Ty| match ty {
+        Ty::Term(it) => ids.get(it.checked_sub(first)? as usize).copied().flatten(),
+        _ => None,
+    };
+    let mut body = BodyBuf::new();
+    show(function.body, &mark_of, &mut body);
+    let function = packed.get();
+    PackedFunction::new(&Function { body: body.as_body(), ..function })
+}
+
+fn show<F: Fn(Ty) -> Option<ItemId>>(body: Body<'_>, mark_of: &F, out: &mut BodyBuf) {
+    let inside = |body: Body<'_>| {
+        let mut inner = BodyBuf::new();
+        show(body, mark_of, &mut inner);
+        inner
+    };
+    for statement in body {
+        match statement {
+            Statement::WithStorage(local, ty, inner) => match mark_of(ty) {
+                Some(id) => {
+                    out.push(&Statement::Assign(local, Rvalue::StaticPointer(id)));
+                    show(inner, mark_of, out);
+                }
+                None => out.push_storage(local, ty, &mut inside(inner)),
+            },
+            Statement::WithWitness(table, id, terms, variables, inner) => {
+                out.push(&Statement::WithWitness(table, id, terms, variables, inside(inner).as_body()));
+            }
+            Statement::Block(inner) => out.push_block(&mut inside(inner)),
+            Statement::Loop(inner) => out.push_loop(&mut inside(inner)),
+            Statement::Cond(test, first, second) => out.push_cond(test, &mut inside(first), &mut inside(second)),
+            Statement::Switch(test, arms, last) => {
+                let mut buffer = ArmBuf::new();
+                for arm in arms {
+                    buffer.push_arm(arm.keys, &mut inside(arm.body));
+                }
+                out.push_switch(test, &mut buffer, &mut inside(last));
+            }
+            other => out.push(&other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mir::{FunctionRef, GenericArg};
+
+    const U32: Ty = Ty::Int(mir::IntTy::U32);
+
+    fn place(line: u32) -> Place {
+        Place { line, column: 5 }
+    }
+
+    fn lined(statements: u32, starts: &[(u32, u32)]) -> Lined {
+        let starts = starts.iter().map(|it| (it.0, place(it.1))).collect();
+        Lined { id: ItemId::root("f"), file: 0, place: place(1), statements, starts }
+    }
+
+    fn function(body: &BodyBuf) -> PackedFunction {
+        PackedFunction::new(&Function {
+            generics: Generics { parameter_count: 0, terms: List::empty() },
+            parameters: List::empty(),
+            result: U32,
+            variables: List::new(&[U32, Ty::Bool]),
+            entry: Entry::Start,
+            body: body.as_body(),
+        })
+    }
+
+    fn set(local: Local, number: u64) -> Statement<'static> {
+        Statement::Assign(local, Rvalue::Operand(Operand::Constant(U32, number)))
+    }
+
+    fn call(result: Local) -> Statement<'static> {
+        let none: List<'static, GenericArg> = List::empty();
+        Statement::Call(result, FunctionRef::Function(ItemId::root("g"), none), List::empty())
+    }
+
+    fn body(statements: Vec<Statement<'_>>) -> BodyBuf {
+        let mut body = BodyBuf::new();
+        for statement in &statements {
+            body.push(statement);
+        }
+        body
+    }
+
+    /// The function's statements, in order, once its marks are assignments: each mark as its line, and
+    /// every other statement as a dot, with brackets around each body inside.
+    fn outline(packed: &PackedFunction, marks: &Marks) -> String {
+        let mut text = String::new();
+        add_outline(shown(packed, marks).get().body, marks, &mut text);
+        text
+    }
+
+    fn add_outline(body: Body<'_>, marks: &Marks, text: &mut String) {
+        for statement in body {
+            let inner = match statement {
+                Statement::Assign(_, Rvalue::StaticPointer(id)) => {
+                    text.push_str(&format!("{}", marks.get(id).unwrap().place.line));
+                    continue;
+                }
+                Statement::Cond(_, first, second) => vec![first, second],
+                Statement::Loop(body) | Statement::Block(body) | Statement::WithStorage(_, _, body) => vec![body],
+                _ => Vec::new(),
+            };
+            text.push_str(".");
+            for body in inner {
+                text.push_str("(");
+                add_outline(body, marks, text);
+                text.push_str(")");
+            }
+        }
+    }
+
+    fn mark(statements: Vec<Statement<'_>>, count: u32, starts: &[(u32, u32)]) -> String {
+        let mut marks = Marks::default();
+        let packed = marked(&function(&body(statements)), &lined(count, starts), 0, false, &mut marks);
+        outline(&packed.unwrap(), &marks)
+    }
+
+    #[test]
+    fn each_new_line_gets_a_mark() {
+        let statements = vec![set(0, 1), set(0, 2), set(0, 3), Statement::Return(Operand::Copy(0))];
+        assert_eq!(mark(statements, 4, &[(0, 7), (2, 8), (3, 9)]), "7..8.9.");
+    }
+
+    #[test]
+    fn what_follows_a_call_gets_one_too() {
+        assert_eq!(mark(vec![call(0), set(0, 1), set(0, 2)], 3, &[(0, 7)]), "7.7..");
+    }
+
+    #[test]
+    fn a_test_of_a_call_s_result_stays_next_to_it() {
+        let (first, second) = (body(vec![set(0, 1)]), body(vec![set(0, 2)]));
+        let test = |local| Statement::Cond(Operand::Copy(local), first.as_body(), second.as_body());
+        let starts = [(0, 7), (1, 8), (2, 9)];
+        assert_eq!(mark(vec![call(1), test(1), set(0, 3)], 5, &starts), "7..(9.)(9.)9.");
+        // This one tests something else.
+        assert_eq!(mark(vec![call(0), test(1), set(0, 3)], 5, &starts), "7.8.(9.)(9.)9.");
+    }
+
+    #[test]
+    fn a_test_of_the_first_parameter_is_marked_only_if_the_function_insists() {
+        let (first, second) = (body(vec![set(0, 1)]), body(vec![set(0, 2)]));
+        let test = Statement::Cond(Operand::Copy(1), first.as_body(), second.as_body());
+        let shape = mir::Place { pointer: Operand::Copy(0), ty: U32, projections: List::empty() };
+        let packed = function(&body(vec![Statement::Assign(1, Rvalue::VariantAt(shape)), test]));
+        let lined = lined(4, &[(0, 7), (2, 8)]);
+        for (insists, expected) in [(false, "..(8.)(8.)"), (true, "7..(8.)(8.)")] {
+            let mut marks = Marks::default();
+            let packed = marked(&packed, &lined, 0, insists, &mut marks).unwrap();
+            assert_eq!(outline(&packed, &marks), expected);
+        }
+    }
+
+    #[test]
+    fn a_loop_and_what_follows_it_get_marks() {
+        let inner = body(vec![set(0, 1), Statement::Exit(0)]);
+        let statements = vec![set(0, 0), Statement::Loop(inner.as_body()), set(0, 2)];
+        assert_eq!(mark(statements, 5, &[(0, 7)]), "7..(7..)7.");
+    }
+
+    #[test]
+    fn storage_keeps_the_rest_of_its_scope() {
+        let inner = body(vec![set(0, 1), set(0, 2)]);
+        assert_eq!(mark(vec![Statement::WithStorage(0, U32, inner.as_body())], 3, &[(0, 7), (2, 8)]), "7.(.8.)");
+    }
+
+    #[test]
+    fn lines_for_other_mir_are_refused() {
+        let packed = function(&body(vec![set(0, 1), set(0, 2)]));
+        let mut marks = Marks::default();
+        assert!(marked(&packed, &lined(3, &[(0, 7)]), 0, false, &mut marks).is_none());
+        assert!(marked(&packed, &lined(2, &[]), 0, false, &mut marks).is_none());
+        assert!(marks.is_empty());
+    }
+}

@@ -1,0 +1,144 @@
+-- What a verdict on one core with interrupt handlers says of the specialized program.
+--
+-- `OnCore` has the source answer every run of the new program. So the chip theorem's premises about
+-- the new program follow from the verdict on the source, and what the theorem says the image does is
+-- what the source's core allows.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalClaim.Claim use KeepsClaim
+from RattleBaremetalClaim.Handlers use IsExplainedOnCore
+from RattleBaremetalHandlers.Awake use AwakeSteps, core_steps
+from RattleBaremetalHandlers.Sound use SoundOnCore
+from RattleBaremetalSpecialized.Explained use keeps_at
+from RattleBaremetalSpecialized.OnCore use StandsFor, run_on_core
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleInterrupts.Core use Chip, Core, CoreSteps, Frame, MayEndOnCore, StartsOnCore, Vectors
+from RattleInterrupts.Preemptive use IsCorrectOnCore, ReturnsUnmasked, handler_call, handler_calls
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use faulted, halted, is_asleep, running, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleSpecializer.Specialized use AreSpecialized
+from RattleTrees.Node use ret
+from native.List use get_elem?, length
+from std.Bool use Bool, false
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_prop
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A handler is called with no arguments.
+have_no_ids : (handlers : ℕ → Option FunctionId) (line : ℕ) (handler : Invocation)
+    → handler_calls handlers line ≡ some handler
+    → HasNoIds handler
+have_no_ids handlers line handler = by_entry (handlers line)
+  where
+    by_entry : (it : Option FunctionId)
+        → elim it [ some handler ↦ some (handler_call handler) | none ↦ none ] ≡ some handler
+        → HasNoIds handler
+    by_entry (some it) is = subst HasNoIds (some-injective (handler_call it) handler is) λ _. refl
+    by_entry none never = absurd (none-ne-some handler never)
+
+mod _ {κ μ} {source : Program} {functions : Functions}
+    (specialized : AreSpecialized source functions)
+    (ignore_ids : CallsIgnoreIds source.system_calls) (chip : Chip)
+    (handlers : ℕ → Option FunctionId) (main : FunctionId) {claim : Claim {κ, μ}}
+    (correct : IsCorrectOnCore source chip (handler_calls handlers) main claim) where
+  abbrev new : Program
+  new = with_functions source functions
+
+  abbrev vectors : Vectors
+  vectors = handler_calls handlers
+
+  never_faulted :
+      (trace : List Event) → MayEndOnCore source chip vectors (main_call main) faulted trace → ⊥
+  never_faulted trace ends = ∥∥₁_elim (correct.ends_well faulted trace ends) ⊥_prop λ it. it.lower
+
+  answers : {first last : Core} (starts : StartsOnCore new chip vectors (main_call main) first)
+      → AwakeSteps new chip vectors first last
+      → (mine : Core) × StartsOnCore source chip vectors (main_call main) first
+        × CoreSteps source chip vectors first mine
+        × StandsFor source last mine
+  answers =
+      run_on_core specialized ignore_ids chip vectors (main_call main) (λ _. refl)
+        (have_no_ids handlers) never_faulted
+
+  pub sound_by_source : SoundOnCore new chip vectors main claim
+  sound_by_source = record {
+    always = λ trace (first, last, starts, steps, is).
+        let (mine, begins, went, stands) = answers starts steps in
+        correct.always trace (first, mine, begins, went, sym stands.same_trace ∙ is);
+    never_faulted = λ trace (first, last, starts, steps, is).
+        let (mine, begins, went, stands) = answers starts steps in
+        never_faulted trace (first, mine, begins, went, stands.faulted_too trace is);
+  }
+
+  pub unmasks_by_source :
+      ReturnsUnmasked source chip vectors main
+      → (first core : Core) (threads : List Thread) (world : World) (frame : Frame)
+        (rest : List Frame) (value : Value)
+      → StartsOnCore new chip vectors (main_call main) first
+      → AwakeSteps new chip vectors first core
+      → core.state ≡ running threads world
+      → core.active ≡ frame ∷ rest
+      → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+      → is_asleep world (length core.active) ≡ false
+      → is_masked world.trace ≡ false
+  unmasks_by_source unmask first core threads world frame rest value starts steps is active returned
+        awake =
+      let (mine, begins, went, stands) = answers starts steps in
+      let (own, now, runs, found, same) =
+        stands.returned_too threads world value is awake returned in
+      ap is_masked (sym same)
+      ∙ unmask first mine own now frame rest value begins went runs
+          (sym stands.same_active ∙ active) found
+
+  -- The source's core explains what the new program's does.
+  pub explained_on_core_by_source :
+      {accesses : List DeviceEvent} {at_hook : Bool}
+      (it : IsExplainedOnCore new chip vectors main accesses at_hook)
+      → AwakeSteps new chip vectors it.first it.last
+      → IsExplainedOnCore source chip vectors main accesses at_hook
+  explained_on_core_by_source it steps =
+      let (mine, begins, went, stands) = answers it.starts steps in
+      record {
+        first = it.first;
+        last = mine;
+        starts = begins;
+        steps = went;
+        same_accesses = ap device_view (sym stands.same_trace) ∙ it.same_accesses;
+        has_ended = λ at_hook. stands.ended_too (it.has_ended at_hook);
+      }
+
+-- So the devices see what the verdict's claim allows.
+pub keeps_claim_on_core {κ μ} :
+    {program : Program} {chip : Chip} {vectors : Vectors} {main : FunctionId} {claim : Claim {κ, μ}}
+    {accesses : List DeviceEvent} {at_hook : Bool}
+    → IsCorrectOnCore program chip vectors main claim
+    → ∥ IsExplainedOnCore program chip vectors main accesses at_hook ∥₁
+    → KeepsClaim claim accesses at_hook
+keeps_claim_on_core {program} {chip} {vectors} {main} {claim} {accesses} {at_hook} correct
+      explained =
+    record {
+      always = ∥∥₁_elim explained ∥∥₁_prop λ it. (keeps it).always;
+      ends_well = λ at_hook. ∥∥₁_elim explained ∥∥₁_prop λ it. (keeps it).ends_well at_hook;
+    }
+  where
+    keeps :
+        IsExplainedOnCore program chip vectors main accesses at_hook
+        → KeepsClaim claim accesses at_hook
+    keeps it =
+        keeps_at it.last.state it.same_accesses it.has_ended
+          (correct.always (trace_of it.last.state) (it.first, it.last, it.starts, it.steps, refl))
+          λ outcome trace is.
+            correct.ends_well outcome trace (it.first, it.last, it.starts, it.steps, is)

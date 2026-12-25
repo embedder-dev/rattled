@@ -1,0 +1,111 @@
+-- A made-up peripheral behind a clock gate. Address 0 is the gate, and address 4 is a data
+-- register that reads 7 while the clock is on. Any access to it with the clock off is refused,
+-- so a trace that asks for one faults, and so does a write of anything but 0 or 1 to the gate.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceEvent, DeviceModel, device_read, device_write
+from RattleBaremetal.Machine use DeviceMachine, both_true, has_any, of_machine
+from RattleBaremetal.Platform use faults_in
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleIntegers.Integer use pos, ℤ
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub owned : (address size : ℕ) → Bool
+owned address size = (eqb address 0 || eqb address 4) && eqb size 4
+
+abbrev pub after : Bool → DeviceEvent → List Bool
+after on (device_read address size value) =
+    cond (eqb address 0) (cond (eqb value (cond on 1 0)) [ on ] [])
+      (cond (eqb value 7) [ on ] [])
+after on (device_write address size value) =
+    cond (eqb address 0) [ not (eqb value 0) ] [ on ]
+after on _ = [ on ]
+
+abbrev pub refuses : Bool → (address size : ℕ) → Bool
+refuses on address size = not on && eqb address 4
+
+-- The gate takes only 0 and 1.
+abbrev pub refuses_write : Bool → (address size value : ℕ) → Bool
+refuses_write _ address _ value = eqb address 0 && leb 2 value
+
+small : (b : Bool) → cond b 1 0 < 256 ^ 4
+small true = omega
+small false = omega
+
+pub answers : (on : Bool) (address size : ℕ) → owned address size ≡ true
+    → refuses on address size ≡ false
+    → (value : ℕ) × (value < 256 ^ size) × (has_any (after on (device_read address size value)) ≡ true)
+answers on address size is_owned allowed = go (eqb address 0) refl
+  where
+    go : (gate : Bool) → eqb address 0 ≡ gate
+        → (value : ℕ) × (value < 256 ^ size)
+          × (has_any (after on (device_read address size value)) ≡ true)
+    go true gate =
+        let four : size ≡ 4 =
+            (eqb-eq-true_iff size 4).0 (both_true (eqb address 0 || eqb address 4) (eqb size 4) is_owned).1 in
+        (cond on 1 0, rw four (small on),
+         rw (gate, (eqb-eq-true_iff (cond on 1 0) (cond on 1 0)).1 refl) refl)
+    go false register =
+        let four : size ≡ 4 =
+            (eqb-eq-true_iff size 4).0 (both_true (eqb address 0 || eqb address 4) (eqb size 4) is_owned).1 in
+        (7, rw four omega, rw (register, (eqb-eq-true_iff 7 7).1 refl) refl)
+
+abbrev pub clocked : DeviceMachine
+clocked = record {
+  State = Bool;
+  reset = [ false ];
+  reset_any = refl;
+  owns = owned;
+  after = after;
+  refuses = refuses;
+  refuses_write = refuses_write;
+  answers = answers;
+  raises = λ _ _. false;
+}
+
+abbrev pub model : DeviceModel
+model = of_machine clocked
+
+abbrev request : String → List ℕ → SystemRequest
+request name arguments = record { name = name; arguments = arguments; sent = [] }
+
+abbrev reply : String → List ℕ → ℤ → Event
+reply name arguments result =
+    replied 0 (record { request = request name arguments; received = []; result = result })
+
+unclocked_read : faults_in model [ requested 0 (request "device_read" [ 4, 4 ]) ] ≡ true
+unclocked_read = refl
+
+clocked_read : faults_in model
+    [ reply "device_write" [ 0, 4, 1 ] (pos 0), requested 0 (request "device_read" [ 4, 4 ]) ]
+    ≡ false
+clocked_read = refl
+
+gate_read : faults_in model [ requested 0 (request "device_read" [ 0, 4 ]) ] ≡ false
+gate_read = refl
+
+-- A write to the data register with the clock off faults as well.
+unclocked_write : faults_in model [ requested 0 (request "device_write" [ 4, 4, 3 ]) ] ≡ true
+unclocked_write = refl
+
+-- Turning the clock off again brings the fault back.
+gated_again : faults_in model
+    [ reply "device_write" [ 0, 4, 1 ] (pos 0), reply "device_write" [ 0, 4, 0 ] (pos 0),
+      requested 0 (request "device_read" [ 4, 4 ]) ]
+    ≡ true
+gated_again = refl
+
+-- A write of a value that the gate doesn't take faults, whatever came before.
+bad_gate_value : (faults_in model [ requested 0 (request "device_write" [ 0, 4, 2 ]) ] ≡ true)
+    × (faults_in model [ requested 0 (request "device_write" [ 0, 4, 1 ]) ] ≡ false)
+bad_gate_value = (refl, refl)
+
+-- A read's arguments are never taken for a write's value: a read of the gate gives 2 as its size,
+-- which the gate would refuse as a value, and faults only because the gate is a word.
+read_of_the_gate : (faults_in model [ requested 0 (request "device_read" [ 0, 4 ]) ] ≡ false)
+    × (faults_in model [ requested 0 (request "device_write" [ 0, 4, 4 ]) ] ≡ true)
+read_of_the_gate = (refl, refl)

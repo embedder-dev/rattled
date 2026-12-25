@@ -1,0 +1,133 @@
+-- `Formed` and `Layout` say what `IsWellFormedOn` does, a block at a time.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBaremetalHandlers.Sharing.Scene use Formed, HasBytes, HasImage, IsFine, Layout
+from RattleFunction.Agreement use IsWellFormedOn, block_is, has_byte, is_own, is_real
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, any_found
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use Block, Memory, has_address, holds_static, is_stack
+from RattleThreads.Proofs.Landing.Facts use both_true, either_true, is_false
+from RattleThreads.Proofs.Sharing.Blocks use block_at, block_cases, block_found_at, block_is_at
+from native.List use get_elem?
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (setting : Setting) {memory : Memory} {bytes : ℕ → ℕ} where
+  block_there :
+      (id : BlockId) (block : Block) → get_elem? memory id ≡ some block → block_at memory id ≡ block
+  block_there id block found = block_found_at memory id found
+
+  pub well_formed :
+      Layout target setting
+      → Formed target setting memory
+      → HasBytes bytes
+      → HasImage setting bytes
+      → IsWellFormedOn target setting memory bytes
+  well_formed layout formed has_bytes has_image = record {
+    has_bytes = has_bytes;
+    has_image = has_image;
+    is_mapped = λ address mapped.
+        elim (either_true (any (has_byte address) memory || in_range setting.stack address) _
+          mapped) [
+            | inr outside ↦ layout.outside_is_low address outside
+            | inl inside ↦ elim (either_true (any (has_byte address) memory) _ inside) [
+              | inr on_it ↦ layout.stack_is_low address on_it
+              | inl taken ↦
+                  let it = found_block (has_byte address) taken in
+                  (formed.fine it.0).is_low address it.1
+            ]
+          ];
+    image_is_apart = λ address outside. ap₂ ◌||◌ (layout.stack_is_apart address outside) (
+        is_false _ λ taken.
+          let it =
+            found_block (λ (block : Block). has_byte address block && block.writable) taken in
+          (formed.fine it.0).is_apart address outside it.1);
+    cache_is_apart = λ address cached.
+        ap₂ ◌||◌
+          (is_false _ λ taken.
+            let it = found_block (has_byte address) taken in
+            (formed.fine it.0).is_uncached address cached it.1)
+          (layout.cache_is_apart address cached);
+    has_statics = λ id block item found holds.
+        let same = block_there id block found in
+        subst
+          (λ it.
+            holds_static item it ≡ true
+            → (is_real it ≡ true) × (it.addresses.start ≡ setting.image.static_address item))
+          same ((formed.fine id).as_static item) holds;
+    are_disjoint = λ one other address both.
+        let parts = both_true (block_is (has_byte address) memory one) _ both in
+        formed.disjoint one other address
+          (sym (block_is_at (has_byte address) memory one refl) ∙ parts.0)
+          (sym (block_is_at (has_byte address) memory other refl) ∙ parts.1);
+    owns_stack = λ id block address found has on_it.
+        let same = block_there id block found in
+        subst (λ it. has_address it address ≡ true → is_own setting it ≡ true) same
+          (λ has_it. (formed.fine id).is_owned address has_it on_it) has;
+  }
+    where
+      found_block : (test : Block → Bool)
+          → any test memory ≡ true
+          → (id : BlockId) × (test (block_at memory id) ≡ true)
+      found_block test taken =
+          let it = any_found test memory taken in
+          (it.0, ap test (block_there it.0 it.1 it.2) ∙ it.3)
+
+  pub from_well_formed :
+      IsWellFormedOn target setting memory bytes
+      → 0 < target.page_size
+      → ((id : BlockId) (block : Block)
+          → get_elem? memory id ≡ some block
+          → is_stack block.kind ≡ true
+          → block.writable ≡ true)
+      → Layout target setting × Formed target setting memory
+  from_well_formed valid has_page writable =
+      (record {
+        has_page = has_page;
+        stack_is_low = λ address on_it. valid.is_mapped address (grind_qf only on_it);
+        outside_is_low = λ address outside. valid.is_mapped address (grind_qf only outside);
+        stack_is_apart = λ address outside. grind_qf only (valid.image_is_apart address outside);
+        cache_is_apart = λ address cached. grind_qf only (valid.cache_is_apart address cached);
+      },
+        record {
+          fine = λ id. elim (block_cases memory id) [
+            | inl (found, _) ↦
+                let it = block_at memory id in
+                let taken : (address : ℕ)
+                    → has_byte address it ≡ true
+                    → any (has_byte address) memory ≡ true =
+                  λ address has. any_at (has_byte address) memory id it found has in
+                record {
+                  is_low =
+                      λ address has. valid.is_mapped address (grind_qf only (taken address has));
+                  is_apart = λ address outside both.
+                      let there =
+                        any_at (λ (block : Block). has_byte address block && block.writable) memory
+                          id it found both in
+                      absurd (grind_qf only (there, valid.image_is_apart address outside));
+                  is_uncached = λ address cached has.
+                      absurd
+                        (grind_qf only (taken address has, valid.cache_is_apart address cached));
+                  as_static = λ item. valid.has_statics id it item found;
+                  is_owned = λ address. valid.owns_stack id it address found;
+                  on_stack_is_writable = writable id it found;
+                }
+            | inr (_, unknown, _) ↦ subst (IsFine target setting) (sym unknown) (record {
+              is_low = λ _ never. absurd (grind_qf only never);
+              is_apart = λ _ _ never. absurd (grind_qf only never);
+              is_uncached = λ _ _ never. absurd (grind_qf only never);
+              as_static = λ _ never. absurd (grind_qf only never);
+              is_owned = λ _ never. absurd (grind only never);
+              on_stack_is_writable = λ never. absurd (grind_qf only never);
+            })
+          ];
+          disjoint = λ a b address one two. valid.are_disjoint a b address (
+              ap₂ ◌&&◌ (block_is_at (has_byte address) memory a refl ∙ one)
+                (block_is_at (has_byte address) memory b refl ∙ two));
+        })

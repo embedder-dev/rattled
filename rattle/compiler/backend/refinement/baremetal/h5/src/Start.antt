@@ -1,0 +1,516 @@
+-- `main`'s entry as the start of MIR's run. Once the start code has run on the chip (brief 3's
+-- `Entered`), the core is at `main`'s first instruction, and that point is where the simulation of
+-- `main` starts (`IsEntry`), with MIR one step into its run: the run's first state (`Starts`), whose
+-- one thread calls `main`, and that call. The state is valid (`IsValid`), and the plain rights at
+-- it cover only the chip's memory, so the processor's steps from it are the chip's (`progress`).
+--
+-- MIR's memory there is its first one, with a block for each static. The start code copied `.data`
+-- from flash and zeroed `.bss`, and `.rodata` stays in flash, so each block's bytes are the ones
+-- that MIR has (`Left`, `in-sync`).
+--
+-- This is for a program with no generic instances, which is all that the Thumb build lays out today.
+
+use ChipThumb.Chip.{Resets, State as ChipState}
+use ChipThumb.Memory.{in_flash, in_sram, readable-of-writable, readable_mem}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Straight use value-small
+from RattleBaremetalH5.Statics use OnlyStatics, ends-below, initially, is-static, starts-above-zero
+from RattleBaremetalRuntime.Boot use Entered, Fits
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleCoreMachine.Machine use Listing, program_counter, view
+from RattleCoreMachine.Ops use fp
+from RattleCoreMachine.Plugin use machine_of
+from RattleCoreRefinement.Convention use PointsToCode, core_abi
+use RattleDenotation.Program as Denotation
+from RattleFunction.Agreement use Encodes, block_is, has_byte, is_private, is_real, own_part, shadow
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallSite, IsEntry
+from RattleFunction.Processor use
+    Cpu, Image, Processor, Rights, Setting, atomic, function, in_cache, plain, program_in
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Simulation use IsValid, State, plain_rights
+from RattleGuarantees.Guarantee use main_call
+from RattleInstances.Declaring use plain as plain_program
+use RattleInstances.Machine as Own
+from RattleInstances.Program use enter, no_instances
+use RattleInstances.Thread as OwnThread
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use FunctionId, StaticId, Ty, u8
+from RattleLanguage.Target use address_space, thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use BlockId, Callee
+from RattleMachine.History use empty_history
+use RattleMachine.Machine as Mir
+from RattleMachine.Machine use running
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use at_node, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Result use done
+from RattleTrees.Tree use pure, root
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Decide use dec_lt
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub processor : Processor
+processor = machine_of thumb (core_abi thumb)
+
+abbrev pub main_callee : FunctionId → Callee
+main_callee main = record { id = main; generic_args = [] }
+
+-- The call that MIR's run starts with, once MIR has made it.
+abbrev pub main_site : FunctionId → CallSite
+main_site main = record {
+  callee = main_callee main;
+  arguments = [];
+  result_type = scalar (Ty.int u8);
+  way = 0;
+  callers = [ pure ];
+}
+
+-- The start code leaves `n` at `a`: it copied it from flash, zeroed it, or left it in flash.
+pub data Left (s : Settings) (flash : ℕ → Option ℕ) (a n : ℕ) : Type 0 where
+  copied :
+      s.data_start ≤ a
+      → a < s.data_end
+      → in_flash (s.load + (a - s.data_start)) ≡ true
+      → flash (s.load + (a - s.data_start)) ≡ some n
+      → Left s flash a n
+  zeroed : s.bss ≤ a → a < s.bss_end → n ≡ 0 → Left s flash a n
+  untouched : in_flash a ≡ true → flash a ≡ some n → Left s flash a n
+
+-- What the linker's layout gives, for the image and the start code's settings `s`. `flash` is what
+-- was flashed, and `statics` is MIR's first memory, which has every static of `setting.program`.
+-- So the build places each one that the crates declare, even if no code reaches it.
+pub record Laid (s : Settings) (setting : Setting) (main : FunctionId) (flash : ℕ → Option ℕ)
+    (statics : Memory) : Type 0 where
+  pub on_target : setting.program.declarations.target ≡ thumbv8m_main
+  pub placement : Placement setting.program.declarations.target
+  pub places : (id : StaticId) → placement.of_static id ≡ setting.image.static_address id
+  pub has_statics : initial_memory setting.program placement ≡ done statics
+  -- A static is off the stack, in flash or SRAM, and in SRAM if the program may write to it.
+  pub statics_off_stack :
+      (a : ℕ) → any (has_byte a) statics ≡ true → in_range setting.stack a ≡ false
+  pub statics_in_memory : (a : ℕ) → any (has_byte a) statics ≡ true → readable_mem a ≡ true
+  pub writable_in_sram :
+      (a : ℕ) → any (λ (it : Block). has_byte a it && it.writable) statics ≡ true → in_sram a ≡ true
+  pub statics_left : (id : BlockId) (block : Block) (a : ℕ)
+      → get_elem? statics id ≡ some block
+      → has_byte a block ≡ true
+      → (n : ℕ) × Left s flash a n
+        × Encodes (PointsToCode setting.image) statics (block.contents a) n
+  pub no_instances : setting.image.instance ≡ no_instances
+  pub enters_main :
+      setting.image.entry (function (main_callee main) (scalar (Ty.int u8)) 0) ≡ some s.main
+  -- `main`'s link is in the stack, and so is the word above it, where `main`'s result goes.
+  pub link_in_stack : setting.stack.start + 4 ≤ s.stack_top
+  pub result_in_stack : s.stack_top + 4 ≤ end_of setting.stack
+  pub stack_in_sram : (a : ℕ) → in_range setting.stack a ≡ true → in_sram a ≡ true
+  pub data_in_sram : (a : ℕ) → s.data_start ≤ a → a < s.data_end → in_sram a ≡ true
+  pub bss_in_sram : (a : ℕ) → s.bss ≤ a → a < s.bss_end → in_sram a ≡ true
+  -- The image's bytes were flashed, and its code is in flash.
+  pub image_flashed :
+      (a n : ℕ) → setting.image.bytes a ≡ some n → in_flash a ≡ true × (flash a ≡ some n)
+  pub code_in_flash : (a : ℕ) → in_range setting.image.code a ≡ true → in_flash a ≡ true
+  -- The cache has no words, since bare metal has no tables.
+  pub no_cache_words : setting.image.cache_words.size ≡ 0
+  pub no_table_space : setting.image.table_space.size ≡ 0
+
+-- No byte is in both flash and SRAM.
+pub flash-not-sram : (a : ℕ) → in_flash a ≡ true → in_sram a ≡ false
+flash-not-sram a h = grind
+
+-- An address that isn't in SRAM is outside a part of SRAM.
+pub outside : (lo hi a : ℕ)
+    → ((x : ℕ) → lo ≤ x → x < hi → in_sram x ≡ true)
+    → in_sram a ≡ false
+    → (a < lo) ⊎ (hi ≤ a)
+outside lo hi a inside not_sram = elim (dec_lt a lo) [
+  | yes below ↦ inl below
+  | no not_below ↦ elim (dec_lt a hi) [
+    | yes inner ↦ absurd (cc only (sym not_sram ∙ inside a (omega only not_below) inner))
+    | no above ↦ inr (omega only above)
+  ]
+]
+
+pub either : (x y : Bool) → (x || y) ≡ true → (x ≡ true) ⊎ (y ≡ true)
+either true y _ = inl refl
+either false y h = inr h
+
+-- Flash and SRAM are inside the addresses that MIR may use on a 32-bit target with 4 KiB pages.
+pub memory-mapped : (a : ℕ) → readable_mem a ≡ true → 4096 ≤ a × a + 4096 < 4294967296
+memory-mapped a h = grind only h
+
+-- What an instruction's rights let it read and write.
+abbrev pub reads_of : Rights → ℕ → Bool
+reads_of (plain readable _) = readable
+reads_of (atomic _) = λ _. false
+
+abbrev pub writes_of : Rights → ℕ → Bool
+writes_of (plain _ writable) = writable
+writes_of (atomic _) = λ _. false
+
+-- What MIR's world is as `main` is called.
+abbrev pub world : (statics : Memory) → World
+world statics = record { memory = statics; history = empty_history; sleepers = []; trace = [] }
+
+-- MIR's first state: one thread, about to call `main`.
+abbrev pub first : FunctionId → (statics : Memory) → Mir.State
+first main statics = running [ new_thread (main_call main) ] (world statics)
+
+mod _ (setting : Setting) (main : FunctionId) (statics : Memory) where
+  -- The simulation's state at `main`'s first instruction, with MIR inside the call.
+  abbrev pub start : Cpu thumb.chip.Registers → State processor
+  start c = record {
+    thread = at_node (root (enter (program_in setting) (main_call main))) [ pure ];
+    memory = statics;
+    frames = [ call_frame ];
+    touched = [];
+    steps = 0;
+    cpu = c;
+    tables = tt;
+    instructions = 0;
+  }
+
+  -- With no instances, the program is MIR's own.
+  pub program-plain :
+      setting.image.instance ≡ no_instances → program_in setting ≡ plain_program setting.program
+  program-plain same = ap (λ it. RattleInstances.Program.with_instances setting.program it) same
+
+  mod _ (placement : Placement setting.program.declarations.target)
+      (has_statics : initial_memory setting.program placement ≡ done statics) where
+    pub mir-starts : Mir.Starts setting.program (main_call main) (first main statics)
+    mir-starts = (placement, rw has_statics refl)
+
+    pub starts : Own.Starts (program_in setting) (main_call main) (first main statics)
+    starts = (placement, rw has_statics refl)
+
+  -- With no instances, MIR is in `main` as its own program has it.
+  pub thread-own :
+      setting.image.instance ≡ no_instances
+      → (c : Cpu thumb.chip.Registers)
+      → (start c).thread
+        ≡ at_node (root (Denotation.enter setting.program (main_call main))) [ pure ]
+  thread-own same c = rw same refl
+
+  -- MIR's first step calls `main`, which leaves it where the simulation starts.
+  pub calls-main : (c : Cpu thumb.chip.Registers)
+      → Own.Step
+          (program_in setting)
+          (first main statics)
+          (running [ (start c).thread ] (world statics))
+  calls-main c =
+      Own.schedules [ new_thread (main_call main) ] (world statics) 0 (new_thread (main_call main))
+        refl refl (Own.moves (OwnThread.calls (main_call main) pure []))
+
+  mod _ (rev : Revision) (flash : ℕ → Option ℕ) (s0 : ChipState rev) (reset : Resets rev flash s0)
+      (listing : Listing) (image : Image) (at : ℕ → ℕ) (s : Settings) (readable writable : ℕ → Bool)
+      (placed : Placed thumb listing image at s) (fits : Fits thumb s)
+      (laid : Laid s setting main flash statics) (c : Cpu thumb.chip.Registers)
+      (entered : Entered thumb listing image at s readable writable placed s0.cpu.bytes c) where
+    pub in-stack : (a : ℕ)
+        → setting.stack.start ≤ a
+        → a < end_of setting.stack
+        → in_range setting.stack a ≡ true
+    in-stack a low high = grind only (low, high)
+
+    -- `main`'s link, just below the stack's top, is in SRAM.
+    pub slot-in-sram : (a : ℕ) → s.stack_top - 4 ≤ a → a < s.stack_top → in_sram a ≡ true
+    slot-in-sram a low high = laid.stack_in_sram a (
+        in-stack a (omega only (low, laid.link_in_stack)) (omega only (high, laid.result_in_stack)))
+
+    -- The start code wrote no byte of flash.
+    pub flash-kept : (a : ℕ) → in_flash a ≡ true → c.bytes a ≡ s0.cpu.bytes a
+    flash-kept a fl =
+        let not_sram = flash-not-sram a fl in
+        entered.5 a (outside s.data_start s.data_end a laid.data_in_sram not_sram)
+          (outside s.bss s.bss_end a laid.bss_in_sram not_sram)
+          (outside (s.stack_top - 4) s.stack_top a slot-in-sram not_sram)
+
+    -- ## The statics
+
+    -- What the start code leaves is what the core's memory has.
+    pub left-there : (a n : ℕ) → Left s flash a n → c.bytes a ≡ n
+    left-there a n (copied low high fl is) =
+        let same : s.data_start + (a - s.data_start) ≡ a = omega only low in
+        let moved = entered.2 (a - s.data_start) (omega only (low, high)) in
+        let from = s.load + (a - s.data_start) in
+        omega only (rw same at moved, reset.flashed from n fl is, reset.bytes from)
+    left-there a n (zeroed low high is) =
+        let same : s.bss + (a - s.bss) ≡ a = omega only low in
+        let moved = entered.3 (a - s.bss) (omega only (low, high)) in rw same at moved ∙ sym is
+    left-there a n (untouched fl is) = flash-kept a fl ∙ reset.flashed a n fl is
+
+    pub in-sync : (id : BlockId) (block : Block) (a : ℕ)
+        → get_elem? statics id ≡ some block
+        → has_byte a block ≡ true
+        → Encodes (PointsToCode setting.image) statics (block.contents a) (c.bytes a)
+    in-sync id block a found has =
+        let (n, left, encodes) = laid.statics_left id block a found has in
+        subst (Encodes (PointsToCode setting.image) statics (block.contents a))
+          (sym (left-there a n left)) encodes
+
+    pub only-statics :
+        OnlyStatics laid.placement.of_static setting.program.declarations.target statics
+    only-statics = initially setting.program laid.placement statics laid.has_statics
+
+    static-of : (id : BlockId) (block : Block)
+        → get_elem? statics id ≡ some block
+        → (item : StaticId) × (block.kind ≡ RattleMemory.Memory.static item)
+          × (block.addresses.start ≡ laid.placement.of_static item)
+    static-of id block found = is-static _ _ statics only-statics id block found
+
+    static-ends : (id : BlockId) (block : Block)
+        → get_elem? statics id ≡ some block
+        → end_of block.addresses < 4294967296
+    static-ends id block found =
+        subst (λ target. end_of block.addresses < address_space target) laid.on_target
+          (ends-below _ _ statics only-statics id block found)
+
+    static-real :
+        (id : BlockId) (block : Block) → get_elem? statics id ≡ some block → is_real block ≡ true
+    static-real id block found =
+        let above = starts-above-zero _ _ statics only-statics id block found in
+        let below = static-ends id block found in grind only (above, below)
+
+    pub none-own : (id : BlockId) → own_part setting statics id ≡ none
+    none-own id = go (get_elem? statics id) refl
+      where
+        go : (it : Option Block) → get_elem? statics id ≡ it → own_part setting statics id ≡ none
+        go none missing = rw missing refl
+        go (some block) found =
+            let (item, kind, _) = static-of id block found in rw found (grind_qf only kind)
+
+    -- MIR can't reach the stack yet.
+    pub stack-private :
+        (a : ℕ) → in_range setting.stack a ≡ true → is_private setting statics a ≡ true
+    stack-private a inside =
+        by_test (any (has_byte a) statics)
+          (λ real. absurd (cc only (sym (laid.statics_off_stack a real) ∙ inside)))
+          λ unreal. rw (inside, unreal) refl
+
+    pub is-entry : IsEntry processor setting (main_site main) (start c)
+    unfolding program_counter view RattleCoreMachine.Words.modulus
+    is-entry =
+        let sp_is : view thumb c.registers RattleCoreMachine.Ops.sp ≡ s.stack_top - 4 = entered.1 in
+        record {
+          has_entered = refl;
+          is_call = record {
+            is_at = laid.enters_main ∙ ap some (sym entered.0);
+            in_sync = in-sync;
+            passes = record {
+              has_arguments = tt;
+              has_result_place = record {
+                is_above =
+                    (omega only, omega only (sp_is, laid.link_in_stack, laid.result_in_stack));
+                each = λ a h.
+                    stack-private a
+                      (grind only (h, sp_is, laid.link_in_stack, laid.result_in_stack));
+              };
+              is_aligned = rw sp_is (omega only (fits.aligned, laid.link_in_stack));
+              is_in_stack = rw sp_is (omega only laid.link_in_stack);
+              fp_is_word = value-small c.registers (reg fp);
+            };
+            stack_is_free = λ id block found. absurd (cc only (sym (none-own id) ∙ found));
+          };
+          has_frame = refl;
+        }
+
+    pub no-cache : (a : ℕ) → in_cache setting.image a ≡ false
+    no-cache a = grind only (laid.no_cache_words, laid.no_table_space)
+
+    pub stack-readable : (a : ℕ) → in_range setting.stack a ≡ true → readable_mem a ≡ true
+    stack-readable a h = readable-of-writable a (laid.stack_in_sram a h)
+
+    pub image-in-flash : (a : ℕ) → is_some (setting.image.bytes a) ≡ true → in_flash a ≡ true
+    image-in-flash a h = go (setting.image.bytes a) refl h
+      where
+        go : (found : Option ℕ)
+            → setting.image.bytes a ≡ found
+            → is_some found ≡ true
+            → in_flash a ≡ true
+        go none _ never = absurd (cc only never)
+        go (some n) is _ = (laid.image_flashed a n is).0
+
+    pub image-readable : (a : ℕ) → is_some (setting.image.bytes a) ≡ true → readable_mem a ≡ true
+    image-readable a h = rw (image-in-flash a h) refl
+
+    -- What MIR's memory and the code may use at `main`'s entry is the stack and the image.
+    pub outside-readable : (a : ℕ)
+        → (in_range setting.stack a
+            || (is_some (setting.image.bytes a) || in_cache setting.image a))
+          ≡ true
+        → readable_mem a ≡ true
+    outside-readable a h = elim (either _ _ h) [
+      | inl inside ↦ stack-readable a inside
+      | inr rest ↦ elim (either _ _ rest) [
+        | inl found ↦ image-readable a found
+        | inr cached ↦ absurd (cc only (sym cached ∙ no-cache a))
+      ]
+    ]
+
+    pub outside-in-flash : (a : ℕ)
+        → (is_some (setting.image.bytes a) || in_cache setting.image a) ≡ true
+        → in_flash a ≡ true
+    outside-in-flash a h = elim (either _ _ h) [
+      | inl found ↦ image-in-flash a found
+      | inr cached ↦ absurd (cc only (sym cached ∙ no-cache a))
+    ]
+
+    pub image-apart : (a : ℕ)
+        → (is_some (setting.image.bytes a) || in_cache setting.image a) ≡ true
+        → in_range setting.stack a ≡ false
+    image-apart a h = go (in_range setting.stack a) refl
+      where
+        go : (inside : Bool) → in_range setting.stack a ≡ inside → in_range setting.stack a ≡ false
+        go false is = is
+        go true is =
+            absurd
+              (cc only (sym (laid.stack_in_sram a is) ∙ flash-not-sram a (outside-in-flash a h)))
+
+    pub has-image : (a n : ℕ) → setting.image.bytes a ≡ some n → c.bytes a ≡ n
+    has-image a n found =
+        let (fl, flashed) = laid.image_flashed a n found in
+        flash-kept a fl ∙ reset.flashed a n fl flashed
+
+    -- Every byte is a byte: the start code's are, and the rest are as reset left them.
+    pub has-bytes : (a : ℕ) → c.bytes a < 256
+    has-bytes a = elim (dec_lt a s.data_start) [
+      | yes below ↦ not_data (inl below)
+      | no low ↦ elim (dec_lt a s.data_end) [
+        | yes high ↦
+            let same : s.data_start + (a - s.data_start) ≡ a = omega only low in
+            let e = entered.2 (a - s.data_start) (omega only (low, high)) in
+            omega only (rw same at e)
+        | no above ↦ not_data (inr (omega only above))
+      ]
+    ]
+      where
+        not_data : (a < s.data_start) ⊎ (s.data_end ≤ a) → c.bytes a < 256
+        not_data d = elim (dec_lt a s.bss) [
+          | yes below ↦ not_bss (inl below)
+          | no low ↦ elim (dec_lt a s.bss_end) [
+            | yes high ↦
+                let same : s.bss + (a - s.bss) ≡ a = omega only low in
+                let e = entered.3 (a - s.bss) (omega only (low, high)) in omega only (rw same at e)
+            | no above ↦ not_bss (inr (omega only above))
+          ]
+        ]
+          where
+            not_bss : (a < s.bss) ⊎ (s.bss_end ≤ a) → c.bytes a < 256
+            not_bss b = elim (dec_lt a (s.stack_top - 4)) [
+              | yes below ↦ omega only (entered.5 a d b (inl below), reset.bytes a)
+              | no low ↦ elim (dec_lt a s.stack_top) [
+                | yes high ↦
+                    let same : s.stack_top - 4 + (a - (s.stack_top - 4)) ≡ a = omega only low in
+                    let e = entered.4 (a - (s.stack_top - 4)) (omega only (low, high)) in
+                    omega only (rw same at e)
+                | no above ↦ omega only (entered.5 a d b (inr (omega only above)), reset.bytes a)
+              ]
+            ]
+
+    -- No byte of the image is one that MIR may write.
+    pub image-kept : (a : ℕ)
+        → (is_some (setting.image.bytes a) || in_cache setting.image a) ≡ true
+        → any (λ (it : Block). has_byte a it && it.writable) statics ≡ false
+    image-kept a h =
+        by_test (any (λ (it : Block). has_byte a it && it.writable) statics)
+          (λ writable. absurd (
+            cc only
+              (sym (laid.writable_in_sram a writable) ∙ flash-not-sram a (outside-in-flash a h))))
+          λ none_writable. none_writable
+
+    has-static : (id : BlockId) (a : ℕ)
+        → block_is (has_byte a) statics id ≡ true
+        → (block : Block) × (get_elem? statics id ≡ some block) × (has_byte a block ≡ true)
+    has-static id a h = go (get_elem? statics id) refl
+      where
+        go : (it : Option Block)
+            → get_elem? statics id ≡ it
+            → (block : Block) × (get_elem? statics id ≡ some block) × (has_byte a block ≡ true)
+        go none missing = absurd (cc only (rw missing at h))
+        go (some block) found = (block, found, rw found at h)
+
+    pub is-valid : IsValid processor setting (start c)
+    is-valid =
+        (record {
+          has_bytes = has-bytes;
+          has_image = has-image;
+          is_mapped = λ a h. memory-mapped a (elim (either _ _ h) [
+            | inl within ↦ elim (either _ _ within) [
+              | inl real ↦ laid.statics_in_memory a real
+              | inr inside ↦ stack-readable a inside
+            ]
+            | inr outside_mir ↦ outside-readable a (grind_qf only outside_mir)
+          ]);
+          image_is_apart = λ a h. rw (image-apart a h, image-kept a h) refl;
+          cache_is_apart = λ a h. absurd (cc only (sym h ∙ no-cache a));
+          has_statics = λ id block item found holds.
+              let (own, kind, at) = static-of id block found in
+              let same : own ≡ item = grind_qf only (rw kind at holds) in
+              (static-real id block found,
+                at ∙ laid.places own ∙ ap (λ it. setting.image.static_address it) same);
+          are_disjoint = λ id other a h.
+              let (one, at_one, has_one) = has-static id a (grind_qf only h) in
+              let (two, at_two, has_two) = has-static other a (grind_qf only h) in
+              only-statics.disjoint id other one two a at_one at_two (grind_qf only has_one)
+                (grind_qf only has_two);
+          owns_stack = λ id block a found has h.
+              let real = static-real id block found in
+              let off =
+                laid.statics_off_stack a
+                  (any_at (has_byte a) statics id block found (grind_qf only (real, has))) in
+              let below = static-ends id block found in
+              let not_shadow : in_range (shadow setting.stack) a ≡ false =
+                grind only (has, below) in
+              absurd (cc only (rw (off, not_shadow) at h));
+        },
+          no_updates, λ a h. absurd (cc only (sym h ∙ no-cache a)))
+
+    -- The plain rights at `main`'s entry, as what they let code read and write.
+    pub rights-are :
+        plain_rights processor setting (start c)
+        ≡ plain
+            (reads_of (plain_rights processor setting (start c)))
+            (writes_of (plain_rights processor setting (start c)))
+    rights-are = refl
+
+    none-kept : (a : ℕ)
+        → any (has_byte a) statics ≡ false
+        → any (λ (it : Block). has_byte a it && not it.writable) statics ≡ false
+    none-kept a unreal =
+        by_test (any (λ (it : Block). has_byte a it && not it.writable) statics)
+          (λ kept.
+            let (id, block, found, has) = any_found _ statics kept in
+            absurd (
+              cc only
+                (sym (any_at (has_byte a) statics id block found (grind_qf only has)) ∙ unreal)))
+          λ none_there. none_there
+
+    -- The rights at `main`'s entry cover only memory: the stack, which is in SRAM, the statics, and
+    -- the image's bytes, which are in flash.
+    pub in-memory :
+        InMemory
+          (reads_of (plain_rights processor setting (start c)))
+          (writes_of (plain_rights processor setting (start c)))
+    in-memory = record {
+      reads = λ a h. by_test (in_range setting.stack a) (stack-readable a) λ off_stack.
+          by_test (any (has_byte a) statics) (laid.statics_in_memory a) λ unreal.
+            by_test (is_some (setting.image.bytes a)) (image-readable a) λ no_image.
+              let not_kept = none-kept a unreal in
+              absurd (grind_qf only (h, off_stack, unreal, not_kept, no_image, no-cache a));
+      writes = λ a h. laid.stack_in_sram a (grind_qf only h);
+    }
+
+    pub code-in-memory : (a : ℕ) → in_range setting.image.code a ≡ true → readable_mem a ≡ true
+    code-in-memory a h = rw (laid.code_in_flash a h) refl

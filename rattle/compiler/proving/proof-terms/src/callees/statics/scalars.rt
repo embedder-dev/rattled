@@ -20,7 +20,13 @@ impl<'a> Builder<'a> {
         constants: &[Constant<'a>],
     ) -> Result<Reading<'a>, Unsupported> {
         self.check_scalars(scalar, constants)?;
-        self.check_plain(constants)?;
+        if self.check_plain(constants)? {
+            let x = self.exprs;
+            return Ok(Reading {
+                reader: x.library("narrow_scalar_reader"),
+                law: x.call("reads_narrow_scalar", &[self.narrow_pointers()]),
+            });
+        }
         let (reader, law) = match scalar {
             Scalar::Char => ("char_reader", "reads_char"),
             _ => ("scalar_reader", "reads_scalar"),
@@ -47,24 +53,36 @@ impl<'a> Builder<'a> {
                 integers.push(field);
             }
         }
-        self.check_plain(&integers)?;
+        let is_narrow = self.check_plain(&integers)?;
 
         let (x, allows) = (self.exprs, self.import(allows, &[]));
         let named = [self.own_givens(), self.type_name(ty), allows];
+        if is_narrow {
+            let proofs = [x.refl(), x.refl(), self.narrow_pointers()];
+            return Ok(Reading {
+                reader: x.call("narrow_integer_reader", &[allows]),
+                law: x.apply(x.call("reads_narrow_integer", &named), &proofs),
+            });
+        }
         Ok(Reading {
             reader: x.call("integer_reader", &[allows]),
             law: x.apply(x.call("reads_integer", &named), &[x.refl(), x.refl()]),
         })
     }
 
-    fn check_plain(&self, constants: &[Constant<'a>]) -> Result<(), Unsupported> {
-        if has_wide_positive(constants) {
-            self.unsupported(WIDE_POSITIVE)
-        } else if !are_scalars(constants) {
-            self.unsupported(NOT_WHOLE)
-        } else {
-            Ok(())
+    /// Whether one is an `isize` that is negative only where words have 32 bits, on such a target. The
+    /// narrow readers read the others as the plain ones do.
+    fn check_plain(&self, constants: &[Constant<'a>]) -> Result<bool, Unsupported> {
+        if !are_scalars(constants) {
+            return self.unsupported(NOT_WHOLE);
         }
+        if !has_wide_positive(constants) {
+            return Ok(false);
+        }
+        if self.knows_narrow_words() {
+            return Ok(true);
+        }
+        self.unsupported(WIDE_POSITIVE)
     }
 }
 

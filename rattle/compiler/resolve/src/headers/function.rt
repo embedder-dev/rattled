@@ -14,7 +14,7 @@ ghost { from Rattle.types.specs.Table use Has };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk };
 
-use crate::attributes::{self, string};
+use crate::attributes::{self, Interrupt, string};
 use crate::collect::{Declared, Foreign};
 use crate::error::{Outcome, at};
 use crate::headers::extern_function::with_abi;
@@ -29,7 +29,7 @@ use crate::names::Namespace;
 use crate::scope::{Bounds, Elision, Preset, Scope, impl_types_in, own_count};
 use crate::steps::derive::unwritten_impl;
 use crate::terms::{Arguments, TraitBound, add_item, add_items, function_type, intern, trait_of};
-use crate::{Definitions, Error, Feature, ForeignError};
+use crate::{BuildTarget, Definitions, Error, Feature, ForeignError};
 use base::{ItemId, Name, Span, checked};
 use parameter::{check_last_parameter, location_parameter, parameter};
 use syntax::Function;
@@ -105,7 +105,7 @@ fn function_with<'a>(
                 written,
                 owner,
                 definitions.is_library(),
-                definitions.krate() == "core",
+                definitions.krate(),
                 is_in_drop(definitions.items(), entry.home.owner),
             )?,
             entry.item.is_unsafe(),
@@ -265,9 +265,15 @@ fn finish_function<'a>(
 {
     let is_plain = !is_main(definitions, entry)
         && trait_behind(definitions.items(), entry.home.owner).is_none();
+    let (line, registers) = match handled_interrupt(definitions, entry, written, &signature)? {
+        Some(it) => (Some(it.line), it.registers),
+        None => (None, Vec::new()),
+    };
     let marked = signature
         .with_test_result(is_test_with_result(entry, written))
-        .with_asm(entry.item.is_asm());
+        .with_asm(entry.item.is_asm())
+        .with_interrupt(line)
+        .with_registers(registers);
     let whole = with_abi(marked, entry, written, is_plain)?;
     finish(
         definitions.items(),
@@ -276,6 +282,35 @@ fn finish_function<'a>(
         generics,
         ItemKind::Function(whole),
     )
+}
+
+/// The line and the registers of an interrupt handler, which the core enters with no arguments and expects nothing back
+/// from. It may be in any crate that lists a target with interrupts.
+fn handled_interrupt(
+    definitions: &Definitions,
+    entry: &Declared<'_>,
+    written: Function<'_>,
+    signature: &Signature,
+) -> Outcome<Option<Interrupt>> {
+    let Some((interrupt, span)) = attributes::interrupt(entry.item.attributes())? else {
+        return Ok(None);
+    };
+    let item = entry.item;
+    let is_plain = matches!(signature.owner(), Owner::Module)
+        && entry.foreign.is_none()
+        && written.abi().is_none()
+        && !is_main(definitions, entry)
+        && !(item.is_async() || item.is_const() || item.is_unsafe() || item.is_asm())
+        && written.parameters().is_empty()
+        && written.result().is_none()
+        && binds_only_a_level(written);
+    if !is_plain {
+        return Err((span, Error::InterruptSignature));
+    }
+    if !definitions.targets().contains(&BuildTarget::ThumbV8mMainNone) {
+        return Err((span, Error::InterruptTarget));
+    }
+    Ok(Some(interrupt))
 }
 
 pub(super) fn is_main(definitions: &Definitions, entry: &Declared<'_>) -> bool {
@@ -559,13 +594,13 @@ fn implementation(
     written: Function<'_>,
     owner: Owner,
     is_library: bool,
-    is_core: bool,
+    krate: &str,
     is_drop: bool,
 ) -> Outcome<Implementation> {
-    let built_in = match (
-        string(entry.item.attributes(), "intrinsic")?,
-        string(entry.item.attributes(), "system_call")?,
-    ) {
+    let is_core = krate == "core";
+    let system_call = string(entry.item.attributes(), "system_call")?;
+    let asks_a_chip = krate == "device" && system_call.is_some_and(is_chip_call);
+    let built_in = match (string(entry.item.attributes(), "intrinsic")?, system_call) {
         // No claim shows what it prints, so only a panic may use it.
         (None, Some(name)) if name == "report" && !is_core => {
             return Err((written.name().span(), Error::OnlyInCore));
@@ -580,11 +615,17 @@ fn implementation(
     };
 
     match written.body() {
-        _ if !is_library => Err((written.name().span(), Error::OnlyInLibrary)),
+        _ if !is_library && !asks_a_chip => Err((written.name().span(), Error::OnlyInLibrary)),
         Some(body) => Err((body.span(), Error::MisplacedItem)),
         None if is_bare(entry, written, owner) => Ok(built_in),
         None => Err((written.name().span(), Error::InvalidIntrinsic)),
     }
+}
+
+/// A chip answers these (`logic/baremetal`), and no operating system does, so the `device` crate declares them
+/// instead of `core`, which every Linux program links.
+fn is_chip_call(name: &str) -> bool {
+    matches!(name, "device_read" | "device_write" | "mask_interrupts" | "restore_interrupts")
 }
 
 /// A call to an intrinsic is expanded in place, so nothing would check a clause or a mark on it.

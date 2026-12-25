@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the start code leaves of each static's bytes, by where `lay_out` puts the image's parts.
+
+use ChipThumb.Memory.{in_flash, in_sram, readable_mem}
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.link_baremetal_made.types use Statics
+from Rattle.link_baremetal_statics.specs.Placed use
+    HasPart, IsInPart, Starts, in_bss, in_data, in_rodata
+from RattleBaremetalBuilt.Start use flashed-in-flash
+from RattleBaremetalH5.Start use Left, copied, flash-not-sram, untouched, zeroed
+from RattleBaremetalMade.Linked use LaidOut, flashed, little_endian, read_only, resized
+from RattleBaremetalRuntime.Start use Settings
+from RattleLanguage.Bytes use Range, end_of
+from native.Bool use leb, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use
+    get_elem?, length, length-append, length-replicate, length-take, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+get-append : (xs ys : List ℕ) (j : ℕ) → j < length xs → get_elem? (xs ++ ys) j ≡ get_elem? xs j
+get-append [] ys j h = absurd omega
+get-append (x ∷ xs) ys zero h = refl
+get-append (x ∷ xs) ys (suc j) h = get-append xs ys j omega
+
+get-after : (xs ys : List ℕ) (i j : ℕ) → i ≡ length xs + j → get_elem? (xs ++ ys) i ≡ get_elem? ys j
+get-after [] ys i j same = ap (get_elem? ys) (omega only same)
+get-after (x ∷ xs) ys i j same =
+    let next : i ≡ suc (length xs + j) = omega only same in
+    rw next (get-after xs ys (length xs + j) j refl)
+
+get-take : (n : ℕ) (xs : List ℕ) (j : ℕ) → j < n → get_elem? (take n xs) j ≡ get_elem? xs j
+get-take zero xs j h = absurd omega
+get-take (suc n) [] j h = refl
+get-take (suc n) (x ∷ xs) zero h = refl
+get-take (suc n) (x ∷ xs) (suc j) h = get-take n xs j omega
+
+get-long : (xs : List ℕ) (j n : ℕ) → get_elem? xs j ≡ some n → j < length xs
+get-long [] j n h = absurd (cc only h)
+get-long (x ∷ xs) zero n h = omega
+get-long (x ∷ xs) (suc j) n h = omega only (get-long xs j n h)
+
+resized-length : (xs : List ℕ) (n : ℕ) → length (resized xs n) ≡ n
+resized-length xs n = grind (length-append, length-take, length-replicate)
+
+resized-get :
+    (xs : List ℕ) (n j : ℕ) → j < n → j < length xs → get_elem? (resized xs n) j ≡ get_elem? xs j
+resized-get xs n j below inside =
+    get-append (take n xs) (replicate (n - length xs) 0) j
+      (grind only (length-take n xs, below, inside))
+    ∙ get-take n xs j below
+
+-- ## Flash
+
+mod _ (l : LaidOut) where
+  abbrev head : List ℕ
+  head = resized (little_endian 4 l.stack_top ++ l.vectors ++ l.text) (l.rodata_at - l.flash)
+
+  rodata-flashed :
+      (j : ℕ) → j < length l.rodata → flashed l (l.rodata_at + j) ≡ get_elem? l.rodata j
+  rodata-flashed j below =
+      let at : leb l.flash (l.rodata_at + j) ≡ true = grind only (l.after_vectors, l.after_text) in
+      let index : l.rodata_at + j - l.flash ≡ l.rodata_at - l.flash + j =
+        omega only (l.after_vectors, l.after_text) in
+      let all : length (head ++ l.rodata) ≡ l.rodata_at - l.flash + length l.rodata =
+        length-append head l.rodata
+        ∙ ap (λ n. n + length l.rodata) (resized-length _ (l.rodata_at - l.flash)) in
+      let early : l.rodata_at - l.flash + j < l.load - l.flash =
+        omega only (below, l.after_rodata, l.after_vectors, l.after_text) in
+      rw (at, index)
+        (get-append (read_only l) l.«data» _
+            (omega only (early, resized-length (head ++ l.rodata) (l.load - l.flash)))
+          ∙ resized-get (head ++ l.rodata) (l.load - l.flash) _ early (omega only (all, below))
+          ∙ get-after head l.rodata _ j
+              (ap (λ n. n + j) (sym (resized-length _ (l.rodata_at - l.flash)))))
+
+  data-flashed : (j : ℕ) → flashed l (l.load + j) ≡ get_elem? l.«data» j
+  data-flashed j =
+      let above : l.flash ≤ l.load = omega only (l.after_vectors, l.after_text, l.after_rodata) in
+      let at : leb l.flash (l.load + j) ≡ true = grind only above in
+      let index : l.load + j - l.flash ≡ l.load - l.flash + j = omega only above in
+      rw (at, index)
+        (get-after (read_only l) l.«data» _ j
+          (ap (λ n. n + j) (sym (resized-length (head ++ l.rodata) (l.load - l.flash)))))
+
+-- ## The statics' bytes
+
+abbrev or_zero : Option ℕ → ℕ
+or_zero (some n) = n
+or_zero none = 0
+
+-- The byte that the start code leaves at `a`, in the statics' parts.
+abbrev pub byte_left : Settings → (flash : ℕ → Option ℕ) (a : ℕ) → ℕ
+byte_left s flash a =
+    cond (in_sram a) (cond (leb s.bss a) 0 (or_zero (flash (s.load + (a - s.data_start)))))
+      (or_zero (flash a))
+
+pub record Follows (s : Settings) (l : LaidOut) (statics : Statics) (starts : Starts) : Type 0 where
+  pub has_rodata : l.rodata ≡ statics.rodata
+  pub has_data : l.«data» ≡ statics.«data»
+  pub has_bss : l.bss ≡ statics.bss
+  pub rodata_at : starts.rodata ≡ l.rodata_at
+  pub data_at : starts.«data» ≡ l.data_at
+  pub bss_at : starts.bss ≡ l.bss_at
+  pub load : s.load ≡ l.load
+  pub data_start : s.data_start ≡ l.data_at
+  pub data_end : s.data_end ≡ l.data_at + length l.«data»
+  pub bss_start : s.bss ≡ l.bss_at
+  pub bss_end : s.bss_end ≡ l.bss_at + l.bss
+
+pub record Lies (s : Settings) (l : LaidOut) (is_writable : Bool) (a n : ℕ) : Type 0 where
+  pub left : Left s (flashed l) a n
+  pub is_readable : readable_mem a ≡ true
+  pub if_writable : is_writable ≡ true → in_sram a ≡ true
+  pub is_low : a < l.bss_at + l.bss
+  pub is_left : byte_left s (flashed l) a ≡ n
+
+mod _ (s : Settings) (l : LaidOut) (statics : Statics) (starts : Starts)
+    (it : Follows s l statics starts) where
+  is_sram : (a : ℕ) → l.data_at ≤ a → a < l.bss_at + l.bss → in_sram a ≡ true
+  is_sram a low high =
+      rw ((leb-eq-true_iff 536870912 a).1 (omega only (low, l.data_in_sram)),
+          (ltb-eq-true_iff a 537526272).1 (omega only (high, l.after_bss, l.top_in_sram)))
+        refl
+
+  pub each_lies : (is_writable : Bool) (span : Range) (byte : ℕ → ℕ)
+      → IsInPart statics starts is_writable span byte
+      → (i : ℕ) → i < span.size
+      → Lies s l is_writable (span.start + i) (byte i)
+  each_lies is_writable span byte (in_rodata never_written (above, each)) i inside =
+      let a = span.start + i in
+      let j = span.start - starts.rodata + i in
+      let found : get_elem? l.rodata j ≡ some (byte i) = rw it.has_rodata (each i inside) in
+      let below = get-long l.rodata j (byte i) found in
+      let same : l.rodata_at + j ≡ a = omega only (above, it.rodata_at) in
+      let is_there : flashed l a ≡ some (byte i) = rw (← same) (rodata-flashed l j below ∙ found) in
+      let is_flash = flashed-in-flash l a (byte i) is_there in
+      let not_sram = flash-not-sram a is_flash in
+      record {
+        left = untouched is_flash is_there;
+        is_readable = rw is_flash refl;
+        if_writable = λ written. absurd (cc only (never_written, written));
+        is_low =
+            omega only (same, below, l.after_rodata, l.flash_fits, l.data_in_sram, l.after_data);
+        is_left = rw (not_sram, is_there) refl;
+      }
+  each_lies is_writable span byte (in_data (above, each)) i inside =
+      let a = span.start + i in
+      let j = span.start - starts.«data» + i in
+      let found : get_elem? l.«data» j ≡ some (byte i) = rw it.has_data (each i inside) in
+      let below = get-long l.«data» j (byte i) found in
+      let same : l.data_at + j ≡ a = omega only (above, it.data_at) in
+      let from : s.load + (a - s.data_start) ≡ l.load + j =
+        omega only (same, it.load, it.data_start) in
+      let is_there : flashed l (s.load + (a - s.data_start)) ≡ some (byte i) =
+        rw from (data-flashed l j ∙ found) in
+      let is_ram = is_sram a (omega only same) (omega only (same, below, l.after_data)) in
+      let early : leb s.bss a ≡ false = grind only (same, below, l.after_data, it.bss_start) in
+      record {
+        left =
+            copied (omega only (same, it.data_start)) (omega only (same, below, it.data_end))
+              (flashed-in-flash l _ (byte i) is_there) is_there;
+        is_readable = rw is_ram grind;
+        if_writable = λ _. is_ram;
+        is_low = omega only (same, below, l.after_data);
+        is_left = rw (is_ram, early, is_there) refl;
+      }
+  each_lies is_writable span byte (in_bss above fits each) i inside =
+      let a = span.start + i in
+      let low : l.bss_at ≤ a = omega only (above, it.bss_at) in
+      let high : a < l.bss_at + l.bss = omega only (fits, inside, it.bss_at, it.has_bss) in
+      let is_ram = is_sram a (omega only (low, l.after_data)) high in
+      let late : leb s.bss a ≡ true = grind only (low, it.bss_start) in
+      record {
+        left =
+            zeroed (omega only (low, it.bss_start)) (omega only (high, it.bss_end)) (each i inside);
+        is_readable = rw is_ram grind;
+        if_writable = λ _. is_ram;
+        is_low = high;
+        is_left = rw (is_ram, late) (sym (each i inside));
+      }

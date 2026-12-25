@@ -1,0 +1,213 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the chip theorem asks of the statics (`StaticsGiven`, `StaticsLinked`), from what `check` finds
+-- of them, for a program that isn't at fault before it starts.
+
+use ChipThumb.Memory.{in_sram, readable_mem}
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.cm_program_thumb.specs use static_at
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Assembles use Assembles
+from Rattle.link_baremetal_made.specs.Linked use ChipFits, StaticsGiven, out
+from Rattle.link_baremetal_made.specs.Made use flash_of, made_of
+from Rattle.link_baremetal_made.types use Assembled, Statics
+from Rattle.link_baremetal_start.specs use settings_of
+from Rattle.link_baremetal_start.types use Settings
+from Rattle.link_baremetal_statics.specs.Bytes use address_in, final_byte
+from Rattle.link_baremetal_statics.specs.Lemmas.Encoded use bytes_encode, fits as fits_there
+from Rattle.link_baremetal_statics.specs.Lemmas.Flash use Follows, Lies, byte_left, each_lies
+from Rattle.link_baremetal_statics.specs.Lemmas.Memory use
+    Fits, IsInitial, all_are_real, block_of, each_at, each_found, starts_with
+from Rattle.link_baremetal_statics.specs.Placed use ArePlaced, Each, IsPlaced, Starts
+from RattleBaremetalBuilt.Start use StaticsLinked
+from RattleBaremetalH5.Start use Left
+from RattleBaremetalMade.Linked use LaidOut
+from RattleBaremetalMade.Made use Made, image_of
+from RattleCoreMachine.Words use read
+from RattleCoreRefinement.Aggregates.Digits use HasDigits, byte_of-read
+from RattleCoreRefinement.Convention use PointsToCode
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, block_is, has_byte, is_real
+from RattleLanguage.Bytes use Range, in_range, overwrite, range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Value use BlockId, uninit
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Result use done, undefined
+from native.List use get_elem?, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, []
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- `room` is more than any static's size.
+mod _ (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ)) (chip : Chip)
+    (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled) (program : Program)
+    (made : Assembles word items main handlers chip settings statics stack it) (fit : ChipFits chip)
+    (is_for_thumb : program.declarations.target ≡ thumbv8m_main) (room : ℕ)
+    (has_room : 2 ^ 32 ≤ room) where
+  abbrev pub starts : Starts
+  starts = record { rodata = it.image.rodata; «data» = it.image.«data»; bss = it.image.bss }
+
+  abbrev laid_out : LaidOut
+  laid_out = out word items main handlers chip settings statics stack it program [] made fit
+
+  follows : Follows (settings_of settings) laid_out statics starts
+  follows = record {
+    has_rodata = made.rodata_is;
+    has_data = made.data_is;
+    has_bss = made.bss_is;
+    rodata_at = refl;
+    data_at = refl;
+    bss_at = refl;
+    load = made.load;
+    data_start = made.data_start;
+    data_end = made.data_end;
+    bss_start = made.bss_start;
+    bss_end = made.bss_end;
+  }
+
+  -- A NaN's bits are the ones that the build gave it. No static holds a function's or a table's address,
+  -- so any will do for those.
+  abbrev pub placement : Placement program.declarations.target
+  placement = record {
+    of_static = static_at statics.places;
+    of_nans = λ id.
+        read (byte_left (settings_of settings) (flash_of it)) (static_at statics.places id) room;
+    of_function = λ _ _. (0, omega);
+    of_table = λ _ _. (0, omega);
+  }
+
+  abbrev IsAt : Static → Range → Type 0
+  IsAt = IsPlaced program.declarations statics starts
+
+  abbrev fits : (item : Static) (span : Range) → IsAt item span → Fits program placement item span
+  fits = fits_there program placement is_for_thumb statics starts λ _. refl
+
+  abbrev IsFirst : Block → Type 0
+  IsFirst = IsInitial program placement IsAt fits is_for_thumb
+
+  mod _ {block : Block} (own : IsFirst block) where
+    abbrev byte : ℕ → ℕ
+    byte = final_byte (address_in statics.places) own.is_at.is_static.written
+
+    lies : (i : ℕ)
+        → i < own.span.size
+        → Lies (settings_of settings) laid_out own.item.writable (own.span.start + i) (byte i)
+    lies =
+        each_lies (settings_of settings) laid_out statics starts follows own.item.writable own.span
+          byte own.is_at.is_in_part
+
+    has_digits : HasDigits own.span.size (placement.of_nans own.item.id) byte
+    has_digits i inside =
+        let from = static_at statics.places own.item.id in
+        let bytes = byte_left (settings_of settings) (flash_of it) in
+        let is_small : byte i < 256 = omega in
+        byte_of-read room from i bytes (omega only (inside, has_room, own.is_at.is_below))
+        ∙ ap (λ a. bytes (a + i) % 256) (sym own.is_at.has_start)
+        ∙ ap (λ n. n % 256) (lies i inside).is_left
+        ∙ mod-eq_of_lt is_small
+
+    record IsWithin (a : ℕ) : Type 0 where
+      i : ℕ
+      is_early : i < own.span.size
+      is_at : own.span.start + i ≡ a
+      in_span : in_range own.span a ≡ true
+      is_index : a - own.span.start ≡ i
+
+    within : (a : ℕ) → has_byte a block ≡ true → IsWithin a
+    within a has =
+        let in_span : in_range own.span a ≡ true = grind_qf only (rw own.is_block at has) in
+        let bounds : (own.span.start ≤ a) × (a < own.span.start + own.span.size) =
+          grind_qf only in_span in
+        record {
+          i = a - own.span.start;
+          is_early = omega only bounds;
+          is_at = omega only bounds;
+          in_span = in_span;
+          is_index = refl;
+        }
+
+    lies_at : (a : ℕ)
+        → has_byte a block ≡ true
+        → (n : ℕ) × Lies (settings_of settings) laid_out block.writable a n
+    lies_at a has =
+        let there = within a has in
+        (byte there.i,
+          subst (λ at. Lies (settings_of settings) laid_out block.writable at (byte there.i))
+            there.is_at
+            (subst⁻¹
+              (λ (it : Block).
+                Lies (settings_of settings) laid_out it.writable (own.span.start + there.i)
+                  (byte there.i))
+              own.is_block (lies there.i there.is_early)))
+
+  mod _ (memory : Memory) (each : Each IsFirst memory)
+      (has_count : length memory ≡ length program.statics) where
+    abbrev m : Made
+    m = made_of word chip settings statics it program main memory
+
+    are_real : (id : BlockId) → id < length program.statics → block_is is_real memory id ≡ true
+    are_real id inside =
+        all_are_real program placement IsAt fits is_for_thumb memory each id
+          (omega only (inside, has_count))
+
+    are_linked : StaticsLinked m
+    are_linked = record {
+      statics_in_memory = λ a has.
+          let (_, own, there) = each_found IsFirst (has_byte a) memory each has in
+          (lies_at own a there).1.is_readable;
+      writable_in_sram = λ a has.
+          let (_, own, there) =
+            each_found IsFirst (λ (it : Block). has_byte a it && it.writable) memory each has in
+          (lies_at own a (grind_qf only there)).1.if_writable (grind_qf only there);
+      statics_left = λ id block a found has.
+          let own = each_at IsFirst memory each id block found in
+          let there = within own a has in
+          let encodes =
+            bytes_encode program placement is_for_thumb statics starts (λ _. refl) own.item own.span
+              own.is_at own.environment own.has_environment (PointsToCode (image_of m)) own.layout
+              (placement.of_nans own.item.id) own.bytes memory own.has_layout own.has_bytes
+              (has_digits own) are_real there.i there.is_early in
+          let contents : block.contents a ≡ own.bytes there.i =
+            rw (own.is_block, there.in_span) (ap own.bytes there.is_index) in
+          (byte own there.i,
+            subst (λ at. Left m.settings m.flash at (byte own there.i)) there.is_at
+              (lies own there.i there.is_early).left,
+            subst⁻¹ (λ it. Encodes (PointsToCode (image_of m)) memory it (byte own there.i))
+              contents encodes);
+    }
+
+    are_given : initial_memory program placement ≡ done memory → StaticsGiven m
+    are_given is_first = record {
+      on_target = is_for_thumb;
+      placement = placement;
+      places = λ _. refl;
+      has_statics = is_first;
+      statics_off_stack = λ a has.
+          let (_, own, there) = each_found IsFirst (has_byte a) memory each has in
+          let is_low = (lies_at own a there).1.is_low in grind_qf only is_low;
+    }
+
+  pub record AreThere : Type 0 where
+    pub memory : Memory
+    pub given : StaticsGiven (made_of word chip settings statics it program main memory)
+    pub linked : StaticsLinked (made_of word chip settings statics it program main memory)
+
+  pub statics_are_there :
+      ArePlaced program.declarations statics starts program.statics
+      → ¬ (initial_memory program placement ≡ undefined)
+      → AreThere
+  statics_are_there are_placed never =
+      let first = starts_with program placement IsAt fits is_for_thumb are_placed never in
+      record {
+        memory = first.memory;
+        given = are_given first.memory first.each first.has_count first.is_done;
+        linked = are_linked first.memory first.each first.has_count;
+      }

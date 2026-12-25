@@ -1,0 +1,106 @@
+-- How a routine returns: as the core's `return` does, with the plug-in's expansion of it. The link
+-- goes into ip, sp moves up a word, and the core goes on at the link without its Thumb bit.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌*◌, ◌+◌, ◌/◌
+from native.Bool use all_below
+from RattleArmv8m.Expand use expand, reg
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Memory use addresses-all
+from RattleArmv8m.Plugin use Keeps, thumb
+from RattleArmv8m.Stack use exec-add-sp, exec-load-sp, read-small, return-ip, return-keeps, return-view, sp-aligned, sp-room
+from RattleArmv8m.Straight use Straight, general-ip, ip-jump-runs, prefix-runs
+from RattleCoreMachine.Isa use Runs, steps
+from RattleCoreMachine.Machine use Holds, bytes_of, count_bytes
+from RattleCoreMachine.Ops use Register, return, same_register, sp, word32
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all, chip, permits
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+unfoldable pub return_insts : List Inst
+return_insts =
+    T.load T.word T.r12 T.sp 0 ∷ T.dp_imm T.add_op false T.sp T.sp 4
+      ∷ T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ []
+
+-- They are the plug-in's `return`, wherever it is.
+pub return-expands : (at : ℕ) → expand at return ≡ some return_insts
+unfolding expand return_insts
+return-expands at = refl
+
+-- What a return leaves: on at the link, sp a word up, the rest of the view, the registers that the
+-- plug-in keeps, PRIMASK and memory as they were.
+pub record Returns (now after : Cpu Registers) : Type 0 where
+  pub is_back : after.registers.pc ≡ W.read now.bytes (value now.registers T.sp) 4 / 2 * 2
+  pub pops :
+      (r : Register)
+      → value after.registers (reg r)
+        ≡ cond (same_register r sp) (W.wrap word32 (value now.registers T.sp + 4)) (value now.registers (reg r))
+  pub keeps : Keeps now.registers after.registers
+  pub keeps_mask : after.registers.primask ≡ now.registers.primask
+  pub keeps_memory : after.bytes ≡ now.bytes
+
+-- sp once the link is popped.
+pub return-sp :
+    (regs : Registers) (w p0 p1 : ℕ)
+    → value (assign (with_pc (assign (with_pc regs p0) T.r12 w) p1) T.sp
+               (E.wrap (value (assign (with_pc regs p0) T.r12 w) T.sp + 4))) T.sp
+      ≡ E.wrap (value regs T.sp + 4)
+unfolding value assign with_pc RattleThumb.Encode.reg_number E.wrap
+return-sp regs w p0 p1 = grind (sp-aligned regs)
+
+pub return-runs :
+    (image : Image) (readable writable : ℕ → Bool) {Goal : Cpu Registers → Type 0} (now : Cpu Registers)
+    → Holds image.bytes now.registers.pc (bytes_of thumb return_insts)
+    → all_below (count_bytes (bytes_of thumb return_insts)) (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → all_below 4 (λ i. readable (value now.registers T.sp + i)) ≡ true
+    → ((after : Cpu Registers) → Returns now after → Goal after)
+    → Runs chip image (plain readable writable) Goal now
+unfolding
+    return_insts X.append Straight RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry encodable
+    RattleThumbMachine.Run.usable
+    permits all count_bytes assign RattleThumb.Encode.encode with_pc RattleThumb.Encode.bytes_of
+    RattleThumb.Encode.dp_imm_entry E.only RattleThumb.Encode.dp_code bytes_of
+    RattleCoreMachine.Machine.append RattleThumb.Encode.reg_number
+return-runs image readable writable {Goal} now here code room goal =
+    let rights = plain readable writable in
+    let R = now.registers in
+    let at = R.pc in
+    let a = value R T.sp in
+    let w = W.read now.bytes a 4 in
+    let load = T.load T.word T.r12 T.sp 0 in
+    let up = T.dp_imm T.add_op false T.sp T.sp 4 in
+    let r1 = assign (with_pc R (at + 4)) T.r12 w in
+    let e1 : Effect = record { registers = r1; bytes = now.bytes; reads = E.addresses a 4; writes = [] } in
+    let r2 = assign (with_pc r1 (r1.pc + 4)) T.sp (E.wrap (value r1 T.sp + 4)) in
+    let e2 : Effect = record { registers = r2; bytes = now.bytes; reads = []; writes = [] } in
+    let reads : all readable (E.addresses a 4) ≡ true = addresses-all readable a 4 (sp-room R) room in
+    let ip = return-ip R w (at + 4) (r1.pc + 4) (E.wrap (value r1 T.sp + 4)) (read-small now.bytes a) in
+    let y = bit_or (E.wrap (value r2 T.r12)) 1 in
+    prefix-runs image rights load (up ∷ []) (T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ [])
+      now (after_effect e2) here code
+      (e1, exec-load-sp R now.bytes T.r12 general-ip, refl, rw (reads) refl, refl,
+       (e2, exec-add-sp r1 now.bytes, refl, refl, refl, refl))
+      omega
+      (λ hr cr.
+        let run = ip-jump-runs image readable writable {Goal = Goal} (after_effect e2) T.r12 refl refl
+            general-ip hr cr
+            (goal _ (record {
+               is_back = rw (ip) refl;
+               pops = λ r. return-view R w (at + 4) (r1.pc + 4) (r2.pc + 4) y (value r2 T.r12 / 2 * 2) r;
+               keeps =
+                 return-keeps R w (at + 4) (r1.pc + 4) (E.wrap (value r1 T.sp + 4)) (r2.pc + 4) y
+                   (value r2 T.r12 / 2 * 2);
+               keeps_mask = refl;
+               keeps_memory = refl })) in
+        steps run.0 run.1)

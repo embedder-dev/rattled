@@ -1,0 +1,298 @@
+-- What it means for the code of a statement to follow the statement's tree, and the proof for
+-- bodies from the proofs for each kind of statement: the core's counterpart of baseline's
+-- `Lemmas/Control/Correct.antt` and `Statements.antt`.
+--
+-- The leaves prove `LeafProofs`: the statements whose code does more than jump. This module proves
+-- the rest (sequences, blocks, loops, exits, returns, labels) and puts them together.
+
+from Prim.Native.Nat use ℕ
+from RattleCoreRefinement.Activation use
+    Activation, Aim, ArmsListedIn, At, BodyListedIn, CallsListedIn, Heap, along, at_address,
+    at_fault, past_reserves, the_context, the_runner,
+    unless_fault
+from RattleCoreRefinement.Continuations use
+    Continuation, Continues, Fits, GoesTo, Position, aiming, at, block_ends, body_follows,
+    body_tree, continues_at, continues_before, continues_in_block, continues_in_loop, goal_in,
+    goes_on, leave, Allows,
+    runs_exit, statement_tree, turn_ends, turn_of, with_exit
+from RattleCoreRefinement.Fragments use Binds, JumpTo, Label, When, ◌▹◌
+from RattleCoreRefinement.Invariant use Ready
+from RattleCoreRefinement.Running use Core, the_processor
+from RattleCoreRefinement.Statement use
+    BodyCode, Nesting, StatementCode, has_statements, with_target
+from RattleDenotation.Denotation use Flow, after_iteration, normally, reserving, returning
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op, for_tables
+from RattleDenotation.Tables use late_method
+from RattleFunction.Function use CallSite
+from RattleFunction.Simulation use State
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, FunctionRef, Local, Operand, Place, Rvalue, Statement, Ty, unreachable,
+    with_storage, ◌⨾◌
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind
+from RattleTrees.Tree use Tree, iterate, ◌>>=◌
+from std.Bool use false
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+pub target_fits :
+    {labels : Label → ℕ} {this : Activation} {here : Position labels this} {nesting : Nesting}
+    → Fits labels this here nesting
+    → (label : Label)
+    → Fits labels this (with_exit labels this label here) (with_target label nesting)
+target_fits fits label = record {
+  has_depth = fits.has_depth;
+  can_exit = ap (λ exits. label ∷ exits) fits.can_exit;
+}
+
+-- The tail of a `cond`'s code, after its first body.
+pub skips_body :
+    (labels : Label → ℕ) (this : Activation) (other finished : Label) (nesting : Nesting)
+    (body : Body) (from to : ℕ)
+    → (When (has_statements body) (JumpTo finished)
+          ▹ Binds other
+          ▹ BodyCode {p = this.host.plugin} this.plan nesting body
+          ▹ Binds finished)
+        (at labels this) from to
+    → GoesTo labels this from to
+skips_body _ _ _ _ _ Mir.skip _ _ tail =
+    inl (tail.rest.rest.rest.is_empty ∙ tail.rest.rest.first ∙ tail.rest.first.is_empty ∙ tail.first)
+skips_body _ _ _ finished _ _ _ _ tail =
+    inr (finished, _, tail.rest.rest.rest.is_empty ∙ sym tail.rest.rest.rest.is_here, tail.first)
+
+abbrev pub waiting_for : Option FunctionRef → Heap → Heap
+waiting_for late h = record h { reserves = record { frame = false; table = is_some late } }
+
+-- MIR stops before a statement's reserve.
+pub at_reserve :
+    {this : Activation} {aim : Aim this} {pc : ℕ} {s : Core} (h : Heap) (statement : Statement)
+    (tree : Tree (Op ⊕ Call) Flow) (rest : Flow → Computation)
+    → At aim (tree >>= rest) (waiting_for (late_method statement) h) pc s
+    → At aim (reserving (is_some (late_method statement)) for_tables tree >>= rest) h pc s
+at_reserve {this} {aim} {pc} {s} h statement tree rest = by_method (late_method statement)
+  where
+    by_method : (late : Option FunctionRef)
+        → At aim (tree >>= rest) (waiting_for late h) pc s
+        → At aim (reserving (is_some late) for_tables tree >>= rest) h pc s
+    by_method none later = past_reserves later
+    by_method (some _) later =
+        along (node-bind _ rest) (past_reserves (record { from = later.from }))
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  abbrev pub reserved_tree : Statement → Locals → Tree (Op ⊕ Call) Flow
+  reserved_tree statement locals =
+      reserving (is_some (late_method statement)) for_tables
+        (statement_tree labels this statement locals)
+
+  -- A statement that MIR runs to its end, while its code runs from `from` to `to`. Its proof
+  -- may meet MIR's reserves wherever it likes.
+  abbrev pub Performs : Aim this → Position labels this → (from to : ℕ) → Statement → Type 0
+  Performs aim here from to statement =
+      (locals : Locals) (h : Heap) (s : Core) (rest : Flow → Computation)
+      → Ready here.scope here.scope.bottom locals h.shared s
+      → ((changed : Locals) (after : Heap) (t : Core)
+          → Ready here.scope here.scope.bottom changed after.shared t
+          → At aim (rest (normally changed)) after to t)
+      → At aim (statement_tree labels this statement locals >>= rest) h from s
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) where
+  abbrev pub Runs :
+      Position labels this → (from to : ℕ) → (Locals → Tree (Op ⊕ Call) Flow) → Core → Type 0
+  Runs here from to tree s =
+      (rest : Flow → Computation)
+      → Continuation labels this here to rest
+      → Continues labels this (goal_in labels this Allowed origin) here to rest
+      → (locals : Locals) (h : Heap) → Ready here.scope here.scope.bottom locals h.shared s
+      → At (aiming this (goal_in labels this Allowed origin) here.frames) (tree locals >>= rest) h
+          from s
+
+  abbrev pub CorrectStatement : Statement → Type 0
+  CorrectStatement statement =
+      (here : Position labels this) (nesting : Nesting) (from to : ℕ)
+      → StatementCode {p = this.host.plugin} this.plan nesting statement (at labels this) from to
+      → Fits labels this here nesting
+      → (s : Core) → Runs here from to (reserved_tree labels this statement) s
+
+  abbrev pub CorrectBody : Body → Type 0
+  CorrectBody body =
+      (here : Position labels this) (nesting : Nesting) (from to : ℕ)
+      → BodyCode {p = this.host.plugin} this.plan nesting body (at labels this) from to
+      → Fits labels this here nesting
+      → (s : Core) → Runs here from to (body_tree labels this body) s
+
+  -- Each body of a `switch`'s arms is correct.
+  abbrev pub ArmBodies : Arms → Type 0
+  ArmBodies (Mir.arm _ body rest) = CorrectBody body × ArmBodies rest
+  ArmBodies (Mir.otherwise body) = CorrectBody body
+
+  -- What the leaves prove. A statement that holds bodies is correct when they are.
+  pub record LeafProofs : Type 0 where
+    pub assign : (local : Local) (rvalue : Rvalue)
+        → CallsListedIn this (Mir.assign local rvalue)
+        → CorrectStatement (Mir.assign local rvalue)
+    pub store : (place : Place) (source : Operand) → CorrectStatement (Mir.store place source)
+    pub call : (local : Local) (callee : FunctionRef) (arguments : List Operand)
+        → Allows labels this Allowed
+        → CallsListedIn this (Mir.call local callee arguments)
+        → CorrectStatement (Mir.call local callee arguments)
+    pub storage : (pointer : Local) (ty : Ty) (body : Body)
+        → CorrectBody body
+        → CorrectStatement (with_storage pointer ty body)
+    pub cond : (condition : Operand) (on_true on_false : Body)
+        → CorrectBody on_true
+        → CorrectBody on_false
+        → CorrectStatement (Mir.cond condition on_true on_false)
+    pub switch : (source : Operand) (arms : Arms)
+        → ArmBodies arms
+        → CorrectStatement (Mir.switch source arms)
+    pub abort : (kind : AbortKind) → CorrectStatement (Mir.abort kind)
+
+  -- A statement that MIR runs to its end, and whose code then goes on.
+  pub simply : (here : Position labels this) (from to : ℕ) (statement : Statement)
+      → Performs labels this (aiming this (goal_in labels this Allowed origin) here.frames) here
+          from to statement
+      → (s : Core) → Runs here from to (reserved_tree labels this statement) s
+  simply _ _ to statement performs s rest _ continues locals h ready =
+      at_reserve h statement (statement_tree labels this statement locals) rest (
+        performs locals (waiting_for (late_method statement) h) s rest ready
+          λ changed after t still. continues (normally changed) after to t (refl, still))
+
+  -- A body whose code then goes on to `to`.
+  pub body_then : (body : Body)
+      → CorrectBody body
+      → (here : Position labels this) (nesting : Nesting) (from middle to : ℕ)
+      → BodyCode {p = this.host.plugin} this.plan nesting body (at labels this) from middle
+      → GoesTo labels this middle to
+      → Fits labels this here nesting
+      → (s : Core) → Runs here from to (body_tree labels this body) s
+  body_then _ correct here nesting from middle to code goes fits s rest after continues =
+      correct here nesting from middle code fits s rest (goes_on here middle to rest goes after)
+        (continues_at labels this Allowed origin here to rest continues middle goes)
+
+  sequence_correct : (first : Statement) (second : Body)
+      (here : Position labels this) (nesting : Nesting) (from middle to : ℕ)
+      → ((s : Core) → Runs here from middle (reserved_tree labels this first) s)
+      → CorrectBody second
+      → BodyCode {p = this.host.plugin} this.plan nesting second (at labels this) middle to
+      → BodyListedIn this second
+      → Fits labels this here nesting
+      → (s : Core) → Runs here from to (body_tree labels this (first ⨾ second)) s
+  sequence_correct first second here nesting _ middle to first_runs second_correct code listed
+        fits s rest after continues locals h ready =
+      along (bind_assoc _ _ rest) (
+        first_runs s _ (body_follows here nesting second middle to rest code listed fits after)
+          (continues_before labels this Allowed origin here to rest continues middle
+            (body_tree labels this second)
+            λ changed later t.
+              second_correct here nesting middle to code fits t rest after continues changed
+                later)
+          locals h ready)
+
+  exit_correct : (count : ℕ) → CorrectStatement (Mir.exit count)
+  exit_correct count here nesting from to code fits s rest _ continues locals h ready =
+      runs_exit labels this Allowed origin here to rest continues nesting count from to locals h s
+        code fits ready
+
+  return_correct : (source : Operand) → CorrectStatement (Mir.return source)
+  return_correct source here _ from to code _ s rest _ continues locals h ready =
+      unless_fault _ λ flow gives.
+        let (value, is_read, is_flow) = bind_found (read (the_context this) locals source) _ gives in
+        let same : flow ≡ returning value = cc only is_flow in
+        along (ap rest same) (
+          continues (returning value) h from s (record {
+            scope = here.scope;
+            locals = locals;
+            source = source;
+            end = to;
+            has_blocks = refl;
+            reads = is_read;
+            code = code;
+            ready = ready;
+          }))
+
+  block_correct : (body : Body) → CorrectBody body → CorrectStatement (Mir.block body)
+  block_correct _ correct here nesting from to labeled fits s rest after continues locals h ready =
+      along (bind_assoc _ _ rest) (
+        correct (with_exit labels this labeled.label here) (with_target labeled.label nesting) from
+          _ labeled.code.first (target_fits fits labeled.label) s _
+          (block_ends here labeled.label _ to rest labeled.code.rest after)
+          (continues_in_block labels this Allowed origin here to rest continues labeled.label _
+            labeled.code.rest)
+          locals h ready)
+
+  loop_correct : (body : Body)
+      → BodyListedIn this body
+      → CorrectBody body
+      → CorrectStatement (Mir.loop body)
+  loop_correct body listed correct here nesting from to labeled fits s rest after continues locals
+        h ready =
+      let turn = turn_of labels this body in
+      let unrolls : (iterate turn locals >>= rest)
+          ≡ (body_tree labels this body locals
+            >>= λ flow. again turn (after_iteration flow) >>= rest) =
+        ap (λ tree. tree >>= rest) (iterate_unfold turn locals ∙ bind_assoc _ _ _)
+        ∙ bind_assoc _ _ rest
+        ∙ ap (λ next. body_tree labels this body locals >>= next)
+            (fun_ext
+              λ flow. ap (λ tree. tree >>= rest) (pure-bind (after_iteration flow) (again turn))) in
+      along unrolls (
+        at_address labeled.code.first.is_empty (
+          correct (with_exit labels this labeled.label here) (with_target labeled.label nesting) _ _
+            labeled.code.rest.first (target_fits fits labeled.label) s _
+            (turn_ends here nesting body from to rest labeled fits listed after)
+            (continues_in_loop labels this Allowed origin here to rest continues nesting body from
+              labeled fits listed after)
+            locals h ready))
+
+  mod _ (leaves : LeafProofs) (allows : Allows labels this Allowed) where
+    mutual
+      pub statement_correct : (statement : Statement)
+          → CallsListedIn this statement
+          → CorrectStatement statement
+      statement_correct (Mir.assign local rvalue) listed = leaves.assign local rvalue listed
+      statement_correct (Mir.store place source) _ = leaves.store place source
+      statement_correct (Mir.call local callee arguments) listed =
+          leaves.call local callee arguments allows listed
+      statement_correct (with_storage pointer ty body) listed =
+          leaves.storage pointer ty body (body_correct body listed)
+      statement_correct (Mir.cond condition on_true on_false) (true_listed, false_listed) =
+          leaves.cond condition on_true on_false (body_correct on_true true_listed)
+            (body_correct on_false false_listed)
+      statement_correct (Mir.switch source arms) listed =
+          leaves.switch source arms (arms_correct arms listed)
+      statement_correct (Mir.block body) listed = block_correct body (body_correct body listed)
+      statement_correct (Mir.loop body) listed =
+          loop_correct body listed (body_correct body listed)
+      statement_correct (Mir.exit count) _ = exit_correct count
+      statement_correct (Mir.return source) _ = return_correct source
+      statement_correct (Mir.label _) _ =
+          λ here _ from to code _ s rest _ continues locals h ready.
+            leave labels this Allowed origin here to rest continues (normally locals) h from s
+              (code, ready)
+      statement_correct (Mir.abort kind) _ = leaves.abort kind
+      statement_correct unreachable _ =
+          λ _ _ _ _ _ _ _ rest _ _ _ _ _. along (fault-bind rest) at_fault
+      statement_correct _ _ = λ _ _ _ _ never. absurd never
+
+      pub body_correct : (body : Body) → BodyListedIn this body → CorrectBody body
+      body_correct Mir.skip _ = λ here _ from to code _ s rest _ continues locals h ready.
+          leave labels this Allowed origin here to rest continues (normally locals) h from s
+            (code, ready)
+      body_correct (first ⨾ second) (first_listed, second_listed) = λ here nesting from to code fits.
+          sequence_correct first second here nesting from code.middle to
+            (statement_correct first first_listed here nesting from code.middle code.first fits)
+            (body_correct second second_listed) code.rest second_listed fits
+
+      pub arms_correct : (arms : Arms) → ArmsListedIn this arms → ArmBodies arms
+      arms_correct (Mir.arm _ body rest) (body_listed, rest_listed) =
+          (body_correct body body_listed, arms_correct rest rest_listed)
+      arms_correct (Mir.otherwise body) listed = body_correct body listed

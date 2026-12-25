@@ -1,0 +1,168 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_baremetal CHIP SOURCE MIR HANDLERS ELF HEX PLAN VERDICT [sram] [LINES ...]` builds the program
+//! in `MIR`, the file that `rattle verdict --mir` writes, for a Cortex-M chip, with the interrupt
+//! handlers that it writes beside it, in `MIR.handlers`. It writes the image as `ELF` and `HEX`, and
+//! what the build found, the stack bound first, to `VERDICT`. `PLAN` is for `../../image`, whose verdict says
+//! what its HEX file does.
+//!
+//! `CHIP` is `flash,flash_size,ram,ram_size,vectors`. Numbers may be hexadecimal with `0x`. `SOURCE`
+//! is the file that the debug information names for what has no position. `sram` runs the routines and
+//! the functions from SRAM, where the start code copies them. Each of `LINES` is what `rattle_lines`
+//! writes for one of the crates, for the debug information.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use baremetal_program::{build_in, Code, Error, Fit};
+use cm_backend::Refusal;
+use cm_program::Misfit;
+use link_baremetal::{Chip, Region};
+use link_baremetal_lines::Lines;
+use std::fs;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = match &arguments[..] {
+        [chip, source, mir, handlers, elf, hex, plan, verdict, rest @ ..] => {
+            let (code, lines) = match rest {
+                [sram, lines @ ..] if sram == "sram" => (Code::Sram, lines),
+                lines => (Code::Flash, lines),
+            };
+            run(chip, source, mir, handlers, elf, hex, plan, verdict, code, lines)
+        }
+        _ => Err(String::from("usage: rattle_baremetal CHIP SOURCE MIR HANDLERS ELF HEX PLAN VERDICT [sram] [LINES ...]")),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(
+    chip: &str,
+    source: &str,
+    mir: &str,
+    handlers: &str,
+    elf: &str,
+    hex: &str,
+    plan: &str,
+    verdict: &str,
+    code: Code,
+    lines: &[String],
+) -> Result<(), String> {
+    let [flash, flash_size, ram, ram_size, vectors] = numbers::<5>(chip)?;
+    let chip = Chip {
+        flash: Region { start: flash, size: flash_size },
+        ram: Region { start: ram, size: ram_size },
+        vectors,
+    };
+    let bytes = fs::read(mir).map_err(|error| format!("can't read {mir}: {error}"))?;
+    let Some(file) = mir_file::from_bytes(&bytes) else {
+        return Err(format!("{mir} isn't a file of MIR from `rattle verdict --mir`"));
+    };
+    let ((limits, main), (crates, _hints)) = file;
+    let bytes = fs::read(handlers).map_err(|error| format!("can't read {handlers}: {error}"))?;
+    let Some(handlers) = mir_file::handlers_from_bytes(&bytes) else {
+        return Err(format!("{handlers} isn't a list of interrupt handlers from `rattle verdict --mir`"));
+    };
+    let lines = lines.iter().map(|it| read_lines(it)).collect::<Result<Vec<Lines>, String>>()?;
+    let built = build_in(crates.as_slice(), main, handlers.as_slice(), limits, chip, source, &lines, code)
+        .map_err(|error| message(&error))?;
+    write(elf, &built.elf)?;
+    write(hex, &built.hex)?;
+    write(plan, &built.plan)?;
+    let top = built.stack_top;
+    let mut lines = format!(
+        "stack {} bytes at most, below {top:#010x}\n\
+         target thumbv8m.main-none\n\
+         flash {:#010x}, {} bytes\n\
+         ram {:#010x}, {} bytes\n\
+         text {:#010x}\n\
+         {}\
+         main {:#010x}\n",
+        built.stack_bound,
+        chip.flash.start,
+        chip.flash.size,
+        chip.ram.start,
+        chip.ram.size,
+        built.text,
+        if code == Code::Sram { format!("code {:#010x}, in sram\n", built.code) } else { String::new() },
+        built.main,
+    );
+    for vector in &built.handlers {
+        lines.push_str(&format!("interrupt {} {:#010x}, veneer {:#010x}\n", vector.line, vector.handler, vector.veneer));
+    }
+    write(verdict, lines.as_bytes())
+}
+
+fn read_lines(path: &str) -> Result<Lines, String> {
+    let text = fs::read_to_string(path).map_err(|error| format!("can't read {path}: {error}"))?;
+    Lines::from_text(&text).map_err(|line| format!("{path} isn't from `rattle_lines`: can't read `{line}`"))
+}
+
+fn message(error: &Error) -> String {
+    match error {
+        Error::NoMain => String::from("the program has no `main`"),
+        Error::Missing(id) => format!("a function names {id:?}, which has no MIR"),
+        Error::SameId(id) => format!("two items of the program, or two instances, have the id {id:?}"),
+        Error::Large(id) => format!("an instance of the generic function {id:?} is too large to write"),
+        Error::Generic(name) => format!("`{name}` is still generic once specialized, which the Thumb build can't compile"),
+        Error::Types(name) => format!("a type that `{name}` names has no layout"),
+        Error::Static(name) => format!("the static `{name}` has a type with no layout, or holds the address of a function or a table, which the Thumb build can't place yet"),
+        Error::Refused(name, refusal) => format!("the Thumb code generator refused `{name}`: {}", refused(*refusal)),
+        Error::Stack(misfit) => stack(*misfit),
+        Error::Unplaced => String::from("an instruction has no encoding where it goes, such as a call more than 16 MiB away"),
+        Error::Unchecked => String::from("the checked assembly refused the program or made another image (a bug in the compiler)"),
+        Error::Unsettled => String::from("`.text` didn't settle: the start code's size kept changing"),
+        Error::Misfit(Fit::Vectors) => String::from("the vector table doesn't have the chip's size"),
+        Error::Misfit(Fit::Flash) => String::from("the program doesn't fit in flash"),
+        Error::Misfit(Fit::Ram) => String::from("the program and its stack don't fit in RAM"),
+        Error::Debug(text) => format!("the debug information couldn't be written: {text}"),
+        Error::Line(line) => format!("the chip's vector table has no entry for interrupt line {line}"),
+        Error::SameLine(line) => format!("two handlers have interrupt line {line}"),
+    }
+}
+
+fn refused(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::IllTyped => "its MIR is ill-typed",
+        Refusal::Unsupported => "it uses something that the generator doesn't support yet",
+        Refusal::LargeFrame => "its frame is too large",
+        Refusal::LargeType => "it uses a type that is too large",
+    }
+}
+
+fn stack(misfit: Misfit) -> String {
+    let reason = match misfit {
+        Misfit::Duplicate => "a function is listed twice",
+        Misfit::Unknown => "a function calls one that isn't in the program",
+        Misfit::Recursive => "the program may recurse, so its stack has no bound",
+        Misfit::Large => "the bound is too large to count",
+        Misfit::Stack => "the most stack that `main` may need doesn't fit between `.bss` and the top of RAM",
+    };
+    format!("the stack check failed: {reason}")
+}
+
+fn numbers<const N: usize>(text: &str) -> Result<[u32; N], String> {
+    let parsed: Result<Vec<u32>, String> = text.trim().split(',').map(number).collect();
+    parsed?.try_into().map_err(|_| format!("expected {N} numbers in {text:?}"))
+}
+
+fn number(text: &str) -> Result<u32, String> {
+    let text = text.trim();
+    let parsed = match text.strip_prefix("0x") {
+        Some(digits) => u32::from_str_radix(digits, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|_| format!("{text:?} isn't a number"))
+}
+
+fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|error| format!("can't write {path}: {error}"))
+}

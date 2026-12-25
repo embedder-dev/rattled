@@ -14,10 +14,10 @@ from Rattle.specializer.specs.Internal.Terms.Meaning use
 from Rattle.specializer.specs.Internal.Terms.Reading use IsListed
 from Rattle.specializer.specs.Internal.Terms.Steps use Covers, Grows, IsNode
 from Rattle.specializer.specs.Internal.Terms.Table use
-    GivesAt, HasKind, IsSpan, IsTable, ReducesAt, Suits, graph_of, head_of, no_index, value_of,
-    within
+    GivesAt, HasKind, IsSpan, IsTable, ReducesAt, Suits, graph_of, head_of, no_index, target_in,
+    value_of, within
 from Rattle.specializer.specs.Lemmas.Terms.Growing use
-    head_at, long_graph, same_bound, same_value, still_values
+    graph_on, head_at, long_graph, on_declared, on_lent, same_bound, same_value, still_values
 from Rattle.specializer.specs.Lemmas.Terms.Interning use closed_value, meant_as_built, value_parts
 from Rattle.specializer.specs.Lemmas.Terms.Lists use
     at_below, at_drop, by_cases, found, in_parts, is_below, long_traversed, mapped_from, not_none,
@@ -28,6 +28,7 @@ from Rattle.specializer.specs.Lemmas.Terms.Meanings use
 from Rattle.specializer.specs.Types.Terms use Terms
 from Rattle.specializer.types use table-Span as Span, terms-Kind as Kind, terms-Node as Node
 from RattleLanguage.Options use all, bind, is_some, traverse, ◌>>=◌
+from RattleLanguage.Target use Target
 from RattleLanguage.Types use
     Concrete, Declarations, apply_witness, from_args, instantiate, part_of, to_args, witness_of
 from RattleLanguage.Value use Callee
@@ -39,13 +40,13 @@ from std.Logic use inl, inr
 from std.Option use Option, none, some, some as Some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-nothing_built : (head : Head) (values : Option (List Concrete))
+nothing_built : (target : Target) (head : Head) (values : Option (List Concrete))
     → ¬ (has_meaning head.kind ≡ true)
-    → values >>= built head ≡ none
-nothing_built _ none = λ _. refl
-nothing_built head (some values) =
+    → values >>= built target head ≡ none
+nothing_built _ _ none = λ _. refl
+nothing_built target head (some values) =
     elim head.kind
-      as (λ kind. ¬ (has_meaning kind ≡ true) → built (record head { kind = kind }) values ≡ none) [
+      as (λ kind. ¬ (has_meaning kind ≡ true) → built target (record head { kind = kind }) values ≡ none) [
         | Kind.Scalar ↦ λ never. absurd (never refl)
         | Kind.Const ↦ λ never. absurd (never refl)
         | Kind.MaybeUninit ↦ λ never. absurd (never refl)
@@ -85,11 +86,11 @@ same_combined declarations depth arguments values a _ (kind, payload, item) = λ
     combined (scope_at declarations depth arguments)
       (record a { kind = kind i; payload = payload i; item = item i }) values
 
-same_built : (values : List Concrete) (a b : Head)
+same_built : (target : Target) (values : List Concrete) (a b : Head)
     → (a.kind ≡ b.kind) × (a.payload ≡ b.payload) × (a.item ≡ b.item)
-    → built a values ≡ built b values
-same_built values a _ (kind, payload, item) =
-    λ i. built (record a { kind = kind i; payload = payload i; item = item i }) values
+    → built target a values ≡ built target b values
+same_built target values a _ (kind, payload, item) =
+    λ i. built target (record a { kind = kind i; payload = payload i; item = item i }) values
 
 alike : (terms : Terms) (a b : Node)
     → a.kind ≡ b.kind
@@ -140,10 +141,11 @@ fails_in_front f front back missing = elim (by_cases (traverse f (front ++ back)
 
 mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declarations terms) where
   pub closed_gives : (scope : Scope) (term : ℕ) (node : Node)
+      → scope.target ≡ declarations.target
       → slice_get terms.nodes term ≡ Some node
       → node.is_open ≡ false
       → Gives scope (graph_of terms) term term
-  closed_gives scope term node there is_closed =
+  closed_gives scope term node on there is_closed =
       let graph = graph_of terms in
       let head = head_of terms node in
       let at = head_at terms term (found terms.nodes term there) in
@@ -151,12 +153,15 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       record {
         has_term = is_below graph term at;
         has_value = is_below graph term at;
-        same = elim (by_cases (meant closed graph term)) [
+        same = elim (by_cases (meant (closed scope.target) graph term)) [
           | inr (_, means) ↦ closed_holds scope graph term means ∙ sym means
           | inl missing ↦
+              let absent =
+                subst (λ target. meant (closed target) graph term ≡ none) (on ∙ table.lists.on_arch)
+                  missing in
               meant_as_built table.is_graph term head at scope (formed.is_plain is_closed)
-              ∙ nothing_built head _
-                  (λ kind. true≢false (sym (formed.means is_closed kind) ∙ ap is_some missing))
+              ∙ nothing_built scope.target head _
+                  (λ kind. true≢false (sym (formed.means is_closed kind) ∙ ap is_some absent))
               ∙ sym missing
         ];
       }
@@ -167,7 +172,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       → node.kind ≡ Kind.Parameter
       → slice_get terms.nodes stamp ≡ Some own
       → get_elem? (head_of terms own).arguments node.payload ≡ some value
-      → bound_by (graph_of terms) stamp ≡ some arguments
+      → bound_by (target_in terms) (graph_of terms) stamp ≡ some arguments
       → Gives (scope_at declarations depth arguments) (graph_of terms) term value
   parameter_gives depth arguments term stamp value node own there is at listed bound =
       let graph = graph_of terms in
@@ -185,11 +190,15 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       let has_value : value_of terms value ≡ some it = sym same ∙ has in
       record {
         has_term = is_below graph term head;
-        has_value = value_inside closed graph value has_value;
+        has_value = value_inside (closed (target_in terms)) graph value has_value;
         same =
-            meant_by_parameter _ graph term _ table.is_graph head is
-            ∙ ap valued has
-            ∙ sym (value_means _ has_value);
+            subst
+              (λ target.
+                meant (scope_at declarations depth arguments) graph term ≡ meant (closed target) graph value)
+              (sym table.lists.on_arch)
+              (meant_by_parameter _ graph term _ table.is_graph head is
+                ∙ ap valued has
+                ∙ sym (value_means _ has_value));
       }
 
   -- A closed term of a value kind, as `has_value` finds it.
@@ -218,8 +227,8 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
     extended_inside = is_below _ value (head_at terms value extended.is_there)
 
     extended_means :
-        meant closed (graph_of terms) value
-        ≡ traverse (value_of terms) (own.arguments ++ drop 1 more.arguments) >>= built own
+        meant (closed (target_in terms)) (graph_of terms) value
+        ≡ traverse (value_of terms) (own.arguments ++ drop 1 more.arguments) >>= built (target_in terms) own
     extended_means =
         let (node, at, same) = mapped_from (head_of terms) terms.nodes head is_own in
         let new = head_of terms extended.node in
@@ -227,12 +236,12 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
           alike terms extended.node node
             (extended.has_kind ∙ ap (λ (it : Head). it.kind) (sym same))
             (extended.has_payload ∙ ap (λ (it : Head). it.payload) (sym same)) in
-        meant_as_built table.is_graph value new (head_at terms value extended.is_there) closed
+        meant_as_built table.is_graph value new (head_at terms value extended.is_there) (closed (target_in terms))
           (ap is_reduced extended.has_kind ∙ plain.0,
             λ never. plain.1 (sym extended.has_kind ∙ never))
-        ∙ ap (λ all. traverse (value_of terms) all >>= built new) extended.has_arguments
+        ∙ ap (λ all. traverse (value_of terms) all >>= built (target_in terms) new) extended.has_arguments
         ∙ λ i. traverse (value_of terms) (own.arguments ++ drop 1 more.arguments) >>= λ values.
-            same_built values new own
+            same_built (target_in terms) values new own
               (extended.has_kind, extended.has_payload, item ∙ ap (λ (it : Head). it.item) same) i
 
     with_later : (values : List Concrete)
@@ -246,7 +255,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         → own.kind ≡ Kind.Impl
         → value_of terms head ≡ some witness
         → (value < length (graph_of terms))
-          × (valued (apply_witness later witness) ≡ meant closed (graph_of terms) value)
+          × (valued (apply_witness later witness) ≡ meant (closed (target_in terms)) (graph_of terms) value)
     applied witness is has =
         let (values, found_values, made) =
           value_parts table.is_graph head own is_own (ap is_value is) has in
@@ -256,31 +265,31 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         (extended_inside,
           sym (
             extended_means
-            ∙ ap (λ it. it >>= built own) (with_later values found_values)
+            ∙ ap (λ it. it >>= built (target_in terms) own) (with_later values found_values)
             ∙ rw (is, shape, from_args-to_args values)))
 
     pub called_with : (method : Option Callee)
         → own.kind ≡ Kind.Function
-        → called method ≡ meant closed (graph_of terms) head
+        → called method ≡ meant (closed (target_in terms)) (graph_of terms) head
         → (value < length (graph_of terms))
-          × (called (more_for later method) ≡ meant closed (graph_of terms) value)
+          × (called (more_for later method) ≡ meant (closed (target_in terms)) (graph_of terms) value)
     called_with method is means =
-        let made = means ∙ meant_as_built table.is_graph head own is_own closed plain in
+        let made = means ∙ meant_as_built table.is_graph head own is_own (closed (target_in terms)) plain in
         (extended_inside,
           elim (by_cases (traverse (value_of terms) own.arguments)) [
             | inl missing ↦
-                rw (called_is method none (made ∙ ap (λ it. it >>= built own) missing)) (
+                rw (called_is method none (made ∙ ap (λ it. it >>= built (target_in terms) own) missing)) (
                   sym (
                     extended_means
-                    ∙ ap (λ it. it >>= built own)
+                    ∙ ap (λ it. it >>= built (target_in terms) own)
                         (fails_in_front (value_of terms) own.arguments (drop 1 more.arguments)
                           missing)))
             | inr (values, there) ↦
                 let callee : method ≡ some (record { id = own.item; generic_args = values }) =
-                  called_is method _ (made ∙ ap (λ it. it >>= built own) there) ∙ rw is in
+                  called_is method _ (made ∙ ap (λ it. it >>= built (target_in terms) own) there) ∙ rw is in
                 rw callee (
                   sym (
-                    extended_means ∙ ap (λ it. it >>= built own) (with_later values there) ∙ rw is))
+                    extended_means ∙ ap (λ it. it >>= built (target_in terms) own) (with_later values there) ∙ rw is))
           ])
 
   -- A call's values start with its witness's.
@@ -306,7 +315,10 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         → IsReduced declarations terms depth call value
     part_reduces is shallow entry = (head, there,
         record {
-          at = λ nesting values enough found_values.
+          at = λ nesting values enough found_on.
+              let found_values =
+                on_lent table (λ target. traverse (value_in (closed target) (graph_of terms)) head.arguments ≡ some values)
+                  found_on in
               let (own, later, all, has, _) =
                 witness_first head.arguments witness values first found_values in
               let (inside, part, _) =
@@ -314,8 +326,8 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
                   (λ never. absurd (omega only never), λ _. omega only (shallow, enough)) in
               let same : nesting ≡ nesting - 1 + 1 = omega only (shallow, enough) in
               (inside,
-                (rw (all, is) (ap (λ it. valued (part_of declarations it own head.payload)) same))
-                  ∙ part refl);
+                on_declared table (λ target. reduced declarations nesting head values ≡ meant (closed target) (graph_of terms) value) ((rw (all, is) (ap (λ it. valued (part_of declarations it own head.payload)) same))
+                  ∙ part refl));
         })
 
     pub apply_reduces :
@@ -324,14 +336,18 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         → IsReduced declarations terms depth call value
     apply_reduces is extends = (head, there,
         record {
-          at = λ nesting values _ found_values.
+          at = λ nesting values _ found_on.
+              let found_values =
+                on_lent table (λ target. traverse (value_in (closed target) (graph_of terms)) head.arguments ≡ some values)
+                  found_on in
               let (own, later, all, has, others) =
                 witness_first head.arguments witness values first found_values in
               let (impl, at, kind) = is_impl in
               let (inside, same) =
                 applied witness call value extends impl head at there later others
                   (ap is_reduced kind, λ never. absurd (cc only (kind, never))) own kind has in
-              (inside, rw (all, is) same);
+              (inside,
+                on_declared table (λ target. reduced declarations nesting head values ≡ meant (closed target) (graph_of terms) value) (rw (all, is) same));
         })
 
     pub method_reduces : (method : ℕ)
@@ -340,12 +356,15 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         → ((own : Concrete)
             → value_of terms witness ≡ some own
             → called (method_in declarations own head.payload [])
-              ≡ meant closed (graph_of terms) method)
+              ≡ meant (closed (target_in terms)) (graph_of terms) method)
         → Extends terms method call value
         → IsReduced declarations terms depth call value
     method_reduces method is (function, at, kind) entry extends = (head, there,
         record {
-          at = λ nesting values _ found_values.
+          at = λ nesting values _ found_on.
+              let found_values =
+                on_lent table (λ target. traverse (value_in (closed target) (graph_of terms)) head.arguments ≡ some values)
+                  found_on in
               let (own, later, all, has, others) =
                 witness_first head.arguments witness values first found_values in
               let (inside, same) =
@@ -353,8 +372,8 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
                   (ap is_reduced kind, λ never. absurd (cc only (kind, never))) _ kind
                   (entry own has) in
               (inside,
-                (rw (all, is) (ap called (method_with_more declarations own head.payload later)))
-                  ∙ same);
+                on_declared table (λ target. reduced declarations nesting head values ≡ meant (closed target) (graph_of terms) value) ((rw (all, is) (ap called (method_with_more declarations own head.payload later)))
+                  ∙ same));
         })
 
   mod _ (IsEnough : ℕ → Type 0) (stamp term made : ℕ) (node : Node) (pushed : List ℕ)
@@ -365,7 +384,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       (same : (depth : ℕ) (arguments : List Concrete)
         → IsEnough depth
         → Suits declarations (graph_of terms) stamp depth
-        → bound_by (graph_of terms) stamp ≡ some arguments
+        → bound_by declarations.target (graph_of terms) stamp ≡ some arguments
         → traverse
             (value_in (scope_at declarations depth arguments) (graph_of terms))
             (head_of terms node).arguments
@@ -373,7 +392,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
     means_combined : (depth : ℕ) (arguments : List Concrete)
         → IsEnough depth
         → Suits declarations (graph_of terms) stamp depth
-        → bound_by (graph_of terms) stamp ≡ some arguments
+        → bound_by declarations.target (graph_of terms) stamp ≡ some arguments
         → meant (scope_at declarations depth arguments) (graph_of terms) term
           ≡ combined (scope_at declarations depth arguments) (head_of terms is_made.node) values
     means_combined depth arguments enough suits bound =
@@ -388,6 +407,15 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
     made_values : traverse (value_of terms) (head_of terms is_made.node).arguments ≡ some values
     made_values = ap (traverse (value_of terms)) is_made.has_arguments ∙ have_values
 
+    made_on :
+        traverse (value_in (closed declarations.target) (graph_of terms)) (head_of terms is_made.node).arguments
+        ≡ some values
+    made_on =
+        subst
+          (λ target. traverse (value_in (closed target) (graph_of terms)) (head_of terms is_made.node).arguments
+            ≡ some values)
+          (sym table.lists.on_arch) made_values
+
     pub built_gives :
         is_reduced node.kind ≡ false
         → GivesAt declarations (graph_of terms) IsEnough stamp term made
@@ -400,12 +428,14 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
           has_value = is_below _ made at;
           same =
               means_combined depth arguments enough suits bound
-              ∙ ap (λ test. cond test (reduced declarations depth head values) (built head values))
+              ∙ ap (λ test. cond test (reduced declarations depth head values) (built declarations.target head values))
                   not_reduced
-              ∙ sym (
-                  meant_as_built table.is_graph made head at closed
-                    (not_reduced, λ never. other (sym is_made.has_kind ∙ never))
-                  ∙ ap (λ it. it >>= built head) made_values);
+              ∙ subst (λ target. built target head values ≡ meant (closed target) (graph_of terms) made)
+                  (sym table.lists.on_arch)
+                  (sym (
+                    meant_as_built table.is_graph made head at (closed (target_in terms))
+                      (not_reduced, λ never. other (sym is_made.has_kind ∙ never))
+                    ∙ ap (λ it. it >>= built (target_in terms) head) made_values));
         }
 
     pub reduced_gives : (value : ℕ)
@@ -418,13 +448,13 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         let (inside, result) =
           (subst (λ it. ReducesAt declarations (graph_of terms) IsEnough it value)
               (same_found at (head_at terms made is_made.is_there)) reduces).at
-            depth values enough made_values in
+            depth values enough made_on in
         record {
           has_term = is_below _ term (head_at terms term there);
           has_value = inside;
           same =
               means_combined depth arguments enough suits bound
-              ∙ ap (λ test. cond test (reduced declarations depth head values) (built head values))
+              ∙ ap (λ test. cond test (reduced declarations depth head values) (built declarations.target head values))
                   (ap is_reduced is_made.has_kind ∙ is)
               ∙ result;
         }
@@ -439,7 +469,7 @@ mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new) wh
       → IsSpan span old.arguments
       → (nesting : ℕ) (arguments : List Concrete) → Covers old.meter depth nesting
       → Suits declarations (graph_of new) stamp nesting
-      → bound_by (graph_of new) stamp ≡ some arguments
+      → bound_by declarations.target (graph_of new) stamp ≡ some arguments
       → traverse
           (value_in (scope_at declarations nesting arguments) (graph_of new))
           (within new.arguments span)
@@ -450,7 +480,7 @@ mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new) wh
         still_values grows.graph _ _ (
           it.same nesting arguments inside covers
             (λ head there. suits head (still_at stamp grows.graph there))
-            (sym (same_bound grows.graph table.is_graph stamp stamped) ∙ bound)))
+            (sym (same_bound grows.graph (graph_on table) stamp stamped) ∙ bound)))
 
   -- One more value has been pushed.
   pub found_next :
@@ -479,7 +509,7 @@ mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new) wh
         values = it.values ++ [ own ];
         have_values =
             traverse_next (value_of new) it.pushed value
-              (still_values grows.graph closed it.pushed it.have_values) has;
+              (rw grows.target (still_values grows.graph (closed (target_in old)) it.pushed it.have_values)) has;
         same = λ nesting arguments (fits, small) covers suits bound.
             let scope = scope_at declarations nesting arguments in
             let place : span.start + index ≡ (span.start + index) = omega only small in
@@ -494,7 +524,8 @@ mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new) wh
             let means = (gives nesting arguments covers suits bound).same in
             rw next (
               traverse_next (value_in scope (graph_of new)) _ argument earlier
-                (ap (λ found. found >>= as_value) means ∙ has));
+                (ap (λ found. found >>= as_value) means
+                  ∙ on_declared table (λ target. value_in (closed target) (graph_of new) value ≡ some own) has));
       })
 
   pub entry_is :
@@ -509,14 +540,21 @@ mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new) wh
       let (head, there, is) = is_impl in
       let (arguments, bound, _) =
         value_parts table.is_graph witness head there (ap is_value is) has in
-      let is_bound : bound_by (graph_of new) witness ≡ some arguments = rw there bound in
+      let own_bound : bound_by (target_in new) (graph_of new) witness ≡ some arguments = rw there bound in
+      let is_bound =
+        on_declared table (λ target. bound_by target (graph_of new) witness ≡ some arguments) own_bound in
       let it =
         gives nesting arguments covers
           (λ other at never. absurd (cc only (same_found at there, is, never))) is_bound in
       let (inside, has_entry, earlier) = listed in
       let (part, method) =
         earlier head own arguments nesting (sym (same_at witness grows.graph inside) ∙ there) is
-          (sym (same_value grows.graph closed witness inside) ∙ has)
-          (sym (same_bound grows.graph was.is_graph witness inside) ∙ is_bound) in
-      let same = sym (meant_before _ entry grows.graph has_entry) ∙ it.same in
+          (sym (same_value grows.graph (closed (target_in old)) witness inside) ∙ rw grows.target at has)
+          (sym (same_bound grows.graph was.is_graph witness inside) ∙ rw grows.target at own_bound) in
+      let same =
+        on_lent table
+          (λ target.
+            meant (scope_at declarations nesting arguments) (graph_of old) entry
+            ≡ meant (closed target) (graph_of new) value)
+          (sym (meant_before _ entry grows.graph has_entry) ∙ it.same) in
       (it.has_value, λ p. sym (part p) ∙ same, λ p q. sym (method p q) ∙ same)

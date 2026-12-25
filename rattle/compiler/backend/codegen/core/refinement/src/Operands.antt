@@ -1,0 +1,372 @@
+-- The code that loads an operand into a register: the core's counterpart of baseline's
+-- `lemmas/Operands.antt`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleCoreMachine.Machine use
+    View, counter_after, is_plain, memory_after, permits, put, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    Register, WordSize, constant, fp, load, r0, r1, r2, r3, r4, r5, same_register, sp, width_bytes, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, DescribedIn, Heap, PublicIn, Shared, the_context, the_declarations,
+    the_runner, word,
+    world_at
+from RattleCoreRefinement.Changes use is_unreachable, local_is_own, of_in_part
+from RattleCoreRefinement.Constants use constant_represents, fit_of
+from RattleCoreRefinement.Codegen use
+    IsScalar, LoadScalar, as_scalar, constant_word, extended, home_of, word_width
+from RattleCoreRefinement.Frame use local_repr, repr_of
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Homes use place_size, scalar_size
+from RattleCoreRefinement.Invariant use
+    CanHold, HasValue, IsFrame, IsOwn, IsScratch, Ready, Scope, home_address
+from RattleCoreRefinement.Preempting use own_is_live
+from RattleCoreRefinement.Representing use
+    holds_of_represents, read-written, represented_size, represented_word, word_modulus,
+    written-inside
+from RattleCoreRefinement.Top use fits_of_each, read_below
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, is_live, may_read, placement_of, run_is,
+    same_core
+from RattleCoreRefinement.Stores use
+    home_base, home_is_at, stored, word_is_positive, word_width_bytes
+from RattleCoreRefinement.Top use fits_of_each, read_below
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Expressions use Locals, read, scalar_value
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use Local, Operand, Ty, constant as const, copy
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleFunction.Agreement use IsWellFormedOn, is_private
+from native.Bool use all_below_of_forall
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true, ◌&&◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## Registers
+
+-- `r` holds `word`; the rest of the core is as it was.
+abbrev pub loaded : Register → (word : ℕ) → Core → Core
+loaded r word s = record { view = put s.view r word; bytes = s.bytes }
+
+pub same_register-true : (a b : Register) → same_register a b ≡ true → a ≡ b
+same_register-true r0 r0 _ = refl
+same_register-true r1 r1 _ = refl
+same_register-true r2 r2 _ = refl
+same_register-true r3 r3 _ = refl
+same_register-true r4 r4 _ = refl
+same_register-true r5 r5 _ = refl
+same_register-true fp fp _ = refl
+same_register-true sp sp _ = refl
+same_register-true a b same = absurd (grind_qf only same)
+
+pub same_register-refl : (r : Register) → same_register r r ≡ true
+same_register-refl r0 = refl
+same_register-refl r1 = refl
+same_register-refl r2 = refl
+same_register-refl r3 = refl
+same_register-refl r4 = refl
+same_register-refl r5 = refl
+same_register-refl fp = refl
+same_register-refl sp = refl
+
+pub put-other : (v : View) (d : Register) (x : ℕ) (r : Register)
+    → ¬ (r ≡ d) → put v d x r ≡ v r
+unfolding put
+put-other v d x r differ = by (same_register r d) refl
+  where
+    by : (is_same : _) → same_register r d ≡ is_same → put v d x r ≡ v r
+    by true is_same = absurd (differ (same_register-true r d is_same))
+    by false is_other = rw is_other refl
+
+pub put-same : (v : View) (d : Register) (x : ℕ) → put v d x d ≡ x
+unfolding put
+put-same v r0 x = refl
+put-same v r1 x = refl
+put-same v r2 x = refl
+put-same v r3 x = refl
+put-same v r4 x = refl
+put-same v r5 x = refl
+put-same v fp x = refl
+put-same v sp x = refl
+
+-- A register that isn't `fp` or `sp` is scratch between statements.
+abbrev pub IsScratchRegister : Register → Type 0
+IsScratchRegister r = ¬ (fp ≡ r) × ¬ (sp ≡ r)
+
+-- A scratch register is not sp, so what the core writes to it needn't be a whole number of words.
+pub scratch_is_not_sp : (r : Register) → IsScratchRegister r → same_register r sp ≡ false
+scratch_is_not_sp r0 _ = refl
+scratch_is_not_sp r1 _ = refl
+scratch_is_not_sp r2 _ = refl
+scratch_is_not_sp r3 _ = refl
+scratch_is_not_sp r4 _ = refl
+scratch_is_not_sp r5 _ = refl
+scratch_is_not_sp fp _ = refl
+scratch_is_not_sp sp scratch = absurd (scratch.1 refl)
+
+mod _ {this : Activation} {scope : Scope this} where
+  pub ready_loaded : {at_sp : ℕ} {locals : _} {shared : _} {s : Core} (r : Register) (word : ℕ)
+      → IsScratchRegister r
+      → Ready scope at_sp locals shared s
+      → Ready scope at_sp locals shared (loaded r word s)
+  ready_loaded {s = s} r word scratch ready = record {
+    frame = ready.frame;
+    has_sp = (put-other s.view r word sp scratch.1 ∙ ready.has_sp.0, ready.has_sp.1, ready.has_sp.2);
+    has_fp = put-other s.view r word fp scratch.0 ∙ ready.has_fp;
+  }
+
+-- The function's own bytes and its scratch are private in MIR's memory. While the code catches
+-- up with MIR's store, MIR's memory is past the frame's, and keeps this.
+abbrev pub PrivateIn : {this : Activation} → Scope this → Memory → Type 0
+PrivateIn {this} scope memory =
+    (some_bytes : ℕ → ℕ)
+    → IsWellFormedOn this.host.plugin.target this.host.setting memory some_bytes
+    → (a : ℕ) → IsOwn scope a ⊎ IsScratch scope a
+    → is_private this.host.setting memory a ≡ true
+
+pub private_of_frame : {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared}
+    {bytes : ℕ → ℕ}
+    → IsFrame scope locals shared bytes
+    → PrivateIn scope shared.memory
+private_of_frame frame _ well_formed = is_unreachable frame well_formed
+
+-- The word that loading a scalar operand puts in a register.
+abbrev pub source_word : {this : Activation} → Operand → (bytes : ℕ → ℕ) → ℕ
+source_word {this} (copy local) bytes = W.read bytes (home_address this local) (word this)
+source_word {this} (const ty bits) _ =
+    extended this.plan.word (as_scalar (repr_of this.plan.word this.plan.shapes ty)) bits
+
+-- ## Loading an operand
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {shared : Shared} {at_sp : ℕ} {locals : Locals} where
+  -- The word loaded is the home's.
+  pub run_load_home_at : (private : PrivateIn scope h.shared.memory) (labels : Label → ℕ)
+      (r : Register) (local : Local) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r (copy local)
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals shared s
+      → locals local ≡ some value
+      → ((n : ℕ) → n ≡ W.read s.bytes (home_address this local) (word this)
+          → Represents this.plan.word (PublicIn this shared) n value
+          → Ready scope at_sp locals shared (loaded r n s)
+          → At aim tree h next (loaded r n s))
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after
+  run_load_home_at private labels r local value {next = next} {s = s} scratch code ready is_value
+        rest =
+      record {
+        from = assume_valid λ valid.
+            let p = this.host.plugin in
+            let w = this.host.plugin.word in
+            let from = home_of {p = p} this.plan local in
+            let held = ready.frame.has_values local value is_value in
+            let exists = held.can_hold.exists in
+            let address_is : W.wrap w (s.view from.base + from.offset) ≡ home_address this local =
+              ap (λ b. W.wrap w (s.view b + from.offset))
+                (home_base {this = this} {scope = scope} local)
+              ∙ home_is_at local exists code.fact ready in
+            let size_is : width_bytes (word_width w) ≡ word this = word_width_bytes w in
+            let the_word = W.read s.bytes (home_address this local) (word this) in
+            let after_is : loaded r the_word s
+                ≡ after_op p (load (word_width w) r from.base from.offset) next s =
+              rw (address_is, size_is) refl in
+            let readable : (i : ℕ)
+                → i < word this
+                → (is_live {runner = the_runner this} s.view (home_address this local + i)
+                    && may_read (world_at this aim.frames tree h) (home_address this local + i))
+                  ≡ true =
+              λ i is_inside.
+                let a = home_address this local + i in
+                let inside : in_range (range (home_address this local) (place_size this local)) a
+                    ≡ true =
+                  of_in_part (range (home_address this local) (place_size this local)) a
+                    (omega only (is_inside, scalar_size this local code.fact)) in
+                let is_own = (local_is_own ready.frame local a exists inside).0 in
+                let is_private = private _ valid.well_formed a (inl is_own) in
+                grind_qf only (is_private, own_is_live ready a is_own) in
+            let fits =
+              fits_of_each {this = this} _ (home_address this local) (word this)
+                (read_below {this = this} valid) (word_is_positive this.host.plugin.word)
+                readable in
+            run_is code.code (rw (scratch_is_not_sp r scratch) refl)
+              (rw (scratch_is_not_sp r scratch, address_is, size_is, fits)
+                (all_below_of_forall (word this) _ readable))
+              (forget_instruction (
+                same_core after_is
+                  (rest the_word refl (held.is_extended code.fact)
+                    (ready_loaded r the_word scratch ready)).from));
+      }
+
+  pub run_load_home_in : (private : PrivateIn scope h.shared.memory) (labels : Label → ℕ)
+      (r : Register) (local : Local) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r (copy local)
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals shared s
+      → locals local ≡ some value
+      → ((word : ℕ) → Represents this.plan.word (PublicIn this shared) word value
+          → Ready scope at_sp locals shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  run_load_home_in private labels r local value scratch code ready is_value rest =
+      run_load_home_at private labels r local value scratch code ready is_value
+        λ word _ represents loaded_ready. rest word represents loaded_ready
+
+-- ## A scalar's home
+
+mod _ {this : Activation} {scope : Scope this} where
+  -- What a store of a register leaves in a scalar local's home.
+  pub stored_value : (local : Local) (r : Register) (value : Value) {at_sp : ℕ} {locals : Locals}
+      {shared : Shared} {s : Core}
+      → CanHold this local value
+      → IsScalar (local_repr this.plan local)
+      → Ready scope at_sp locals shared s
+      → Represents this.plan.word (PublicIn this shared) (s.view r) value
+      → HasValue scope shared (stored {this = this} local r s).bytes local value
+  stored_value local r value {shared = shared} {s = s} can_hold is_scalar ready represents =
+      let w = this.plan.word in
+      let home = home_address this local in
+      let same_word : word_bytes w ≡ word this = ap word_bytes this.has_word in
+      let size = represented_size (the_declarations this) (fit_of this) (s.view r) value represents in
+      let held =
+        holds_of_represents (the_declarations this) w (fit_of this) (DescribedIn this) shared.memory
+          (s.view r) value represents in
+      record {
+        can_hold = can_hold;
+        fits = rw is_scalar (omega only (size, same_word));
+        holds =
+            holds_moves _ held λ i is_inside.
+              written-inside s.bytes home (word this) (s.view r) i (omega only (is_inside, size, same_word));
+        is_extended = λ _.
+            let is_word = represented_word (s.view r) value represents in
+            subst⁻¹ (λ word. Represents w (PublicIn this shared) word value)
+              (read-written s.bytes home (word this) (s.view r)
+                ∙ mod-eq_of_lt (rw (← same_word, word_modulus w) is_word))
+              represents;
+      }
+
+pub wrap-small : (w : WordSize) (word : ℕ) → word < W.modulus w → W.wrap w word ≡ word
+unfolding W.wrap
+wrap-small _ _ is_small = mod-eq_of_lt is_small
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {shared : Shared} {at_sp : ℕ} {locals : Locals} where
+  pub run_load_constant_at : (labels : Label → ℕ) (r : Register) (ty : Ty) (bits : ℕ)
+      (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r (const ty bits)
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals shared s
+      → scalar_value (the_context this) ty bits ≡ some value
+      → ((word : ℕ) → word ≡ source_word {this = this} (const ty bits) s.bytes
+          → Represents this.plan.word (PublicIn this shared) word value
+          → Ready scope at_sp locals shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_load_constant_at labels r ty bits value {next = next} {s = s} scratch code ready is_value
+        rest =
+      let p = this.host.plugin in
+      let kind = as_scalar (repr_of this.plan.word this.plan.shapes ty) in
+      let word = extended this.plan.word kind bits in
+      let represents = constant_represents this shared ty bits value is_value code.fact in
+      let is_word = represented_word word value represents in
+      let same : W.wrap p.word (W.wrap p.word (constant_word {p = p} this.plan ty bits)) ≡ word =
+        rw (← this.has_word, wrap-small this.plan.word word is_word,
+            wrap-small this.plan.word word is_word)
+          refl in
+      let after_is : loaded r word s
+          ≡ after_op p (constant r (W.wrap p.word (constant_word {p = p} this.plan ty bits))) next
+              s =
+        rw same refl in
+      record {
+        from =
+            run_is code.code (rw (scratch_is_not_sp r scratch) refl)
+              (rw (scratch_is_not_sp r scratch) refl)
+              (forget_instruction (
+                same_core after_is
+                  (rest word refl represents (ready_loaded r word scratch ready)).from));
+      }
+
+  pub run_load_constant : (labels : Label → ℕ) (r : Register) (ty : Ty) (bits : ℕ) (value : Value)
+      {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r (const ty bits)
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals shared s
+      → scalar_value (the_context this) ty bits ≡ some value
+      → ((word : ℕ) → Represents this.plan.word (PublicIn this shared) word value
+          → Ready scope at_sp locals shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  run_load_constant labels r ty bits value scratch code ready is_value rest =
+      run_load_constant_at labels r ty bits value scratch code ready is_value
+        λ word _ represents loaded_ready. rest word represents loaded_ready
+
+  -- The word loaded is the operand's `source_word`.
+  pub run_load_scalar_at : (private : PrivateIn scope h.shared.memory) (labels : Label → ℕ)
+      (r : Register) (source : Operand) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r source
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → ((word : ℕ) → word ≡ source_word {this = this} source s.bytes
+          → Represents this.plan.word (PublicIn this shared) word value
+          → Ready scope at_sp locals shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  run_load_scalar_at private labels r (copy local) = run_load_home_at private labels r local
+  run_load_scalar_at _ labels r (const ty bits) = run_load_constant_at labels r ty bits
+
+  pub run_load_scalar_in : (private : PrivateIn scope h.shared.memory) (labels : Label → ℕ)
+      (r : Register) (source : Operand) (value : Value) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r source
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → ((word : ℕ) → Represents this.plan.word (PublicIn this shared) word value
+          → Ready scope at_sp locals shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  run_load_scalar_in private labels r (copy local) = run_load_home_in private labels r local
+  run_load_scalar_in _ labels r (const ty bits) = run_load_constant labels r ty bits
+
+-- The same, while MIR's memory is the frame's.
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} where
+  pub run_load_home : (labels : Label → ℕ) (r : Register) (local : Local) (value : Value)
+      {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r (copy local)
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → locals local ≡ some value
+      → ((word : ℕ) → Represents this.plan.word (PublicIn this h.shared) word value
+          → Ready scope at_sp locals h.shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  run_load_home labels r local value scratch code ready =
+      run_load_home_in (private_of_frame ready.frame) labels r local value scratch code ready
+
+  pub run_load_scalar : (labels : Label → ℕ) (r : Register) (source : Operand) (value : Value)
+      {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadScalar {p = this.host.plugin} this.plan r source
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → read (the_context this) locals source ≡ some value
+      → ((word : ℕ) → Represents this.plan.word (PublicIn this h.shared) word value
+          → Ready scope at_sp locals h.shared (loaded r word s)
+          → At aim tree h next (loaded r word s))
+      → At aim tree h pc s
+  run_load_scalar labels r source value scratch code ready =
+      run_load_scalar_in (private_of_frame ready.frame) labels r source value scratch code ready

@@ -1,0 +1,422 @@
+-- The core's contexts, as threads of the machine. The innermost one takes the steps, those it
+-- preempted keep their plans, and any deeper thread is at rest until a handler starts there.
+mod Contexts {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Views use no_accesses
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Adequate.Books {𝓁} use
+    Advance, Books, Good, Moved, Preserved, Seat, get_ready, holds_of, none_below_zero, one_thought,
+    override, own_objective, own_part, reseated, seat_fact, take_step
+from RattleSep.Adequate.Machine use
+    State, StepBy, Thread, at_node, halted, live, missed_by, new_thread, only_sleeps, sets_back
+from RattleSep.Adequate.Plans {𝓁} use
+    AtStep, Move, Soon, Stand, after_any, right_away, soon, step_of
+from RattleSep.Adequate.Pool {𝓁} use Holding, IsFor, Standing, guarantee, is_at, think
+from RattleSep.Adequate.Seats use length-snoc
+from RattleSep.Adequate.Thread {𝓁} use Bodies, Mode, is_guarded, thread_game
+from RattleSep.Conclusion use IsPermitted
+from RattlePreemption.Pools {𝓁} use born, restanding
+from RattlePreemption.Resting {𝓁} use
+    EndsAtRest, HasArrived, HasReturned, Service, at_rest, goes_or_rests, kept, may_take,
+    moves_to_rest, resting_seat, rests_there, serving, serving_seat, taking
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, assoc, assoc', at_later, at_mono, at_objective, at_split, by_views, choosing₁, from_view,
+    itself, mono, ⊆_refl, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepRule {𝓁} use no_shift, run_shift, shift_beside, shift_mono
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>◌
+from RattleTrees.Tree use ret
+from RattleTriples.Memory {𝓁} use Machine, enrolled, has_stake, thread_start, vacant
+from RattleTriples.Rule {𝓁} use Logic, shift
+from RattleTriples.State.Trace {𝓁} use IsAllowed
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃B : Bodies⦄
+    {IsHandler : Invocation → Type 0} (S : Service IsHandler)
+    (aim : (me : ThreadId) (thread : Thread) → 0 < me → HasReturned thread → B.Goal me thread) where
+  abbrev pub rests : (me : ThreadId) → 0 < me → Seat me
+  rests me child = resting_seat S me λ thread. aim me thread child
+
+  pub record Serves {me : ThreadId} (s : Seat me) : Type (𝓁 + 2) where
+    pub mode : serving ≡ s.mode
+    pub ends : EndsAtRest S s.stands.plan
+
+  -- Every context but the first runs a handler, and every thread deeper than `depth` is at rest.
+  pub record Tended (depth count : ℕ) (books : Books) : Type (𝓁 + 2) where
+    pub serving_all : (u : ThreadId) → 0 < u → u < count → Serves (books.seats u)
+    pub resting :
+        (u : ThreadId) → depth < u → u < count → (child : 0 < u) × (books.seats u ≡ rests u child)
+    pub horizon : 0 ≡ books.horizon
+
+  moved_serves :
+      {me : ThreadId} (s : Seat me) (m : Move s.stands.plan) → Serves s → Serves (reseated s m)
+  moved_serves s m it = record { mode = it.mode; ends = moves_to_rest S s.stands.plan m it.ends }
+
+  pub still_tended : (depth count : ℕ) (before after : Books)
+      → Advance count before after
+      → Tended depth count before
+      → Tended depth count after
+  still_tended depth count before after advance it = record {
+    serving_all = λ u child inside. elim (advance.follows u inside) [
+      | inl same ↦ subst Serves same (it.serving_all u child inside)
+      | inr (m, same) ↦
+          subst Serves same (moved_serves (before.seats u) m (it.serving_all u child inside))
+    ];
+    resting = λ u deep inside.
+        let (child, is) = it.resting u deep inside in
+        elim (advance.follows u inside) [
+          | inl same ↦ (child, sym same ∙ is)
+          | inr (m, _) ↦ absurd (subst (λ (s : Seat u). Move s.stands.plan) is m).lower
+        ];
+    horizon = it.horizon ∙ advance.same_horizon;
+  }
+
+  -- ---- A step of the innermost context
+
+  abbrev pub SafeAt : (depth left : ℕ) → State → Type (𝓁 + 2)
+  SafeAt depth left (live threads w) =
+      (books : Books) × Good books left threads w × Tended depth (length threads) books
+  SafeAt _ _ (halted how events) =
+      Lift {𝓁, 𝓁 + 2} (IsPermitted guarantee how events × IsAllowed events)
+
+  abbrev pub KeepsCount : ℕ → State → Type 0
+  KeepsCount count (live threads _) = length threads ≡ count
+  KeepsCount _ (halted _ _) = Unit {0}
+
+  mod _ (program : Program) (word : IsFor program)
+      (enters : (i : Invocation) → B.tree i ≡ enter program i) where
+    pub context_steps :
+        {threads : List Thread} {w : World} {me : ThreadId} {thread : Thread} {after : State}
+        (found : get_elem? threads me ≡ some thread)
+        (step : StepBy program threads w me thread after) (left : ℕ)
+        → ¬ (B.Goal me thread)
+        → KeepsCount (length threads) after
+        → SafeAt me (cond (sets_back M.outside step) (suc left) left) (live threads w)
+        → ∥ SafeAt me left after ∥₁
+    context_steps {threads} {w} {me} {thread} {after} found step left goes_on count
+          (books, good, it) =
+        ∥∥₁_elim
+          (get_ready threads w me thread found goes_on _
+            (λ later _. Tended me (length threads) later)
+            (λ before later _ _ move. still_tended me (length threads) before later move) books good
+            it)
+          ∥∥₁_prop
+          λ r.
+            ∥∥₁_map
+              (take_step threads w me thread found word enters step left r.0 r.3
+                (subst (λ h. NoneBelow h (missed_by step)) r.2.horizon
+                  (none_below_zero (missed_by step)))
+                r.1)
+              (known r.0 r.2 (only_sleeps step) after count)
+      where
+        known : (books : Books)
+            → Tended me (length threads) books
+            → (sleeps : Bool) (state : State) → KeepsCount (length threads) state
+            → Preserved threads w me thread found books left sleeps state
+            → SafeAt me left state
+        known books it _ (halted _ _) _ h = h
+        known books it true (live _ _) same h =
+            (books, h.lower, subst (λ count. Tended me count books) (sym same) it)
+        known books it false (live _ _) same h = (h.0, h.2,
+            subst (λ count. Tended me count h.0) (sym same)
+              (still_tended me (length threads) books h.0 h.1 it))
+
+  -- ---- One seat for another
+
+  -- `all` differs from `threads` only at `me`.
+  pub record Swapped (threads all : List Thread) (me : ThreadId) (thread new : Thread)
+      : Type 0 where
+    pub was : get_elem? threads me ≡ some thread
+    pub is : get_elem? all me ≡ some new
+    pub others : (t : ThreadId) → ¬ (t ≡ me) → get_elem? threads t ≡ get_elem? all t
+    pub count : length threads ≡ length all
+
+  reseat :
+      {threads all : List Thread} {me : ThreadId} {thread new : Thread} (w : World) (n : ℕ)
+      (books : Books) (s : Seat me) (holds : Holding)
+      → Swapped threads all me thread new
+      → ((t : ThreadId) → ¬ (t ≡ me) → t < length threads → holds_of (books.seats t) ≡ holds t)
+      → holds me thread ⊢ holds_of s new
+      → Standing (own_part books.news books.horizon) holds n threads w
+      → (after : Books) × Good after n all w
+        × (s ≡ after.seats me)
+        × ((t : ThreadId) → ¬ (t ≡ me) → books.seats t ≡ after.seats t)
+        × (books.horizon ≡ after.horizon)
+  reseat {threads} {all} {me} {thread} {new} w n books s holds swapped kept mine good =
+      let changed = override me Seat books.seats s in
+      let each : (t : ThreadId)
+          → t < length threads
+          → is_at (holds t) (get_elem? threads t)
+            ⊢ is_at (holds_of (changed.0 t)) (get_elem? all t) =
+        λ t inside. elim (ℕ_discrete t me) [
+          | yes here ↦
+              subst
+                (λ u.
+                  is_at (holds u) (get_elem? threads u)
+                  ⊢ is_at (holds_of (changed.0 u)) (get_elem? all u))
+                (sym here)
+                (along (is_at (holds me)) swapped.was
+                  ⨾ mine
+                  ⨾ along (λ (x : Seat me). holds_of x new) changed.1
+                  ⨾ along (is_at (holds_of (changed.0 me))) (sym swapped.is))
+          | no differ ↦
+              along (is_at (holds t)) (swapped.others t differ)
+              ⨾ along (λ P. is_at P (get_elem? all t))
+                  (sym (kept t differ inside) ∙ ap holds_of (changed.2 t differ))
+        ] in
+      (record books { seats = changed.0 },
+        restanding _ holds (λ t. holds_of (changed.0 t)) threads all w w n swapped.count itself
+          (λ _. ⊆_refl) each good,
+        changed.1, changed.2, refl)
+
+  same_place : (threads : List Thread) (me : ThreadId) (thread : Thread)
+      → get_elem? threads me ≡ some thread
+      → Swapped threads threads me thread thread
+  same_place _ _ _ found = record { was = found; is = found; others = λ _ _. refl; count = refl }
+
+  pub rests_serve : (me : ThreadId) (child : 0 < me) → Serves (rests me child)
+  rests_serve me child = record { mode = refl; ends = λ _. itself }
+
+  retended : (depth next count : ℕ) (before after : Books) (me : ThreadId) (s : Seat me)
+      → s ≡ after.seats me
+      → ((t : ThreadId) → ¬ (t ≡ me) → before.seats t ≡ after.seats t)
+      → before.horizon ≡ after.horizon
+      → Serves s
+      → ((u : ThreadId) → next < u → ¬ (u ≡ me) → depth < u)
+      → (next < me → (child : 0 < me) × (s ≡ rests me child))
+      → Tended depth count before
+      → Tended next count after
+  retended depth next count before after me s is others same serves deeper may_rest it = record {
+    serving_all = λ u child inside. elim (ℕ_discrete u me) [
+      | yes here ↦ subst (λ t. Serves (after.seats t)) (sym here) (subst Serves is serves)
+      | no differ ↦ subst Serves (others u differ) (it.serving_all u child inside)
+    ];
+    resting = λ u deep inside. elim (ℕ_discrete u me) [
+      | yes here ↦
+          subst (λ t. next < t → (child : 0 < t) × (after.seats t ≡ rests t child)) (sym here)
+            (λ below. let (child, e) = may_rest below in (child, sym is ∙ e)) deep
+      | no differ ↦
+          let (child, e) = it.resting u (deeper u deep differ) inside in
+          (child, sym (others u differ) ∙ e)
+    ];
+    horizon = it.horizon ∙ same;
+  }
+
+  -- ---- A handler returns
+
+  mod _ (threads : List Thread) (w : World) (depth : ℕ) (value : Value)
+      (found : get_elem? threads (suc depth) ≡ some (at_node (ret value) [])) (n : ℕ) where
+    abbrev top : ThreadId
+    top = suc depth
+
+    abbrev done : Thread
+    done = at_node (ret value) []
+
+    top_inside : top < length threads
+    top_inside = index_in_bounds threads top done found
+
+    abbrev Arrived : Books → Type (𝓁 + 2)
+    Arrived books =
+        Good books n threads w
+        × Tended top (length threads) books
+        × Lift {0, 𝓁 + 2} (HasArrived S (books.seats top).stands.plan)
+
+    -- Strict code has no other way to stop.
+    no_step_here : (books : Books)
+        → Good books n threads w
+        → Tended top (length threads) books
+        → AtStep (books.seats top).stands.plan
+        → ∥ ⊥ ∥₁
+    no_step_here books good it ready =
+        let s = books.seats top in
+        let step = step_of s.stands.plan ready in
+        let strict : s.mode.strict ≡ true =
+          ap (λ (m : Mode). m.strict) (sym (it.serving_all top omega top_inside).mode) in
+        seat_fact threads w top done found n books ⊥
+          (step.1 done ⨾ for_each λ z. absurd let first = z.2 strict in omega) good
+
+    arriving : (mode : Mode) (p : Stand top (thread_game top mode))
+        → Soon top (thread_game top mode) p
+        → (books : Books)
+        → ◌≡◌ {A = Seat top} (record { mode = mode; stands = p }) (books.seats top)
+        → Good books n threads w
+        → Tended top (length threads) books
+        → ∥ ((after : Books) × Arrived after) ∥₁
+    arriving mode _ (right_away p ready) books is good it =
+        ∥∥₁_map
+          (no_step_here books good it (subst (λ (s : Seat top). AtStep s.stands.plan) is ready))
+          λ never. absurd never
+    arriving mode _ (after_any p later) books is good it =
+        elim (goes_or_rests S (books.seats top).stands.plan) [
+          | inl (inl ready) ↦ ∥∥₁_map (no_step_here books good it ready) λ never. absurd never
+          | inl (inr thought) ↦
+              ∥∥₁_elim (one_thought threads w top done found n books thought good) ∥∥₁_prop λ t.
+                let move = subst (λ s. Moved s (t.0.seats top)) (sym is) t.3 in
+                arriving mode _ (later move.0) t.0 move.1 t.2
+                  (still_tended top (length threads) books t.0 t.1 it)
+          | inr there ↦ ∣ (books, (good, it, record { lower = there })) ∣₁
+        ]
+
+    pub handler_returns : SafeAt top n (live threads w) → ∥ SafeAt depth n (live threads w) ∥₁
+    handler_returns (books, good, it) =
+        let s = books.seats top in
+        ∥∥₁_map
+          (arriving s.mode s.stands (soon (is_guarded top s.mode) s.stands.plan) books refl good it)
+          λ (after, (good, it, there)).
+            let child : 0 < top = omega in
+            let new =
+              reseat w n after (rests top child) (λ t. holds_of (after.seats t))
+                (same_place threads top done found) (λ _ _ _. refl)
+                (rests_there S (after.seats top).stands.plan there.lower
+                  (it.serving_all top child top_inside).ends done)
+                good in
+            (new.0, new.1,
+              retended top depth (length threads) after new.0 top (rests top child) new.2 new.3
+                new.4 (rests_serve top child) (λ u deep differ. omega) (λ _. (child, refl)) it)
+
+  -- ---- A handler starts
+
+  serving_serves : (me : ThreadId) (child : 0 < me) (i : Invocation)
+      → Serves (serving_seat S me (λ thread. aim me thread child) i)
+  serving_serves me child i = record { mode = refl; ends = λ _. itself }
+
+  pub handler_starts :
+      {threads all : List Thread} {thread : Thread} (w : World) (depth : ℕ) (i : Invocation) (n : ℕ)
+      → IsHandler i
+      → suc depth < length threads
+      → Swapped threads all (suc depth) thread (new_thread i)
+      → SafeAt depth n (live threads w)
+      → ∥ SafeAt (suc depth) n (live all w) ∥₁
+  handler_starts {threads} {all} {thread} w depth i n is_one inside swapped (books, good, it) =
+      let me = suc depth in
+      let (child, is) = it.resting me omega inside in
+      let own = own_part books.news books.horizon in
+      let objective = own_objective books.news books.horizon in
+      let old = λ (t : ThreadId). holds_of (books.seats t) in
+      let taken = override me (λ _. Thread → Assertion) old λ _. taking S me i in
+      ∥∥₁_map
+        (think old threads w me own n thread (Unit {𝓁 + 1}) (λ _. own) (λ _. taking S me i)
+          objective (λ _. objective) swapped.was
+          (by do
+            begin [ "own", "mine" ]
+            have [ "mine" ] [ "idle", "shared" ]
+                (along (λ (s : Seat me). holds_of s thread) is ⨾ for_each λ _. itself)
+            have [ "idle" ] [ "idle" ] (S.serves i me is_one child)
+            update [ "idle" ] [ "idle" ] (run_shift w n _)
+            have [ "idle", "shared" ] [ "taking" ] (may_take S i me)
+            finish [ "own", "taking" ] (choosing₁ _ tt itself))
+          good)
+        λ t.
+          let seat = serving_seat S me (λ thread. aim me thread child) i in
+          let new =
+            reseat w n books seat taken.0 swapped (λ u differ _. taken.2 u differ)
+              (along (λ (P : Thread → Assertion). P thread) (sym taken.1) ⨾ give refl)
+              (t.1 taken.0 (λ u differ _. taken.2 u differ)
+                (along (λ (P : Thread → Assertion). P thread) taken.1)) in
+          (new.0, new.1,
+            subst (λ count. Tended me count new.0) swapped.count
+              (retended depth me (length threads) books new.0 me seat new.2 new.3 new.4
+                (serving_serves me child i) (λ u deep _. omega) (λ never. absurd omega) it))
+
+  -- ---- One more thread, at rest from the start
+
+  abbrev pub resting_thread : Thread
+  resting_thread = at_node (ret Value.unit) []
+
+  spares : (me : ThreadId) (thread : Thread)
+      → at_rest S me thread ⊢ at_rest S me thread ∗ (S.Shared at no_accesses)
+  spares me thread = for_each λ returned.
+      mono itself (at_mono _ S.twice ⨾ at_split _ _ _)
+      ⨾ assoc' _ _ _
+      ⨾ mono (choosing _ returned itself) itself
+
+  -- What a thread has at any view of its own, it has now.
+  shared_now : (S.Shared at no_accesses) ⊢ S.Shared
+  shared_now = by_views _ _ λ V.
+      from_view V (at_objective S.Shared no_accesses)
+      ⨾ at_later _ (record { each = λ _ never. absurd (cc only never) })
+
+  spares_one : (me : ThreadId) (o : Option Thread)
+      → is_at (at_rest S me) o ⊢ is_at (at_rest S me) o ∗ (S.Shared at no_accesses)
+  spares_one me (some thread) = spares me thread
+  spares_one _ none = for_each λ never. absurd never
+
+  pub begins_resting : (me : ThreadId)
+      → 0 < me
+      → (S.Shared at no_accesses) ∗ thread_start me ∗ has_stake me vacant
+        ⊢ shift (enrolled me ∗ at_rest S me resting_thread)
+  begins_resting me child = by do
+    from [ "shared", "start", "stake" ]
+    have [ "shared" ] [ "shared", "spare" ] (at_mono _ S.twice ⨾ at_split _ _ _)
+    have [ "shared" ] [ "shared" ] shared_now
+    have [ "shared", "start", "stake" ] [ "ready" ] (S.begins me child)
+    exact [ "ready", "spare" ] (
+        shift_beside _ _ _
+          (assoc _ _ _ ⨾ mono itself (choosing _ (Value.unit, refl) itself) ⨾ no_shift))
+
+  pub one_more : (threads : List Thread) (w : World) (depth n : ℕ)
+      → suc depth < length threads
+      → SafeAt depth n (live threads w)
+      → SafeAt depth n (live (threads ++ [ resting_thread ]) w)
+  one_more threads w depth n inside (books, good, it) =
+      let me = suc depth in
+      let born_one = length threads in
+      let is_child : 0 < born_one = omega in
+      let is = (it.resting me omega inside).1 in
+      let changed = override born_one Seat books.seats (rests born_one is_child) in
+      let early : (u : ThreadId) → u < born_one → books.seats u ≡ changed.0 u =
+        λ u before. changed.2 u omega in
+      let nearer : (u : ThreadId)
+          → u < length (threads ++ [ resting_thread ])
+          → ¬ (u ≡ born_one)
+          → u < born_one =
+        λ u below differ.
+          let below' : u < suc born_one =
+            subst (λ k. u < k) (sym (length-snoc {0} threads resting_thread)) below in
+          omega in
+      (record books { seats = changed.0 },
+        born _ S.Shared (λ u. holds_of (books.seats u)) (λ u. holds_of (changed.0 u)) threads
+          resting_thread w n me inside
+          (along (λ (x : Seat me). is_at (holds_of x) (get_elem? threads me)) is
+            ⨾ spares_one me (get_elem? threads me)
+            ⨾ mono
+                (along (λ (x : Seat me). is_at (holds_of x) (get_elem? threads me))
+                  (sym is ∙ early me inside))
+                itself)
+          (begins_resting born_one is_child
+            ⨾ shift_mono
+                (mono itself (along (λ (x : Seat born_one). holds_of x resting_thread) changed.1)))
+          (λ u _ before. ap holds_of (early u before)) good,
+        record {
+          serving_all = λ u child below. elim (ℕ_discrete u born_one) [
+            | yes here ↦
+                subst (λ t. (child : 0 < t) → Serves (changed.0 t)) (sym here)
+                  (λ _. subst Serves changed.1 (rests_serve born_one is_child)) child
+            | no differ ↦
+                let before = nearer u below differ in
+                subst Serves (early u before) (it.serving_all u child before)
+          ];
+          resting = λ u deep below. elim (ℕ_discrete u born_one) [
+            | yes here ↦
+                subst (λ t. (child : 0 < t) × (changed.0 t ≡ rests t child)) (sym here)
+                  (is_child, sym changed.1)
+            | no differ ↦
+                let before = nearer u below differ in
+                let (child, e) = it.resting u deep before in (child, sym (early u before) ∙ e)
+          ];
+          horizon = it.horizon;
+        })

@@ -1,0 +1,31 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A handler that clears its timer's flag, as every timer's has to, and then tells `main` that it ran. The
+//! timer is TIM1 on the STM32H563, whose update interrupt is line 42 and whose status register is at 0x4001_2C10.
+//! `main` makes the line pending itself. What it promises about its accesses doesn't mention the handler's.
+
+#![targets("thumbv8m.main-none")]
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static WOKEN: AtomicU32 = AtomicU32::new(0);
+
+#[interrupt(line = 42, registers = [(0x4001_2C10, 4)])]
+#[total]
+fn on_tim1_up() {
+    device::write_in_handler(0x4001_2C10, 4, 0xFFFF_FFFE);
+    WOKEN.store(1, Ordering::Release);
+}
+
+/// Its only accesses are to ISER1 and then ISPR1, each with line 42's bit.
+#[partial]
+fn main() -> u8
+    always io { specs.Own specs.StartsLine io.log }
+    ensures { result ≡ 1 }
+{
+    device::write(0xE000_E104, 4, 1024);
+    device::write(0xE000_E204, 4, 1024);
+    'wait: while WOKEN.load(Ordering::Acquire) == 0 {}
+    1
+}

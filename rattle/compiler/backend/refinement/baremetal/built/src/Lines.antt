@@ -1,0 +1,319 @@
+-- Part 4 of the chip theorem's `Facts` for what the build makes (`LineFacts`), from what the linker
+-- writes for each line that has a handler (`Table`): its vector, its veneer, where the veneer
+-- branches to, and the stack that `main` leaves for all the handlers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArmv8m.Memory use read-agrees
+from RattleBaremetalBuilt.Parts use LineFacts, build_of, handler_of, veneer_of
+from RattleBaremetalBuilt.Room use Enough, has_room, total, total-above
+from RattleBaremetalException.Veneer use HasVeneer, i0, i1, i2, i3, i4, i5, i6, i7
+from RattleBaremetalInterrupted.Build use Veneer, entry_bytes
+from RattleBaremetalMade.Made use Line, Made, image_of, line_of
+from RattleBaremetalRuntime.Steps use read-word
+from RattleCoreMachine.Ops use word32, word_bytes
+use RattleCoreMachine.Words as W
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use is_some
+from RattleFunction.Processor use function
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Types use scalar
+from RattleThumb.Encode use
+    branch_entry, bytes_of, dp_imm_entry, encode, entry_of, memory_entry, plain_entry, push_pop_entry
+from RattleThumb.RoundTrip use lies_at
+from RattleThumbMachine.Execute use branch_target, read
+from RattleThumbMachine.Step use code_bytes
+from Stm32h5Lean.Stm32h5.Config use Revision
+use ChipThumb.Exceptions.{vector_address}
+use RattleInterrupts.Core as Mir
+from native.Bool use eqb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use Option, get_or, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes in flash
+
+-- `flash` holds the list's bytes from `at` on.
+abbrev pub holds_at : (flash : ℕ → Option ℕ) → (at : ℕ) → List ℕ → Type 0
+holds_at _ _ [] = Unit {0}
+holds_at flash at (x ∷ xs) = (flash at ≡ some x) × holds_at flash (suc at) xs
+
+pub holds-lies : (flash : ℕ → Option ℕ) (at : ℕ) (xs : List ℕ)
+    → holds_at flash at xs
+    → lies_at (λ a. get_or (flash a) 0) at xs
+unfolding lies_at
+holds-lies flash at [] _ = tt
+holds-lies flash at (x ∷ xs) (here, rest) = (ap (λ o. get_or o 0) here, holds-lies flash (suc at) xs rest)
+
+pub holds-some : (flash : ℕ → Option ℕ) (at : ℕ) (xs : List ℕ) (k : ℕ)
+    → holds_at flash at xs
+    → k < length xs
+    → is_some (flash (at + k)) ≡ true
+holds-some flash at [] k _ small = absurd (omega only small)
+holds-some flash at (x ∷ xs) zero (here, _) _ =
+    let e : at ≡ at + 0 = omega in
+    subst (λ a. is_some (flash a) ≡ true) e (ap is_some here)
+holds-some flash at (x ∷ xs) (suc k) (_, rest) small =
+    let e : suc at + k ≡ at + suc k = omega in
+    subst (λ a. is_some (flash a) ≡ true) e (holds-some flash (suc at) xs k rest (omega only small))
+
+pub holds-split : (flash : ℕ → Option ℕ) (at : ℕ) (xs ys : List ℕ)
+    → holds_at flash at (xs ++ ys)
+    → holds_at flash at xs × holds_at flash (at + length xs) ys
+holds-split flash at [] ys all =
+    let e : at ≡ at + 0 = omega in
+    (tt, subst (λ a. holds_at flash a ys) e all)
+holds-split flash at (x ∷ xs) ys (here, rest) =
+    let more = holds-split flash (suc at) xs ys rest in
+    let e : suc at + length xs ≡ at + suc (length xs) = omega in
+    ((here, more.0), subst (λ a. holds_at flash a ys) e more.1)
+
+-- A word, and what follows it at `next`.
+pub holds-word : (flash : ℕ → Option ℕ) (at next : ℕ) (word rest : List ℕ)
+    → holds_at flash at (word ++ rest)
+    → length word ≡ 4
+    → at + 4 ≡ next
+    → holds_at flash at word × holds_at flash next rest
+holds-word flash at next word rest all four is =
+    let parts = holds-split flash at word rest all in
+    (parts.0, subst (λ a. holds_at flash a rest) (ap (λ n. at + n) four ∙ is) parts.1)
+
+-- ## What the linker writes
+
+-- A veneer's bytes, as `veneer.rt` writes them.
+abbrev pub veneer_bytes : (at offset : ℕ) → List ℕ
+veneer_bytes at offset =
+    encode i0 ++ encode i1 ++ encode (i2 at) ++ encode (i3 at) ++ encode i4 ++ encode (i5 offset)
+      ++ encode i6 ++ encode i7
+
+pub total-zero : (f : ℕ → ℕ) (n : ℕ) → ((l : ℕ) → f l ≤ 0) → total f n ≤ 0
+total-zero f zero _ = omega
+total-zero f (suc n) nothing = omega only (nothing n, total-zero f n nothing)
+
+pub vector-small : (line : ℕ) → line < 131 → vector_address line + 4 ≤ 4294967296
+vector-small line small = by_test (eqb line 65536)
+  (λ is.
+    let at : line ≡ 65536 = grind_qf only is in
+    absurd (omega only (at, small)))
+  λ isnt.
+    subst (λ t. 134217728 + 4 * cond t 2 (16 + line) + 4 ≤ 4294967296) (sym isnt) (omega only small)
+
+pub veneer-length : (at offset : ℕ) → length (veneer_bytes at offset) ≡ 32
+unfolding encode entry_of bytes_of push_pop_entry dp_imm_entry plain_entry memory_entry branch_entry
+veneer-length at offset = refl
+
+mod _ (m : Made) where
+  -- What the linker writes for a line with a handler, and where it puts the veneer.
+  pub record Placed (l : Line) : Type 0 where
+    pub veneer : holds_at m.flash l.at (veneer_bytes l.at l.offset)
+    -- The vector names the veneer, with the Thumb bit.
+    pub vector :
+        (k : ℕ) → k < 4 → m.flash (vector_address l.line + k) ≡ some ((l.at + 1) / 2 ^ (8 * k) % 256)
+    pub in_table : l.line < 131  -- the STM32H5's lines
+    pub off_stack : (l.at + 32 ≤ m.stack.start) ⊎ (end_of m.stack ≤ l.at)
+    pub even : l.at % 2 ≡ 0
+    pub below : l.at + 32 ≤ 4294967296
+    pub near : l.offset < 16777216
+    pub reaches : branch_target (l.at + 20) l.offset 24 ≡ l.entry
+    pub enters :
+        m.entry (function (record { id = l.handler; generic_args = [] }) (scalar Ty.unit) 0)
+          ≡ some l.entry
+    -- The hook comes after every veneer.
+    pub before_hook : l.at + 32 ≤ m.settings.hook
+
+  abbrev pub Every : (Line → Type 0) → List Line → Type 0
+  Every _ [] = Unit {0}
+  Every P (l ∷ rest) = P l × Every P rest
+
+  -- What a line with a handler takes of the stack, for every line the build lists.
+  abbrev pub needs : List Line → ℕ
+  needs [] = 0
+  needs (l ∷ rest) = entry_bytes + m.need l.handler + needs rest
+
+  -- All that the linker gives of the lines with a handler.
+  pub record Table : Type 0 where
+    pub lines : Every Placed m.lines
+    -- `main` leaves 8 bytes and what every line with a handler takes.
+    pub spare : 8 + needs m.lines ≤ m.spare_main
+
+  -- The line that the build lists for `line`.
+  pub found : {P : Line → Type 0} (lines : List Line) (line : ℕ) (l : Line)
+      → Every P lines
+      → line_of lines line ≡ some l
+      → P l × (l.line ≡ line)
+  unfolding line_of
+  found [] line l _ is = absurd (none-ne-some _ is)
+  found {P} (x ∷ rest) line l (here, others) is = by_test (eqb x.line line)
+    (λ same.
+      let is_x : x ≡ l =
+        some-injective _ _ (subst (λ t. cond t (some x) (line_of rest line) ≡ some l) same is) in
+      let at : x.line ≡ line = grind_qf only same in
+      (subst P is_x here, ap (λ (y : Line). y.line) (sym is_x) ∙ at))
+    λ differs.
+      found rest line l others (subst (λ t. cond t (some x) (line_of rest line) ≡ some l) differs is)
+
+  -- What a line takes, if the build lists it with a handler.
+  abbrev pub claim_in : List Line → ℕ → ℕ
+  claim_in lines line =
+      elim (handler_of (line_of lines line)) [ none ↦ 0 | some h ↦ entry_bytes + m.need h ]
+
+  pub claim-own : (x : Line) (rest : List Line)
+      → claim_in (x ∷ rest) x.line ≡ entry_bytes + m.need x.handler
+  unfolding line_of
+  claim-own x rest =
+      let same : eqb x.line x.line ≡ true = grind_qf in
+      subst
+        (λ t.
+          elim (handler_of (cond t (some x) (line_of rest x.line))) [
+            | none ↦ 0
+            | some h ↦ entry_bytes + m.need h
+          ] ≡ entry_bytes + m.need x.handler)
+        (sym same) refl
+
+  pub claim-other : (x : Line) (rest : List Line) (line : ℕ)
+      → eqb x.line line ≡ false
+      → claim_in (x ∷ rest) line ≡ claim_in rest line
+  unfolding line_of
+  claim-other x rest line differs =
+      subst
+        (λ t.
+          elim (handler_of (cond t (some x) (line_of rest line))) [
+            | none ↦ 0
+            | some h ↦ entry_bytes + m.need h
+          ] ≡ claim_in rest line)
+        (sym differs) refl
+
+  -- No line below `n` takes more than the lines the build lists, even if it lists one twice.
+  pub claims : (lines : List Line) (n : ℕ) → total (claim_in lines) n ≤ needs lines
+  unfolding line_of
+  claims [] n = total-zero (claim_in []) n λ _. omega
+  claims (x ∷ rest) n =
+      let step : total (claim_in (x ∷ rest)) n ≤ total (claim_in rest) n + (entry_bytes + m.need x.handler) =
+        total-above (claim_in (x ∷ rest)) (claim_in rest) x.line (entry_bytes + m.need x.handler) n
+          (omega only (claim-own x rest))
+          λ l differs. omega only (claim-other x rest l (grind_qf only differs)) in
+      omega only (step, claims rest n)
+
+-- What `LineCode` asks of a line, with its veneer `v`.
+pub record At (m : Made) (line : ℕ) (handler : FunctionId) (v : Veneer) : Type 0 where
+  pub in_image : (k : ℕ) → k < 32 → is_some (m.flash (v.at + k)) ≡ true
+  pub veneer : HasVeneer (code_bytes (image_of m)) v.at v.offset
+  pub vector_in_image : (k : ℕ) → k < 4 → is_some (m.flash (vector_address line + k)) ≡ true
+  pub vector : read (code_bytes (image_of m)) (vector_address line) 4 ≡ v.at + 1
+  pub off_stack : (v.at + 32 ≤ m.stack.start) ⊎ (end_of m.stack ≤ v.at)
+  pub even : v.at % 2 ≡ 0
+  pub below : v.at + 32 ≤ 4294967296
+  pub near : v.offset < 16777216
+  pub reaches : branch_target (v.at + 20) v.offset 24 ≡ v.entry
+  pub enters :
+      m.entry (function (record { id = handler; generic_args = [] }) (scalar Ty.unit) 0) ≡ some v.entry
+  pub before_hook : v.at + 32 ≤ m.settings.hook
+
+
+mod _ (m : Made) where
+  -- A line that the build lists, with what the linker gives of it.
+  pub at-of : (l : Line) → Placed m l → At m l.line l.handler (veneer_of (some l))
+  unfolding code_bytes encode entry_of bytes_of push_pop_entry dp_imm_entry plain_entry memory_entry branch_entry W.modulus
+  at-of l p =
+      let w0 = holds-word m.flash l.at (l.at + 4) (encode i0) (encode i1 ++ encode (i2 l.at) ++ encode (i3 l.at) ++ encode i4 ++ encode (i5 l.offset) ++ encode i6 ++ encode i7) p.veneer refl refl in
+      let w1 = holds-word m.flash (l.at + 4) (l.at + 8) (encode i1) (encode (i2 l.at) ++ encode (i3 l.at) ++ encode i4 ++ encode (i5 l.offset) ++ encode i6 ++ encode i7) w0.1 refl omega in
+      let w2 = holds-word m.flash (l.at + 8) (l.at + 12) (encode (i2 l.at)) (encode (i3 l.at) ++ encode i4 ++ encode (i5 l.offset) ++ encode i6 ++ encode i7) w1.1 refl omega in
+      let w3 = holds-word m.flash (l.at + 12) (l.at + 16) (encode (i3 l.at)) (encode i4 ++ encode (i5 l.offset) ++ encode i6 ++ encode i7) w2.1 refl omega in
+      let w4 = holds-word m.flash (l.at + 16) (l.at + 20) (encode i4) (encode (i5 l.offset) ++ encode i6 ++ encode i7) w3.1 refl omega in
+      let w5 = holds-word m.flash (l.at + 20) (l.at + 24) (encode (i5 l.offset)) (encode i6 ++ encode i7) w4.1 refl omega in
+      let w6 = holds-word m.flash (l.at + 24) (l.at + 28) (encode i6) (encode i7) w5.1 refl omega in
+      let lies = holds-lies m.flash in
+      let a = vector_address l.line in
+      let bytes = code_bytes (image_of m) in
+      let each : (k : ℕ) → k < word_bytes word32 → bytes (a + k) ≡ (l.at + 1) / 2 ^ (8 * k) % 256 =
+        λ k small. ap (λ o. get_or o 0) (p.vector k small) in
+      record {
+        in_image = λ k small.
+          holds-some m.flash l.at (veneer_bytes l.at l.offset) k p.veneer
+            (subst (λ n. k < n) (sym (veneer-length l.at l.offset)) small);
+        veneer = record {
+          l0 = lies _ _ w0.0;
+          l1 = lies _ _ w1.0;
+          l2 = lies _ _ w2.0;
+          l3 = lies _ _ w3.0;
+          l4 = lies _ _ w4.0;
+          l5 = lies _ _ w5.0;
+          l6 = lies _ _ w6.0;
+          l7 = lies _ _ w6.1;
+        };
+        vector_in_image = λ k small. ap is_some (p.vector k small);
+        vector =
+          read-agrees bytes a 4 (vector-small l.line p.in_table)
+          ∙ read-word word32 bytes a (l.at + 1) each
+          ∙ mod-eq_of_lt (omega only p.below);
+        off_stack = p.off_stack;
+        even = p.even;
+        below = p.below;
+        near = p.near;
+        reaches = p.reaches;
+        enters = p.enters;
+        before_hook = p.before_hook;
+      }
+
+  lookup : (o : Option Line) {handler : FunctionId}
+      → handler_of o ≡ some handler
+      → (l : Line) × (o ≡ some l) × (l.handler ≡ handler)
+  lookup none is = absurd (none-ne-some _ is)
+  lookup (some l) is = (l, refl, some-injective _ _ is)
+
+  mod _ (table : Table m) where
+    -- What `LineCode` asks of a line that has a handler.
+    pub at-line : (line : ℕ) (handler : FunctionId)
+        → handler_of (line_of m.lines line) ≡ some handler
+        → At m line handler (veneer_of (line_of m.lines line))
+    at-line line handler handled =
+        let it = lookup (line_of m.lines line) handled in
+        let l = it.0 in
+        let there = found m m.lines line l table.lines it.1 in
+        let at0 = at-of l there.0 in
+        let at1 : At m l.line handler (veneer_of (some l)) =
+          subst (λ h. At m l.line h (veneer_of (some l))) it.2 at0 in
+        let at2 : At m line handler (veneer_of (some l)) =
+          subst (λ x. At m x handler (veneer_of (some l))) there.1 at1 in
+        subst (λ o. At m line handler (veneer_of o)) (sym it.1) at2
+
+    pub line-below : (line : ℕ) (handler : FunctionId)
+        → handler_of (line_of m.lines line) ≡ some handler
+        → line < 131
+    line-below line handler handled =
+        let it = lookup (line_of m.lines line) handled in
+        let there = found m m.lines line it.0 table.lines it.1 in
+        subst (λ x. x < 131) there.1 (there.0).in_table
+
+    -- Part 4 of the chip theorem's `Facts`, for any revision and MIR's chip.
+    pub line_facts : (rev : Revision) (chip : Mir.Chip) → LineFacts rev chip m
+    line_facts rev chip =
+        let b = build_of rev chip m in
+        let enough : Enough b 131 = record {
+          below = line-below;
+          spare =
+            let all : total (claim_in m m.lines) 131 ≤ needs m m.lines = claims m m.lines 131 in
+            omega only (all, table.spare);
+        } in
+        record {
+          has_lines = λ line handler handled.
+            let it = at-line line handler handled in
+            record {
+              in_image = it.in_image;
+              veneer = it.veneer;
+              vector_in_image = it.vector_in_image;
+              vector = it.vector;
+              off_stack = it.off_stack;
+              even = it.even;
+              below = it.below;
+              near = it.near;
+              reaches = it.reaches;
+              enters = it.enters;
+            };
+          hook_off_veneers = λ line handler handled. inr (at-line line handler handled).before_hook;
+          has_room = has_room b enough;
+        }

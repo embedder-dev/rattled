@@ -1,0 +1,427 @@
+-- The shared core proves each function over the Core Machine (`cm p`), and a plug-in proves that
+-- its expansions simulate the ops, with handlers between their instructions (`Interrupted`).
+-- Together they give the same statement over the instruction set's own processor: each step of the
+-- Core Machine is one or more instructions, so the code only ever runs ahead of the count that the
+-- core's proof kept.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Compose use reaches_anyway_then
+from RattleBaremetalHandlers.Reaching use
+    Clobbers, ExecutesAnyway, IsShieldedOver, ReachesAnyway, aborts, arrives, assumes, by_atomic,
+    by_instruction, by_memory, by_routine, by_step, faults, live_rights, panics
+from RattleBaremetalHandlers.Within use CallsOver, CoreImplementsAnyway, ImplementsAnyway
+from RattleBaremetalStack.Frames use Frames
+from RattleCoreMachine.Interrupted use Endures, HasPerformed, SimulatesAnyway
+use RattleCoreMachine.Interrupted as I
+from RattleCoreMachine.Isa use Isa, runs-cm-atomic
+from RattleCoreMachine.Machine use At, Listing, Performs, cm, program_counter, view
+from RattleCoreMachine.Ops use Op, sp
+from RattleCoreMachine.Plugin use Abi, machine_of
+use RattleCoreMachine.Preempted as M
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit
+from RattleFunction.Operations use perform_atomic, is_readable, is_writable
+from RattleFunction.Processor use Access, Cpu, Processor, Setting, atomic
+from RattleFunction.Simulation use
+    Executes, InSync, IsCall, IsReturn, State, Synchronizes, after_instruction, after_step,
+    synchronizes
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌
+
+mod _ (isa : Isa) (anyway : SimulatesAnyway isa.plugin) (listing : Listing) (abi : Abi isa.plugin.chip.Registers)
+    (setting : Setting) (spare : ℕ) where
+  abbrev P : Processor
+  P = machine_of isa.plugin abi
+
+  abbrev C : Processor
+  C = cm isa.plugin listing abi
+
+  abbrev sp_of : isa.plugin.chip.Registers → ℕ
+  sp_of registers = view isa.plugin registers sp
+
+  abbrev Gets : (State P → Type 0) → State P → Type 0
+  Gets = ReachesAnyway P setting sp_of spare
+
+  -- A state of the Core Machine's run as one of the processor's, with this processor state and
+  -- count of instructions.
+  abbrev mk : State C → Cpu P.Registers → ℕ → State P
+  mk s c n = record {
+    thread = s.thread;
+    memory = s.memory;
+    frames = s.frames;
+    touched = s.touched;
+    steps = s.steps;
+    cpu = c;
+    tables = s.tables;
+    instructions = n;
+  }
+
+  abbrev shifted : ℕ → State C → State P
+  shifted o s = mk s s.cpu (s.instructions + o)
+
+  abbrev back : State P → State C
+  back t = record {
+    thread = t.thread;
+    memory = t.memory;
+    frames = t.frames;
+    touched = t.touched;
+    steps = t.steps;
+    cpu = t.cpu;
+    tables = t.tables;
+    instructions = t.instructions;
+  }
+
+  shifted-back : (t : State P) → t ≡ shifted 0 (back t)
+  shifted-back t = ap (λ n. mk (back t) t.cpu n) omega
+
+  -- The processor's state stands for the Core Machine's, ahead by at least `o` instructions.
+  abbrev Lifted : (o : ℕ) → (State C → Type 0) → State P → Type 0
+  Lifted o Goal t = (o' : ℕ) × (o ≤ o') × (s : State C) × (t ≡ shifted o' s) × Goal s
+
+  reaches-map : {G H : State P → Type 0} {t : State P}
+      → ((x : State P) → G x → H x)
+      → Gets G t
+      → Gets H t
+  reaches-map {t = t} f r = reaches_anyway_then 0 0 (λ middle _ _ g. arrives (f middle g)) r omega omega
+
+  weaken : {Goal : State C → Type 0} {t : State P} (o o' : ℕ)
+      → o ≤ o'
+      → Gets (Lifted o' Goal) t
+      → Gets (Lifted o Goal) t
+  weaken o o' le r = reaches-map (λ x it. (it.0, omega (le, it.1), it.2, it.3, it.4)) r
+
+  -- One op with an atomic's rights is one instruction, so what holds after the op holds after it.
+  executes-once : {Then : Cpu P.Registers → Type 0} (access : Access) (s : State C) (t : State P)
+      → s.cpu ≡ t.cpu
+      → Executes C setting (atomic access) s Then
+      → Executes P setting (atomic access) t Then
+  executes-once {Then} access s t same it =
+      subst
+        (λ cpu.
+          P.MayRun setting.image (atomic access) cpu
+          × ((c : Cpu P.Registers) → P.Step setting.image (atomic access) cpu c → Then c))
+        same
+        (let once = runs-cm-atomic isa listing setting.image access s.cpu it.0 in
+          (once.0, λ c step. it.1 c (once.1 c step)))
+
+  ahead-one : {Goal : State C → Type 0} (o : ℕ) (s : State C) (c : Cpu P.Registers)
+      → Gets (Lifted o Goal) (shifted o (after_instruction C setting s c))
+      → Gets (Lifted o Goal) (mk s c (suc (s.instructions + o)))
+  ahead-one {Goal} o s c = subst (λ n. Gets (Lifted o Goal) (mk s c n)) omega
+
+  -- What a handler leaves of the one processor's state it leaves of the other's.
+  clobbers-c : {a b : Cpu P.Registers} → Clobbers P setting sp_of a b → Clobbers C setting sp_of a b
+  clobbers-c it = record {
+    same_registers = it.same_registers;
+    same_bytes = it.same_bytes;
+    has_bytes = it.has_bytes;
+  }
+
+  abbrev Disturbs : (a b : Cpu P.Registers) → Type 0
+  Disturbs = M.Clobbers isa.plugin.chip setting.stack.start sp_of
+
+  disturbs-c : {a b : Cpu P.Registers} → Disturbs a b → Clobbers C setting sp_of a b
+  disturbs-c it = record {
+    same_registers = it.same_registers;
+    same_bytes = it.same_bytes;
+    has_bytes = it.has_bytes;
+  }
+
+  clobbers-m : {a b : Cpu P.Registers} → Clobbers P setting sp_of a b → Disturbs a b
+  clobbers-m it = record {
+    same_registers = it.same_registers;
+    same_bytes = it.same_bytes;
+    has_bytes = it.has_bytes;
+  }
+
+  atomic-safe :
+      (o : ℕ) (s : State C) (access : Access)
+      (safe : (l : State C) (thread : Thread) (memory : Memory)
+        → Synchronizes C setting s l
+        → perform_atomic l.thread l.memory ≡ done (thread, memory)
+        → ExecutesAnyway C setting sp_of (atomic access) l
+            λ c. InSync C setting (record l { memory = memory; cpu = c }))
+      (before : State P) (thread : Thread) (memory : Memory)
+      → Synchronizes P setting (shifted o s) before
+      → perform_atomic before.thread before.memory ≡ done (thread, memory)
+      → ExecutesAnyway P setting sp_of (atomic access) before
+          λ c. InSync P setting (record before { memory = memory; cpu = c })
+  atomic-safe o s access safe before thread memory
+    (synchronizes {memory = m} {bytes = b} {tables = t} may grow in_sync valid) performed cpu
+    clobbers =
+      let l : State C = record s { memory = m; cpu.bytes = b; tables = t; touched = [] } in
+      executes-once access (record l { cpu = cpu }) (record (shifted o l) { cpu = cpu }) refl
+        (safe l thread memory (synchronizes may grow in_sync valid) performed cpu
+          (clobbers-c clobbers))
+
+  atomic-next :
+      {Goal : State C → Type 0} (o : ℕ) (s : State C) (access : Access)
+      (safe : (l : State C) (thread : Thread) (memory : Memory)
+        → Synchronizes C setting s l
+        → perform_atomic l.thread l.memory ≡ done (thread, memory)
+        → ExecutesAnyway C setting sp_of (atomic access) l
+            λ c. InSync C setting (record l { memory = memory; cpu = c }))
+      (rec : (l later : State C) (thread : Thread) (memory : Memory) (cpu c : Cpu P.Registers)
+        → Synchronizes C setting s l
+        → perform_atomic l.thread l.memory ≡ done (thread, memory)
+        → Clobbers C setting sp_of l.cpu cpu
+        → C.Step setting.image (atomic access) cpu c
+        → Synchronizes C setting (after_instruction C setting (after_step C setting l thread memory) c)
+            later
+        → Gets (Lifted o Goal) (shifted o later))
+      (before after : State P) (thread : Thread) (memory : Memory) (cpu c : Cpu P.Registers)
+      → Synchronizes P setting (shifted o s) before
+      → perform_atomic before.thread before.memory ≡ done (thread, memory)
+      → Clobbers P setting sp_of before.cpu cpu
+      → P.Step setting.image (atomic access) cpu c
+      → Synchronizes P setting (after_instruction P setting (after_step P setting before thread memory) c)
+          after
+      → Gets (Lifted o Goal) after
+  atomic-next {Goal} o s access safe rec before after thread memory cpu c
+    (synchronizes {memory = m} {bytes = b} {tables = t} may grow in_sync valid) performed clobbers
+    step (synchronizes {memory = m'} {bytes = b'} {tables = t'} may' grow' in_sync' valid') =
+      let l : State C = record s { memory = m; cpu.bytes = b; tables = t; touched = [] } in
+      let first : Synchronizes C setting s l = synchronizes may grow in_sync valid in
+      let once =
+        runs-cm-atomic isa listing setting.image access cpu
+          (safe l thread memory first performed cpu (clobbers-c clobbers)).0 in
+      let went : State C = after_step C setting l thread memory in
+      let last : State C =
+        record went { memory = m'; cpu = record c { bytes = b' }; tables = t'; touched = [] } in
+      ahead-one o last (record c { bytes = b' })
+        (rec l _ thread memory cpu c first performed (clobbers-c clobbers) (once.1 c step)
+          (synchronizes may' grow' in_sync' valid'))
+
+  call-to-p : {routine arguments : _} (o : ℕ) (s : State C)
+      → IsCall C setting routine arguments s
+      → IsCall P setting routine arguments (shifted o s)
+  call-to-p o s it = record {
+    is_at = it.is_at;
+    in_sync = it.in_sync;
+    passes = it.passes;
+    stack_is_free = it.stack_is_free;
+  }
+
+  return-to-c : {routine arguments result : _} (o : ℕ) (s : State C) (t : State P)
+      → IsReturn P setting routine arguments (shifted o s) result t
+      → IsReturn C setting routine arguments s result (back t)
+  return-to-c o s t it = record {
+    in_sync = it.in_sync;
+    returns = it.returns;
+    memory = it.memory;
+    tables = it.tables;
+  }
+
+  -- The instructions of one op, from the state `mk s c n` until the op has been performed.
+  lead :
+      {Goal : State C → Type 0} (o : ℕ) (s : State C) (op : Op) (next : ℕ)
+      (k : (o' : ℕ)
+        → o ≤ o'
+        → (c : Cpu P.Registers) → HasPerformed isa.plugin setting.stack.start op next s.cpu c
+        → Gets (Lifted o Goal) (shifted o' (after_instruction C setting s c)))
+      (started : Bool) (c : Cpu P.Registers) (n : ℕ)
+      → s.instructions + o + cond started 1 0 ≤ n
+      → Endures isa.plugin setting.stack.start setting.image
+          (is_readable setting s.memory s.touched) (is_writable setting s.memory s.touched)
+          (IsShieldedOver setting spare s.memory)
+          (HasPerformed isa.plugin setting.stack.start op next s.cpu)
+          started c
+      → Gets (Lifted o Goal) (mk s c n)
+  lead {Goal} o s op next k started c n ahead (I.arrives performed) =
+      subst (λ m. Gets (Lifted o Goal) (mk s c m)) omega
+        (k (n - suc s.instructions) omega c performed)
+  lead o s op next k started c n ahead (I.steps shielded may still go) =
+      by_instruction shielded (λ cpu clobbers. may cpu (clobbers-m clobbers))
+        (λ cpu after clobbers step. still cpu after (clobbers-m clobbers) step)
+        λ cpu after left clobbers step again.
+          lead o s op next k true left (suc n) (at-least started ahead)
+            (go cpu after left (clobbers-m clobbers) step (clobbers-m again))
+    where
+      at-least : (started : Bool) → s.instructions + o + cond started 1 0 ≤ n
+          → s.instructions + o + 1 ≤ suc n
+      at-least true ahead = omega only ahead
+      at-least false ahead = omega only ahead
+
+  -- An op that the Core Machine may run from every state that a handler leaves.
+  lift-op :
+      {Goal : State C → Type 0} (o : ℕ) (s : State C)
+      → IsShieldedOver setting spare s.memory (sp_of s.cpu.registers)
+      → ((address : ℕ) → s.cpu.bytes address < 256)
+      → ((cpu : Cpu P.Registers)
+          → Clobbers C setting sp_of s.cpu cpu
+          → C.MayRun setting.image (live_rights C setting sp_of s) cpu)
+      → ((cpu after : Cpu P.Registers)
+          → Clobbers C setting sp_of s.cpu cpu
+          → C.Step setting.image (live_rights C setting sp_of s) cpu after
+          → IsShieldedOver setting spare s.memory (sp_of after.registers))
+      → ((o' : ℕ)
+          → o ≤ o'
+          → (cpu after left : Cpu P.Registers)
+          → Clobbers C setting sp_of s.cpu cpu
+          → C.Step setting.image (live_rights C setting sp_of s) cpu after
+          → Clobbers C setting sp_of after left
+          → Gets (Lifted o Goal) (shifted o' (after_instruction C setting s left)))
+      → Gets (Lifted o Goal) (shifted o s)
+  unfolding program_counter
+  lift-op {Goal} o s shielded has_bytes may still next =
+      let self : Clobbers C setting sp_of s.cpu s.cpu =
+        record { same_registers = refl; same_bytes = λ _ _. refl; has_bytes = has_bytes } in
+      let (op, after_op, (listed, placed), allowed) = may s.cpu self in
+      let step : (cpu after : Cpu P.Registers)
+          → Disturbs s.cpu cpu
+          → Performs isa.plugin after_op op cpu after
+          → C.Step setting.image (live_rights C setting sp_of s) cpu after =
+        λ cpu after disturbs performs.
+          (op, after_op,
+            subst⁻¹
+              (λ r. (listing (isa.plugin.chip.program_counter r) ≡ some op)
+                × At isa.plugin setting.image (isa.plugin.chip.program_counter r) op after_op)
+              disturbs.same_registers (listed, placed),
+            performs) in
+      lead o s op after_op
+        (λ o' le left performed.
+          next o' le performed.cpu performed.after left (disturbs-c performed.first)
+            (step performed.cpu performed.after performed.first performed.performs)
+            (disturbs-c performed.last))
+        false s.cpu (s.instructions + o) (omega)
+        (anyway setting.stack.start setting.image (is_readable setting s.memory s.touched)
+          (is_writable setting s.memory s.touched) (IsShieldedOver setting spare s.memory) s.cpu op
+          after_op placed allowed shielded
+          λ cpu after disturbs performs.
+            still cpu after (disturbs-c disturbs) (step cpu after disturbs performs))
+
+  -- A run of the Core Machine's code as one of the processor's.
+  lift : {Goal : State C → Type 0} (o : ℕ) (s : State C)
+      → ReachesAnyway C setting sp_of spare Goal s
+      → Gets (Lifted o Goal) (shifted o s)
+  lift o s (arrives goal) = arrives (o, omega, s, refl, goal)
+  lift o s (faults has_faulted) = faults has_faulted
+  lift o s (panics shielded is_at why) = panics shielded is_at why
+  lift o s (aborts is_at why) = aborts is_at why
+  lift o s (assumes next) = assumes λ valid. lift o s (next valid)
+  lift o s (by_instruction shielded may still next) =
+      assumes λ valid.
+        lift-op o s shielded valid.0.has_bytes may still
+          λ o' le cpu after left clobbers step again.
+            weaken o o' le
+              (lift o' (after_instruction C setting s left)
+                (next cpu after left clobbers step again))
+  lift o s (by_step move next) = by_step move (lift o _ next)
+  lift o s (by_memory is_at choice is_local possible next) =
+      by_memory is_at choice is_local possible
+        λ skipped answer memory done. lift o _ (next skipped answer memory done)
+  lift o s (by_atomic {access = access} shielded its_access in_sync safe next) =
+      by_atomic shielded its_access in_sync (atomic-safe o s access safe)
+        (atomic-next o s access safe
+          λ l later thread memory cpu c synced performed clobbers step synced_again.
+            lift o _ (next l later thread memory cpu c synced performed clobbers step synced_again))
+  lift o s (by_routine shielded is_at routine is_call next) =
+      by_routine shielded is_at routine (call-to-p o s is_call) λ answer later returned.
+        lift o _ (next answer (back later) (return-to-c o s later returned))
+
+  entry-to-c :
+      {site : CallSite} (t : State P) → IsEntry P setting site t → IsEntry C setting site (back t)
+  entry-to-c t it = record {
+    has_entered = it.has_entered;
+    is_call = record {
+      is_at = it.is_call.is_at;
+      in_sync = it.is_call.in_sync;
+      passes = it.is_call.passes;
+      stack_is_free = it.is_call.stack_is_free;
+    };
+    has_frame = it.has_frame;
+  }
+
+  entry-to-p : {site : CallSite} (o : ℕ) (s : State C)
+      → IsEntry C setting site s
+      → IsEntry P setting site (shifted o s)
+  entry-to-p o s it = record {
+    has_entered = it.has_entered;
+    is_call = call-to-p o s it.is_call;
+    has_frame = it.has_frame;
+  }
+
+  exit-to-c : {site : CallSite} (o : ℕ) (start : State C) (t : State P)
+      → IsExit P setting site (shifted o start) t
+      → IsExit C setting site start (back t)
+  exit-to-c o start t it = record {
+    result = it.result;
+    is_returning = it.is_returning;
+    is_return = return-to-c o start t it.is_return;
+    same_frames = it.same_frames;
+  }
+
+  exit-to-p : {site : CallSite} (start : State P) (o : ℕ) (s : State C)
+      → IsExit C setting site (back start) s
+      → IsExit P setting site start (shifted o s)
+  exit-to-p start o s it = record {
+    result = it.result;
+    is_returning = it.is_returning;
+    is_return = record {
+      in_sync = it.is_return.in_sync;
+      returns = it.is_return.returns;
+      memory = it.is_return.memory;
+      tables = it.is_return.tables;
+    };
+    same_frames = it.same_frames;
+  }
+
+  mod _ (frames : Frames) (need : FunctionId → ℕ) where
+    -- The core's proof of a function over the Core Machine is one over the processor.
+    pub lift-within : (id : FunctionId)
+        → ImplementsAnyway C setting sp_of spare frames need id
+        → ImplementsAnyway P setting sp_of spare frames need id
+    lift-within id within site start same entry room =
+        let sim = within site (back start) same (entry-to-c start entry) room in
+        let Inv : State P → Type 0 =
+          λ t. (o : ℕ) × (s : State C) × (t ≡ shifted o s) × sim.Invariant s in
+        record {
+          Invariant = Inv;
+          at_start = (0, back start, shifted-back start, sim.at_start);
+          is_kept = λ now inside.
+              subst
+                (λ x.
+                  Gets
+                    (λ next.
+                      IsExit P setting site start next
+                      ⊎ (BothMoved P setting x next
+                          × (Inv next ⊎ CallsOver P setting sp_of spare frames need id Inv next)))
+                    x)
+                (sym inside.2)
+                (reaches-map
+                  (λ t lifted.
+                    subst
+                      (λ y.
+                        IsExit P setting site start y
+                        ⊎ (BothMoved P setting (shifted inside.0 inside.1) y
+                            × (Inv y ⊎ CallsOver P setting sp_of spare frames need id Inv y)))
+                      (sym lifted.3)
+                      (elim lifted.4 [
+                        | inl exits ↦ inl (exit-to-p start lifted.0 lifted.2 exits)
+                        | inr (moved, inl again) ↦ inr ((omega moved.0, omega (moved.1, lifted.1)),
+                            inl (lifted.0, lifted.2, refl, again))
+                        | inr (moved, inr (callee, is_entry, has_room, listed, resumes)) ↦
+                            inr ((omega moved.0, omega (moved.1, lifted.1)),
+                              inr (callee, entry-to-p lifted.0 lifted.2 is_entry, has_room, listed,
+                                λ after exits. (0, back after, shifted-back after,
+                                  resumes (back after) (exit-to-c lifted.0 lifted.2 after exits))))
+                      ]))
+                  (lift inside.0 inside.1 (sim.is_kept inside.1 inside.3)));
+        }
+
+-- The shared core's whole statement over the Core Machine is one over the processor.
+pub lift-core :
+    (isa : Isa) (anyway : SimulatesAnyway isa.plugin) (listing : Listing)
+    (abi : Abi isa.plugin.chip.Registers) (setting : Setting) (frames : Frames)
+    → CoreImplementsAnyway (cm isa.plugin listing abi) setting
+        (λ registers. view isa.plugin registers sp) frames
+    → CoreImplementsAnyway (machine_of isa.plugin abi) setting
+        (λ registers. view isa.plugin registers sp) frames
+lift-core isa anyway listing abi setting frames core spare need covers id =
+    lift-within isa anyway listing abi setting spare frames need id (core spare need covers id)

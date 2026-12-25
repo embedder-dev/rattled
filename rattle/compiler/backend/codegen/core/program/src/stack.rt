@@ -1,0 +1,270 @@
+//! The stack check (M9): ranks the call graph so that each callee comes first, and checks that what
+//! `main` needs fits in the stack. Its contract is `fits` of `RattleBaremetalStack.Frames`, which
+//! the stack-bound theorem takes.
+
+ghost { from Rattle.cm_program.specs.Stack use Distinct, frames, frames_of, ids, index_of };
+ghost { from Rattle.cm_program.specs.Stack use knows, rank_of, steps, value_of };
+ghost { from RattleBaremetalStack.Frames use deepest, fits, is_ranked, need, need_at };
+ghost { from RattleLemmas.Results use IfOk };
+
+/// A function, as the stack check sees it.
+#[derive(Clone, Drop)]
+pub struct Entry {
+    pub id: u64,
+    /// The most bytes below the `frame_top` it was entered with that its own code uses.
+    pub frame: u64,
+    /// The functions that it calls.
+    pub calls: Vec<u64>,
+}
+
+/// Why the check refuses the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Misfit {
+    /// Two functions have the same id.
+    Duplicate,
+    /// A function calls one that isn't listed, or `main` isn't listed.
+    Unknown,
+    /// The functions call each other in a cycle.
+    Recursive,
+    /// What a function needs is over 2^64 bytes.
+    Large,
+    /// What `main` needs is more than the stack.
+    Stack,
+}
+
+/// What the check found: what `main` needs, and each function's rank.
+#[derive(Drop)]
+pub struct Bound {
+    pub need: u64,
+    pub ranks: Vec<u64>,
+}
+
+/// Checks that the program's calls fit in `stack_size` bytes from `main`. A function that isn't
+/// listed counts as one whose frame is `link` and that calls nothing.
+pub fn stack_bound(entries: &[Entry], main: u64, stack_size: u64, link: u64) -> Result<Bound, Misfit>
+    ensures fits {
+        IfOk result λ it.
+          fits (frames_of link entries.now) (rank_of entries.now it.ranks) (ids entries.now) main
+            stack_size
+          ≡ true
+    }
+    ensures need {
+        IfOk result λ it.
+          it.need ≡ need (frames_of link entries.now) (rank_of entries.now it.ranks) main
+    }
+    ensures known { IfOk result λ _. knows entries.now entries.now ≡ true }
+    ensures distinct { IfOk result λ _. Distinct entries.now }
+    ensures main_listed { IfOk result λ _. (i : ℕ) × (index_of entries.now main ≡ Some i) }
+{
+    if !distinct(entries) {
+        return Err(Misfit::Duplicate);
+    }
+    if !knows_callees(entries) {
+        return Err(Misfit::Unknown);
+    }
+    let Some(_) = index_of(entries, main) else {
+        return Err(Misfit::Unknown);
+    };
+    let ranks = heights(entries);
+    if !is_ranked(entries, &ranks, link) {
+        return Err(Misfit::Recursive);
+    }
+    let depth = rank_of(entries, &ranks, main);
+    let mut values = frame_values(entries);
+    let mut d = 0;
+    while d < depth {
+        values = round(entries, &values, link)?;
+        d += 1;
+    }
+    let need = value_of(entries, &values, link, main);
+    if need > stack_size {
+        return Err(Misfit::Stack);
+    }
+    Ok(Bound { need, ranks })
+}
+
+/// The index of the first entry with this id.
+pub fn index_of(entries: &[Entry], id: u64) -> Option<usize>
+    ensures { result ≡ index_of entries.now id }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].id == id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether each entry is the first with its id.
+fn distinct(entries: &[Entry]) -> bool
+    ensures { result ≡ true → Distinct entries.now }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        match index_of(entries, entries[i].id) {
+            Some(j) => {
+                if j != i {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every function that an entry calls is listed.
+fn knows_callees(entries: &[Entry]) -> bool
+    ensures { result ≡ knows entries.now entries.now }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        let calls = &entries[i].calls;
+        let mut k = 0;
+        while k < calls.len() {
+            if let None = index_of(entries, calls[k]) {
+                return false;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A rank for each entry: one more than the most of its callees', after as many rounds as it takes
+/// to settle, and at most one per entry. With no recursion, each callee then comes first.
+/// `is_ranked` checks that, so nothing here needs to be proved.
+fn heights(entries: &[Entry]) -> Vec<u64>
+    ensures { length result ≡ length entries.now }
+{
+    let mut ranks = Vec::new();
+    while ranks.len() < entries.len() {
+        ranks.push(0);
+    }
+    let mut round = 0;
+    let mut changed = true;
+    while changed && round < entries.len() {
+        changed = false;
+        let mut next = Vec::new();
+        let mut i = 0;
+        while i < entries.len() {
+            let calls = &entries[i].calls;
+            let mut height = 0;
+            let mut k = 0;
+            while k < calls.len() {
+                if let Some(j) = index_of(entries, calls[k]) {
+                    if ranks[j] >= height && ranks[j] < u64::MAX {
+                        height = ranks[j] + 1;
+                    }
+                }
+                k += 1;
+            }
+            if height != ranks[i] {
+                changed = true;
+            }
+            next.push(height);
+            i += 1;
+        }
+        ranks = next;
+        round += 1;
+    }
+    ranks
+}
+
+/// The rank of the function with this id, or 0 if it isn't listed.
+fn rank_of(entries: &[Entry], ranks: &[u64], id: u64) -> u64
+    requires { length ranks.now ≡ length entries.now }
+    ensures { result ≡ rank_of entries.now ranks.now id }
+{
+    match index_of(entries, id) {
+        Some(j) => ranks[j],
+        None => 0,
+    }
+}
+
+/// Whether each listed function's callees have lower ranks.
+fn is_ranked(entries: &[Entry], ranks: &[u64], link: u64) -> bool
+    requires { length ranks.now ≡ length entries.now }
+    requires { Distinct entries.now }
+    ensures {
+        result ≡ is_ranked (frames_of link entries.now) (rank_of entries.now ranks.now) (ids entries.now)
+    }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        let mine = ranks[i];
+        let calls = &entries[i].calls;
+        let mut k = 0;
+        while k < calls.len() {
+            if rank_of(entries, ranks, calls[k]) >= mine {
+                return false;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Each entry's frame.
+fn frame_values(entries: &[Entry]) -> Vec<u64>
+    ensures { result ≡ frames entries.now }
+{
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        values.push(entries[i].frame);
+        i += 1;
+    }
+    values
+}
+
+/// The value of the function with this id, or `link` if it isn't listed.
+fn value_of(entries: &[Entry], values: &[u64], link: u64, id: u64) -> u64
+    requires { length values.now ≡ length entries.now }
+    ensures { result ≡ value_of link entries.now values.now id }
+{
+    match index_of(entries, id) {
+        Some(j) => values[j],
+        None => link,
+    }
+}
+
+/// The most that any of these functions needs.
+fn deepest_of(entries: &[Entry], values: &[u64], link: u64, calls: &[u64]) -> u64
+    requires { length values.now ≡ length entries.now }
+    ensures { result ≡ deepest (value_of link entries.now values.now) calls.now }
+{
+    let mut most = 0;
+    let mut k = 0;
+    while k < calls.len() {
+        let value = value_of(entries, values, link, calls[k]);
+        if most <= value {
+            most = value;
+        }
+        k += 1;
+    }
+    most
+}
+
+/// What each function needs with calls one level deeper.
+fn round(entries: &[Entry], values: &[u64], link: u64) -> Result<Vec<u64>, Misfit>
+    requires { length values.now ≡ length entries.now }
+    ensures { IfOk result λ next. next ≡ steps link entries.now values.now entries.now }
+{
+    let mut next = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let deepest = deepest_of(entries, values, link, &entries[i].calls);
+        if entries[i].frame > u64::MAX - deepest {
+            return Err(Misfit::Large);
+        }
+        next.push(entries[i].frame + deepest);
+        i += 1;
+    }
+    Ok(next)
+}

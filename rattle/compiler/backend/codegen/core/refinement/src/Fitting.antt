@@ -1,0 +1,268 @@
+-- A value that a local may hold fits what the code moves for the local's repr: a scalar's width,
+-- two words, or a fixed type's size. `Read` and `Write` move that much, so a value that MIR puts in
+-- a local by a place or an aggregate is whole in its home.
+
+from Prim.Native.Nat use ℕ, ◌/◌, ◌≤◌
+from RattleCoreMachine.Ops use WordSize, word32, word64, word_bytes
+from RattleCoreRefinement.Activation use Activation, the_context, the_declarations
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleCoreRefinement.Frame use
+    IsHoused, Kind, ShapeId, array_kind, fixed_repr, int_repr, largest_fixed, local_repr, local_ty,
+    no_repr, other_kind, repr_of, repr_of_scalar, scalar_kind
+from RattleCoreRefinement.Holding use size_of_layout
+from RattleCoreRefinement.Invariant use CanHold
+from RattleCoreRefinement.Transfers use moved_size
+from RattleCoreRefinement.Typing use by_option, own_layout
+from RattleDenotation.Context use concrete, has_type, type_layout
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    IntTy, Local, Ty, array, generic, i128, i16, i32, i64, i8, isize, maybe_nan, maybe_uninit,
+    named, non_null, raw_pointer, simd, u128, u16, u32, u64, u8, usize
+use RattleLanguage.Target as Target
+from RattleLanguage.Target use Target
+use RattleLanguage.Types as Types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, width
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev size_or_zero : Option Layout → ℕ
+size_or_zero found = elim found [ some layout ↦ layout.size | none ↦ 0 ]
+
+size_found : {found : Option Layout} {layout : Layout}
+    → found ≡ some layout
+    → size_or_zero found ≡ layout.size
+size_found same = ap size_or_zero same
+
+-- An integer's repr moves its bytes on either word size.
+int_moves : (w : WordSize) (ty : IntTy)
+    → ¬ (repr_of_scalar w (Ty.int ty) ≡ no_repr)
+    → width ty / 8 ≡ moved_size w (repr_of_scalar w (Ty.int ty))
+int_moves word32 u128 housed = absurd (housed refl)
+int_moves word32 i128 housed = absurd (housed refl)
+int_moves word32 u8 _ = omega
+int_moves word32 u16 _ = omega
+int_moves word32 u32 _ = omega
+int_moves word32 u64 _ = omega
+int_moves word32 i8 _ = omega
+int_moves word32 i16 _ = omega
+int_moves word32 i32 _ = omega
+int_moves word32 i64 _ = omega
+int_moves word64 u8 _ = omega
+int_moves word64 u16 _ = omega
+int_moves word64 u32 _ = omega
+int_moves word64 u64 _ = omega
+int_moves word64 u128 _ = omega
+int_moves word64 i8 _ = omega
+int_moves word64 i16 _ = omega
+int_moves word64 i32 _ = omega
+int_moves word64 i64 _ = omega
+int_moves word64 i128 _ = omega
+
+-- A pointer is a word.
+word_moves : (w : WordSize) → word_bytes w ≡ moved_size w (repr_of_scalar w raw_pointer)
+word_moves word32 = omega
+word_moves word64 = omega
+
+-- A scalar that has a layout and a repr moves its bytes.
+scalar_moves : (target : Target) (w : WordSize) (ty : Ty) (layout : Layout)
+    → Target.word_bytes target ≡ word_bytes w
+    → scalar_layout target ty ≡ some layout
+    → ¬ (repr_of_scalar w ty ≡ no_repr)
+    → layout.size ≡ moved_size w (repr_of_scalar w ty)
+scalar_moves _ _ Ty.unit layout _ found _ =
+    let is : 0 ≡ layout.size = size_found found in omega only is
+scalar_moves _ _ Ty.bool layout _ found _ =
+    let is : 1 ≡ layout.size = size_found found in omega only is
+scalar_moves _ w (Ty.int ty) layout _ found housed =
+    let is : width ty / 8 ≡ layout.size = size_found found in omega only (is, int_moves w ty housed)
+scalar_moves target w raw_pointer layout is_word found _ =
+    let is : Target.word_bytes target ≡ layout.size = size_found found in
+    omega only (is, is_word, word_moves w)
+scalar_moves target w non_null layout is_word found _ =
+    let is : Target.word_bytes target ≡ layout.size = size_found found in
+    omega only (is, is_word, word_moves w)
+scalar_moves _ _ usize _ _ found _ = absurd (cc only found)
+scalar_moves _ _ isize _ _ found _ = absurd (cc only found)
+scalar_moves _ _ (Ty.float _) _ _ _ housed = absurd (housed refl)
+scalar_moves _ _ (maybe_nan _) _ _ _ housed = absurd (housed refl)
+scalar_moves _ _ (array _ _) _ _ found _ = absurd (cc only found)
+scalar_moves _ _ (simd _ _) _ _ found _ = absurd (cc only found)
+scalar_moves _ _ (named _) _ _ found _ = absurd (cc only found)
+scalar_moves _ _ (maybe_uninit _) _ _ found _ = absurd (cc only found)
+scalar_moves _ _ (generic _) _ _ found _ = absurd (cc only found)
+
+-- A fixed repr moves the type's whole size.
+fixed_moves : (w : WordSize) (fits : Bool) (size : ℕ) (id : ShapeId)
+    → ¬ (cond fits (fixed_repr size id) no_repr ≡ no_repr)
+    → size ≡ moved_size w (cond fits (fixed_repr size id) no_repr)
+fixed_moves _ true _ _ _ = refl
+fixed_moves _ false _ _ housed = absurd (housed refl)
+
+-- No scalar has a fixed repr.
+int_not_fixed :
+    (w : WordSize) (ty : IntTy) {size : ℕ} {id : ShapeId} → int_repr w ty ≡ fixed_repr size id → ⊥
+int_not_fixed word32 u128 never = cc only never
+int_not_fixed word32 i128 never = cc only never
+int_not_fixed word32 u64 never = cc only never
+int_not_fixed word32 i64 never = cc only never
+int_not_fixed word64 u128 never = cc only never
+int_not_fixed word64 i128 never = cc only never
+int_not_fixed _ _ never = cc only never
+
+scalar_not_fixed : (w : WordSize) (ty : Ty) {size : ℕ} {id : ShapeId}
+    → repr_of_scalar w ty ≡ fixed_repr size id
+    → ⊥
+scalar_not_fixed w (Ty.int ty) never = int_not_fixed w ty never
+scalar_not_fixed _ _ never = cc only never
+
+fixed_parts : (fits : Bool) {size other : ℕ} {id shape : ShapeId}
+    → cond fits (fixed_repr size id) no_repr ≡ fixed_repr other shape
+    → (size ≡ other) × (id ≡ shape)
+fixed_parts true same = (cc only same, cc only same)
+fixed_parts false never = absurd (cc only never)
+
+mod _ (this : Activation) (ty : Ty) where
+  -- The type's shape has the size that the code moves.
+  pub by_kind :
+      (housed : ¬ (repr_of this.plan.word this.plan.shapes ty ≡ no_repr)) (id : ShapeId)
+      (own : Concrete) (layout : Layout) (kind : Kind)
+      → this.plan.shapes.shape ty ≡ some id
+      → this.plan.shapes.kind id ≡ kind
+      → this.Describes id own
+      → layout_of (the_declarations this) own ≡ some layout
+      → layout.size ≡ this.plan.shapes.size id
+      → layout.size ≡ moved_size this.plan.word (repr_of this.plan.word this.plan.shapes ty)
+  by_kind housed id own layout (scalar_kind scalar) has_shape has_kind describes has_layout _ =
+      let repr_is : repr_of this.plan.word this.plan.shapes ty
+          ≡ repr_of_scalar this.plan.word scalar =
+        rw (has_shape, has_kind) refl in
+      let own_is : own ≡ Types.scalar scalar =
+        (this.has_shapes.scalar_kind id own scalar describes).0 has_kind in
+      let found : scalar_layout (the_declarations this).target scalar ≡ some layout =
+        ap (layout_of (the_declarations this)) (sym own_is) ∙ has_layout in
+      rw repr_is (
+        scalar_moves (the_declarations this).target this.plan.word scalar layout
+          (fit_of this).pointer_is_word found λ is_none. housed (repr_is ∙ is_none))
+  by_kind housed id _ layout (array_kind _) has_shape has_kind _ _ has_size =
+      let repr_is : repr_of this.plan.word this.plan.shapes ty
+          ≡ cond (leb (this.plan.shapes.size id) largest_fixed)
+              (fixed_repr (this.plan.shapes.size id) id) no_repr =
+        rw (has_shape, has_kind) refl in
+      rw (has_size, repr_is)
+        (fixed_moves this.plan.word _ _ id λ is_none. housed (repr_is ∙ is_none))
+  by_kind housed id _ layout other_kind has_shape has_kind _ _ has_size =
+      let repr_is : repr_of this.plan.word this.plan.shapes ty
+          ≡ cond (leb (this.plan.shapes.size id) largest_fixed)
+              (fixed_repr (this.plan.shapes.size id) id) no_repr =
+        rw (has_shape, has_kind) refl in
+      rw (has_size, repr_is)
+        (fixed_moves this.plan.word _ _ id λ is_none. housed (repr_is ∙ is_none))
+
+  -- What a value of the type has of its concrete type: its layout's size, and the type itself, but
+  -- for a raw pointer where the type is `non_null`.
+  pub typed_as : (value : Value)
+      → has_type (the_context this) value ty ≡ true
+      → (own : Concrete) → concrete (the_context this) ty ≡ some own
+      → (layout : Layout) × (layout_of (the_declarations this) own ≡ some layout)
+        × (type_size (the_declarations this) (type_of value) ≡ layout.size)
+        × ((type_of value ≡ own)
+            ⊎ ((type_of value ≡ Types.scalar raw_pointer) × (own ≡ Types.scalar non_null)))
+  typed_as value is_typed own has_concrete =
+      let declarations = the_declarations this in
+      by_option (bind (type_layout (the_context this) ty) λ found. found.encode 0 value)
+        (λ has_none. absurd (cc only (sym (ap is_some has_none) ∙ is_typed)))
+        λ bytes has_bytes.
+          let (layout, has_layout, encodes) =
+            bind_found (type_layout (the_context this) ty) _ has_bytes in
+          let (whole, has_whole, is_layout) =
+            bind_found (concrete (the_context this) ty) _ has_layout in
+          let whole_is : whole ≡ own = cc only (sym has_whole ∙ has_concrete) in
+          let (value_layout, has_value_layout, value_size, _, is_type) =
+            own_layout declarations whole layout 0 value bytes is_layout encodes in
+          (layout, ap (layout_of declarations) (sym whole_is) ∙ is_layout,
+            size_of_layout declarations (type_of value) value_layout has_value_layout ∙ value_size,
+            elim is_type [
+              | inl same ↦ inl (same ∙ whole_is)
+              | inr (is_raw, is_non_null) ↦ inr (is_raw, sym whole_is ∙ is_non_null)
+            ])
+
+  -- The code moves just the bytes of a value of the type.
+  pub repr_size : (value : Value)
+      → has_type (the_context this) value ty ≡ true
+      → ¬ (repr_of this.plan.word this.plan.shapes ty ≡ no_repr)
+      → type_size (the_declarations this) (type_of value)
+        ≡ moved_size this.host.plugin.word (repr_of this.plan.word this.plan.shapes ty)
+  repr_size value is_typed housed =
+      by_option (this.plan.shapes.shape ty) (λ has_none. absurd (housed (rw has_none refl)))
+        λ id has_shape.
+          let (own, has_concrete, describes) = this.has_shapes.shape ty id has_shape in
+          let (layout, has_layout, has_size, _) = this.has_shapes.layout id own describes in
+          let (found, has_found, size_is, _) = typed_as value is_typed own has_concrete in
+          let found_is : found ≡ layout = cc only (sym has_found ∙ has_layout) in
+          let moves =
+            by_kind housed id own layout (this.plan.shapes.kind id) has_shape refl describes
+              has_layout has_size in
+          rw (size_is, found_is, ← this.has_word) moves
+
+mod _ (this : Activation) (local : Local) (value : Value) where
+  -- The code moves just the bytes of a value that the local may hold.
+  pub value_moves :
+      CanHold this local value
+      → IsHoused this.plan local
+      → type_size (the_declarations this) (type_of value)
+        ≡ moved_size this.host.plugin.word (local_repr this.plan local)
+  value_moves can_hold housed =
+      repr_size this (local_ty this.plan local) value can_hold.is_typed housed
+
+  -- A value that the local may hold is no bigger than what `Read` and `Write` move for it.
+  pub value_fits :
+      CanHold this local value
+      → IsHoused this.plan local
+      → type_size (the_declarations this) (type_of value)
+        ≤ moved_size this.host.plugin.word (local_repr this.plan local)
+  value_fits can_hold housed = omega only (value_moves can_hold housed)
+
+  fixed_kind : (size : ℕ) (shape id : ShapeId) (kind : Kind)
+      → CanHold this local value
+      → local_repr this.plan local ≡ fixed_repr size shape
+      → this.plan.shapes.shape (local_ty this.plan local) ≡ some id
+      → this.plan.shapes.kind id ≡ kind
+      → this.Describes shape (type_of value) × (size ≡ this.plan.shapes.size shape)
+        × (concrete (the_context this) (local_ty this.plan local) ≡ some (type_of value))
+  fixed_kind _ _ id (scalar_kind scalar) _ is_fixed has_shape has_kind =
+      absurd (scalar_not_fixed this.plan.word scalar (rw (has_shape, has_kind) at is_fixed))
+  fixed_kind size shape id kind can_hold is_fixed has_shape has_kind =
+      let ty = local_ty this.plan local in
+      let (size_is, id_is) = fixed_parts _ (rw (has_shape, has_kind) at is_fixed) in
+      let (own, has_concrete, describes) = this.has_shapes.shape ty id has_shape in
+      let (_, _, _, is_type) = typed_as this ty value can_hold.is_typed own has_concrete in
+      elim is_type [
+        | inl same ↦
+            (subst (λ (it : ShapeId). this.Describes it (type_of value)) id_is
+                (subst (this.Describes id) (sym same) describes),
+              sym size_is ∙ ap this.plan.shapes.size id_is,
+              has_concrete ∙ ap some (sym same))
+        | inr (_, is_non_null) ↦ absurd (
+            cc only
+              (has_kind, (this.has_shapes.scalar_kind id own non_null describes).1 is_non_null))
+      ]
+
+  -- A local with a fixed repr holds a value of the type that its shape describes, which is the
+  -- local's own concrete type.
+  pub fixed_value : (size : ℕ) (shape : ShapeId)
+      → CanHold this local value
+      → local_repr this.plan local ≡ fixed_repr size shape
+      → this.Describes shape (type_of value) × (size ≡ this.plan.shapes.size shape)
+        × (concrete (the_context this) (local_ty this.plan local) ≡ some (type_of value))
+  fixed_value size shape can_hold is_fixed =
+      by_option (this.plan.shapes.shape (local_ty this.plan local))
+        (λ has_none. absurd (cc only (rw has_none at is_fixed)))
+        λ id has_shape.
+          fixed_kind size shape id (this.plan.shapes.kind id) can_hold is_fixed has_shape refl

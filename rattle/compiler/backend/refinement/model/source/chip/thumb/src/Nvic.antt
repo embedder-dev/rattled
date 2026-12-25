@@ -1,0 +1,267 @@
+-- The core's NVIC on the chip: an instruction whose one access is of the NVIC's registers, and the
+-- device model that answers them. The NVIC is part of the core, not of the H5's device machine,
+-- which owns only the peripheral region. So the device model that a program is proved against is
+-- the H5's (`Model.model`) joined with WS1's NVIC machine (`RattleInterrupts.Nvic.nvic_machine`),
+-- the H5 first. A read of the NVIC's registers may answer anything, as WS1's machine does: what
+-- the core makes of the writes it reads from the accesses (`Exceptions`).
+--
+-- Every run of the chip keeps the devices where a pair of the joint model, with the NVIC's one
+-- state, tracks them, as `Model.tracked` does for the H5 alone.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write, is_access
+from RattleBaremetal.Machine use
+    DeviceMachine, any_refuses, both_true, has_any, join, possible, run_from-snoc, step, with_right
+from RattleInterrupts.Nvic use NvicConfig, nvic_machine, nvic_owns
+from RattleThumbMachine.Execute use Effect, addresses, execute, read, write
+use ChipBridge.Drift.{Among, Cloud, Drifts, Near, among-left, among-right, done, drifts-append, holds,
+    holds-intro, moved, moves, or-left, or-right}
+use ChipBridge.H5.{h5}
+use ChipThumb.Chip.{Core, Fetch, Idle, State, Step, fetch_ready, load, memory, store}
+use ChipThumb.Model.{idle-drifts, model}
+from Stm32h5Lean.Stm32h5.Config use Revision
+from Stm32h5Lean.Stm32h5.Platform.State use Stm32h5-State
+
+-- The STM32H563's NVIC: IRQ0 to IRQ130, four priority bits, and the NMI as line 0x10000.
+abbrev pub h5_nvic : NvicConfig
+h5_nvic = record { lines = 131; priority_bits = 4; nmi = 65536 }
+
+-- ## Instructions
+
+-- A load whose one access is of the NVIC's registers, which answer `value`. As for
+-- `Chip.LoadStep`, `probe` finds the bytes that the instruction reads.
+pub record NvicLoad (rev : Revision) (s : State rev) (address size value : ℕ) (t : State rev)
+    : Type 0 where
+  pub fetch : Fetch s.cpu
+  pub probe : Effect
+  pub probes : execute fetch.found.0 fetch.found.1 s.cpu.registers s.cpu.bytes ≡ some probe
+  pub reads : probe.reads ≡ addresses address size
+  pub writes : probe.writes ≡ []
+  pub effect : Effect
+  pub runs : execute fetch.found.0 fetch.found.1 s.cpu.registers
+      (write s.cpu.bytes address size value) ≡ some effect
+  pub below : address < 4294967296
+  pub owned : nvic_owns address size ≡ true
+  pub apart : (h5 rev).owns address size ≡ false
+  pub fits : value < 256 ^ size
+  pub dev : t.dev ≡ s.dev
+  pub then : t.cpu ≡ record { registers = effect.registers; bytes = s.cpu.bytes }
+
+-- A store whose one access is of the NVIC's registers. Memory keeps its bytes.
+pub record NvicStore (rev : Revision) (s : State rev) (address size value : ℕ) (t : State rev)
+    : Type 0 where
+  pub fetch : Fetch s.cpu
+  pub effect : Effect
+  pub runs : execute fetch.found.0 fetch.found.1 s.cpu.registers s.cpu.bytes ≡ some effect
+  pub reads : effect.reads ≡ []
+  pub writes : effect.writes ≡ addresses address size
+  pub below : address < 4294967296
+  pub owned : nvic_owns address size ≡ true
+  pub apart : (h5 rev).owns address size ≡ false
+  pub stored : value ≡ read effect.bytes address size
+  pub dev : t.dev ≡ s.dev
+  pub then : t.cpu ≡ record { registers = effect.registers; bytes = s.cpu.bytes }
+
+pub data NvicCore (rev : Revision) (s : State rev) (accesses : List DeviceEvent) (t : State rev)
+    : Type 0 where
+  nvic_load : (address size value : ℕ) → NvicLoad rev s address size value t
+      → accesses ≡ [ device_read address size value ] → NvicCore rev s accesses t
+  nvic_store : (address size value : ℕ) → NvicStore rev s address size value t
+      → accesses ≡ [ device_write address size value ] → NvicCore rev s accesses t
+
+-- One step of the chip that reads or writes the NVIC: the devices idle, then the core runs the
+-- instruction, whose bytes are ready, as in `Chip.Step`.
+abbrev pub nvic_ready : {rev : Revision} {s : State rev} {accesses : List DeviceEvent}
+    {t : State rev} → Stm32h5-State → NvicCore rev s accesses t → Bool
+nvic_ready d (nvic_load _ _ _ l _) = fetch_ready d l.fetch
+nvic_ready d (nvic_store _ _ _ l _) = fetch_ready d l.fetch
+
+pub record NvicStep (rev : Revision) (s : State rev) (accesses : List DeviceEvent) (t : State rev)
+    : Type 0 where
+  pub settled : (h5 rev).State
+  pub idles : Idle rev s.dev settled
+  pub core : NvicCore rev (record { cpu = s.cpu; dev = settled }) accesses t
+  pub ready : nvic_ready settled.0 core ≡ true
+
+pub nvic-dev : {rev : Revision} {s t : State rev} {accesses : List DeviceEvent}
+    → NvicCore rev s accesses t → t.dev ≡ s.dev
+nvic-dev (nvic_load _ _ _ l _) = l.dev
+nvic-dev (nvic_store _ _ _ l _) = l.dev
+
+-- ## The device model
+
+-- The device model that a program on the chip with exceptions is proved against.
+abbrev pub xmodel : Revision → DeviceMachine
+xmodel rev = join (model rev) (nvic_machine h5_nvic)
+
+-- A list of the joint model's states tracks the devices when one of its pairs holds a cloud that
+-- tracks them.
+abbrev pub XTracks : (rev : Revision) → List (xmodel rev).State → (h5 rev).State → Type 0
+XTracks rev xs d = (X : Cloud (h5 rev)) × Among (X, tt) xs × Near (h5 rev) X d
+
+pub among-step-of : (M : DeviceMachine) (xs : List M.State) (e : DeviceEvent) (x y : M.State)
+    → Among x xs → Among y (M.after x e) → Among y (step M xs e)
+among-step-of M [] e x y h _ = absurd h
+among-step-of M (z ∷ rest) e x y (inl same) a = among-left (M.after z e) (step M rest e)
+    (subst (λ c. Among y (M.after c e)) (sym same) a)
+among-step-of M (z ∷ rest) e x y (inr h) a =
+  among-right (M.after z e) (step M rest e) (among-step-of M rest e x y h a)
+
+among-with_right : {A B : Type 0} (t : B) (xs : List A) (x : A) → Among x xs
+    → Among (x, t) (with_right t xs)
+among-with_right t [] x h = absurd h
+among-with_right t (y ∷ ys) x (inl e) = inl (ap (λ c. (c, t)) e)
+among-with_right t (y ∷ ys) x (inr h) = inr (among-with_right t ys x h)
+
+pub xtracks-reset : (rev : Revision) (d : (h5 rev).State) → Among d (h5 rev).reset
+    → XTracks rev (xmodel rev).reset d
+xtracks-reset rev d among =
+  (λ d. holds (Among d (h5 rev).reset), inl refl, (d, holds-intro among, done))
+
+pub xtracks-drift : (rev : Revision) (xs : List (xmodel rev).State) (d d' : (h5 rev).State)
+    → XTracks rev xs d → Drifts (h5 rev) d d' → XTracks rev xs d'
+xtracks-drift rev xs d d' tr drift = (tr.0, tr.1, (tr.2.0, tr.2.1, drifts-append tr.2.2 drift))
+
+-- An access that the H5 owns goes to its cloud, and the NVIC stays as it is.
+first-read : (rev : Revision) (x : Cloud (h5 rev)) (a z v : ℕ) → (h5 rev).owns a z ≡ true
+    → (xmodel rev).after (x, tt) (device_read a z v)
+      ≡ with_right tt ((model rev).after x (device_read a z v))
+first-read rev x a z v owned = rw owned refl
+
+first-write : (rev : Revision) (x : Cloud (h5 rev)) (a z v : ℕ) → (h5 rev).owns a z ≡ true
+    → (xmodel rev).after (x, tt) (device_write a z v)
+      ≡ with_right tt ((model rev).after x (device_write a z v))
+first-write rev x a z v owned = rw owned refl
+
+-- An access of the NVIC's registers leaves the H5's cloud as it is.
+second-read : (rev : Revision) (x : Cloud (h5 rev)) (a z v : ℕ) → (h5 rev).owns a z ≡ false
+    → nvic_owns a z ≡ true → (xmodel rev).after (x, tt) (device_read a z v) ≡ [ (x, tt) ]
+second-read rev x a z v apart owned = rw (apart, owned) refl
+
+second-write : (rev : Revision) (x : Cloud (h5 rev)) (a z v : ℕ) → (h5 rev).owns a z ≡ false
+    → nvic_owns a z ≡ true → (xmodel rev).after (x, tt) (device_write a z v) ≡ [ (x, tt) ]
+second-write rev x a z v apart owned = rw (apart, owned) refl
+
+xtracks-first : (rev : Revision) (xs : List (xmodel rev).State) (e : DeviceEvent)
+    (d t : (h5 rev).State) → XTracks rev xs d → is_access e ≡ true → Among t ((h5 rev).after d e)
+    → ((x : Cloud (h5 rev)) → (xmodel rev).after (x, tt) e ≡ with_right tt ((model rev).after x e))
+    → XTracks rev (step (xmodel rev) xs e) t
+xtracks-first rev xs e d t tr access among split =
+  let m = moves (h5 rev) tr.0 e d t access tr.2 among in
+  (moved (h5 rev) tr.0 e,
+   among-step-of (xmodel rev) xs e (tr.0, tt) (moved (h5 rev) tr.0 e, tt) tr.1
+     (subst (λ l. Among (moved (h5 rev) tr.0 e, tt) l) (sym (split tr.0))
+       (among-with_right tt ((model rev).after tr.0 e) (moved (h5 rev) tr.0 e) m.0)),
+   m.1)
+
+xtracks-second : (rev : Revision) (xs : List (xmodel rev).State) (e : DeviceEvent)
+    (d : (h5 rev).State) → XTracks rev xs d
+    → ((x : Cloud (h5 rev)) → (xmodel rev).after (x, tt) e ≡ [ (x, tt) ])
+    → XTracks rev (step (xmodel rev) xs e) d
+xtracks-second rev xs e d tr stays =
+  (tr.0,
+   among-step-of (xmodel rev) xs e (tr.0, tt) (tr.0, tt) tr.1
+     (subst (λ l. Among (tr.0, tt) l) (sym (stays tr.0)) (inl refl)),
+   tr.2)
+
+-- The list after one more access.
+snoc-tracks : (rev : Revision) (earlier more : List DeviceEvent) (e : DeviceEvent)
+    (d : (h5 rev).State) → more ≡ [ e ]
+    → XTracks rev (step (xmodel rev) (possible (xmodel rev) earlier) e) d
+    → XTracks rev (possible (xmodel rev) (earlier ++ more)) d
+snoc-tracks rev earlier more e d one tr =
+  subst (λ l. XTracks rev (possible (xmodel rev) (earlier ++ l)) d) (sym one)
+    (subst (λ l. XTracks rev l d)
+      (sym (run_from-snoc (xmodel rev) (xmodel rev).reset earlier e)) tr)
+
+-- And after none.
+none-tracks : (rev : Revision) (earlier more : List DeviceEvent) (d : (h5 rev).State)
+    → more ≡ [] → XTracks rev (possible (xmodel rev) earlier) d
+    → XTracks rev (possible (xmodel rev) (earlier ++ more)) d
+none-tracks rev earlier more d none tr =
+  subst (λ l. XTracks rev (possible (xmodel rev) (earlier ++ l)) d) (sym none)
+    (subst (λ l. XTracks rev (possible (xmodel rev) l) d) (sym (append-nil earlier)) tr)
+
+xcore-tracks : (rev : Revision) (s t : State rev) (earlier accesses : List DeviceEvent)
+    → XTracks rev (possible (xmodel rev) earlier) s.dev → Core rev s accesses t
+    → XTracks rev (possible (xmodel rev) (earlier ++ accesses)) t.dev
+xcore-tracks rev s t earlier accesses tr (memory m same none) =
+  none-tracks rev earlier accesses t.dev none
+    (subst (λ d. XTracks rev (possible (xmodel rev) earlier) d) (sym same) tr)
+xcore-tracks rev s t earlier accesses tr (load a z v l one) =
+  snoc-tracks rev earlier accesses (device_read a z v) t.dev one
+    (xtracks-first rev (possible (xmodel rev) earlier) (device_read a z v) s.dev t.dev tr refl
+      l.after (λ x. first-read rev x a z v l.owned))
+xcore-tracks rev s t earlier accesses tr (store a z v l one) =
+  snoc-tracks rev earlier accesses (device_write a z v) t.dev one
+    (xtracks-first rev (possible (xmodel rev) earlier) (device_write a z v) s.dev t.dev tr refl
+      l.after (λ x. first-write rev x a z v l.owned))
+
+-- An instruction of `Chip` keeps the devices tracked.
+pub xstep-tracks : (rev : Revision) (s t : State rev) (earlier accesses : List DeviceEvent)
+    → XTracks rev (possible (xmodel rev) earlier) s.dev → Step rev s accesses t
+    → XTracks rev (possible (xmodel rev) (earlier ++ accesses)) t.dev
+xstep-tracks rev s t earlier accesses tr st =
+  xcore-tracks rev (record { cpu = s.cpu; dev = st.settled }) t earlier accesses
+    (xtracks-drift rev (possible (xmodel rev) earlier) s.dev st.settled tr
+      (idle-drifts rev s.dev st.settled st.idles))
+    st.core
+
+nvic-core-tracks : (rev : Revision) (s t : State rev) (earlier accesses : List DeviceEvent)
+    → XTracks rev (possible (xmodel rev) earlier) s.dev → NvicCore rev s accesses t
+    → XTracks rev (possible (xmodel rev) (earlier ++ accesses)) t.dev
+nvic-core-tracks rev s t earlier accesses tr (nvic_load a z v l one) =
+  snoc-tracks rev earlier accesses (device_read a z v) t.dev one
+    (subst (λ d. XTracks rev (step (xmodel rev) (possible (xmodel rev) earlier) (device_read a z v)) d)
+      (sym l.dev)
+      (xtracks-second rev (possible (xmodel rev) earlier) (device_read a z v) s.dev tr
+        (λ x. second-read rev x a z v l.apart l.owned)))
+nvic-core-tracks rev s t earlier accesses tr (nvic_store a z v l one) =
+  snoc-tracks rev earlier accesses (device_write a z v) t.dev one
+    (subst (λ d. XTracks rev (step (xmodel rev) (possible (xmodel rev) earlier) (device_write a z v)) d)
+      (sym l.dev)
+      (xtracks-second rev (possible (xmodel rev) earlier) (device_write a z v) s.dev tr
+        (λ x. second-write rev x a z v l.apart l.owned)))
+
+-- So does an instruction that reads or writes the NVIC.
+pub nvic-tracks : (rev : Revision) (s t : State rev) (earlier accesses : List DeviceEvent)
+    → XTracks rev (possible (xmodel rev) earlier) s.dev → NvicStep rev s accesses t
+    → XTracks rev (possible (xmodel rev) (earlier ++ accesses)) t.dev
+nvic-tracks rev s t earlier accesses tr st =
+  nvic-core-tracks rev (record { cpu = s.cpu; dev = st.settled }) t earlier accesses
+    (xtracks-drift rev (possible (xmodel rev) earlier) s.dev st.settled tr
+      (idle-drifts rev s.dev st.settled st.idles))
+    st.core
+
+-- A tracked list has a state.
+pub xtracks-any : (rev : Revision) (xs : List (xmodel rev).State) (d : (h5 rev).State)
+    → XTracks rev xs d → has_any xs ≡ true
+xtracks-any rev xs d tr = any-of xs tr.1
+  where
+    any-of : {A : Type 0} {x : A} (ys : List A) → Among x ys → has_any ys ≡ true
+    any-of [] h = absurd h
+    any-of (y ∷ ys) h = refl
+
+any-refuses-of : (M : DeviceMachine) (xs : List M.State) (x : M.State) (a z : ℕ) → Among x xs
+    → M.refuses x a z ≡ true → any_refuses M xs a z ≡ true
+any-refuses-of M [] x a z h r = absurd h
+any-refuses-of M (y ∷ rest) x a z (inl same) r =
+  or-left (M.refuses y a z) (any_refuses M rest a z)
+    (subst (λ c. M.refuses c a z ≡ true) (sym same) r)
+any-refuses-of M (y ∷ rest) x a z (inr h) r =
+  or-right (M.refuses y a z) (any_refuses M rest a z) (any-refuses-of M rest x a z h r)
+
+-- A read that the H5 refuses in a tracked state is one that the joint model faults on. The H5
+-- refuses only what it owns, so the read goes to its cloud.
+pub xrefused-tracked : (rev : Revision) (xs : List (xmodel rev).State) (d : (h5 rev).State)
+    (a z : ℕ) → XTracks rev xs d → (h5 rev).refuses d a z ≡ true
+    → any_refuses (xmodel rev) xs a z ≡ true
+xrefused-tracked rev xs d a z tr r =
+  any-refuses-of (xmodel rev) xs (tr.0, tt) a z tr.1
+    (rw (both_true ((h5 rev).owns a z) _ r).0
+      (or-right (not (holds ((e : (h5 rev).State) × Near (h5 rev) tr.0 e))) _
+        (holds-intro (d, tr.2, r))))

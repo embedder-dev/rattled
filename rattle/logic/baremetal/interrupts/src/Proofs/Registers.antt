@@ -1,0 +1,176 @@
+-- Lemmas about `once_enabled`: an order of the trace that gives it, which each step of a core keeps.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Platform use device_events, device_view
+from RattleBaremetal.Proofs.Traces use IsBy
+from RattleDenotation.Platform use Event, calls_in, map_refused, replied, requested, spawn_refused
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Handlers use IsHandledEvent, KeptOf, Registers
+from RattleInterrupts.Nvic use
+    NvicConfig, enable_after, enabled_from, hits, icer, is_enabled, is_line, iser
+from RattleInterrupts.Registers use Enables, HasEnabled, KeptAfter, once_enabled, seen_after
+from RattleMemory.Memory use ThreadId
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev IsByHandler : Event → Type 0
+IsByHandler (requested thread _) = 0 < thread
+IsByHandler (replied thread _) = 0 < thread
+IsByHandler _ = ⊥
+
+-- Each call by a handler comes after a line was enabled.
+abbrev pub WaitsForLine : (seen : List DeviceEvent) (trace : List Event) → Type 0
+WaitsForLine _ [] = Unit {0}
+WaitsForLine seen (event ∷ rest) =
+    (IsByHandler event → HasEnabled seen) × WaitsForLine (seen_after seen event) rest
+
+mod _ (registers : Registers) where
+  by_handler : (event : Event) → IsHandledEvent registers event → IsByHandler event
+  by_handler (requested _ _) it = it.0
+  by_handler (replied _ _) it = it.0
+  by_handler (map_refused _) it = it
+  by_handler (spawn_refused _) it = it
+
+  pub in_order : (seen : List DeviceEvent) (trace kept : List Event)
+      → WaitsForLine seen trace
+      → KeptOf registers trace kept
+      → KeptAfter registers seen trace kept
+  in_order _ [] _ _ e = e
+  in_order seen (event ∷ trace) _ (_, later) (inl (rest, e, kept)) =
+      inl (rest, e, in_order (seen_after seen event) trace rest later kept)
+  in_order seen (event ∷ trace) kept (waits, later) (inr (handled, rest)) = inr (handled,
+      waits (by_handler event handled), in_order (seen_after seen event) trace kept later rest)
+
+  pub in_any_order : (seen : List DeviceEvent) (trace kept : List Event)
+      → KeptAfter registers seen trace kept
+      → KeptOf registers trace kept
+  in_any_order _ [] _ e = e
+  in_any_order seen (event ∷ trace) _ (inl (rest, e, kept)) =
+      inl (rest, e, in_any_order (seen_after seen event) trace rest kept)
+  in_any_order seen (event ∷ trace) kept (inr (handled, _, rest)) =
+      inr (handled, in_any_order (seen_after seen event) trace kept rest)
+
+  keeps_every :
+      (seen : List DeviceEvent) (trace : List Event) → KeptAfter registers seen trace trace
+  keeps_every _ [] = refl
+  keeps_every seen (event ∷ trace) = inl (trace, refl, keeps_every (seen_after seen event) trace)
+
+  -- A claim of all that happened leaves nothing out.
+  pub of_every {κ μ} : (claim : Claim {κ, μ}) (events : List Event)
+      → claim.always events
+      → (once_enabled registers claim).always events
+  of_every _ events it = (events, keeps_every [] events, it)
+
+pub waits_calls : (seen : List DeviceEvent) (trace : List Event)
+    → WaitsForLine seen trace
+    → WaitsForLine seen (calls_in trace)
+waits_calls _ [] _ = tt
+waits_calls seen (requested _ _ ∷ rest) (waits, later) = (waits, waits_calls seen rest later)
+waits_calls seen (replied _ it ∷ rest) (waits, later) =
+    (waits, waits_calls (seen ++ device_events it) rest later)
+waits_calls seen (map_refused _ ∷ rest) (_, later) = waits_calls seen rest later
+waits_calls seen (spawn_refused _ ∷ rest) (_, later) = waits_calls seen rest later
+
+-- ---- One more event
+
+still_enabled : (seen more : List DeviceEvent) → HasEnabled seen → HasEnabled (seen ++ more)
+still_enabled [] _ never = absurd never
+still_enabled (_ ∷ _) _ (inl it) = inl it
+still_enabled (_ ∷ rest) more (inr it) = inr (still_enabled rest more it)
+
+view_of_both :
+    (one two : List Event) → device_view (one ++ two) ≡ device_view one ++ device_view two
+view_of_both [] _ = refl
+view_of_both (replied _ it ∷ rest) two =
+    ap (device_events it ++◌) (view_of_both rest two)
+    ∙ sym (append_assoc (device_events it) (device_view rest) (device_view two))
+view_of_both (requested _ _ ∷ rest) two = view_of_both rest two
+view_of_both (map_refused _ ∷ rest) two = view_of_both rest two
+view_of_both (spawn_refused _ ∷ rest) two = view_of_both rest two
+
+waits_last : (seen : List DeviceEvent) (trace : List Event) (last : Event)
+    → WaitsForLine seen trace
+    → (IsByHandler last → HasEnabled (seen ++ device_view trace))
+    → WaitsForLine seen (trace ++ [ last ])
+waits_last seen [] _ _ waits = (λ it. subst HasEnabled (append-nil seen) (waits it), tt)
+waits_last seen (replied _ it ∷ rest) last (first, later) waits = (first,
+    waits_last (seen ++ device_events it) rest last later λ by.
+      subst HasEnabled (sym (append_assoc seen (device_events it) (device_view rest))) (waits by))
+waits_last seen (requested _ _ ∷ rest) last (first, later) waits =
+    (first, waits_last seen rest last later waits)
+waits_last seen (map_refused _ ∷ rest) last (first, later) waits =
+    (first, waits_last seen rest last later waits)
+waits_last seen (spawn_refused _ ∷ rest) last (first, later) waits =
+    (first, waits_last seen rest last later waits)
+
+-- What a core's trace keeps while its innermost context is this one. `main` is context 0.
+abbrev pub IsOrdered : (me : ThreadId) (trace : List Event) → Type 0
+IsOrdered me trace = WaitsForLine [] trace × (0 < me → HasEnabled (device_view trace))
+
+its_caller : (me : ThreadId) (event : Event) → IsBy me event → IsByHandler event → 0 < me
+its_caller _ (requested _ _) is child = subst (λ (who : ThreadId). 0 < who) is child
+its_caller _ (replied _ _) is child = subst (λ (who : ThreadId). 0 < who) is child
+its_caller _ (map_refused _) _ never = absurd never
+its_caller _ (spawn_refused _) _ never = absurd never
+
+pub still_ordered : (me : ThreadId) (trace : List Event) (event : Event)
+    → IsBy me event
+    → IsOrdered me trace
+    → IsOrdered me (trace ++ [ event ])
+still_ordered me trace event is (waits, enabled) =
+    (waits_last [] trace event waits λ by. enabled (its_caller me event is by),
+      λ child.
+        subst HasEnabled (sym (view_of_both trace [ event ]))
+          (still_enabled (device_view trace) (device_view [ event ]) (enabled child)))
+
+-- ---- A line that is enabled
+
+mod _ (config : NvicConfig) (line : ℕ) where
+  either_write : (sets clears on : Bool)
+      → cond sets true (cond clears false on) ≡ true
+      → (sets ≡ true) ⊎ (on ≡ true)
+  either_write true _ _ _ = inl refl
+  either_write false true _ never = absurd (false≢true never)
+  either_write false false _ it = inr it
+
+  its_hit : (is_there hit : Bool) → (is_there && hit) ≡ true → hit ≡ true
+  its_hit true _ it = it
+  its_hit false _ never = absurd (false≢true never)
+
+  enabled_once : (on : Bool) (event : DeviceEvent)
+      → enable_after config on event line ≡ true
+      → Enables event ⊎ (on ≡ true)
+  enabled_once on (device_write address size value) it =
+      elim (either_write (is_line config line && hits iser address size value line)
+        (is_line config line && hits icer address size value line) on it) [
+          | inl sets ↦ inl (line, its_hit (is_line config line) _ sets)
+          | inr was ↦ inr was
+        ]
+  enabled_once _ (device_read _ _ _) it = inr it
+  enabled_once _ device_tick it = inr it
+  enabled_once _ (device_input _) it = inr it
+  enabled_once _ (device_output _) it = inr it
+
+  enabled_since : (on : Bool) (devices : List DeviceEvent)
+      → enabled_from config on devices line ≡ true
+      → HasEnabled devices ⊎ (on ≡ true)
+  enabled_since _ [] it = inr it
+  enabled_since on (event ∷ rest) it =
+      elim (enabled_since (enable_after config on event line) rest it) [
+        | inl later ↦ inl (inr later)
+        | inr now ↦ elim (enabled_once on event now) [
+          | inl sets ↦ inl (inl sets)
+          | inr was ↦ inr was
+        ]
+      ]
+
+  pub has_enabled :
+      (devices : List DeviceEvent) → is_enabled config devices line ≡ true → HasEnabled devices
+  has_enabled devices it = elim (enabled_since false devices it) [
+    | inl sets ↦ sets
+    | inr never ↦ absurd (false≢true never)
+  ]

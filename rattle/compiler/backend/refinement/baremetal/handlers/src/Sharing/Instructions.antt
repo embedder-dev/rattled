@@ -1,0 +1,428 @@
+-- An instruction of the innermost context's code, which MIR doesn't see. It reads only bytes that
+-- the context knows, and writes only its own stack and what it has written in MIR already.
+--
+-- Below `sp` the processor may push a frame at any time, and that disturbs nothing.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetalHandlers.Picture use touches, writes_to
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals, shared_after
+from RattleBaremetalHandlers.Sharing.Effect use Effect, is_untouched
+from RattleBaremetalHandlers.Sharing.Pictured use innermost_view, overwrites, reaches
+from RattleBaremetalHandlers.Sharing.Renewal use clear_below, held_is_missed
+from RattleBaremetalHandlers.Sharing.Scene use
+    Core, Global, HasBytes, HasImage, Local, Present, Shared, is_dead_for, on_stack
+from RattleFunction.Agreement use Encodes, has_byte, is_outside_mir, is_private, is_real
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Access
+from RattleMemory.Memory use Block, ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use both_true, either_true, is_false, never_both, one_true
+from RattleThreads.Proofs.Sharing.Blocks use
+    block_at, block_found_at, shape_has, some_has, view_shape, which_has
+from native.List use get_elem?
+from std.Bool use cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+overwritten_is_reached : (accesses : List Access) (address : ℕ)
+    → overwrites accesses address ≡ true
+    → reaches accesses address ≡ true
+overwritten_is_reached [] _ wrote = wrote
+overwritten_is_reached (first ∷ rest) address wrote =
+    elim (either_true (first.writes && in_range first.location.addresses address) _ wrote) [
+      | inl here ↦ one_true _ _ (inl (both_true first.writes _ here).1)
+      | inr later ↦ one_true _ _ (inr (overwritten_is_reached rest address later))
+    ]
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) {g : Global}
+    {locals : Locals target setting Describes} {me : ThreadId} {own : Local}
+    (shared : Shared target setting Describes g me locals)
+    (is_own_local : locals me ≡ some own) where
+  abbrev present : Present target setting Describes g me own
+  present = shared.present me own is_own_local
+
+  abbrev inner : Setting
+  inner = on_stack setting own.stack
+
+  -- MIR has no block at a private address either.
+  pub really_private : (address : ℕ)
+      → is_private inner own.memory address ≡ true
+      → (block : BlockId) → ¬ (has_byte address (block_at g.memory block) ≡ true)
+  really_private address private block has =
+      let parts =
+        both_true (in_range own.stack address) (not (any (has_byte address) own.memory)) private in
+      let mine =
+        (present.really_formed.fine block).is_owned address
+          (both_true (is_real (block_at g.memory block)) _ has).1 (grind_qf only parts.0) in
+      let live : (block_at g.memory block).live ≡ true = grind_qf only has in
+      let shape =
+        (view_shape inner (block_at g.memory block) (block_at own.memory block)
+          (sym (innermost_view target setting Describes g own present shared.is_innermost block))
+          (ap₂ ◌&&◌ live mine)).0 in
+      never_both (some_has own.memory block address (shape_has shape address ∙ has))
+        (grind_qf only parts.1)
+
+  -- Any byte that the code may read is as the context knows it.
+  pub readable_is_known : (address : ℕ)
+      → is_readable inner own.memory own.touched address ≡ true
+      → is_dead_for target setting Describes g own address ≡ false
+      → own.bytes address ≡ g.ram address
+  readable_is_known address readable alive =
+      let current : (block : BlockId)
+          → has_byte address (block_at own.memory block) ≡ true
+          → has_byte address (block_at g.memory block) ≡ true
+          → ((block_at own.memory block).writable ≡ false)
+            ⊎ (touches own.touched block address ≡ true)
+          → own.bytes address ≡ g.ram address =
+        λ block seen has why. elim (present.contents block address has (grind_qf only seen)) [
+          | inr (_, inr same) ↦ same
+          | inr (_, inl dead) ↦ absurd (never_both dead alive)
+          | inl (_, writable, untouched) ↦ elim why [
+            | inr touched ↦ absurd (never_both touched untouched)
+            | inl read_only ↦
+                let place = present.places block (grind_qf only seen) in
+                absurd (never_both (sym place.writable ∙ writable) read_only)
+          ]
+        ] in
+      let is_mine = is_private inner own.memory address in
+      let is_claimed = any (has_byte address) own.memory && reaches own.touched address in
+      let is_constant =
+        any (λ (block : Block). has_byte address block && not block.writable) own.memory in
+      elim (either_true (is_mine || is_claimed || is_constant) _ readable) [
+        | inr in_image ↦ from_image (setting.image.bytes address) refl in_image
+        | inl first ↦ elim (either_true (is_mine || is_claimed) _ first) [
+          | inr constant ↦
+              let found = any_found _ own.memory constant in
+              let seen = is_there found.0 found.1 found.2 (both_true _ _ found.3) in
+              current found.0 seen.0 (present.constants found.0 address seen.0 seen.1) (inl seen.1)
+          | inl second ↦ elim (either_true is_mine _ second) [
+            | inl private ↦ sym (present.same_private address private alive)
+            | inr claimed ↦
+                let parts = both_true (any (has_byte address) own.memory) _ claimed in
+                let found = which_has own.memory address parts.0 in
+                let it = present.claimed found.0 address found.1 parts.1 in
+                current found.0 found.1 it.0 (inr it.1)
+          ]
+        ]
+      ]
+    where
+      from_image : (found : Option ℕ)
+          → setting.image.bytes address ≡ found
+          → is_some found ≡ true
+          → own.bytes address ≡ g.ram address
+      from_image none _ never = absurd (false≢true never)
+      from_image (some n) is_byte _ =
+          present.has_image address n is_byte ∙ sym (shared.core.has_image address n is_byte)
+
+      is_there : (block : BlockId) (it : Block)
+          → get_elem? own.memory block ≡ some it
+          → (has_byte address it ≡ true) × (not it.writable ≡ true)
+          → (has_byte address (block_at own.memory block) ≡ true)
+            × ((block_at own.memory block).writable ≡ false)
+      is_there block it found parts =
+          let same = block_found_at own.memory block found in
+          (ap (has_byte address) same ∙ parts.0, (λ i. (same i).writable) ∙ grind_qf only parts.1)
+
+  -- A byte that the code may write is on the stack, or is one that the context has written.
+  abbrev IsHeld : (address : ℕ) → Type 0
+  IsHeld address =
+      (block : BlockId) × (has_byte address (block_at g.memory block) ≡ true)
+      × (writes_to own.touched block address ≡ true)
+
+  pub writable_cases : (address : ℕ)
+      → is_writable inner own.memory own.touched address ≡ true
+      → (is_private inner own.memory address ≡ true) ⊎ IsHeld address
+  writable_cases address writable =
+      elim (either_true (is_private inner own.memory address) _ writable) [
+        | inl private ↦ inl private
+        | inr claimed ↦
+            let parts = both_true (any (has_byte address) own.memory) _ claimed in
+            let found = which_has own.memory address parts.0 in
+            let it =
+              present.claimed found.0 address found.1
+                (overwritten_is_reached own.touched address parts.1) in
+            inr (found.0, it.0, it.2 parts.1)
+      ]
+
+  holds_write : (block : BlockId) (address : ℕ)
+      → writes_to own.touched block address ≡ true
+      → writes_to (g.held me) block address ≡ true
+  holds_write block address wrote =
+      ap (λ list. writes_to list block address) present.has_held ∙ wrote
+
+  -- Which isn't the image's.
+  written_is_outside : (address : ℕ)
+      → is_writable inner own.memory own.touched address ≡ true
+      → is_outside_mir setting address ≡ false
+  written_is_outside address writable = is_false _ λ outside.
+      elim (writable_cases address writable) [
+        | inl private ↦
+            never_both (both_true (in_range own.stack address) _ private).0
+              (present.laid_out.stack_is_apart address outside)
+        | inr (block, has, wrote) ↦ (present.really_formed.fine block).is_apart address outside (
+            ap₂ ◌&&◌ has
+              (shared.core.held_writable me block address (holds_write block address wrote)))
+      ]
+
+  -- ## The instruction
+
+  -- What the code finds in memory: below `sp` it is whatever is there.
+  abbrev pub refreshed : (address : ℕ) → ℕ
+  refreshed address =
+      cond (is_dead_for target setting Describes g own address) (g.ram address) (own.bytes address)
+
+  abbrev pub Moves : (bytes ram : (address : ℕ) → ℕ) → Type 0
+  Moves bytes ram =
+      (address : ℕ)
+      → ((bytes address ≡ refreshed address) × (ram address ≡ g.ram address))
+        ⊎ ((is_writable inner own.memory own.touched address ≡ true)
+            × (bytes address ≡ ram address))
+
+  mod _ {bytes ram : (address : ℕ) → ℕ} (sp : ℕ) (moves : Moves bytes ram)
+      (has_bytes : HasBytes bytes) (ram_has_bytes : HasBytes ram) where
+    abbrev moved : Global
+    moved = record g { ram = ram }
+
+    -- Where the two were the same, or `sp` was above, they are the same.
+    still_same : (address : ℕ)
+        → (is_dead_for target setting Describes g own address ≡ true)
+          ⊎ (own.bytes address ≡ g.ram address)
+        → bytes address ≡ ram address
+    still_same address was = elim (moves address) [
+      | inr (_, same) ↦ same
+      | inl (same, same_ram) ↦
+          same
+          ∙ elim was [
+            | inl dead ↦ rw dead refl
+            | inr known ↦
+                by_test (is_dead_for target setting Describes g own address) (λ dead. rw dead refl)
+                  λ alive. rw alive known
+          ]
+          ∙ sym same_ram
+    ]
+
+    has_image_still : HasImage setting ram × HasImage setting bytes
+    has_image_still =
+        let ram_has : HasImage setting ram = λ address n is_byte. elim (moves address) [
+          | inl (_, same) ↦ same ∙ shared.core.has_image address n is_byte
+          | inr (writable, _) ↦
+              absurd
+                (never_both (is_outside address n is_byte) (written_is_outside address writable))
+        ] in
+        (ram_has,
+          λ address n is_byte.
+            still_same address (
+              inr (
+                present.has_image address n is_byte
+                ∙ sym (shared.core.has_image address n is_byte)))
+            ∙ ram_has address n is_byte)
+      where
+        is_outside : (address n : ℕ)
+            → setting.image.bytes address ≡ some n
+            → is_outside_mir setting address ≡ true
+        is_outside _ _ is_byte = rw is_byte refl
+
+    core_moved : Core target setting Describes moved
+    core_moved = record {
+      layout = shared.core.layout;
+      encodes = λ block address has. elim (moves address) [
+        | inl (_, same) ↦ elim (shared.core.encodes block address has) [
+          | inl dirty ↦ inl dirty
+          | inr clean ↦ inr (
+              subst (Encodes Describes g.memory ((block_at g.memory block).contents address))
+                (sym same) clean)
+        ]
+        | inr (writable, _) ↦ elim (writable_cases address writable) [
+          | inl private ↦ absurd (really_private address private block has)
+          | inr (other, also, wrote) ↦ inl (me,
+              subst (λ it. writes_to (g.held me) it address ≡ true)
+                (present.really_formed.disjoint other block address also has)
+                (holds_write other address wrote))
+        ]
+      ];
+      has_bytes = ram_has_bytes;
+      has_image = has_image_still.0;
+      keeps = shared.core.keeps;
+      latest = shared.core.latest;
+      held_writable = shared.core.held_writable;
+      apart = shared.core.apart;
+      unborn = shared.core.unborn;
+    }
+
+    move_effect : Effect target setting Describes me own.stack g moved
+    move_effect = record {
+      has_stack = present.has_stack;
+      same_stacks = refl;
+      same_held = λ _ _. refl;
+      grows = omega;
+      blocks = λ _. is_untouched refl;
+      misses = λ _ _ _ _ missed. missed;
+      in_blocks = λ block address has. elim (moves address) [
+        | inl (_, same) ↦ inl (has, refl, same)
+        | inr (writable, _) ↦ elim (writable_cases address writable) [
+          | inl private ↦ absurd (really_private address private block has)
+          | inr (another, also, wrote) ↦
+              let same = present.really_formed.disjoint another block address also has in
+              let holds : writes_to (g.held me) block address ≡ true =
+                subst (λ it. writes_to (g.held me) it address ≡ true) same
+                  (holds_write another address wrote) in
+              inr (shared.core.held_writable me block address holds,
+                λ other differs.
+                  (held_is_missed target setting Describes shared.core other me block address
+                      differs holds,
+                    shared.core.apart me other block address differs holds))
+        ]
+      ];
+      elsewhere = λ address. elim (moves address) [
+        | inl (_, same) ↦ inl same
+        | inr (writable, _) ↦ elim (writable_cases address writable) [
+          | inl private ↦ inr (inr (both_true (in_range own.stack address) _ private).0)
+          | inr (block, has, _) ↦ inr (inl (block, has))
+        ]
+      ];
+      forms = λ _ _ _ formed. formed;
+    }
+
+    abbrev pub moved_local : Local
+    moved_local = record own { sp = sp; bytes = bytes }
+
+    moved_present : Present target setting Describes moved me moved_local
+    moved_present = record {
+      has_stack = present.has_stack;
+      has_held = present.has_held;
+      formed = present.formed;
+      really_formed = present.really_formed;
+      laid_out = present.laid_out;
+      has_bytes = has_bytes;
+      has_image = has_image_still.1;
+      shorter = present.shorter;
+      places = present.places;
+      views = present.views;
+      same_private = λ address private _. sym (
+          still_same address (
+            by_test (is_dead_for target setting Describes g own address) inl
+              λ alive. inr (sym (present.same_private address private alive))));
+      statics = present.statics;
+      contents = λ block address has real. elim (present.contents block address has real) [
+        | inl missed ↦ inl missed
+        | inr (same, known) ↦ inr (same, inr (still_same address known))
+      ];
+      constants = present.constants;
+      claimed = present.claimed;
+      touched_visible = present.touched_visible;
+      rests = λ id stack nested has. absurd (omega only (nested, shared.is_innermost id stack has));
+    }
+
+    pub shared_moved :
+        Shared target setting Describes moved me (assigned locals me (some moved_local))
+    shared_moved =
+        shared_after target setting Describes shared is_own_local core_moved move_effect
+          moved_present
+
+  -- ## Below `sp`
+
+  mod _ {ram : (address : ℕ) → ℕ} (shielded : IsShieldedAt inner own.memory own.sp)
+      (changes : (address : ℕ)
+        → (ram address ≡ g.ram address)
+          ⊎ (is_dead_for target setting Describes g own address ≡ true))
+      (ram_has_bytes : HasBytes ram) where
+    abbrev clobbered : Global
+    clobbered = record g { ram = ram }
+
+    same_there : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ram address ≡ g.ram address
+    same_there block address has = elim (changes address) [
+      | inl same ↦ same
+      | inr dead ↦ absurd (
+          clear_below target setting Describes {own = own} present.really_formed
+            (innermost_view target setting Describes g own present shared.is_innermost) shielded g
+            block address dead has)
+    ]
+
+    on_the_stack : (address : ℕ)
+        → is_dead_for target setting Describes g own address ≡ true
+        → in_range own.stack address ≡ true
+    on_the_stack address dead = grind only (dead, shielded.above, shielded.below)
+
+    core_clobbered : Core target setting Describes clobbered
+    core_clobbered = record {
+      layout = shared.core.layout;
+      encodes = λ block address has. elim (shared.core.encodes block address has) [
+        | inl dirty ↦ inl dirty
+        | inr clean ↦ inr (
+            subst (Encodes Describes g.memory ((block_at g.memory block).contents address))
+              (sym (same_there block address has)) clean)
+      ];
+      has_bytes = ram_has_bytes;
+      has_image = λ address n is_byte. elim (changes address) [
+        | inl same ↦ same ∙ shared.core.has_image address n is_byte
+        | inr dead ↦ absurd (
+            never_both (on_the_stack address dead)
+              (present.laid_out.stack_is_apart address (rw is_byte refl)))
+      ];
+      keeps = shared.core.keeps;
+      latest = shared.core.latest;
+      held_writable = shared.core.held_writable;
+      apart = shared.core.apart;
+      unborn = shared.core.unborn;
+    }
+
+    clobber_effect : Effect target setting Describes me own.stack g clobbered
+    clobber_effect = record {
+      has_stack = present.has_stack;
+      same_stacks = refl;
+      same_held = λ _ _. refl;
+      grows = omega;
+      blocks = λ _. is_untouched refl;
+      misses = λ _ _ _ _ missed. missed;
+      in_blocks = λ block address has. inl (has, refl, same_there block address has);
+      elsewhere = λ address. elim (changes address) [
+        | inl same ↦ inl same
+        | inr dead ↦ inr (inr (on_the_stack address dead))
+      ];
+      forms = λ _ _ _ formed. formed;
+    }
+
+    clobbered_present : Present target setting Describes clobbered me own
+    clobbered_present = record {
+      has_stack = present.has_stack;
+      has_held = present.has_held;
+      formed = present.formed;
+      really_formed = present.really_formed;
+      laid_out = present.laid_out;
+      has_bytes = present.has_bytes;
+      has_image = present.has_image;
+      shorter = present.shorter;
+      places = present.places;
+      views = present.views;
+      same_private = λ address private alive. elim (changes address) [
+        | inl same ↦ same ∙ present.same_private address private alive
+        | inr dead ↦ absurd (never_both dead alive)
+      ];
+      statics = present.statics;
+      contents = λ block address has real. elim (present.contents block address has real) [
+        | inl missed ↦ inl missed
+        | inr (same, inl dead) ↦ inr (same, inl dead)
+        | inr (same, inr known) ↦ inr (same, inr (known ∙ sym (same_there block address has)))
+      ];
+      constants = present.constants;
+      claimed = present.claimed;
+      touched_visible = present.touched_visible;
+      rests = λ id stack nested has. absurd (omega only (nested, shared.is_innermost id stack has));
+    }
+
+    pub shared_clobbered :
+        Shared target setting Describes clobbered me (assigned locals me (some own))
+    shared_clobbered =
+        shared_after target setting Describes shared is_own_local core_clobbered clobber_effect
+          clobbered_present

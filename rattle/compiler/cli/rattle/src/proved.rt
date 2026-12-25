@@ -10,6 +10,7 @@ ghost { from Rattle.assembled.specs.Assembled use IsBuiltWithRoutines };
 ghost { from Rattle.backend.specs.Build use Builds };
 ghost { from Rattle.sparse_file.specs.Writing use MayWrite, Writes };
 ghost { from Rattle.codegen.specs.Program use IsBuiltFrom, code_of };
+ghost { from Rattle.rattle.specs.Chip use HoldsAVerdict };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from std.List use map };
 
@@ -17,11 +18,13 @@ use crate::ids::Ids;
 use crate::{bodies, config, notes};
 use backend::{Built, Config, Program, Retry};
 use cli::arguments::Arguments;
-use cli::{disk, messages, mir_file};
+use cli::{disk, messages};
 use codegen::BuildError;
+use limits::CompilationConfig;
+use mir_library::Bodies;
 use object::Rope;
 use pool::Pool;
-use prover::Verdict;
+use prover::{ChipVerdict, Verdict};
 use runtime::RuntimeConfig;
 use std::fs::File;
 use std::io;
@@ -88,10 +91,52 @@ pub fn write_mir(arguments: &Arguments<'_>, verdict: Verdict, ids: Ids) -> Resul
     }
 
     let (main, limits) = (verdict.main(), verdict.limits());
-    let hints = bodies::read_all(&arguments.bodies, limits)?;
-    let file = mir_file::to_bytes(verdict.into_crates(), &hints, main, limits);
+    let handlers = mir_file::handlers_to_bytes(verdict.handlers());
+    let hints = read_hints(arguments, limits)?;
+    let file = mir_file::to_bytes(verdict.into_crates(), hints, main, limits);
     ids.with_own()?;
+    disk::write(&mir_file::handlers_beside(arguments.output), &handlers)?;
     disk::write(arguments.output, &file)
+}
+
+/// The optimizers' hints, as a file of MIR has them.
+#[never_panics]
+#[unconfined]
+fn read_hints(arguments: &Arguments<'_>, limits: CompilationConfig) -> Result<Rope, String> {
+    let hints: Vec<Bodies> = bodies::read_all(&arguments.bodies, limits)?;
+    Ok(Rope::from_vec(encoding::list_to_bytes(&hints, 0)))
+}
+
+/// The bytes of a chip verdict's two files. They hold just what antt checked (`HoldsAVerdict`).
+#[derive(Drop)]
+struct ChipFiles<level l> logic l {
+    mir: Vec<u8>,
+    handlers: Vec<u8>,
+    ghost hold_a_verdict: { (HoldsAVerdict {l}) mir handlers },
+}
+
+#[never_panics]
+fn chip_files(verdict: ChipVerdict, hints: Rope) -> ChipFiles {
+    let (main, limits) = (verdict.main(), verdict.limits());
+    let handlers = mir_file::handlers_to_bytes(verdict.handlers());
+    let mir = mir_file::to_bytes(verdict.into_crates(), hints, main, limits);
+    ChipFiles { mir, handlers }
+}
+
+/// A Thumb program's MIR, in the same file as `write_mir`'s. What is trusted is that `disk::write` writes
+/// these bytes, and that nobody changes the files before the next step reads them.
+#[never_panics]
+#[unconfined]
+pub fn write_chip_mir(
+    arguments: &Arguments<'_>,
+    verdict: ChipVerdict,
+    ids: Ids,
+) -> Result<(), String> {
+    let hints = read_hints(arguments, verdict.limits())?;
+    let ChipFiles { mir, handlers } = chip_files(verdict, hints);
+    ids.with_own()?;
+    disk::write(&mir_file::handlers_beside(arguments.output), &handlers)?;
+    disk::write(arguments.output, &mir)
 }
 
 /// The second clause is for a verdict with an `asm fn`.

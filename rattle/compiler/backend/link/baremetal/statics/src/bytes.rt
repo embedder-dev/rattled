@@ -1,0 +1,83 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A static's bytes, with an address of 4 bytes for each pointer.
+
+ghost { from Prim.Native.Nat use ◌%◌ };
+ghost { from Rattle.assembler.specs.Machine use stored };
+ghost { from Rattle.link_baremetal_statics.specs.Bytes use AreToStatics, address_in, with_addresses };
+ghost { from Rattle.link_baremetal_statics.specs.Checked use HasFilled };
+ghost { from Rattle.link_baremetal_statics.specs.Placed use HasPart };
+ghost { from RattleLanguage.Bytes use range };
+ghost { from native.List use get_or, length };
+ghost { from std.Bool use true };
+ghost { from std.List use [] };
+
+use cm_program_thumb::ops::{static_address, StaticPlace};
+use object::{Pointer, Symbol};
+
+/// Writes each pointer's address, if each is to a static and inside.
+pub(crate) fn fill(bytes: &mut Vec<u8>, pointers: &[Pointer], places: &[StaticPlace]) -> bool
+    ensures { result ≡ true → HasFilled places.now pointers.now bytes.old bytes.new }
+{
+    for pointer in pointers {
+        if !fill_one(bytes, pointer, places) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fill_one(bytes: &mut Vec<u8>, pointer: &Pointer, places: &[StaticPlace]) -> bool
+    ensures { result ≡ true → HasFilled places.now [ pointer.now ] bytes.old bytes.new }
+{
+    let Symbol::Static(id) = pointer.target() else {
+        return false;
+    };
+    let Some(address) = static_address(id.to_bits(), places).checked_add(pointer.addend()) else {
+        return false;
+    };
+    if bytes.len() < 4 || pointer.offset() > bytes.len() as u64 - 4 {
+        return false;
+    }
+    store(bytes, pointer.offset() as usize, address);
+    true
+}
+
+/// The low 4 bytes of `word`, lowest first.
+fn store(bytes: &mut Vec<u8>, offset: usize, word: u64)
+    requires { offset + 4 ≤ length bytes.old }
+    ensures length { length bytes.new ≡ length bytes.old }
+    ensures bytes {
+        (i : ℕ) → get_or bytes.new i 0 ≡ stored 4 offset word (λ j. get_or bytes.old j 0) i
+    }
+{
+    bytes[offset] = (word % 256) as u8;
+    bytes[offset + 1] = (word / 256 % 256) as u8;
+    bytes[offset + 2] = (word / 256 / 256 % 256) as u8;
+    bytes[offset + 3] = (word / 256 / 256 / 256 % 256) as u8;
+}
+
+/// Whether a part that starts at `start` has these bytes from address `at` on.
+pub(crate) fn has_part(part: &[u8], start: u64, at: u64, bytes: &[u8]) -> bool
+    ensures {
+        result ≡ true
+        → HasPart part.now start (range at (length bytes.now)) (λ i. get_or bytes.now i 0)
+    }
+{
+    if at < start || at - start > part.len() as u64 {
+        return false;
+    }
+    let from = (at - start) as usize;
+    if bytes.len() > part.len() - from {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if part[from + i] != bytes[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

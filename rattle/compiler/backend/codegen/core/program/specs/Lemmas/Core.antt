@@ -1,0 +1,251 @@
+-- The driver's results give the shared core's `IsCore`, once the image has put each listing in
+-- place: for each call that the image enters, the plan that its callee's code was compiled from,
+-- with the frames and calls that the stack check was given.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌%◌
+from Rattle.cm_backend.specs.Compiled use Compiled, IsCompiled, IsPlanFor, pointed_in
+from Rattle.cm_backend.specs.Meaning use shapes_of, word_of
+from Rattle.cm_backend.specs.Statements use Lists
+from Rattle.cm_backend.types use frame-Word as Word, listing-Callee as Called
+from Rattle.cm_program.specs.Lemmas.Stack use entry_of-distinct, found-below
+from Rattle.cm_program.specs.Image use Lays, environment_of, item_context
+from Rattle.cm_program.specs.Lemmas.Results use housed_type, instantiates, sound_in_calls
+from Rattle.cm_program.specs.Lemmas.Shapes use Describes, shapes_are_sound
+from Rattle.cm_program.specs.Lemmas.Pointed use contains-back, contains-front
+from Rattle.cm_program.specs.Program use Driven, IsPlain, callees_in, entry_for, link_of
+from Rattle.cm_program.specs.Stack use at_index, entry_of, frame_in, frames_of, index_of
+from Rattle.cm_program.types use program-Item as Item, stack-Entry as Entry
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use ty_of
+from RattleBaremetalCompose.Core use IsCore, Planned
+from RattleBaremetalStack.Frames use Frames, contains
+from RattleCoreMachine.Ops use word_bytes
+from RattleCoreRefinement.Activation use Host, ListsPointers, context_with, runner_of
+from RattleCoreRefinement.Call use frame_size
+from RattleCoreRefinement.Frame use Plan, no_repr, repr_of
+from RattleCoreRefinement.Running use placement_of, the_processor
+from RattleCoreRefinement.Shapes use AreSound
+from RattleCoreRefinement.Statement use FunctionCode
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Denotation use can_start, context_of
+from RattleFunction.Function use CallSite, IsEntry
+from RattleFunction.Simulation use State
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use Function, Ty, local_types
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Lists use flat_map
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub get-below : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+unfolding get_elem? length
+get-below [] i below = absurd omega
+get-below (y ∷ ys) zero below = (y, refl)
+get-below (y ∷ ys) (suc i) below = get-below ys i omega
+
+pub all-of : {A : Type 0} (p : A → Bool) (xs : List A)
+    → ((k : ℕ) (x : A) → get_elem? xs k ≡ some x → p x ≡ true)
+    → all p xs ≡ true
+unfolding get_elem?
+all-of p [] each = refl
+all-of p (x ∷ xs) each = rw (each 0 x refl, all-of p xs (λ k y found. each (suc k) y found)) refl
+
+pub length-zero : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+unfolding length
+length-zero [] _ = refl
+length-zero (_ ∷ _) never = absurd (omega only never)
+
+-- Whom the generator says that the code calls is among the calls of the function's entry. For a
+-- call through a pointer that is every function that the program makes a pointer to.
+pub lists-calls : (pointed : List ℕ) (lists : ℕ → Bool) (Pointers : Type 0) (calls : List Called)
+    → ((id : ℕ) → contains (flat_map (callees_in pointed) calls) id ≡ true → lists id ≡ true)
+    → (((id : ℕ) → contains pointed id ≡ true → lists id ≡ true) → Pointers)
+    → Lists lists Pointers calls
+unfolding contains
+lists-calls pointed lists Pointers [] _ _ = tt
+lists-calls pointed lists Pointers (Called.Function callee ∷ rest) covers points =
+    let later = flat_map (callees_in pointed) rest in
+    let here : eqb callee callee ≡ true = grind in
+    (covers callee (rw here refl),
+      lists-calls pointed lists Pointers rest
+        (λ id has. covers id (contains-back [ callee ] later id has)) points)
+lists-calls pointed lists Pointers (Called.Pointer ∷ rest) covers points =
+    let later = flat_map (callees_in pointed) rest in
+    (points λ id has. covers id (contains-front pointed later id has),
+      lists-calls pointed lists Pointers rest
+        (λ id has. covers id (contains-back pointed later id has)) points)
+
+-- A type with a home has a layout in the call.
+pub housed_layout : {shapes : _} {context : Context} {D : ℕ → Concrete → Type 0} (w : _)
+    → AreSound shapes context D
+    → (ty : Ty) → ¬ (repr_of w shapes ty ≡ no_repr)
+    → is_some (type_layout context ty) ≡ true
+housed_layout w sound ty housed =
+    let (n, own, has_own, describes) = housed_type w sound ty housed in
+    let (layout, has_layout, _, _) = sound.layout n own describes in
+    rw (has_own, has_layout) refl
+
+mod _ (host : Host) (word : Word) (items : List Item)
+    (functions : List Compiled) (entries : List Entry)
+    (driven : Driven word items functions entries)
+    (lays : Lays host word items functions) where
+  abbrev pub frames : Frames
+  frames = frames_of (link_of word) entries
+
+  abbrev pointed : List ℕ
+  pointed = pointed_in functions
+
+  -- The plan that the generator compiled an item with, for every call that the image enters.
+  abbrev plan_of : Item → Compiled → Plan
+  plan_of item code = record {
+    word = word_of word;
+    f = function_of item.function.now;
+    coroutine = none;
+    shapes = shapes_of item.layouts.now (concrete (item_context host item));
+    room = 0;
+    greatest_depth = code.depth;
+  }
+
+  is_plan : (item : Item) (code : Compiled)
+      → IsPlanFor (plan_of item code) code word item.function.now item.layouts.now
+  is_plan item code = (record {
+    has_word = refl;
+    has_function = refl;
+    has_shapes = refl;
+    has_no_coroutine = refl;
+    has_no_room = refl;
+  }, refl)
+
+  link_below : (item : Item) (code : Compiled)
+      → 2 * word_bytes host.plugin.word ≤ frame_size {p = host.plugin} (plan_of item code)
+  link_below item code = omega
+
+  -- A listed id's entry is that of the item at its index.
+  listed : (id : ℕ) (e : Entry) → entry_of entries id ≡ some e
+      → (j : ℕ) × (item : Item) × (code : Compiled) × (get_elem? items j ≡ some item)
+        × (get_elem? functions j ≡ some code) × (e ≡ entry_for pointed item.id code)
+  listed id e found = go (index_of entries id) refl
+    where
+      go : (index : Option ℕ) → index_of entries id ≡ index
+          → (j : ℕ) × (item : Item) × (code : Compiled) × (get_elem? items j ≡ some item)
+            × (get_elem? functions j ≡ some code) × (e ≡ entry_for pointed item.id code)
+      go none is = absurd (cc only (rw is at found))
+      go (some j) is =
+          let at : get_elem? entries j ≡ some e = rw is at found in
+          let below = found-below entries j e at in
+          let (item, item_at) = get-below items j (omega only (below, driven.has_entries)) in
+          let (code, code_at) =
+            get-below functions j (omega only (below, driven.has_entries, driven.has_functions)) in
+          let (_, entry_at) = driven.compiled j item code item_at code_at in
+          (j, item, code, item_at, code_at, cc only (sym at ∙ entry_at))
+
+  has_link : (id : ℕ) → 2 * word_bytes host.plugin.word ≤ frames.frame id
+  has_link id = go (entry_of entries id) refl
+    where
+      go : (found : Option Entry) → entry_of entries id ≡ found
+          → 2 * word_bytes host.plugin.word ≤ frame_in (link_of word) (entry_of entries id)
+      go none is = rw (is, lays.has_word) omega
+      go (some e) is =
+          let (j, item, code, item_at, code_at, same) = listed id e is in
+          let (compiled, _) = driven.compiled j item code item_at code_at in
+          let frame_is : code.frame_size ≡ frame_size {p = host.plugin} (plan_of item code) =
+            compiled.frame (plan_of item code) (is_plan item code) host.plugin lays.has_word in
+          rw (is, same) (omega only (frame_is, link_below item code))
+
+  mod _ (item : Item) (plain : IsPlain word item.function.now item.layouts.now) where
+    abbrev f : Function
+    f = function_of item.function.now
+
+    abbrev context : Context
+    context = item_context host item
+
+    started : (code : Compiled)
+        → IsCompiled code word item.function.now item.layouts.now
+        → {D : ℕ → Concrete → Type 0}
+        → AreSound (shapes_of item.layouts.now (concrete context)) context D
+        → all is_some context.environment ≡ true
+        → can_start context f ≡ true
+    started code compiled sound has_values =
+        let P : Ty → Bool = λ ty. is_some (type_layout context ty) in
+        let result_is : f.result ≡ ty_of item.function.now.result =
+          rw plain.starts refl in
+        let result_ok : P f.result ≡ true = elim plain.has_result [
+            inl is_unit ↦ rw (result_is, is_unit) refl
+          | inr housed ↦
+              housed_layout (word_of word) sound f.result
+                (subst (λ t. ¬ (repr_of (word_of word) (shapes_of item.layouts.now (concrete context)) t ≡ no_repr))
+                  (sym result_is) (housed (concrete context)))
+          ] in
+        let locals_ok : all P (local_types f) ≡ true =
+          all-of P (local_types f) λ k ty found.
+            housed_layout (word_of word) sound ty
+              (rw found at
+                (compiled.has_reprs (plan_of item code) (is_plan item code) k
+                  (found-below (local_types f) k ty found))) in
+        rw (has_values, result_ok, locals_ok) refl
+
+  planned : (site : CallSite) (start : State (the_processor (runner_of host)))
+      → IsEntry (the_processor (runner_of host)) host.setting site start
+      → Planned host frames site start
+  planned site start entry =
+      let pc = host.plugin.chip.program_counter start.cpu.registers in
+      let (no_args, i, item, item_at, same_id, at_pc) =
+        lays.enters site.callee site.result_type site.way pc entry.is_call.is_at in
+      let (code, code_at) =
+        get-below functions i
+          (omega only (found-below items i item item_at, driven.has_functions)) in
+      let (compiled, entry_at) = driven.compiled i item code item_at code_at in
+      let plain = driven.plain i item item_at in
+      let plan = plan_of item code in
+      let is_for = is_plan item code in
+      let environment = environment_of host plan.f in
+      let context = item_context host item in
+      let is_for_on = lays.are_sound i item item_at in
+      let instantiated = instantiates host word item plain in
+      let has_values = is_for_on.has_values [] environment instantiated plain.has_values in
+      let sound = sound_in_calls host word item plain is_for_on in
+      let shapes_sound = shapes_are_sound item.layouts.now context sound in
+      let found : entry_of entries site.callee.id ≡ some (entry_for pointed item.id code) =
+        subst (λ id. entry_of entries id ≡ some (entry_for pointed item.id code)) same_id
+          (entry_of-distinct entries driven.distinct i (entry_for pointed item.id code) entry_at) in
+      let calls = contains (flat_map (callees_in pointed) code.calls) in
+      let at = placement_of (runner_of host) (lays.labels i) in
+      let to = lays.address i (length code.listing.items) in
+      record {
+        plan = plan;
+        environment = environment;
+        labels = lays.labels i;
+        to = to;
+        has_word = sym lays.has_word;
+        has_function =
+            subst (λ id. host.setting.program.functions id ≡ some plan.f) same_id
+              (lays.has_functions i item item_at);
+        has_context = rw (no_args, instantiated) refl;
+        Describes = Describes item.layouts.now context sound;
+        has_shapes = shapes_sound;
+        has_reprs = compiled.has_reprs plan is_for;
+        has_locals = compiled.has_locals plan is_for;
+        has_temporaries = omega;
+        is_whole = rw lays.has_word compiled.is_whole;
+        has_started = started item plain code compiled shapes_sound has_values;
+        has_frame = rw found (sym (compiled.frame plan is_for host.plugin lays.has_word));
+        has_calls =
+            rw found
+              (compiled.listed calls (ListsPointers host.setting.image calls)
+                (lists-calls pointed calls _ code.calls (λ _ has. has) λ each callee result address enters.
+                  each callee.id (lays.points callee result address enters))
+                plan is_for host.plugin lays.has_word);
+        code =
+            subst (λ from. FunctionCode {p = host.plugin} plan at from to) at_pc
+              (compiled.meets plan is_for host.plugin lays.has_word at (lays.address i)
+                (rw item_at at (lays.placed i code code_at)));
+      }
+
+  -- What the generator gives for the program.
+  pub is_core : IsCore host frames
+  is_core = record { has_link = has_link; planned = planned }

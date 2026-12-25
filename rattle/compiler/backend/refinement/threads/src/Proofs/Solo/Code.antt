@@ -1,22 +1,25 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: the processor is x86-64's, now that a processor names its target.
 
 -- A thread's compiled code, and its start and end, as plans.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleBehavior.Budget use asks
-from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, Invocation, call
 from RattleDenotation.Sha256 use word
 from RattleFunction.Agreement use IsPublic, own_part
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use Frame, call_frame, frames_after
 from RattleFunction.Function use IsExit
-from RattleFunction.Operations use perform_atomic, resumed, touched_after
-from RattleFunction.Processor use Cpu, Processor, Setting, atomic, function
+from RattleFunction.Operations use
+    perform_atomic, perform_local_on, resumed, routine_result, routine_result_on, touched_after
+from RattleFunction.Processor use Cpu, Processor, Routine, Setting, atomic, function
 from RattleFunction.Proofs.Compose use synchronizes_counts
 from RattleFunction.Simulation use
-    Executes, InSync, Reaches, State, Synchronizes, aborts, after_instruction, after_step, arrives,
+    Executes, InSync, IsReturn, Reaches, State, Synchronizes, aborts, after_instruction, after_step,
+    arrives,
     assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory, by_routine, by_step,
     faults, panics, synchronizes, the_cache, with_tables
 from RattleInstances.Program use enter
@@ -29,7 +32,7 @@ from RattleMachine.Proofs.Progress use by_option, finishes
 from RattleMachine.Thread use Thread, at_node
 from RattleMachine.World use plain_access
 from RattleMemory.Memory use ThreadId
-from RattleMemory.Result use done
+from RattleMemory.Result use done, impossible
 from RattleThreads.Build use Build, IsRegion, Region, kept_at, pages_under, setting_of, source_in
 from RattleThreads.Kernel use Service, ends_process, unmaps
 from RattleThreads.Proofs.Protocol use
@@ -80,6 +83,18 @@ is_exit_code _ = inr refl
 
 mod _ {processor : Processor} {build : Build processor} (given : Given build) (id : ThreadId)
     (region : Region) where
+  routine_on_target :
+      {setting : Setting} {routine : Routine} {arguments : List Value} {now later : State processor}
+      {o : Builtin} {answer : BuiltinAnswer o}
+      → IsReturn processor setting routine arguments now (routine_result o answer) later
+      → IsReturn processor setting routine arguments now (routine_result_on processor.target o answer)
+          later
+  routine_on_target {setting} {routine} {arguments} {now} {later} {o} {answer} it =
+      subst
+        (λ target.
+          IsReturn processor setting routine arguments now (routine_result_on target o answer) later)
+        (sym given.processor_is_x86) it
+
   abbrev pub FullPlan : (mir code : Bool) → State processor → Type 0
   FullPlan mir code = Plan given id region (Tail given id region) mir code no_spare
 
@@ -152,9 +167,19 @@ mod _ {processor : Processor} {build : Build processor} (given : Given build) (i
                     touched = touched_after (plain_access o way.1) now.touched;
                   })
               (λ _ goes.
-                locally o onward callers choice is_at is_local possible
+                locally o onward callers choice is_at is_local
+                  (subst
+                    (λ target. (skipped : ℕ)
+                      → ¬ (perform_local_on target now.memory o choice skipped ≡ impossible))
+                    given.processor_is_x86 possible)
                   λ skipped answer memory went. goes (skipped, answer, memory, went))
-              λ way. code_plan (next way.0 way.1 way.2 way.3) true code (λ _. refl) b (suc m) n
+              λ way. code_plan
+                (next way.0 way.1 way.2
+                  (subst
+                    (λ target.
+                      perform_local_on target now.memory o choice way.0 ≡ done (way.1, way.2))
+                    (sym given.processor_is_x86) way.3))
+                true code (λ _. refl) b (suc m) n
       code_plan {now} (by_finding {address} {next = onward} finds in_sync next) = λ _ code _ b m n.
           let setting = setting_of build region in
           let after = λ (later : State processor) (provenance : Provenance).
@@ -222,10 +247,10 @@ mod _ {processor : Processor} {build : Build processor} (given : Given build) (i
               is_routine onward (is_at,
                 given.stubs.do_routines region (known_in build now) o routine arguments now.cpu
                   it.is_region is_routine (is_call.is_at, is_call.passes),
-                λ answer later is_return j k. in_code it origin _ j k (next answer later is_return))
+                λ answer later is_return j k. in_code it origin _ j k (next answer later (routine_on_target {o = o} {answer = answer} is_return)))
               λ answer later is_return k.
-                (code_plan (next answer later is_return) true code (λ _. refl) b (suc m) k,
-                  code_plan (next answer later is_return) true true (λ _. refl) (λ _. refl) (suc m)
+                (code_plan (next answer later (routine_on_target {o = o} {answer = answer} is_return)) true code (λ _. refl) b (suc m) k,
+                  code_plan (next answer later (routine_on_target {o = o} {answer = answer} is_return)) true true (λ _. refl) (λ _. refl) (suc m)
                     k)
 
     -- The thread's function has returned.

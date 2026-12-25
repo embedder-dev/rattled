@@ -1,0 +1,89 @@
+-- The devices answer only as the device model allows. The model that a program on this chip is
+-- proved against is `model rev`: the H5's device machine as the core sees it, where before each
+-- access the devices may have taken any number of their own steps, inputs and outputs
+-- (`ChipBridge.Drift`). Every run of the chip from reset keeps its devices in a state that the
+-- model tracks after the run's accesses. So the model allows each access that the chip makes, a
+-- read answers a value that the model allows, and an access that the devices refuse is one that
+-- the model faults on.
+from Prim.Native.Nat use ℕ
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil
+from std.Option use Option
+from std.Path use refl, subst, sym, ◌≡◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Machine use DeviceMachine, any_refuses, has_any, possible, run_from-snoc
+from RattleBaremetalClaim.Chip use RunsTo, from_reset, then_step
+use ChipBridge.Drift.{Drifts, Tracks, done, drifting, event, tracks-access, tracks-drift,
+    tracks-reset, refused-tracked}
+use ChipBridge.H5.{h5}
+use ChipThumb.Chip.{Core, Idle, State, Step, chip, load, memory, store}
+from ChipThumb.Chip use done as idle_done, event as idle_event
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+-- The device model that a program on the chip is proved against.
+abbrev pub model : Revision → DeviceMachine
+model rev = drifting (h5 rev)
+
+pub idle-drifts : (rev : Revision) (d last : (h5 rev).State) → Idle rev d last
+    → Drifts (h5 rev) d last
+idle-drifts rev d last idle_done = done
+idle-drifts rev d last (idle_event e quiet among rest) =
+  event e quiet among (idle-drifts rev _ last rest)
+
+core-tracks : (rev : Revision) (s t : State rev) (earlier accesses : List DeviceEvent)
+    → Tracks (h5 rev) (possible (model rev) earlier) s.dev → Core rev s accesses t
+    → Tracks (h5 rev) (possible (model rev) (earlier ++ accesses)) t.dev
+core-tracks rev s t earlier accesses tr (memory m same none) =
+  subst (λ l. Tracks (h5 rev) (possible (model rev) (earlier ++ l)) t.dev) (sym none)
+    (subst (λ l. Tracks (h5 rev) (possible (model rev) l) t.dev) (sym (append-nil earlier))
+      (subst (λ d. Tracks (h5 rev) (possible (model rev) earlier) d) (sym same) tr))
+core-tracks rev s t earlier accesses tr (load a z v l one) =
+  subst (λ l. Tracks (h5 rev) (possible (model rev) (earlier ++ l)) t.dev) (sym one)
+    (subst (λ l. Tracks (h5 rev) l t.dev)
+      (sym (run_from-snoc (model rev) (model rev).reset earlier (device_read a z v)))
+      (tracks-access (h5 rev) (possible (model rev) earlier) (device_read a z v) s.dev t.dev tr
+        refl l.after))
+core-tracks rev s t earlier accesses tr (store a z v l one) =
+  subst (λ l. Tracks (h5 rev) (possible (model rev) (earlier ++ l)) t.dev) (sym one)
+    (subst (λ l. Tracks (h5 rev) l t.dev)
+      (sym (run_from-snoc (model rev) (model rev).reset earlier (device_write a z v)))
+      (tracks-access (h5 rev) (possible (model rev) earlier) (device_write a z v) s.dev t.dev tr
+        refl l.after))
+
+pub step-tracks : (rev : Revision) (s t : State rev) (earlier accesses : List DeviceEvent)
+    → Tracks (h5 rev) (possible (model rev) earlier) s.dev → Step rev s accesses t
+    → Tracks (h5 rev) (possible (model rev) (earlier ++ accesses)) t.dev
+step-tracks rev s t earlier accesses tr st =
+  core-tracks rev (record { cpu = s.cpu; dev = st.settled }) t earlier accesses
+    (tracks-drift (h5 rev) (possible (model rev) earlier) s.dev st.settled tr
+      (idle-drifts rev s.dev st.settled st.idles))
+    st.core
+
+-- Every run of the chip from reset leaves its devices in a state that the model tracks after the
+-- run's accesses.
+pub tracked : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : State rev)
+    (accesses : List DeviceEvent) → RunsTo (chip rev) flash hook now accesses
+    → Tracks (h5 rev) (possible (model rev) accesses) now.dev
+tracked rev flash hook now accesses (from_reset r) = tracks-reset (h5 rev) now.dev r.devices
+tracked rev flash hook now accesses (then_step {before = before} {earlier = earlier} {accesses = more} prev away st) =
+  step-tracks rev before now earlier more (tracked rev flash hook before earlier prev) st
+
+-- So the model allows every run's accesses.
+pub allowed : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : State rev)
+    (accesses : List DeviceEvent) → RunsTo (chip rev) flash hook now accesses
+    → has_any (possible (model rev) accesses) ≡ true
+allowed rev flash hook now accesses run =
+  any-of (possible (model rev) accesses) (tracked rev flash hook now accesses run).1
+  where
+    any-of : {A : Type 0} {x : A} (xs : List A) → ChipThumb.Chip.Among x xs → has_any xs ≡ true
+    any-of [] h = absurd h
+    any-of (y ∷ ys) h = refl
+
+-- And a read that the devices would refuse after a run is one that the model faults on.
+pub refused : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : State rev)
+    (accesses : List DeviceEvent) (a z : ℕ) → RunsTo (chip rev) flash hook now accesses
+    → (h5 rev).refuses now.dev a z ≡ true
+    → any_refuses (model rev) (possible (model rev) accesses) a z ≡ true
+refused rev flash hook now accesses a z run r =
+  refused-tracked (h5 rev) (possible (model rev) accesses) now.dev a z
+    (tracked rev flash hook now accesses run) r

@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `check` finds of the statics: each has a place of its own in the image, whose bytes are the ones
+-- that it was compiled to.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cm_program_thumb.specs use static_at
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.link_baremetal_made.types use Statics
+from Rattle.link_baremetal_statics.specs.Bytes use AreToStatics, address_in, final_byte
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.x64_refinement.specs.Internal.Frame use Shapes
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.StaticDefinitions use IsStatic
+from RattleGuarantees.Crates use all_code
+from RattleLanguage.Bytes use Range, end_of, overlap
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use Declarations
+from RattleTables.Requests use Needs
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Each : {X : Type 0} → (X → Type 0) → List X → Type 0
+Each _ [] = Unit
+Each P (first ∷ rest) = P first × Each P rest
+
+abbrev pub IsApart : (one other : Range) → Type 0
+IsApart one other = overlap one other ≡ false
+
+-- Each item has a span for which `IsAt` holds, apart from the spans before it.
+abbrev pub ArePlacedBy :
+    (IsAt : Static → Range → Type 0) (earlier : List Range) → List Static → Type 0
+ArePlacedBy _ _ [] = Unit
+ArePlacedBy IsAt earlier (item ∷ rest) =
+    (span : Range) × IsAt item span
+    × Each (λ old. IsApart old span) earlier
+    × ArePlacedBy IsAt (earlier ++ [ span ]) rest
+
+-- Where the parts that hold statics start.
+pub record Starts : Type 0 where
+  pub rodata : ℕ
+  pub «data» : ℕ
+  pub bss : ℕ
+
+abbrev pub HasPart : (part : List ℕ) (start : ℕ) → Range → (byte : ℕ → ℕ) → Type 0
+HasPart part start span byte =
+    (start ≤ span.start)
+    × ((i : ℕ) → i < span.size → get_elem? part (span.start - start + i) ≡ some (byte i))
+
+-- The start code copies `.data` and zeroes `.bss`. `.rodata` stays in flash, so a static that the
+-- program may write to isn't there.
+pub data IsInPart (statics : Statics) (starts : Starts) (is_writable : Bool) (span : Range)
+    (byte : ℕ → ℕ) : Type 0 where
+  in_rodata :
+      is_writable ≡ false
+      → HasPart statics.rodata starts.rodata span byte
+      → IsInPart statics starts is_writable span byte
+  in_data :
+      HasPart statics.«data» starts.«data» span byte → IsInPart statics starts is_writable span byte
+  in_bss :
+      starts.bss ≤ span.start
+      → end_of span ≤ starts.bss + statics.bss
+      → ((i : ℕ) → i < span.size → byte i ≡ 0)
+      → IsInPart statics starts is_writable span byte
+
+pub record IsPlaced (declarations : Declarations) (statics : Statics) (starts : Starts)
+    (item : Static) (span : Range) : Type 0 where
+  pub layouts : Layouts
+  pub contents : Contents
+  pub needs : Needs
+  pub is_for :
+      IsForOn thumbv8m_main layouts declarations
+        (record { parameter_count = 0; terms = item.terms })
+  pub has_values : (shapes_of layouts).terms_have_values ≡ true
+  pub is_static : IsStatic contents item (shapes_of layouts) needs
+  pub are_to_statics : AreToStatics is_static.written.references
+  pub has_start : span.start ≡ static_at statics.places item.id
+  pub has_size : span.size ≡ size_of contents
+  pub is_above : 0 < span.start
+  pub is_aligned : span.start % align_of contents ≡ 0
+  pub is_below : end_of span < 2 ^ 32
+  pub is_in_part :
+      IsInPart statics starts item.writable span
+        (final_byte (address_in statics.places) is_static.written)
+
+abbrev pub ArePlaced : Declarations → Statics → Starts → List Static → Type 0
+ArePlaced declarations statics starts = ArePlacedBy (IsPlaced declarations statics starts) []
+
+-- Every static that the crates declare, whether the program reaches it or not.
+abbrev pub statics_of : List Crate → List Static
+statics_of crates = (all_code (map code_of crates)).statics

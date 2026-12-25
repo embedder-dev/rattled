@@ -1,0 +1,78 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::programs::{bytes, h563, image};
+use link_baremetal::{Parts, lay_out, write_hex};
+use std::collections::BTreeMap;
+
+fn value(digits: &[u8]) -> u64 {
+    let text = std::str::from_utf8(digits).unwrap();
+    u64::from_str_radix(text, 16).unwrap()
+}
+
+/// What the file puts at each address, and its start address. Checks each record's checksum.
+fn read(file: &[u8]) -> (BTreeMap<u64, u8>, u64) {
+    let text = std::str::from_utf8(file).unwrap();
+    assert!(text.ends_with(":00000001FF\r\n"));
+    let (mut memory, mut upper, mut start) = (BTreeMap::new(), 0, 0);
+    for line in text.split_terminator("\r\n") {
+        let line = line.as_bytes();
+        assert_eq!(line[0], b':');
+        let fields: Vec<u64> = line[1..].chunks(2).map(value).collect();
+        assert_eq!(fields.iter().sum::<u64>() % 256, 0);
+        let (count, address, kind, data) = (fields[0], fields[1] * 256 + fields[2], fields[3], &fields[4..fields.len() - 1]);
+        assert_eq!(data.len() as u64, count);
+        assert!(count <= 16);
+        match kind {
+            0 => {
+                assert!(address + count <= 0x1_0000);
+                for (i, byte) in data.iter().enumerate() {
+                    assert!(memory.insert(upper + address + i as u64, *byte as u8).is_none());
+                }
+            }
+            4 => upper = (data[0] * 256 + data[1]) << 16,
+            5 => start = data.iter().fold(0, |sum, byte| sum * 256 + byte),
+            1 => assert_eq!(count, 0),
+            _ => panic!("record type {kind}"),
+        }
+    }
+    (memory, start)
+}
+
+fn expected(runs: &[(u64, &[u8])]) -> BTreeMap<u64, u8> {
+    let mut memory = BTreeMap::new();
+    for (start, bytes) in runs {
+        for (i, byte) in bytes.iter().enumerate() {
+            memory.insert(start + i as u64, *byte);
+        }
+    }
+    memory
+}
+
+#[test]
+fn it_holds_what_the_elf_file_loads() {
+    let image = image(100, 30, 50, 7);
+    let (memory, start) = read(&write_hex(&image));
+    assert_eq!(memory, expected(&[(image.flash as u64, &image.read_only()), (image.load as u64, &image.parts.data)]));
+    assert_eq!(start, image.parts.entry as u64);
+}
+
+#[test]
+fn records_stop_at_each_64_kib() {
+    let chip = h563();
+    let parts = Parts {
+        vectors: bytes(1, 4 * chip.vectors as usize),
+        text: bytes(2, 0x2_0003),
+        rodata: Vec::new(),
+        data: bytes(3, 33),
+        bss: 0,
+        stack: 0,
+        entry: 0x0800_0251,
+    };
+    let image = lay_out(chip, parts).ok().unwrap();
+    let file = write_hex(&image);
+    let (memory, _) = read(&file);
+    assert_eq!(memory, expected(&[(image.flash as u64, &image.read_only()), (image.load as u64, &image.parts.data)]));
+    let text = std::str::from_utf8(&file).unwrap();
+    assert_eq!(text.matches(":02000004").count(), 4);
+}

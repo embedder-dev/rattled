@@ -5,11 +5,12 @@
 -- every run keeps the guarantee of `Conclusion.antt`.
 mod Adequacy {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
-from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, upd, ◌∗◌, ◌⊢◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, upd, ◌at◌, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use Update, never
 from RattleAssertions.Ghost {𝓁} use supply
 from RattleAssertions.Quantifiers use exists
 from RattleAssertions.Shares use half, whole
+from RattleAssertions.Views use no_accesses
 from RattleDenotation.Operations use Invocation
 from RattleDenotation.Program use Program, enter
 from RattleGuarantees.Guarantee use NeverReturns
@@ -26,8 +27,7 @@ from RattleMachine.Thread use Caller, Thread as RealThread
 from RattleMachine.World use World
 from RattleMemory.Memory use Memory, ThreadId
 from RattleMemory.Result use done
-from RattleSep.Adequate.Books {𝓁} use
-    Books, Good, new_seat, none_below_zero, not_lax, own_objective, own_part
+from RattleSep.Adequate.Books {𝓁} use Books, Good, new_seat, none_below_zero, not_lax, own_objective
 from RattleSep.Adequate.Calls {𝓁} use AlwaysTotal, call_returns
 from RattleSep.Adequate.Endless {𝓁} use
     catches_up, copied, copy_is_fair, copy_is_quiet, copy_of_move, copy_of_waking, position
@@ -125,14 +125,17 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
     pub ledger_steps : (P Q : Assertion) → Update ledger P Q → Update L.world P Q
     pub pointers :
         (id : StaticId) → M.static_pointer id ≡ static_from program placement 0 program.statics id
-    pub allows_nothing : IsAllowed []
+    pub allows_nothing : M.Allowed []
     -- The ghost state that the world starts with.
     pub ghosts : Assertion
     pub possible : Possible (machine_fresh M ∗ ghosts)
     pub credits : ℕ
+    -- What `main` leaves for others. The interrupt handlers of one core start with it.
+    pub spare : Assertion
     pub starts :
         ghosts ∗ endowment credits
-        ⊢ upd ((L.world ∗ L.outer) ∗ shift (calls M.fold 0 main (finishes (claim 0 M.fold))))
+        ⊢ upd
+            ((L.world ∗ L.outer) ∗ shift (calls M.fold 0 main (finishes (claim 0 M.fold)) ∗ spare))
 
   setbacks_initial :
       (n : ℕ) → Update emp (fresh M.setbacks false) (setbacks_left n ∗ exists setbacks_at_most)
@@ -193,6 +196,35 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
             "running" ]
           itself
 
+    abbrev pub first_steps : Assertion
+    first_steps = calls M.fold 0 main (finishes (claim 0 M.fold))
+
+    -- What adequacy starts from.
+    pub first_possible : (n : ℕ)
+        → Possible (
+            (everything (first_world memory) n
+              ∗ (heard [] ∗ mint ∗ supply M.horizons false 0)
+              ∗ unborn 1
+              ∗ first_steps
+              ∗ proved.spare)
+            at no_accesses)
+    first_possible n =
+        let w = first_world memory in
+        let set_up : Update emp (machine_fresh M ∗ proved.ghosts) (
+            everything w n
+            ∗ (heard [] ∗ mint ∗ supply M.horizons false 0)
+            ∗ unborn 1
+            ∗ first_steps
+            ∗ proved.spare) =
+          by do
+            begin [ "machine", "ghosts" ]
+            update [ "machine" ] [ "state", "own", "unborn", "endowment" ] (state_initial n)
+            update [ "ghosts", "endowment" ] [ "world", "call" ] (basic proved.starts)
+            update [ "world", "state", "call" ] [ "everything", "call" ]
+                (basic (assoc' _ _ _ ⨾ (run_shift w n (first_steps ∗ proved.spare)).it))
+            finish [ "everything", "own", "unborn", "call" ] itself
+        in at_start (updated _ (still (without_world set_up) proved.possible))
+
     instance abbrev bodies : Bodies
     bodies = record { tree = enter program; meets = proved.meets; Goal = λ _ _. ⊥ }
 
@@ -231,24 +263,15 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
                     total_callee M.fold callee (total_may_call M.fold callee (total e) may).1
                       (total e),
                   may.0)) in
-        let set_up : Update emp (machine_fresh M ∗ proved.ghosts)
-            (everything w n ∗ own_part [] 0 ∗ unborn 1 ∗ call) =
-          by do
-            begin [ "machine", "ghosts" ]
-            update [ "machine" ] [ "state", "own", "unborn", "endowment" ] (state_initial n)
-            update [ "ghosts", "endowment" ] [ "world", "call" ] (basic proved.starts)
-            update [ "world", "state", "call" ] [ "everything", "call" ]
-                (basic (assoc' _ _ _ ⨾ (run_shift w n call).it))
-            finish [ "everything", "own", "unborn", "call" ] itself
-        in still
+        still
           (at_split _ _ _
             ⨾ mono (from_view _ (everything_objective _ _)) (
                 at_split _ _ _
                 ⨾ mono (from_view _ (own_objective [] 0)) (
                     at_split _ _ _
                     ⨾ mono (from_view _ (unborn_objective 1))
-                        (at_mono _ (begins ⨾ give refl) ⨾ alone))))
-          (at_start (updated _ (still (without_world set_up) proved.possible)))
+                        (at_mono _ (first _ ⨾ begins ⨾ give refl) ⨾ alone))))
+          (first_possible n)
 
     abbrev is_for : IsFor program
     is_for = (proved.target, proved.system_calls)

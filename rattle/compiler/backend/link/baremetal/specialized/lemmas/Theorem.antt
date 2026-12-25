@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk wrote and the checks found make the new program a specialization of the crates'.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.apply.specs.Lemmas.Listing use
+    is_declared, is_defined, is_listed, is_undefined, listed_item
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Index use AreDistinct, Every, declarations_of
+from Rattle.codegen.specs.Lemmas.Lists use
+    from_mapped, in_mapped, lookup_of, not_some, same_key, same_value, test_of
+from Rattle.codegen.specs.Program use function_entry
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.layout.specs.Sources use Declares
+from Rattle.link_baremetal_specialized.specs.Internal.Checks use IsChecked, IsReadFrom
+from Rattle.link_baremetal_specialized.specs.Internal.Walking use
+    Ends, Entry, IsFrom, IsWalking, IsWorking, Stands, bench_of, shown_of
+from Rattle.link_baremetal_specialized.specs.Lemmas.Working use are_finished
+from Rattle.link_baremetal_specialized.specs.Program use AreVersionsFor, in_place_of, linked
+from Rattle.link_baremetal_specialized.types use walk-Version as Version, walk-Walker as Walker
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Written-Function
+from Rattle.specializer.specs.Internal.Core use
+    HasSeen, Seen, a_function, a_static, bodies_in, seen_entry
+from Rattle.specializer.specs.Internal.View use HasRead, waiting
+from Rattle.specializer.specs.Session use lender_of, specializer_of
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use with_id
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use Instances
+from RattleMirOptimizer.Foreign use no_code_is_tame
+from RattleMirOptimizer.Inlined use origin, plain_callee
+from RattleSpecializer.Meaning use described
+from RattleSpecializer.Specialized use AreInstances, AreSpecialized, IsVersion
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev shown_by : List Version → (id : ℕ) → Option Function
+shown_by versions = with_id (map function_entry (map shown_of versions))
+
+-- What the new program has under this id: its own function, or the first version with the id.
+abbrev Choice : List Version → (id : ℕ) → Type 0
+Choice versions id =
+    ((shown_by versions id ≡ none) × ((it : Version) → IsIn it versions → ¬ (it.shown.id ≡ id)))
+    ⊎ ((it : Version) × IsIn it versions × (it.shown.id ≡ id)
+        × (shown_by versions id ≡ some (function_of it.shown.item)))
+
+pick : (versions : List Version) (id : ℕ) → Choice versions id
+pick [] _ = inl (refl, λ _ nowhere. absurd nowhere)
+pick (first ∷ rest) id = elim (test_of (eqb first.shown.id id)) [
+  | inl same ↦ inr (first, inl refl, grind_qf only same, rw same refl)
+  | inr differs ↦ elim (pick rest id) [
+    | inl (missing, others) ↦ inl (rw differs missing, λ it. elim [
+      | inl here ↦ λ same. grind_qf only (differs, here, same)
+      | inr later ↦ others it later
+    ])
+    | inr (it, later, same, shown) ↦ inr (it, inr later, same, rw differs shown)
+  ]
+]
+
+by_description : (it : Maybe Written-Function)
+    → ((description : Written-Function) × (it ≡ Some description)) ⊎ (it ≡ None)
+by_description (Some description) = inl (description, refl)
+by_description None = inr refl
+
+mod _ (limits : CompilationConfig) (crates : List Crate) (walker : Walker)
+    (shown : List (Named Written-Function)) (checked : IsChecked crates walker shown)
+    (calls : (name : String) → Option SystemCall) where
+  abbrev source : Program
+  source = linked limits calls crates
+
+  abbrev versions : List Version
+  versions = walker.worker.versions
+
+  described_by : Maybe Written-Function → Option Callee
+  described_by (Some it) = described source.declarations (function_of it)
+  described_by None = none
+
+  stands_for : {id : ℕ} → Choice versions id → Option Callee
+  stands_for (inl _) = none
+  stands_for (inr it) = described_by it.0.description
+
+  instances : Instances
+  instances id = stands_for (pick versions id)
+
+  by_choice : (id : ℕ)
+      → ((missing : _) × (pick versions id ≡ inl missing))
+        ⊎ ((it : _) × (pick versions id ≡ inr it))
+  by_choice id = of_either (pick versions id) refl
+    where
+      of_either : (found : Choice versions id)
+          → pick versions id ≡ found
+          → ((missing : _) × (pick versions id ≡ inl missing))
+            ⊎ ((it : _) × (pick versions id ≡ inr it))
+      of_either (inl missing) is = inl (missing, is)
+      of_either (inr it) is = inr (it, is)
+
+  -- ## What was read
+  has_read : HasRead (specializer_of walker.session) source
+  has_read id entry listed = by_kind entry (checked.read.each (id, entry) listed)
+    where
+      by_kind : (seen : Seen)
+          → IsReadFrom checked.functions checked.declarations (id, seen)
+          → HasSeen (bodies_in source) id seen
+      by_kind (a_function _) has = is_defined limits crates checked.lists_functions id has
+      by_kind (a_static it) has =
+          let (own, is_in, _, same) = listed_item id checked.lists_declarations has in
+          subst (λ item. HasSeen (bodies_in source) id (a_static item)) same
+            (is_listed limits crates checked.lists_declarations own
+              (checked.lists_declarations.has_each own is_in))
+
+  mod _ (walking : IsWalking walker source) where
+    stands : Stands walker source
+    stands = (walking.has_limits, λ entry listed.
+        let (own, is_in, same_id, same) =
+          listed_item entry.0 checked.lists_declarations (checked.lent entry listed) in
+        let declares = is_declared limits crates checked.lists_declarations own
+          (checked.lists_declarations.has_each own is_in) in
+        let item = walking.is_lender.lent entry listed in
+        (item.has_id, item.is_plain source.declarations
+          (subst (Declares source.declarations entry.0) same
+            (subst (λ id. Declares source.declarations id own.item) same_id declares))))
+
+    working : IsWorking (bench_of walker) source
+    working = walking.is_working stands
+
+    is_from : (it : Version) → IsIn it versions → IsFrom source it
+    is_from it listed = (working.made.each it listed).from
+
+    abbrev Found : (id : ℕ) → Type 0
+    Found id =
+        (it : Version) × IsIn it versions × (it.shown.id ≡ id)
+        × (shown_by versions id ≡ some (function_of it.shown.item))
+
+    -- An instance is a version with a description.
+    is_instance : (id : ℕ) (callee : Callee)
+        → instances id ≡ some callee
+        → (it : Version) × IsIn it versions × (it.shown.id ≡ id)
+          × (description : Written-Function) × (it.description ≡ Some description)
+          × (described source.declarations (function_of description) ≡ some callee)
+    unfolding instances stands_for described_by
+    is_instance id callee is = elim (by_choice id) [
+      | inl (_, chosen) ↦ absurd (not_some (rw chosen at is))
+      | inr ((it, listed, same, _), chosen) ↦ elim (by_description it.description) [
+        | inl (description, described) ↦
+            (it, listed, same, description, described, rw (chosen, described) at is)
+        | inr is_plain ↦ absurd (not_some (rw (chosen, is_plain) at is))
+      ]
+    ]
+
+    are_new : (id : ℕ) (callee : Callee) → instances id ≡ some callee → source.functions id ≡ none
+    are_new id callee is =
+        let (it, listed, same, _, described, _) = is_instance id callee is in
+        subst (λ id. source.functions id ≡ none) same
+          (is_undefined limits crates checked.lists_functions it.shown.id
+            (rw described at (checked.versions.each it listed).is_new))
+
+    of_the_source :
+        (id : ℕ) (callee : Callee) → instances id ≡ some callee → instances callee.id ≡ none
+    of_the_source id callee is =
+        let (it, listed, _, _, described, names) = is_instance id callee is in
+        let from = is_from it listed in
+        let same : from.callee ≡ callee =
+          same_value (sym (rw described at from.is_origin) ∙ names) in
+        let (own, has) = (checked.versions.each it listed).has_origin in
+        let there : source.functions callee.id ≡ some (function_of own) =
+          subst (λ id. source.functions id ≡ some (function_of own))
+            (sym from.has_id ∙ ap (λ (it : Callee). it.id) same)
+            (is_defined limits crates checked.lists_functions it.origin has) in
+        elim (lookup_of (instances callee.id)) [
+          | inl (other, also) ↦ absurd (not_some (sym (are_new callee.id other also) ∙ there))
+          | inr is_none ↦ is_none
+        ]
+
+    are_instances : AreInstances source instances
+    are_instances = record {
+      are_new = are_new;
+      are_unused = λ _ _ _. refl;
+      of_the_source = of_the_source;
+      is_tame = no_code_is_tame;
+    }
+
+    versions_differ : (versions : List Version)
+        → AreDistinct (λ (one : Named Written-Function). one.id) (map shown_of versions)
+        → AreDistinct (λ (one : Version). one.shown.id) versions
+    versions_differ [] _ = tt
+    versions_differ (_ ∷ rest) (differs, others) =
+        (λ other is_in. differs other.shown (in_mapped shown_of other rest is_in),
+          versions_differ rest others)
+
+    -- Every instance that a version calls was written, for the callee that it stands for.
+    called : Every
+        (λ (entry : Entry). instances entry.0 ≡ described source.declarations (function_of entry.1))
+        walker.worker.called
+    unfolding instances stands_for described_by
+    called = record {
+      each = λ entry is_called.
+          let owned = checked.called.each entry is_called in
+          let distinct =
+            versions_differ versions
+              (subst (AreDistinct (λ (one : Named Written-Function). one.id)) checked.is_shown
+                checked.differ) in
+          elim (by_choice entry.0) [
+            | inl ((_, others), _) ↦ absurd (others owned.own owned.is_listed owned.has_id)
+            | inr ((it, listed, same, _), chosen) ↦
+                let is_own : it ≡ owned.own =
+                  same_key (λ (one : Version). one.shown.id) versions distinct listed
+                    owned.is_listed (same ∙ sym owned.has_id) in
+                let has_description : it.description ≡ Some entry.1 =
+                  ap (λ (one : Version). one.description) is_own ∙ owned.is_described in
+                rw (chosen, has_description) refl
+          ];
+    }
+
+    has_origin : (it : Version) (listed : IsIn it versions) {id : ℕ}
+        → it.shown.id ≡ id
+        → instances id ≡ described_by it.description
+        → origin (instances id) id ≡ (is_from it listed).callee
+    unfolding described_by
+    has_origin it listed {id} same is =
+        let from = is_from it listed in
+        elim (by_description it.description) [
+          | inl (_, description) ↦
+              ap (λ found. origin found id) (rw description at is ∙ rw description at from.is_origin)
+          | inr is_plain ↦
+              ap (λ found. origin found id) (rw is_plain at is)
+              ∙ sym (ap plain_callee same)
+              ∙ same_value (rw is_plain at from.is_origin)
+        ]
+
+    pub are_specialized :
+        waiting (specializer_of walker.session) ≡ []
+        → AreSpecialized source (in_place_of shown source.functions)
+    unfolding instances stands_for
+    are_specialized none_waits =
+        let finished =
+          are_finished (bench_of walker) source instances working none_waits has_read called in
+        subst (λ all. AreSpecialized source (in_place_of all source.functions)) (sym checked.is_shown)
+          (record {
+            instances = instances;
+            are_instances = are_instances;
+            changed = map (λ (it : Version). it.shown.id) versions;
+            others = λ id. elim (by_choice id) [
+              | inl ((missing, _), chosen) ↦ inr (rw chosen refl, rw missing refl)
+              | inr ((it, listed, same, _), _) ↦ inl (
+                  subst (λ id. IsIn id (map (λ (it : Version). it.shown.id) versions)) same
+                    (in_mapped (λ (it : Version). it.shown.id) it versions listed))
+            ];
+            versions = λ id listed. elim (by_choice id) [
+              | inl ((_, others), _) ↦
+                  let (own, is_in, same) =
+                    from_mapped (λ (it : Version). it.shown.id) versions listed in
+                  absurd (others own is_in (sym same))
+              | inr ((it, is_in, same, has), chosen) ↦
+                  let done = finished.each it is_in in
+                  let callee_is =
+                    has_origin it is_in same (rw chosen refl)
+                    ∙ same_value (sym (is_from it is_in).is_origin ∙ done.from.is_origin) in
+                  (function_of it.shown.item, rw has refl,
+                    subst
+                      (λ callee. IsVersion source instances callee (function_of it.shown.item))
+                      (sym callee_is) (done.is_version are_instances))
+            ];
+          })
+
+-- From the walk's own contracts.
+pub are_versions :
+    (limits : CompilationConfig) (crates : List Crate) (old walker : Walker)
+    (shown : List (Named Written-Function))
+    → ((program : Program)
+        → program.declarations.target ≡ thumbv8m_main
+        → program.declarations.limits ≡ limits
+        → IsWalking old program)
+    → Ends old walker
+    → IsChecked crates walker shown
+    → AreVersionsFor limits crates shown
+are_versions limits crates _ walker shown starts ends checked = record {
+  are_specialized = λ calls.
+      let program = linked limits calls crates in
+      let first = starts program refl refl in
+      let walking = ends.keeps.at program first in
+      are_specialized limits crates walker shown checked calls walking
+        ((ends.finishes program first).has_none
+          (stands limits crates walker shown checked calls walking));
+}

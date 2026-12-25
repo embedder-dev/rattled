@@ -10,6 +10,8 @@ use mir::{IntTy, Intrinsic, PackedFunction, Ty};
 #[derive(Clone, Default, Drop)]
 pub struct OfTheHost {
     pub has_wide_word: bool,
+    /// Whether it has a 64-bit atomic, which only a host with 64-bit pointers is known to have.
+    has_wide_atomic: bool,
     maps_pages: bool,
     uses_threads: bool,
     reads_inputs: bool,
@@ -17,11 +19,20 @@ pub struct OfTheHost {
 }
 
 impl<'a> Plan<'a> {
+    /// That pointers have the build's size: 32 bits if the build says so, and otherwise 64.
+    fn word_size_group(&self) -> (Group, antt::Term) {
+        if self.knows_narrow_words {
+            (Group::NarrowPointers, linking("narrow_pointer_uses"))
+        } else {
+            (Group::WidePointers, linking("wide_pointer_uses"))
+        }
+    }
+
     /// What a static's goal asks of the host.
     pub fn static_host(&self, id: ItemId) -> Groups {
         let mut groups = Vec::new();
         if self.held.contains_key(&id) && self.has_negative_word(id) {
-            groups.push((Group::WidePointers, linking("wide_pointer_uses")));
+            groups.push(self.word_size_group());
         }
         groups
     }
@@ -29,7 +40,11 @@ impl<'a> Plan<'a> {
     /// What a function asks of the host, beyond `Group::Linked`.
     pub fn of_the_host(&self, function: &Planned) -> Groups {
         let mut groups = vec![(Group::Target, linking("target_uses"))];
-        if function.of_the_host.has_wide_word || self.knows_word_size {
+        if function.of_the_host.has_wide_word || self.knows_word_size || self.knows_narrow_words {
+            groups.push(self.word_size_group());
+        }
+        // A 32-bit build proves it only for hosts that no chip is.
+        if function.of_the_host.has_wide_atomic && self.knows_narrow_words {
             groups.push((Group::WidePointers, linking("wide_pointer_uses")));
         }
         if function.of_the_host.maps_pages {
@@ -76,7 +91,8 @@ pub fn asked_of_the_host(mir: &PackedFunction, mentioned: &[ItemId]) -> OfTheHos
     mentions::intrinsics(mir.get().body, &mut intrinsics);
 
     let (mut maps_pages, mut uses_threads) = (false, false);
-    let mut has_wide_word = mentions::has_wide_word(mir.get());
+    let has_wide_word = mentions::has_wide_word(mir.get());
+    let mut has_wide_atomic = false;
     let mut system_calls = Vec::new();
     for intrinsic in intrinsics {
         match intrinsic {
@@ -90,13 +106,14 @@ pub fn asked_of_the_host(mir: &PackedFunction, mentioned: &[ItemId]) -> OfTheHos
             | Intrinsic::AtomicStore(_, ty)
             | Intrinsic::Swap(_, ty)
             | Intrinsic::CompareExchange(_, ty)
-            | Intrinsic::Fetch(_, _, ty) => has_wide_word |=
+            | Intrinsic::Fetch(_, _, ty) => has_wide_atomic |=
                 matches!(ty, Ty::Int(IntTy::U64 | IntTy::I64)),
             _ => {}
         }
     }
     OfTheHost {
-        has_wide_word,
+        has_wide_word: has_wide_word || has_wide_atomic,
+        has_wide_atomic,
         maps_pages,
         uses_threads,
         reads_inputs: mentioned.contains(&ItemId::input_bounds()),

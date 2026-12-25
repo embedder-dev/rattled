@@ -1,0 +1,329 @@
+-- Code that has only some of the core's instructions (`chip_of`): its steps are the core's, compiled
+-- code's leave PRIMASK as it is, and those of code that never unmasks leave it set.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+use RattleCoreMachine.Isa as I
+from RattleCoreMachine.Isa use Leads
+use RattleCoreMachine.Preempted as P
+from RattleCoreMachine.Preempted use Anyway, Clobbers
+use RattleThumb.Inst as T
+from RattleThumb.Inst use
+    Inst, addw, b, b_cond, bl, blx, bx, clz, cmp_imm, cmp_reg, cpsid, cpsie,
+    dp_imm, dp_reg, extend,
+    load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop, pop,
+    push, rbit, sdiv, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull, wfi,
+    yield
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleThumbMachine.Execute use
+    Effect, Expanded, execute, interworks, length_of, listed, load_all, only
+from native.Bits use test_bit
+from native.Bool use eqb
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc
+from RattleThumbMachine.Step use
+    MayRunOf, StepOf, any_inst, applied, chip_of, fetch, is_calm, never_unmasks, permits,
+    run_fetched, step_of
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Whatever instruction `small` lets the code have, `big` does.
+abbrev pub Allows : (small big : Inst → Bool) → Type 0
+Allows small big = (i : Inst) → small i ≡ true → big i ≡ true
+
+pub any-allows : (small : Inst → Bool) → Allows small any_inst
+any-allows small i _ = refl
+
+pub calm-never-unmasks : Allows is_calm never_unmasks
+unfolding is_calm never_unmasks
+calm-never-unmasks i calm = grind calm
+
+mod _ {small big : Inst → Bool} (allows : Allows small big) (image : Image) (rights : Rights) where
+  wider-fetched : (now after : Cpu Registers) (found : Option (Inst × ℕ))
+      → run_fetched small rights now found ≡ some after
+      → run_fetched big rights now found ≡ some after
+  unfolding run_fetched
+  wider-fetched now after none it = absurd (none-ne-some _ it)
+  wider-fetched now after (some found) it = by_small (small found.0) refl it
+    where
+      by_small : (ok : Bool)
+          → small found.0 ≡ ok
+          → cond ok (applied rights (execute found.0 found.1 now.registers now.bytes)) none
+            ≡ some after
+          → cond (big found.0)
+              (applied rights (execute found.0 found.1 now.registers now.bytes)) none
+            ≡ some after
+      by_small true ok it = rw (allows found.0 ok) it
+      by_small false _ it = absurd (none-ne-some _ it)
+
+  -- A step of code with fewer instructions is a step of code with more.
+  pub wider-step : (now after : Cpu Registers)
+      → StepOf small image rights now after
+      → StepOf big image rights now after
+  unfolding step_of
+  wider-step now after it = wider-fetched now after (fetch image now.registers.pc) it
+
+  -- And where it may run, the other way round.
+  pub narrower-step : (now after : Cpu Registers)
+      → MayRunOf small image rights now
+      → StepOf big image rights now after
+      → StepOf small image rights now after
+  narrower-step now after may stepped =
+      may.1 ∙ sym (wider-step now may.0 may.1) ∙ stepped
+
+  pub wider-may : (now : Cpu Registers)
+      → MayRunOf small image rights now
+      → MayRunOf big image rights now
+  wider-may now may = (may.0, wider-step now may.0 may.1)
+
+  pub wider-leads : {Goal : Cpu Registers → Type 0} {now : Cpu Registers}
+      → Leads (chip_of small) image rights Goal now
+      → Leads (chip_of big) image rights Goal now
+  wider-leads (I.arrives goal) = I.arrives goal
+  wider-leads {now = now} (I.steps may go) =
+      I.steps (wider-may now may) λ after stepped.
+        wider-leads (go after (narrower-step now after may stepped))
+
+  pub wider-anyway : (start : ℕ) (sp_of : Registers → ℕ) {Shielded : ℕ → Type 0} {Goal : Cpu Registers → Type 0}
+      {now : Cpu Registers}
+      → Anyway (chip_of small) start sp_of image rights Shielded Goal now
+      → Anyway (chip_of big) start sp_of image rights Shielded Goal now
+  wider-anyway start sp_of (P.arrives goal) = P.arrives goal
+  wider-anyway start sp_of {now = now} (P.steps shield may go) =
+      P.steps shield (λ cpu it. wider-may cpu (may cpu (left cpu it)))
+        λ cpu after it stepped.
+          wider-anyway start sp_of
+            (go cpu after (left cpu it) (narrower-step cpu after (may cpu (left cpu it)) stepped))
+    where
+      left : (cpu : Cpu Registers)
+          → Clobbers (chip_of big) start sp_of now cpu
+          → Clobbers (chip_of small) start sp_of now cpu
+      left cpu it = record {
+        same_registers = it.same_registers;
+        same_bytes = it.same_bytes;
+        has_bytes = it.has_bytes;
+      }
+
+-- ## PRIMASK
+
+mod _ (masked : Bool) where
+  unfoldable SameMask : Option Effect → Type 0
+  SameMask none = Unit {0}
+  SameMask (some e) = e.registers.primask ≡ masked
+
+  same-here : (e : Effect) → e.registers.primask ≡ masked → SameMask (some e)
+  unfolding SameMask
+  same-here e it = it
+
+  same-none : SameMask none
+  unfolding SameMask
+  same-none = tt
+
+  same-cond : (ok : Bool) (it : Option Effect) → SameMask it → SameMask (cond ok it none)
+  same-cond true it same = same
+  same-cond false it same = same-none
+
+  same-expanded : (x : Option Expanded) (k : Expanded → Option Effect)
+      → ((e : Expanded) → SameMask (k e))
+      → SameMask (
+          (elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            k)
+  same-expanded none k same = same-none
+  same-expanded (some e) k same = same e
+
+  same-expanded-flags : (s : Bool) (f : Flags) (now : Registers)
+      → now.primask ≡ masked
+      → (cond s (with_flags now f) now).primask ≡ masked
+  unfolding with_flags
+  same-expanded-flags true f now same = same
+  same-expanded-flags false f now same = same
+
+  unfoldable Masks : Option Registers → Type 0
+  Masks none = Unit {0}
+  Masks (some regs) = regs.primask ≡ masked
+
+  masks-interworks : (regs : Registers) (target : ℕ)
+      → regs.primask ≡ masked
+      → Masks (interworks regs target)
+  unfolding interworks with_pc Masks
+  masks-interworks regs target same = by_test (eqb (target % 2) 1)
+    where
+      by_test : (ok : Bool) → Masks (cond ok (some (with_pc regs (target - 1))) none)
+      by_test true = same
+      by_test false = tt
+
+  same-branch : (x : Option Registers) (bytes : ℕ → ℕ)
+      → Masks x
+      → SameMask (
+          (elim x as (λ x. (ℕ → ℕ) → Option Effect) [
+            | none ↦ λ bytes'. none
+            | some r ↦ λ bytes'. only r bytes'
+          ])
+            bytes)
+  unfolding Masks SameMask only
+  same-branch none bytes _ = tt
+  same-branch (some r) bytes same = same
+
+  same-popped : (x : Option Registers) (bytes : ℕ → ℕ) (reads : List ℕ)
+      → Masks x
+      → SameMask (
+          (elim x as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+            | none ↦ λ bytes' reads. none
+            | some r ↦ λ bytes' reads.
+                some (record { registers = r; bytes = bytes'; reads = reads; writes = [] })
+          ])
+            bytes reads)
+  unfolding Masks SameMask
+  same-popped none bytes reads _ = tt
+  same-popped (some r) bytes reads same = same
+
+  same-either : (test : Bool) (x y : Option Effect)
+      → SameMask x → SameMask y → SameMask (cond test x y)
+  same-either true x y hx hy = hx
+  same-either false x y hx hy = hy
+
+  same-loaded : (bytes : ℕ → ℕ) (rs : List ℕ) (regs : Registers) (address : ℕ)
+      → regs.primask ≡ masked
+      → (load_all regs bytes address rs).primask ≡ masked
+  unfolding load_all
+  same-loaded bytes [] regs address same = same
+  same-loaded bytes (k ∷ rs) regs address same =
+      same-loaded bytes rs _ (address + 4) same
+
+mod _ (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) where
+  abbrev Same : Option Effect → Type 0
+  Same = SameMask regs.primask
+
+  calm-execute : (i : Inst) → is_calm i ≡ true → Same (execute i size regs bytes)
+  unfolding execute is_calm only assign with_pc with_flags
+  calm-execute (dp_reg op s d n m) _ =
+      same-cond _ _ _ (same-here _ _ (same-expanded-flags _ s _ _ refl))
+  calm-execute (dp_imm op s d n imm12) _ =
+      same-cond _ _ _ (same-expanded _ _ _ λ e. same-here _ _ (same-expanded-flags _ s _ _ refl))
+  calm-execute (mov_imm d imm12) _ = same-cond _ _ _ (same-expanded _ _ _ λ e. same-here _ _ refl)
+  calm-execute (cmp_imm n imm12) _ = same-cond _ _ _ (same-expanded _ _ _ λ e. same-here _ _ refl)
+  calm-execute (extend signed T.byte d m) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (extend signed T.half d m) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (extend signed T.word d m) _ = same-none _
+  calm-execute (b _) _ = same-here _ _ refl
+  calm-execute (bl _) _ = same-here _ _ refl
+  calm-execute (b_cond _ _) _ = same-here _ _ refl
+  calm-execute (bx m) _ = same-cond _ _ _ (same-branch _ _ bytes (masks-interworks _ _ _ refl))
+  calm-execute (blx m) _ = same-cond _ _ _ (same-branch _ _ bytes (masks-interworks _ _ _ refl))
+  calm-execute (udf _) _ = same-none _
+  calm-execute (push _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (pop mask) _ =
+      let rs = listed 16 0 mask in
+      let base = value regs T.sp in
+      let start = assign (with_pc regs (regs.pc + size)) T.sp (base + 4 * length_of rs) in
+      let loaded = load_all start bytes base rs in
+      let same = same-loaded regs.primask bytes rs start base refl in
+      same-cond _ _ _
+        (same-either _ (test_bit mask 15) _ _
+          (same-popped _ _ bytes _ (masks-interworks _ loaded loaded.pc same))
+          (same-here _ _ same))
+  calm-execute yield _ = same-here _ _ refl
+  calm-execute wfi _ = same-here _ _ refl
+  calm-execute nop _ = same-here _ _ refl
+  calm-execute cpsid never = absurd (false≢true never)
+  calm-execute cpsie never = absurd (false≢true never)
+  calm-execute (msr_primask _) never = absurd (false≢true never)
+  calm-execute (mov_reg _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (cmp_reg _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (shift_imm _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (addw _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (subw _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (movw _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (movt _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (shift_reg _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (mul _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (mls _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (umull _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (smull _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (udiv _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (sdiv _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (clz _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (rbit _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (load _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (load_neg _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (store _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (store_neg _ _ _ _) _ = same-cond _ _ _ (same-here _ _ refl)
+  calm-execute (mrs_primask _) _ = same-cond _ _ _ (same-here _ _ refl)
+
+mod _ {may : Inst → Bool} (rights : Rights) (now after : Cpu Registers) (masked : Bool)
+    (each : (i : Inst) (size : ℕ)
+      → may i ≡ true
+      → SameMask masked (execute i size now.registers now.bytes)) where
+  Ends : Type 0
+  Ends = after.registers.primask ≡ masked
+
+  ends-applied : (it : Option Effect) → SameMask masked it → applied rights it ≡ some after → Ends
+  unfolding applied SameMask Ends
+  ends-applied none same it = absurd (none-ne-some _ it)
+  ends-applied (some e) same it = by_rights (permits rights e) it
+    where
+      by_rights : (ok : Bool)
+          → cond ok (some (record { registers = e.registers; bytes = e.bytes })) none ≡ some after
+          → after.registers.primask ≡ masked
+      by_rights true it = subst (λ c. c.registers.primask ≡ masked) (some-injective _ _ it) same
+      by_rights false it = absurd (none-ne-some _ it)
+
+  ends-fetched : (found : Option (Inst × ℕ)) → run_fetched may rights now found ≡ some after → Ends
+  unfolding run_fetched
+  ends-fetched none it = absurd (none-ne-some _ it)
+  ends-fetched (some found) it = by_may (may found.0) refl it
+    where
+      by_may : (ok : Bool)
+          → may found.0 ≡ ok
+          → cond ok (applied rights (execute found.0 found.1 now.registers now.bytes)) none
+            ≡ some after
+          → Ends
+      by_may true ok it = ends-applied _ (each found.0 found.1 ok) it
+      by_may false _ it = absurd (none-ne-some _ it)
+
+-- Compiled code leaves PRIMASK as it is.
+pub code-keeps-mask : (image : Image) (rights : Rights) (now after : Cpu Registers)
+    → StepOf is_calm image rights now after
+    → after.registers.primask ≡ now.registers.primask
+unfolding step_of Ends
+code-keeps-mask image rights now after it =
+    ends-fetched rights now after now.registers.primask
+      (λ i size calm. calm-execute size now.registers now.bytes i calm)
+      (fetch image now.registers.pc) it
+
+only-masks : (i : Inst) → is_calm i ≡ false → never_unmasks i ≡ true → i ≡ cpsid
+unfolding is_calm never_unmasks
+only-masks i wild never = grind (wild, never)
+
+masks-execute : (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) (i : Inst)
+    → regs.primask ≡ true
+    → never_unmasks i ≡ true
+    → SameMask true (execute i size regs bytes)
+unfolding execute SameMask only RattleThumbMachine.State.with_primask
+masks-execute size regs bytes i set never = by_calm (is_calm i) refl
+  where
+    sets : (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+        → SameMask true (execute cpsid size regs bytes)
+    sets size regs bytes = refl
+
+    by_calm : (ok : Bool) → is_calm i ≡ ok → SameMask true (execute i size regs bytes)
+    by_calm true calm =
+        subst (λ masked. SameMask masked (execute i size regs bytes)) set
+          (calm-execute size regs bytes i calm)
+    by_calm false wild =
+        subst⁻¹ (λ i. SameMask true (execute i size regs bytes)) (only-masks i wild never)
+          (sets size regs bytes)
+
+-- Once PRIMASK is set, code that never unmasks leaves it set.
+pub masked-stays : (image : Image) (rights : Rights) (now after : Cpu Registers)
+    → StepOf never_unmasks image rights now after
+    → now.registers.primask ≡ true
+    → after.registers.primask ≡ true
+unfolding step_of Ends
+masked-stays image rights now after it set =
+    ends-fetched rights now after true
+      (λ i size never. masks-execute size now.registers now.bytes i set never)
+      (fetch image now.registers.pc) it

@@ -14,6 +14,7 @@ use crate::machine::memory::Location;
 use crate::machine::view::{AccessId, ThreadId, View};
 use crate::machine::world::{Sleeper, World};
 use crate::outcome::Fault;
+use layout::Arch;
 use mir::{BinaryOp, Ordering, Ty};
 
 /// Every atomic read acquires, and every atomic write releases.
@@ -38,7 +39,7 @@ impl AtomicOp {
     }
 
     /// A compare-exchange or an update faults unless the old bytes are a number.
-    fn written(&self, old: &[Byte]) -> Result<Option<Vec<Byte>>, Fault> {
+    fn written(&self, arch: Arch, old: &[Byte]) -> Result<Option<Vec<Byte>>, Fault> {
         match self {
             AtomicOp::Load => Ok(None),
             AtomicOp::Store(new) | AtomicOp::Swap(new) => Ok(Some(new.clone())),
@@ -49,15 +50,21 @@ impl AtomicOp {
                     Ok(None)
                 }
             }
-            AtomicOp::Update(op, ty, operand) => Ok(Some(updated(*op, *ty, old, operand)?)),
+            AtomicOp::Update(op, ty, operand) => Ok(Some(updated(arch, *op, *ty, old, operand)?)),
         }
     }
 }
 
 /// On a pointer, the operator changes the address by a `usize` and keeps the provenance.
-fn updated(op: BinaryOp, ty: Ty, old: &[Byte], operand: &Value) -> Result<Vec<Byte>, Fault> {
+fn updated(
+    arch: Arch,
+    op: BinaryOp,
+    ty: Ty,
+    old: &[Byte],
+    operand: &Value,
+) -> Result<Vec<Byte>, Fault> {
     let (value, provenance) = match decode_scalar(ty, old)? {
-        Value::Pointer(pointer, ..) => (Value::usize(pointer.address), pointer.provenance),
+        Value::Pointer(pointer, ..) => (Value::usize(arch, pointer.address), pointer.provenance),
         other => (other, Provenance::None),
     };
 
@@ -83,13 +90,19 @@ fn choose_age(messages: &[Message], view: &View, choices: &mut Choices) -> usize
 
 /// A write goes directly after the message that it finds. If an update is already there, this falls
 /// back on the latest message.
-fn choose_age_for(op: &AtomicOp, messages: &[Message], view: &View, choices: &mut Choices) -> usize
+fn choose_age_for(
+    arch: Arch,
+    op: &AtomicOp,
+    messages: &[Message],
+    view: &View,
+    choices: &mut Choices,
+) -> usize
     requires { 0 < length messages.now }
     ensures { result < length messages.now }
 {
     let age = choose_age(messages, view, choices);
     let is_taken = age > 0 && messages[age - 1].is_update;
-    if is_taken && matches!(op.written(&messages[age].bytes), Ok(Some(_))) {
+    if is_taken && matches!(op.written(arch, &messages[age].bytes), Ok(Some(_))) {
         0
     } else {
         age
@@ -131,14 +144,14 @@ impl World {
         // Recording a write erases the messages that it overlaps, so these are taken out first.
         let location = Location::new(pointer, size)?;
         let mut messages = self.history.take_messages(location, &current);
-        let age = choose_age_for(op, &messages, &view, &mut self.choices);
+        let age = choose_age_for(self.arch, op, &messages, &view, &mut self.choices);
         let found = messages[age].bytes.clone();
         if op.reads() {
             view.join(&messages[age].view);
             self.history.learn(&view);
         }
 
-        let written = op.written(&found)?;
+        let written = op.written(self.arch, &found)?;
         let access = self.record_atomic(location, written.is_some())?;
         if let Some(bytes) = written {
             // Memory always holds a location's latest message.

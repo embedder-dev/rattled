@@ -1,0 +1,162 @@
+-- The code that the core emits for scalar operators: the core's counterpart of baseline's
+-- `specs/Internal/Number/Scalar.antt`.
+--
+-- The operators on a scalar that fits a word, and the casts between such scalars. The value ends in
+-- `r0`. As in baseline, a `strict` operator needs no check in the code: where it would overflow,
+-- divide by zero or shift too far, MIR's value is undefined, which the function's proof rules out.
+-- Two-word numbers (`u64` and `i64` on 32-bit words, `u128` and `i128` on 64-bit ones) add,
+-- subtract, multiply and take bitwise operators, a word at a time; their other operators are refused.
+-- Everything else is refused (`Never`) for now: `wrapping` division and shifts by a narrow type's
+-- width, and the saturating operators.
+
+from Prim.Native.Nat use ◌-◌
+from RattleCoreMachine.Ops use
+    Condition, Register, add, add_pair, alu, alu_imm, alu_pair, and, divide, eq, extend, mov, mul,
+    multiply_wide, ne, or, r0, r1, r2, r3, r4, sar, sdiv, set, sge, sgt, shift, shl, shr, sle, slt,
+    srem, sub, sub_pair, udiv, uge, ugt, ule, ult, urem, word_bits, word_bytes, xor
+from RattleCoreMachine.Plugin use Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Codegen use
+    IsScalar, Load, LoadScalar, LoadWord, Store, StoreScalar, as_scalar, has_sign, high_word,
+    home_of, low_word, plus, scalar_bits, scalar_width, word_width
+from RattleCoreRefinement.Fragments use Fragment, Given, Is, Never, Nothing, When, ◌▹◌
+from RattleCoreRefinement.Frame use Plan, Repr, Scalar, a_bool, an_int, is_long, local_repr, repr_of
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Operand, Ty, UnaryOp, bit_and, bit_or, bit_xor, constant as const, copy, ge, gt,
+    le, lt, strict, wrapping
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.Path use ◌≡◌
+
+-- A value that two words hold.
+abbrev pub IsLong : Repr → Type 0
+IsLong repr = is_long repr ≡ true
+
+mod _ {p : Plugin} where
+  -- Makes `r0` the word that a value of this kind has, once its low bits are right.
+  abbrev pub Extend : Scalar → Fragment p
+  Extend a_bool = Nothing
+  Extend (an_int ty) =
+      let kind = an_int ty in
+      When (ltb (scalar_bits kind) (word_bits p.word))
+        (Is (extend (has_sign kind) (scalar_width kind) r0))
+
+  abbrev pub Compare :
+      (signed : Bool) (unsigned_condition signed_condition : Condition) → Fragment p
+  Compare signed unsigned_condition signed_condition =
+      Is (set (cond signed signed_condition unsigned_condition) r0 r0 r1)
+
+  -- With the left operand in `r0` and the right one in `r1`.
+  abbrev pub WordOperator : Scalar → BinaryOp → Fragment p
+  WordOperator kind (Mir.add wrapping) = Is (alu add r0 r1) ▹ Extend kind
+  WordOperator kind (Mir.sub wrapping) = Is (alu sub r0 r1) ▹ Extend kind
+  WordOperator kind (Mir.mul wrapping) = Is (alu mul r0 r1) ▹ Extend kind
+  WordOperator _ (Mir.add strict) = Is (alu add r0 r1)
+  WordOperator _ (Mir.sub strict) = Is (alu sub r0 r1)
+  WordOperator _ (Mir.mul strict) = Is (alu mul r0 r1)
+  -- The plug-in refuses a `divide` that it can't expand.
+  WordOperator kind (Mir.div strict) = Is (divide (cond (has_sign kind) sdiv udiv) r0 r1)
+  WordOperator kind (Mir.rem strict) = Is (divide (cond (has_sign kind) srem urem) r0 r1)
+  WordOperator kind (Mir.shl strict) = Is (shift shl r0 r1) ▹ Extend kind
+  WordOperator kind (Mir.shr strict) = Is (shift (cond (has_sign kind) sar shr) r0 r1)
+  WordOperator _ bit_and = Is (alu and r0 r1)
+  WordOperator _ bit_or = Is (alu or r0 r1)
+  WordOperator _ bit_xor = Is (alu xor r0 r1)
+  WordOperator _ Mir.eq = Is (set eq r0 r0 r1)
+  WordOperator _ Mir.ne = Is (set ne r0 r0 r1)
+  WordOperator kind lt = Compare (has_sign kind) ult slt
+  WordOperator kind le = Compare (has_sign kind) ule sle
+  WordOperator kind gt = Compare (has_sign kind) ugt sgt
+  WordOperator kind ge = Compare (has_sign kind) uge sge
+  WordOperator _ _ = Never
+
+  abbrev pub UnaryOperator : Scalar → UnaryOp → Fragment p
+  UnaryOperator a_bool UnaryOp.not = Is (alu_imm xor r0 1)
+  UnaryOperator (an_int ty) UnaryOp.not =
+      Is (alu_imm xor r0 (W.modulus p.word - 1)) ▹ Extend (an_int ty)
+  -- Times -1, as a word.
+  UnaryOperator (an_int _) UnaryOp.neg = Is (alu_imm mul r0 (W.modulus p.word - 1))
+  UnaryOperator _ _ = Never
+
+  mod _ (plan : Plan) where
+    -- `self.scalar(ty)`, which refuses any other type.
+    abbrev pub WithScalar : Ty → (Scalar → Fragment p) → Fragment p
+    WithScalar ty fragment =
+        Given (IsScalar (repr_of plan.word plan.shapes ty))
+          (fragment (as_scalar (repr_of plan.word plan.shapes ty)))
+
+    abbrev pub UnaryValue : UnaryOp → Ty → Operand → Fragment p
+    UnaryValue operator ty source =
+        WithScalar ty λ kind. LoadScalar plan r0 source ▹ UnaryOperator kind operator
+
+    abbrev pub BinaryValue : BinaryOp → Ty → (left right : Operand) → Fragment p
+    BinaryValue operator ty left right =
+        WithScalar ty
+          λ kind. LoadScalar plan r0 left ▹ LoadScalar plan r1 right ▹ WordOperator kind operator
+
+    -- A cast loses nothing, so the word stays.
+    abbrev pub CastValue : (from to : Ty) → Operand → Fragment p
+    CastValue from to source = WithScalar from λ _. WithScalar to λ _. LoadScalar plan r0 source
+
+    -- Keeps the low bits.
+    abbrev pub TruncatedValue : (from to : Ty) → Operand → Fragment p
+    TruncatedValue from to source =
+        WithScalar from λ _. WithScalar to λ new. LoadScalar plan r0 source ▹ Extend new
+
+  -- ## Two-word numbers
+  --
+  -- A two-word number sits in two registers, its low word in one and its high word in the other.
+  -- The left operand takes `r0` and `r1`, the right one `r2` and `r3`, and the result ends in `r0`
+  -- and `r1`, low first, as in its home.
+
+  -- The low words' full product, and the cross products added to its high word. `r4` is scratch.
+  abbrev pub MultiplyLong : Fragment p
+  MultiplyLong =
+      Is (mov r4 r0)
+      ▹ Is (alu mul r4 r3)
+      ▹ Is (alu mul r1 r2)
+      ▹ Is (alu add r1 r4)
+      ▹ Is (multiply_wide false r4 r0 r2)
+      ▹ Is (alu add r1 r4)
+
+  abbrev pub LongOperator : BinaryOp → Fragment p
+  LongOperator (Mir.add wrapping) = Is (alu_pair add_pair r1 r0 r3 r2)
+  LongOperator (Mir.add strict) = Is (alu_pair add_pair r1 r0 r3 r2)
+  LongOperator (Mir.sub wrapping) = Is (alu_pair sub_pair r1 r0 r3 r2)
+  LongOperator (Mir.sub strict) = Is (alu_pair sub_pair r1 r0 r3 r2)
+  LongOperator (Mir.mul wrapping) = MultiplyLong
+  LongOperator (Mir.mul strict) = MultiplyLong
+  LongOperator bit_and = Is (alu and r0 r2) ▹ Is (alu and r1 r3)
+  LongOperator bit_or = Is (alu or r0 r2) ▹ Is (alu or r1 r3)
+  LongOperator bit_xor = Is (alu xor r0 r2) ▹ Is (alu xor r1 r3)
+  LongOperator _ = Never
+
+  mod _ (plan : Plan) where
+    -- Its words, from its home or from the constant's bits.
+    abbrev pub LoadLong : (low high : Register) → Operand → Fragment p
+    LoadLong low high (copy local) =
+        Given (IsLong (local_repr plan local))
+          (Load (word_width p.word) low (home_of {p = p} plan local)
+            ▹ Load (word_width p.word) high (plus p.word (home_of {p = p} plan local) (word_bytes p.word)))
+    LoadLong low high (const ty bits) =
+        Given (IsLong (repr_of plan.word plan.shapes ty))
+          (LoadWord low (low_word {p = p} bits) ▹ LoadWord high (high_word {p = p} bits))
+
+    -- Stores `r0` and `r1` in the local's home, low first.
+    abbrev pub StoreLong : Local → Fragment p
+    StoreLong local =
+        Given (IsLong (local_repr plan local))
+          (Store (word_width p.word) (home_of {p = p} plan local) r0
+            ▹ Store (word_width p.word) (plus p.word (home_of {p = p} plan local) (word_bytes p.word)) r1)
+
+    abbrev pub LongValue : BinaryOp → (left right : Operand) → Fragment p
+    LongValue operator left right =
+        LoadLong r0 r1 left ▹ LoadLong r2 r3 right ▹ LongOperator operator
+
+    -- A binary rvalue's code, by its operands' type.
+    abbrev pub BinaryAssign : Local → BinaryOp → Ty → (left right : Operand) → Fragment p
+    BinaryAssign local operator ty left right =
+        cond (is_long (repr_of plan.word plan.shapes ty))
+          (LongValue operator left right ▹ StoreLong local)
+          (BinaryValue plan operator ty left right ▹ StoreScalar plan local r0)

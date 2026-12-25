@@ -1,0 +1,181 @@
+-- A made-up peripheral with a made-up erratum, to try the HAL's errata tokens on before WS3's
+-- overlays exist. It has an enable register and a data register that holds 42. On the affected
+-- revision, the first read of DATA after its clock is enabled may give anything; later reads are
+-- right. The workaround is one read after enabling, whose value is thrown away. The machine's
+-- reset states are one per revision, so a proof over both must do the workaround, and a proof
+-- for the unaffected revision alone need not. A read of DATA with the clock off faults.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleBaremetal.Device use
+    DeviceEvent, DeviceModel, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Machine use DeviceMachine, both_true, false≢true, has_any, of_machine
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub enable_reg : ℕ
+enable_reg = 0x40000000
+
+abbrev pub data_reg : ℕ
+data_reg = 0x40000004
+
+abbrev pub sample : ℕ
+sample = 42
+
+pub record State : Type 0 where
+  pub affected : Bool
+  pub clocked : Bool
+  -- The next read of DATA may give anything.
+  pub stale : Bool
+
+abbrev pub state : (affected clocked stale : Bool) → State
+state affected clocked stale = record { affected = affected; clocked = clocked; stale = stale }
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub is : (register address size : ℕ) → Bool
+is register address size = eqb address register && eqb size 4
+
+abbrev pub owned : (address size : ℕ) → Bool
+owned address size = is enable_reg address size || is data_reg address size
+
+-- A read of DATA with the clock off is refused, so it has no answer here.
+abbrev pub read_data : State → ℕ → List State
+read_data now value =
+    cond now.clocked
+      (cond now.stale [ state now.affected true false ] (cond (eqb value sample) [ now ] []))
+      []
+
+abbrev pub refuses : State → (address size : ℕ) → Bool
+refuses now address size = not now.clocked && is data_reg address size
+
+abbrev pub after : State → DeviceEvent → List State
+after now (device_read address size value) =
+    cond (is enable_reg address size) (cond (eqb value (bit now.clocked)) [ now ] [])
+      (cond (is data_reg address size) (read_data now value) [])
+after now (device_write address size value) =
+    cond (is enable_reg address size && eqb value 1)
+      [ state now.affected true (now.stale || (now.affected && not now.clocked)) ]
+      (cond (is enable_reg address size && eqb value 0) [ state now.affected false false ] [])
+after now device_tick = [ now ]
+after now (device_input _) = []
+after now (device_output _) = []
+
+
+-- Every owned register is a word.
+fits_word : (size value : ℕ) → eqb size 4 ≡ true → value < 4294967296 → value < 256 ^ size
+fits_word size value four small = rw ((eqb-eq-true_iff size 4).0 four) (omega small)
+
+bit_small : (c : Bool) → bit c < 4294967296
+bit_small true = omega
+bit_small false = omega
+
+pub answers : (now : State) (address size : ℕ) → owned address size ≡ true
+    → refuses now address size ≡ false
+    → (value : ℕ) × (value < 256 ^ size)
+      × (has_any (after now (device_read address size value)) ≡ true)
+answers now address size own refused = go (is enable_reg address size) refl
+  where
+    data_reads : (c s : Bool) → now.clocked ≡ c → now.stale ≡ s
+        → is data_reg address size ≡ true → has_any (read_data now sample) ≡ true
+    data_reads true true clocked stale is_data = rw (clocked, stale) refl
+    data_reads true false clocked stale is_data = rw (clocked, stale) refl
+    data_reads false s clocked stale is_data =
+        let off : refuses now address size ≡ true = rw (clocked, is_data) refl in
+        absurd (false≢true (sym refused ∙ off))
+
+    enable_reads : (c : Bool) → eqb (bit c) (bit c) ≡ true
+    enable_reads true = refl
+    enable_reads false = refl
+
+    go : (b : Bool) → is enable_reg address size ≡ b
+        → (value : ℕ) × (value < 256 ^ size)
+          × (has_any (after now (device_read address size value)) ≡ true)
+    go true known =
+        let four = (both_true (eqb address enable_reg) (eqb size 4) known).1 in
+        (bit now.clocked, fits_word size (bit now.clocked) four (bit_small now.clocked),
+         rw (known, enable_reads now.clocked) refl)
+    go false known =
+        let data_owned : is data_reg address size ≡ true =
+            subst (λ b. (b || is data_reg address size) ≡ true) known own in
+        let four = (both_true (eqb address data_reg) (eqb size 4) data_owned).1 in
+        (sample, fits_word size sample four omega,
+         rw (known, data_owned) (data_reads now.clocked now.stale refl refl data_owned))
+
+mod _ (revisions : List State) (some : has_any revisions ≡ true) where
+  abbrev pub machine : DeviceMachine
+  machine = record {
+    State = State;
+    reset = revisions;
+    reset_any = some;
+    owns = owned;
+    after = after;
+    refuses = refuses;
+    refuses_write = λ _ _ _ _. false;
+    answers = answers;
+    raises = λ _ _. false;
+  }
+
+  abbrev pub model : DeviceModel
+  model = of_machine machine
+
+-- Both revisions start with the clock off.
+abbrev pub both : List State
+both = [ state true false false, state false false false ]
+
+abbrev pub both_model : DeviceModel
+both_model = model both refl
+
+abbrev pub unaffected_model : DeviceModel
+unaffected_model = model [ state false false false ] refl
+
+abbrev pub enabled : DeviceEvent
+enabled = device_write enable_reg 4 1
+
+abbrev pub read : ℕ → DeviceEvent
+read value = device_read data_reg 4 value
+
+-- A read of DATA before the clock is enabled faults, on either revision, and so does one after
+-- it is disabled again. With the clock on it doesn't.
+pub unclocked_read : both_model.faults [] data_reg 4 ≡ true
+unclocked_read = refl
+
+pub clocked_read : both_model.faults [ enabled ] data_reg 4 ≡ false
+clocked_read = refl
+
+pub disabled_read : both_model.faults [ enabled, device_write enable_reg 4 0 ] data_reg 4 ≡ true
+disabled_read = refl
+
+-- Without the workaround, a driver that enables the clock and reads gets 7 on the affected
+-- revision, so it can't promise 42.
+pub stale_first_read : both_model.allows [ enabled ] (read 7) ≡ true
+stale_first_read = refl
+
+-- On the unaffected revision alone it can.
+pub unaffected-reads_sample : (value : ℕ)
+    → unaffected_model.allows [ enabled ] (read value) ≡ true → value ≡ sample
+unaffected-reads_sample value allowed = go (eqb value sample) refl
+  where
+    go : (b : Bool) → eqb value sample ≡ b → value ≡ sample
+    go true same = (eqb-eq-true_iff value sample).0 same
+    go false differ =
+        let none : unaffected_model.allows [ enabled ] (read value) ≡ false = rw differ refl in
+        absurd (false≢true (sym none ∙ allowed))
+
+-- With it, on both revisions: whatever the thrown-away read gave, the next one gives 42.
+pub workaround-reads_sample : (junk value : ℕ)
+    → both_model.allows [ enabled, read junk ] (read value) ≡ true → value ≡ sample
+workaround-reads_sample junk value allowed = go (eqb junk sample) (eqb value sample) refl refl
+  where
+    go : (j v : Bool) → eqb junk sample ≡ j → eqb value sample ≡ v → value ≡ sample
+    go j true junk_is same = (eqb-eq-true_iff value sample).0 same
+    go true false junk_is differ =
+        let none : both_model.allows [ enabled, read junk ] (read value) ≡ false =
+            rw (junk_is, differ) refl in
+        absurd (false≢true (sym none ∙ allowed))
+    go false false junk_is differ =
+        let none : both_model.allows [ enabled, read junk ] (read value) ≡ false =
+            rw (junk_is, differ) refl in
+        absurd (false≢true (sym none ∙ allowed))

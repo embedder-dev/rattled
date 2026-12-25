@@ -1,0 +1,235 @@
+-- An instruction of compiled code (`Stop.at_instruction`), run by the chip. The simulation runs it
+-- from the registers that the chip has, on the bytes that the context knows, but below `sp` on
+-- whatever a handler has left there. MIR takes no step.
+
+use ChipThumb.Exceptions.{XState, XStep}
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalChip.Frame use step-tidy
+from RattleBaremetalException.Processor use
+    Beside, Together, both_do, chip-alike, chip_enters, chip_waits
+from RattleBaremetalHandlers.Reaching use Clobbers, live_rights
+from RattleBaremetalHandlers.Sharing.Instructions use
+    Moves, readable_is_known, refreshed, shared_moved
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasBytes, Local, Present, is_dead_for
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, P, program
+from RattleBaremetalInterrupted.Code use Origin, Reaches, Running, Stands, inner, local_of
+from RattleBaremetalInterrupted.Compiled.Onward use assigned-same, chip-moves
+from RattleBaremetalInterrupted.Compiled.Readable use decodes-alike, live-in-memory, runs-in-code
+from RattleBaremetalInterrupted.Parts use IsPart
+from RattleBaremetalInterrupted.Scene use After, Contexts, Goes, Pictures, Scene, goes, intervened
+from RattleBaremetalPreempted.Access use raised, taken
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleFunction.Processor use Cpu, Rights
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State, after_instruction
+from RattleInterrupts.Core use Core
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Target use Target
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use both_true
+from RattleThumbMachine.Calm use any-allows, code-keeps-mask, narrower-step, wider-may
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use MayRunOf, any_inst, is_calm, step
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes after the same instruction on both sides
+
+mod _ {rights : Rights} {a b a' b' : Cpu Registers} (together : Together rights a b a' b') where
+  -- Each byte is the same on both sides, by a write that the rights allow, or neither changed it.
+  pub written-or-kept : (address : ℕ)
+      → ((a'.bytes address ≡ a.bytes address) × (b'.bytes address ≡ b.bytes address))
+        ⊎ ((may_write rights address ≡ true) × (a'.bytes address ≡ b'.bytes address))
+  written-or-kept address =
+      by_test (may_write rights address)
+        (λ may. elim (together.bytes address) [ inl same ↦ inr (may, same) | inr kept ↦ inl kept ])
+        λ may_not. inl (together.first_keeps address may_not, together.second_keeps address may_not)
+
+  pub second-small : HasBytes a'.bytes → HasBytes b.bytes → HasBytes b'.bytes
+  second-small small before address = elim (written-or-kept address) [
+    | inl (_, kept) ↦ subst (λ n. n < 256) (sym kept) (before address)
+    | inr (_, same) ↦ subst (λ n. n < 256) same (small address)
+  ]
+
+mod _ (b : Build) (facts : Facts b) {stack : Range} {spare : ℕ} (part : IsPart b stack)
+    (origin : Origin b facts stack spare) where
+  abbrev target : Target
+  target = (program b).declarations.target
+
+  mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local} (scene : Scene b s core g contexts locals)
+      (is_own_local : locals (length core.active) ≡ some own) {from now : State P}
+      (stands : Stands stack now (contexts (length core.active)) own s.core.cpu.registers) where
+    abbrev me : ℕ
+    me = length core.active
+
+    abbrev pub mine : Local
+    mine = local_of stack now
+
+    pub is_mine : locals me ≡ some mine
+    is_mine = is_own_local ∙ ap some stands.same_local
+
+    abbrev present : Present target b.setting (Describes b) g me mine
+    present = scene.all.shared.present me mine is_mine
+
+    abbrev pub rights : Rights
+    rights = live_rights P (inner b facts stack spare) thumb_sp now
+
+    abbrev is_dead : ℕ → Bool
+    is_dead = is_dead_for target b.setting (Describes b) g mine
+
+    -- The simulation's processor, as handlers have left it.
+    abbrev pub found : Cpu Registers
+    found = record {
+      registers = now.cpu.registers;
+      bytes = refreshed target b.setting (Describes b) scene.all.shared is_mine;
+    }
+
+    pub was_clobbered : Clobbers P (inner b facts stack spare) thumb_sp now.cpu found
+    was_clobbered = record {
+      same_registers = refl;
+      same_bytes = λ address alive. rw alive refl;
+      has_bytes = λ address.
+          by_test (is_dead address) (λ dead. rw dead (scene.all.shared.core.has_bytes address))
+            λ alive. rw alive (present.has_bytes address);
+    }
+
+    mod _ (may : MayRunOf is_calm b.setting.image rights found) where
+      runs : MayRunOf any_inst b.setting.image rights found
+      runs = wider-may (any-allows is_calm) b.setting.image rights found may
+
+      pub instruction-in-code : in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+      instruction-in-code =
+          ap (in_range b.setting.image.code) (sym stands.alike.same_pc)
+          ∙ runs-in-code any_inst b.setting.image rights found runs.0 runs.1
+
+      agrees : (address : ℕ)
+          → may_read rights address ≡ true
+          → found.bytes address ≡ s.core.cpu.bytes address
+      agrees address both =
+          let parts = both_true _ _ both in
+          let alive : is_dead address ≡ false = grind_qf only parts.0 in
+          rw alive (
+            readable_is_known target b.setting (Describes b) scene.all.shared is_mine address
+              parts.1 alive)
+          ∙ ap (λ bytes. bytes address) scene.same_bytes
+
+      pub beside : (accesses : List DeviceEvent) (t : XState b.rev)
+          → XStep b.rev s accesses t
+          → (accesses ≡ []) × Beside b.setting.image rights found s t
+      beside accesses t stepped =
+          chip-alike b.setting.image rights
+            (live-in-memory target b.setting (Describes b) facts.layout part.same_start
+              part.ends_inside scene.placed scene.all.shared is_mine)
+            found s stands.alike agrees
+            (decodes-alike b.setting facts.layout s.core.cpu.bytes
+              (λ address n is_byte.
+                ap (λ bytes. bytes address) (sym scene.same_bytes)
+                ∙ scene.all.shared.core.has_image address n is_byte)
+              s.core.cpu.registers.pc instruction-in-code)
+            runs accesses t stepped
+
+      mod _ {after : Cpu Registers} {t : XState b.rev}
+          (stepped : step b.setting.image rights found ≡ some after)
+          (together : Together rights found s.core.cpu after t.core.cpu)
+          (same_exc : t.exc ≡ s.exc) where
+        ran : P.Step b.setting.image rights found after
+        ran = narrower-step (any-allows is_calm) b.setting.image rights found after may stepped
+
+        is_small : HasBytes after.bytes
+        is_small =
+            (step-tidy b.setting.image (may_read rights) (may_write rights) found after stepped).1
+              was_clobbered.has_bytes
+
+        chip_is_small : HasBytes t.core.cpu.bytes
+        chip_is_small =
+            second-small together is_small
+              (subst HasBytes scene.same_bytes scene.all.shared.core.has_bytes)
+
+        moves :
+            Moves target b.setting
+              (Describes b)
+              scene.all.shared is_mine after.bytes t.core.cpu.bytes
+        moves address = elim (written-or-kept together address) [
+          | inl (kept, chip_kept) ↦
+              inl (kept, chip_kept ∙ ap (λ bytes. bytes address) (sym scene.same_bytes))
+          | inr written ↦ inr written
+        ]
+
+        same_mask : t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask
+        same_mask =
+            sym together.alike.same_primask
+            ∙ code-keeps-mask b.setting.image rights found after ran
+            ∙ stands.alike.same_primask
+
+        abbrev later : State P
+        later = after_instruction P (inner b facts stack spare) now after
+
+        pub goes-on :
+            Reaches b facts stack spare origin from later
+            → Goes b core contexts locals own (Running b facts stack spare origin) t
+        goes-on reaches = record {
+          core' = core;
+          g' = record g { ram = t.core.cpu.bytes };
+          thread = contexts me;
+          own' = local_of stack later;
+          same_active = refl;
+          same_stack = sym λ i. (stands.same_local i).stack;
+          scene =
+              subst
+                (λ (them : Contexts b).
+                  Scene b t core (record g { ram = t.core.cpu.bytes }) them
+                    (assigned locals me (some (local_of stack later))))
+                (sym (assigned-same contexts me refl))
+                (chip-moves b scene same_exc same_mask (
+                  shared_moved target b.setting (Describes b) scene.all.shared is_mine
+                    (thumb_sp after.registers) moves is_small chip_is_small));
+          doing = record {
+            now = later;
+            from = from;
+            stands = record {
+              same_thread = stands.same_thread;
+              same_local = refl;
+              alike = together.alike;
+            };
+            reaches = reaches;
+          };
+        }
+
+    -- The code of `Stop.at_instruction` goes on, or a line pends, or a handler starts.
+    pub instruction-steps :
+        (may : (cpu : Cpu Registers)
+          → Clobbers P (inner b facts stack spare) thumb_sp now.cpu cpu
+          → P.MayRun b.setting.image rights cpu)
+        → ((cpu after left : Cpu Registers)
+            → Clobbers P (inner b facts stack spare) thumb_sp now.cpu cpu
+            → P.Step b.setting.image rights cpu after
+            → Clobbers P (inner b facts stack spare) thumb_sp after left
+            → Reaches b facts stack spare origin from
+                (after_instruction P (inner b facts stack spare) now left))
+        → (accesses : List DeviceEvent) (t : XState b.rev) → XStep b.rev s accesses t
+        → After b s core contexts locals own
+            (Running b facts stack spare origin)
+            (λ _. ⊥)
+            accesses t
+    instruction-steps may next accesses t moved =
+        let can = may found was_clobbered in
+        let (empty, it) = beside can accesses t moved in
+        elim it [
+          | both_do after stepped together same_exc ↦ goes (
+              goes-on can stepped together same_exc (
+                next found after after was_clobbered (ran can {t = t} stepped together same_exc)
+                  (record {
+                    same_registers = refl;
+                    same_bytes = λ _ _. refl;
+                    has_bytes = is_small can {t = t} stepped together same_exc;
+                  })))
+          | chip_waits line raises same exc ↦ intervened empty (raised line raises same exc)
+          | chip_enters line entry ↦ intervened empty (taken line entry)
+        ]

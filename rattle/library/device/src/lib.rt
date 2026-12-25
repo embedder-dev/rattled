@@ -1,0 +1,152 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A chip's registers and its interrupt mask, for a program with no operating system.
+//!
+//! Each function is one of the chip's system calls (`logic/baremetal`), so its request and its reply are
+//! events of the trace, in order with every other call: a backend can't merge, split, reorder or drop one.
+//! Which registers exist, and what they answer, is the chip model's. A call to an address that it doesn't
+//! own runs, but the program's claim rules it out, as it does an access that the model refuses then.
+//!
+//! An access always gets its reply, so `read` and `write` are total. An interrupt handler calls `read_in_handler`
+//! and `write_in_handler`, since a program that says what `main` does at its registers has the log of `main`'s calls.
+//! The calls about the mask are partial, so that a handler, which is total, can't return with interrupts masked.
+//!
+//! Only this crate may declare these calls (`resolve`), and not `core`, which every Linux program links whole.
+
+#![targets("x86_64-linux", "thumbv8m.main-none")]
+
+mod raw {
+    #[system_call = "device_read"]
+    pub unsafe fn device_read(address: usize, size: usize) -> isize;
+
+    #[system_call = "device_write"]
+    pub unsafe fn device_write(address: usize, size: usize, value: usize) -> isize;
+
+    #[system_call = "mask_interrupts"]
+    pub unsafe fn mask_interrupts() -> isize;
+
+    #[system_call = "restore_interrupts"]
+    pub unsafe fn restore_interrupts(masked: usize) -> isize;
+}
+
+/// Reads `size` bytes, 1, 2 or 4, at `address`. The result is the value in two's complement, as an `i32`.
+#[unconfined]
+pub fn read(address: usize, size: usize) -> isize
+    requires may_pass { specs.may_pass "device_read" [ address, size ] ≡ true }
+    ensures { specs.Made (specs.request "device_read" [ address, size ]) result }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _. call_named "device_read") this-clauses run }
+
+    always io { specs.Own (specs.Appends (specs.request "device_read" [ address, size ]) io.old) io.log }
+    ensures io {
+        (it : specs.Appends (specs.request "device_read" [ address, size ]) io.old io.new)
+        × specs.Gave it.call result
+    }
+{
+    unsafe { raw::device_read(address, size) }
+}
+
+/// Writes `value`, which fits in `size` bytes, 1, 2 or 4, at `address`.
+#[unconfined]
+pub fn write(address: usize, size: usize, value: usize) -> isize
+    requires may_pass { specs.may_pass "device_write" [ address, size, value ] ≡ true }
+    ensures { specs.Made (specs.request "device_write" [ address, size, value ]) result }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _. call_named "device_write") this-clauses run }
+
+    always io {
+        specs.Own (specs.Appends (specs.request "device_write" [ address, size, value ]) io.old) io.log
+    }
+    ensures io {
+        (it : specs.Appends (specs.request "device_write" [ address, size, value ]) io.old io.new)
+        × specs.Gave it.call result
+    }
+{
+    unsafe { raw::device_write(address, size, value) }
+}
+
+/// `read`, for an interrupt handler, whose `#[interrupt]` attribute has to list the register. A function that the
+/// handler calls asks for it with this `requires`. Such a read isn't one of `main`'s calls, so no log has it.
+pub fn read_in_handler(address: usize, size: usize) -> isize
+    requires may_pass { specs.may_pass "device_read" [ address, size ] ≡ true }
+    requires may_access { MayAccess [ (address, size) ] this-call }
+    ensures { specs.Made (specs.request "device_read" [ address, size ]) result }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _. call_named "device_read") this-clauses run }
+{
+    unsafe { raw::device_read(address, size) }
+}
+
+/// `write`, for an interrupt handler, as `read_in_handler` is `read`.
+pub fn write_in_handler(address: usize, size: usize, value: usize) -> isize
+    requires may_pass { specs.may_pass "device_write" [ address, size, value ] ≡ true }
+    requires may_access { MayAccess [ (address, size) ] this-call }
+    ensures { specs.Made (specs.request "device_write" [ address, size, value ]) result }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _ _ _. call_named "device_write") this-clauses run }
+{
+    unsafe { raw::device_write(address, size, value) }
+}
+
+/// Masks interrupts, and gives whether they were masked before: 1 if so, else 0.
+#[partial]
+#[unconfined]
+pub fn mask_interrupts() -> isize
+    ensures { specs.Made (specs.request "mask_interrupts" []) result }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _. call_named "mask_interrupts") this-clauses run }
+
+    always io { specs.Own (specs.Appends (specs.request "mask_interrupts" []) io.old) io.log }
+    ensures io {
+        (it : specs.Appends (specs.request "mask_interrupts" []) io.old io.new) × specs.Gave it.call result
+    }
+{
+    unsafe { raw::mask_interrupts() }
+}
+
+/// `mask_interrupts`, with its promise that it gives 0 or 1, which a chip keeps. On any other answer it never
+/// returns. A critical section passes what it gives to `restore_interrupts`, and `specs.masked` states it.
+#[partial]
+#[unconfined]
+pub fn mask() -> usize
+    ensures { result ≤ 1 }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _. call_named "mask_interrupts") this-clauses run }
+
+    always io { specs.Own (specs.Appends (specs.request "mask_interrupts" []) io.old) io.log }
+    ensures io {
+        (it : specs.Appends (specs.request "mask_interrupts" []) io.old io.new) × specs.GaveWord it.call result
+    }
+{
+    let gave = mask_interrupts();
+    if gave == 0 {
+        0
+    } else if gave == 1 {
+        1
+    } else {
+        loop {}
+    }
+}
+
+/// Puts back what `mask_interrupts` gave, 0 or 1.
+#[partial]
+#[unconfined]
+pub fn restore_interrupts(masked: usize) -> isize
+    requires may_pass { specs.may_pass "restore_interrupts" [ masked ] ≡ true }
+    ensures { specs.Made (specs.request "restore_interrupts" [ masked ]) result }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _. call_named "restore_interrupts") this-clauses run }
+
+    always io { specs.Own (specs.Appends (specs.request "restore_interrupts" [ masked ]) io.old) io.log }
+    ensures io {
+        (it : specs.Appends (specs.request "restore_interrupts" [ masked ]) io.old io.new)
+        × specs.Gave it.call result
+    }
+{
+    unsafe { raw::restore_interrupts(masked) }
+}

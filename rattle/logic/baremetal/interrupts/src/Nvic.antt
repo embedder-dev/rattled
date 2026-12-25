@@ -1,0 +1,194 @@
+-- The NVIC of an Armv8-M core: which lines are enabled and at what priority, as the program's
+-- writes to its registers set them, and the machine that answers its registers for a chip model.
+-- Pending bits depend on the devices and on which handlers have started, so they live in the core
+-- (`Core.antt`). Lines are NVIC IRQ numbers; the NMI is a line whose code the chip picks.
+--
+-- Addresses are those of Armv8-M (PM0264 §4.2): ISER at 0xE000E100, ICER at 0xE000E180, ISPR at
+-- 0xE000E200, ICPR at 0xE000E280, IABR at 0xE000E300, IPR at 0xE000E400 and STIR at 0xE000EF00.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Machine use DeviceMachine, has_any, possible
+from native.Bool use eqb, leb, ltb
+from native.Nat use one-le-pow
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- What the chip tells the core about its NVIC.
+pub record NvicConfig : Type 0 where
+  pub lines : ℕ  -- external interrupts IRQ0 to IRQ(lines - 1)
+  pub priority_bits : ℕ  -- the implemented high bits of each 8-bit priority field
+  pub nmi : ℕ  -- the NMI's line in the chip's `raises`
+
+abbrev pub iser : ℕ
+iser = 3758153984
+
+abbrev pub icer : ℕ
+icer = 3758154112
+
+abbrev pub ispr : ℕ
+ispr = 3758154240
+
+abbrev pub icpr : ℕ
+icpr = 3758154368
+
+abbrev pub iabr : ℕ
+iabr = 3758154496
+
+abbrev pub ipr : ℕ
+ipr = 3758154752
+
+abbrev pub stir : ℕ
+stir = 3758157568
+
+abbrev pub bit : (value index : ℕ) → Bool
+bit value index = eqb (value / 2 ^ index % 2) 1
+
+-- One of a bank's 16 words, each with a bit for each of 32 lines.
+abbrev pub in_bank : (base address size : ℕ) → Bool
+in_bank base address size =
+    eqb size 4 && leb base address && ltb address (base + 64) && eqb (address % 4) 0
+
+-- The 496 priority bytes, a byte, halfword or word at a time.
+abbrev pub in_priorities : (address size : ℕ) → Bool
+in_priorities address size =
+    (eqb size 1 || eqb size 2 || eqb size 4)
+    && leb ipr address
+    && leb (address + size) (ipr + 496)
+    && eqb (address % size) 0
+
+abbrev pub nvic_owns : (address size : ℕ) → Bool
+nvic_owns address size =
+    in_bank iser address size
+    || in_bank icer address size
+    || in_bank ispr address size
+    || in_bank icpr address size
+    || in_bank iabr address size
+    || in_priorities address size
+    || (eqb address stir && eqb size 4)
+
+-- Whether a write of `value` to the bank at `base` has the line's bit set.
+abbrev pub hits : (base address size value line : ℕ) → Bool
+hits base address size value line =
+    eqb size 4 && eqb address (base + 4 * (line / 32)) && bit value (line % 32)
+
+mod _ (config : NvicConfig) where
+  abbrev pub is_line : ℕ → Bool
+  is_line line = ltb line config.lines
+
+  -- ISER sets a line's enable bit and ICER clears it. Bits of lines the chip lacks do nothing.
+  abbrev pub enable_after : Bool → DeviceEvent → (line : ℕ) → Bool
+  enable_after on (device_write address size value) line =
+      cond (is_line line && hits iser address size value line) true
+        (cond (is_line line && hits icer address size value line) false on)
+  enable_after on _ _ = on
+
+  abbrev pub enabled_from : Bool → List DeviceEvent → (line : ℕ) → Bool
+  enabled_from on [] _ = on
+  enabled_from on (event ∷ rest) line = enabled_from (enable_after on event line) rest line
+
+  -- Every line is disabled out of reset.
+  abbrev pub is_enabled : List DeviceEvent → (line : ℕ) → Bool
+  is_enabled devices line = enabled_from false devices line
+
+  -- A priority field keeps only its implemented high bits.
+  abbrev pub implemented : ℕ → ℕ
+  implemented field = field - field % 2 ^ (8 - config.priority_bits)
+
+  -- A write that covers the line's byte of IPR sets its priority.
+  abbrev pub priority_after : ℕ → DeviceEvent → (line : ℕ) → ℕ
+  priority_after old (device_write address size value) line =
+      cond
+        (is_line line
+          && in_priorities address size
+          && leb address (ipr + line)
+          && ltb (ipr + line) (address + size))
+        (implemented (value / 256 ^ (ipr + line - address) % 256)) old
+  priority_after old _ _ = old
+
+  abbrev pub priority_from : ℕ → List DeviceEvent → (line : ℕ) → ℕ
+  priority_from old [] _ = old
+  priority_from old (event ∷ rest) line = priority_from (priority_after old event line) rest line
+
+  -- Every priority is 0, the highest, out of reset.
+  abbrev pub priority : List DeviceEvent → (line : ℕ) → ℕ
+  priority devices line = priority_from 0 devices line
+
+  -- ISPR and STIR make a line pending, and ICPR makes it not pending.
+  abbrev pub pends : DeviceEvent → (line : ℕ) → Bool
+  pends (device_write address size value) line =
+      is_line line
+      && (hits ispr address size value line
+          || (eqb address stir && eqb size 4 && eqb (value % 512) line))
+  pends _ _ = false
+
+  abbrev pub unpends : DeviceEvent → (line : ℕ) → Bool
+  unpends (device_write address size value) line = is_line line && hits icpr address size value line
+  unpends _ _ = false
+
+  -- A write that pends a line and one that clears it can't be the same write.
+  abbrev pub pending_after : (ℕ → Bool) → DeviceEvent → ℕ → Bool
+  pending_after pending event line =
+      cond (pends event line) true (cond (unpends event line) false (pending line))
+
+  abbrev pub pending_from : (ℕ → Bool) → List DeviceEvent → ℕ → Bool
+  pending_from pending [] = pending
+  pending_from pending (event ∷ rest) = pending_from (pending_after pending event) rest
+
+  -- The machine that answers the NVIC's registers. Its writes are always accepted, since the
+  -- core reads their effect from the trace with the functions above. Its reads may answer
+  -- anything: a program can't learn more from them than the core's state allows, so this
+  -- over-approximates the registers and is sound. A chip model joins it with its peripherals.
+  abbrev pub nvic_after : Unit {0} → DeviceEvent → List (Unit {0})
+  nvic_after _ (device_read address size _) = cond (nvic_owns address size) [ tt ] []
+  nvic_after _ (device_write address size _) = cond (nvic_owns address size) [ tt ] []
+  nvic_after _ _ = [ tt ]
+
+  pub nvic_answers : (state : Unit {0}) (address size : ℕ)
+      → nvic_owns address size ≡ true
+      → false ≡ false
+      → (value : ℕ) × (value < 256 ^ size)
+        × (has_any (nvic_after state (device_read address size value)) ≡ true)
+  nvic_answers _ address size owned _ = (0, one-le-pow size 256 omega, rw owned refl)
+
+  abbrev pub nvic_machine : DeviceMachine
+  nvic_machine = record {
+    State = Unit {0};
+    reset = [ tt ];
+    reset_any = refl;
+    owns = nvic_owns;
+    after = nvic_after;
+    refuses = λ _ _ _. false;
+    refuses_write = λ _ _ _ _. false;
+    answers = nvic_answers;
+    raises = λ _ _. false;
+  }
+
+-- How urgent a context is. The NMI preempts everything, a configured priority preempts the
+-- higher numbers and thread mode, and thread mode preempts nothing.
+pub data Level : Type 0 where
+  nmi_level : Level
+  configured : ℕ → Level
+  thread_level : Level
+
+-- Only a strictly higher level preempts, so a handler is never preempted by one of its own level.
+abbrev pub preempts : Level → Level → Bool
+preempts nmi_level nmi_level = false
+preempts nmi_level _ = true
+preempts (configured new) (configured now) = ltb new now
+preempts (configured _) thread_level = true
+preempts _ _ = false
+
+abbrev pub level_of : NvicConfig → List DeviceEvent → (line : ℕ) → Level
+level_of config devices line =
+    cond (eqb line config.nmi) nmi_level (configured (priority config devices line))
+
+-- A machine's lines, as the core reads them: a line may be asserted after a trace if any state the
+-- trace may have left the machine in asserts it.
+abbrev pub any_raises : (machine : DeviceMachine) → List machine.State → (line : ℕ) → Bool
+any_raises machine [] _ = false
+any_raises machine (state ∷ rest) line = machine.raises state line || any_raises machine rest line
+
+abbrev pub raises_of_machine : (machine : DeviceMachine) → List DeviceEvent → (line : ℕ) → Bool
+raises_of_machine machine devices line = any_raises machine (possible machine devices) line

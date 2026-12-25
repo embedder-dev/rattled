@@ -1,0 +1,194 @@
+-- `Reaches` (`RattleFunction.Simulation`) for code that an interrupt may preempt before any of its
+-- instructions. The processor stacks a frame below the stack pointer, and the handler's code runs
+-- below that, so when the code goes on, its registers and the stack from `sp` up are as they were,
+-- and every byte below `sp` may be anything (`Clobbers`). `Reaches` fixes those bytes, and a later
+-- instruction that lowers `sp` makes them live again, so it can't say what the code does then.
+--
+-- So here an instruction runs from every state that a handler may leave, it reads nothing below
+-- `sp` (`live_rights`), and nothing of MIR's lies there (`IsShielded`).
+--
+-- What handlers do to memory that they share with the code isn't here. As with threads, the code
+-- finds it only where it synchronizes (`Synchronizes`): an atomic access or a routine.
+--
+-- Bare metal has no cache of instances and no thread locals, so `by_cache` and `by_finding` are
+-- left out.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, on_memory
+from RattleFunction.Agreement use lies_on, own_part
+from RattleFunction.Operations use
+    HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
+    perform_atomic, perform_local_on, resumed, routine_result_on, touched_after
+from RattleFunction.Processor use
+    Access, Cpu, Processor, Rights, Routine, Setting, atomic, overflow, panic, plain, program_in
+from RattleFunction.Simulation use
+    Executes, InSync, IsAt, IsCall, IsReturn, IsValid, State, Synchronizes, after_instruction,
+    after_step
+from RattleFunction.Operations use is_readable, is_writable
+from RattleInstances.Thread use ThreadStep
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use stack_overflow, table_overflow
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The stack below `sp`, which a handler may overwrite.
+abbrev pub is_dead_below : Setting → (sp address : ℕ) → Bool
+is_dead_below setting sp address = leb setting.stack.start address && ltb address sp
+
+-- `sp` is in the stack with `spare` bytes below it for handlers, and each of the thread's blocks
+-- there lies from `sp` up.
+pub record IsShieldedOver (setting : Setting) (spare : ℕ) (memory : Memory) (sp : ℕ) : Type 0 where
+  pub above : setting.stack.start + spare ≤ sp
+  pub below : sp ≤ end_of setting.stack
+  pub blocks : (id : BlockId) (block : Block)
+      → own_part setting memory id ≡ some block
+      → lies_on (range sp (end_of setting.stack - sp)) block.addresses ≡ true
+
+abbrev pub IsShieldedAt : Setting → Memory → (sp : ℕ) → Type 0
+IsShieldedAt setting = IsShieldedOver setting 0
+
+pub shielded_at : {setting : Setting} {spare : ℕ} {memory : Memory} {sp : ℕ}
+    → IsShieldedOver setting spare memory sp
+    → IsShieldedAt setting memory sp
+shielded_at it = record { above = omega only it.above; below = it.below; blocks = it.blocks }
+
+mod _ (processor : Processor) (setting : Setting) (sp_of : processor.Registers → ℕ) where
+  abbrev pub is_dead : processor.Registers → (address : ℕ) → Bool
+  is_dead registers = is_dead_below setting (sp_of registers)
+
+  -- What the processor may be when a handler returns to it.
+  pub record Clobbers (before after : Cpu processor.Registers) : Type 0 where
+    pub same_registers : after.registers ≡ before.registers
+    pub same_bytes : (address : ℕ)
+        → is_dead before.registers address ≡ false
+        → after.bytes address ≡ before.bytes address
+    pub has_bytes : (address : ℕ) → after.bytes address < 256
+
+  abbrev pub live_rights : State processor → Rights
+  live_rights now =
+      plain
+        (λ address.
+          not (is_dead now.cpu.registers address)
+          && is_readable setting now.memory now.touched address)
+        (is_writable setting now.memory now.touched)
+
+  -- `Executes`, from whatever state a handler leaves.
+  abbrev pub ExecutesAnyway :
+      Rights → State processor → (Cpu processor.Registers → Type 0) → Type 0
+  ExecutesAnyway rights now Then =
+      (cpu : Cpu processor.Registers)
+      → Clobbers now.cpu cpu
+      → Executes processor setting rights (record now { cpu = cpu }) Then
+
+  -- The code always leaves `spare` bytes of the stack below `sp`.
+  mod _ (spare : ℕ) where
+    abbrev pub IsShielded : State processor → Type 0
+    IsShielded now = IsShieldedOver setting spare now.memory (sp_of now.cpu.registers)
+
+    pub data ReachesAnyway (Goal : State processor → Type 0) : State processor → Type 0 where
+      arrives : {now : State processor} → Goal now → ReachesAnyway Goal now
+      faults : {now : State processor} → HasFaulted now.thread → ReachesAnyway Goal now
+      panics : {now : State processor}
+          → IsShielded now
+          → IsAt processor setting panic now
+          → IsPanicking now.thread
+          → ReachesAnyway Goal now
+      aborts : {now : State processor}
+          → IsAt processor setting overflow now
+          → IsOverflowing now.thread
+            ⊎ (runs_out now.thread ≡ some stack_overflow)
+            ⊎ (runs_out now.thread ≡ some table_overflow)
+          → ReachesAnyway Goal now
+      assumes : {now : State processor}
+          → (IsValid processor setting now → ReachesAnyway Goal now)
+          → ReachesAnyway Goal now
+      -- A handler may run before the instruction, and again before what comes after it.
+      by_instruction : {now : State processor}
+          → IsShielded now
+          → ((cpu : Cpu processor.Registers)
+              → Clobbers now.cpu cpu
+              → processor.MayRun setting.image (live_rights now) cpu)
+          → ((cpu after : Cpu processor.Registers)
+              → Clobbers now.cpu cpu
+              → processor.Step setting.image (live_rights now) cpu after
+              → IsShielded (after_instruction processor setting now after))
+          → ((cpu after left : Cpu processor.Registers)
+              → Clobbers now.cpu cpu
+              → processor.Step setting.image (live_rights now) cpu after
+              → Clobbers after left
+              → ReachesAnyway Goal (after_instruction processor setting now left))
+          → ReachesAnyway Goal now
+      by_step : {now : State processor} {thread : Thread}
+          → ThreadStep (program_in setting) now.thread thread
+          → ReachesAnyway Goal (after_step processor setting now thread now.memory)
+          → ReachesAnyway Goal now
+      by_memory :
+          {now : State processor} {o : MemoryOp} {next : MemoryAnswer o → Computation}
+          {callers : List Caller}
+          → now.thread ≡ at_builtin (on_memory o) next callers
+          → (choice : MemoryChoice o) → IsLocal setting now.memory o choice
+          → ((skipped : ℕ)
+              → ¬ (perform_local_on processor.target now.memory o choice skipped ≡ impossible))
+          → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+              → perform_local_on processor.target now.memory o choice skipped ≡ done (answer, memory)
+              → ReachesAnyway Goal (
+                  record (after_step processor setting now (resumed (next answer) callers) memory) {
+                    touched = touched_after (plain_access o answer) now.touched;
+                  }))
+          → ReachesAnyway Goal now
+      -- A handler may run after the thread synchronizes and before the access.
+      by_atomic : {now : State processor} {access : Access}
+          → IsShielded now
+          → IsAtomic setting now.memory now.thread access
+          → InSync processor setting now
+          → ((before : State processor) (thread : Thread) (memory : Memory)
+              → Synchronizes processor setting now before
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → ExecutesAnyway
+                  (atomic access)
+                  before
+                  λ cpu. InSync processor setting (record before { memory = memory; cpu = cpu }))
+          → ((before after : State processor) (thread : Thread) (memory : Memory)
+                (cpu left : Cpu processor.Registers)
+              → Synchronizes processor setting now before
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → Clobbers before.cpu cpu
+              → processor.Step setting.image (atomic access) cpu left
+              → Synchronizes processor setting
+                  (after_instruction processor setting
+                    (after_step processor setting before thread memory) left)
+                  after
+              → ReachesAnyway Goal after)
+          → ReachesAnyway Goal now
+      -- `IsReturn` says nothing of the bytes below the call's frame, so a handler may have run
+      -- before, in or after the routine.
+      by_routine :
+          {now : State processor} {o : Builtin} {next : BuiltinAnswer o → Computation}
+          {callers : List Caller} {routine : Routine} {arguments : List Value}
+          → IsShielded now
+          → now.thread ≡ at_builtin o next callers
+          → IsRoutine o routine arguments
+          → IsCall processor setting routine arguments now
+          → ((answer : BuiltinAnswer o) (later : State processor)
+              → IsReturn processor setting routine arguments now
+                  (routine_result_on processor.target o answer) later
+              → ReachesAnyway Goal (
+                  record
+                    (after_step processor setting now (resumed (next answer) callers) later.memory)
+                    {
+                      cpu = later.cpu;
+                      tables = later.tables;
+                      touched = [];
+                    }))
+          → ReachesAnyway Goal now

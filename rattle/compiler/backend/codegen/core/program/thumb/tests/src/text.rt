@@ -1,0 +1,184 @@
+use base::ItemId;
+use cm_backend::listing::{Callee, Service};
+use cm_backend::{Compiled, Listing, Op, Register};
+use cm_program::Entry;
+use cm_program_thumb::text::{address_of, lay_text, settles, Text};
+use link_baremetal_start::{Settings, PANIC, SIZE};
+use mir::Ty;
+
+const BASE: u64 = 0x0000_0408;
+
+fn function(listing: Listing, calls: &[u64]) -> Compiled {
+    Compiled {
+        listing,
+        depth: 0,
+        frame_size: 0,
+        calls: calls.iter().map(|id| Callee::Function(ItemId::from_bits(*id))).collect(),
+    }
+}
+
+/// `main` (7) calls `9`, which returns, and `9` is listed first.
+fn program() -> (Vec<Compiled>, Vec<Entry>) {
+    let mut callee = Listing::new();
+    callee.emit(Op::Return);
+    let mut main = Listing::new();
+    main.emit(Op::Constant(Register::R0, 1));
+    main.emit(Op::Call(ItemId::from_bits(9), Ty::Unit));
+    main.emit(Op::Return);
+    (
+        vec![function(callee, &[]), function(main, &[9])],
+        vec![
+            Entry { id: 9, frame: 0, calls: vec![] },
+            Entry { id: 7, frame: 0, calls: vec![9] },
+        ],
+    )
+}
+
+fn provisional() -> Settings {
+    Settings { stack_top: 0, load: 0, data_start: 0, data_end: 0, bss: 0, bss_end: 0, main: 0, hook: 0, mask: 0 }
+}
+
+/// What a linker would find from `text`: `.data` and the rest after it in flash and in RAM, and
+/// `main` where `text` put it.
+fn found(text: &Text, entries: &[Entry], ram: u64) -> Settings {
+    let end = *text.program.at.last().and_then(|row| row.last()).unwrap_or(&text.start.at[SIZE]);
+    Settings {
+        stack_top: ram + 0x1_0000,
+        load: (end + 7) / 8 * 8,
+        data_start: ram,
+        data_end: ram + 16,
+        bss: ram + 16,
+        bss_end: ram + 64,
+        main: address_of(text, entries, 7),
+        hook: text.start.at[PANIC],
+        mask: text.code,
+    }
+}
+
+fn settle(ram: u64) -> (Text, Settings) {
+    let (functions, entries) = program();
+    let mut text = lay_text(BASE, &provisional(), None, &functions, &entries, &[]).unwrap();
+    for _ in 0..4 {
+        let settings = found(&text, &entries, ram);
+        let again = lay_text(BASE, &settings, None, &functions, &entries, &[]).unwrap();
+        if settles(&text, &again) {
+            return (again, settings);
+        }
+        text = again;
+    }
+    panic!("no fixed point");
+}
+
+fn check(text: &Text, settings: &Settings) {
+    let (functions, entries) = program();
+    assert_eq!(text.start.at[0], BASE);
+    assert_eq!(text.start.bytes.len() as u64, text.start.at[SIZE] - BASE);
+    assert_eq!(text.routines, ROUTINES);
+    assert_eq!(text.program.starts[0], text.start.at[SIZE] + ROUTINES.len() as u64);
+    let bytes = text.bytes();
+    assert_eq!(BASE + bytes.len() as u64, text.program.starts[0] + text.program.bytes.len() as u64);
+    assert_eq!(settings.main, text.program.starts[1]);
+    assert_eq!(text.program.placements.len(), functions.len());
+    let again = lay_text(BASE, settings, None, &functions, &entries, &[]).unwrap();
+    assert!(settles(text, &again));
+    assert_eq!(again.start.bytes, text.start.bytes);
+    assert_eq!(again.program.bytes, text.program.bytes);
+}
+
+#[test]
+fn the_functions_follow_the_start_code() {
+    let (text, settings) = settle(0x2000_0000);
+    check(&text, &settings);
+}
+
+#[test]
+fn small_addresses_settle_too() {
+    let (text, settings) = settle(0x8000);
+    check(&text, &settings);
+}
+
+#[test]
+fn a_changed_start_code_does_not_settle() {
+    let (functions, entries) = program();
+    let small = lay_text(BASE, &provisional(), None, &functions, &entries, &[]).unwrap();
+    let mut large = provisional();
+    large.stack_top = 0x2001_0000;
+    large.data_start = 0x2000_0000;
+    large.data_end = 0x2000_0010;
+    let moved = lay_text(BASE, &large, None, &functions, &entries, &[]).unwrap();
+    assert!(moved.start.at[SIZE] > small.start.at[SIZE]);
+    assert!(!settles(&small, &moved));
+}
+
+/// What the routines assembled to, and ran on QEMU, in
+/// `runtime/baremetal/routines/tests/src/Bytes.antt`: `mask_interrupts`, `restore_interrupts`,
+/// `device_read`, then `device_write`.
+const ROUTINES: [u8; 210] = [
+    239, 243, 16, 140, 205, 248, 4, 192, 114, 182, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1,
+    12, 96, 71, 221, 248, 4, 192, 140, 243, 16, 136, 64, 242, 0, 12, 205, 248, 8, 192, 221, 248,
+    0, 192, 13, 241, 4, 13, 76, 240, 1, 12, 96, 71, 221, 248, 8, 192, 188, 241, 1, 15, 0, 240,
+    10, 128, 188, 241, 2, 15, 0, 240, 12, 128, 221, 248, 4, 192, 220, 248, 0, 192, 0, 240, 10,
+    184, 221, 248, 4, 192, 156, 248, 0, 192, 0, 240, 4, 184, 221, 248, 4, 192, 188, 248, 0, 192,
+    205, 248, 12, 192, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1, 12, 96, 71, 205, 248, 16,
+    0, 221, 248, 12, 0, 221, 248, 8, 192, 188, 241, 1, 15, 0, 240, 10, 128, 188, 241, 2, 15, 0,
+    240, 12, 128, 221, 248, 4, 192, 204, 248, 0, 0, 0, 240, 10, 184, 221, 248, 4, 192, 140, 248,
+    0, 0, 0, 240, 4, 184, 221, 248, 4, 192, 172, 248, 0, 0, 221, 248, 16, 0, 64, 242, 0, 12,
+    205, 248, 16, 192, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1, 12, 96, 71,
+];
+
+/// Where the `B.W` that ends the call at `end` goes, in `.text` from `BASE`.
+fn call_target(bytes: &[u8], end: u64) -> u64 {
+    let pc = end - 4;
+    let at = (pc - BASE) as usize;
+    let first = bytes[at] as u64 | (bytes[at + 1] as u64) << 8;
+    let second = bytes[at + 2] as u64 | (bytes[at + 3] as u64) << 8;
+    let s = (first >> 10) & 1;
+    let i1 = 1 - (((second >> 13) & 1) ^ s);
+    let i2 = 1 - (((second >> 11) & 1) ^ s);
+    let offset = s << 24 | i1 << 23 | i2 << 22 | (first & 0x3ff) << 12 | (second & 0x7ff) << 1;
+    let signed = if s == 1 { offset as i64 - (1 << 25) } else { offset as i64 };
+    (pc as i64 + 4 + signed) as u64
+}
+
+#[test]
+fn masking_and_restoring_call_the_routines_after_the_start_code() {
+    let (mut functions, entries) = program();
+    let mut masks = Listing::new();
+    masks.emit(Op::CallService(Service::MaskInterrupts));
+    masks.emit(Op::CallService(Service::RestoreInterrupts));
+    masks.emit(Op::Return);
+    functions[0] = function(masks, &[]);
+    let text = lay_text(BASE, &provisional(), None, &functions, &entries, &[]).unwrap();
+    let routines = text.start.at[SIZE];
+    assert_eq!(text.routines, ROUTINES);
+    let bytes = text.bytes();
+    let calls = &text.program.placements[0];
+    assert_eq!(call_target(&bytes, calls[0].end), routines);
+    assert_eq!(call_target(&bytes, calls[1].end), routines + 24);
+}
+
+#[test]
+fn device_reads_and_writes_call_the_routines_after_the_interrupt_ones() {
+    let (mut functions, entries) = program();
+    let mut accesses = Listing::new();
+    accesses.emit(Op::CallService(Service::DeviceRead));
+    accesses.emit(Op::CallService(Service::DeviceWrite));
+    accesses.emit(Op::Return);
+    functions[0] = function(accesses, &[]);
+    let text = lay_text(BASE, &provisional(), None, &functions, &entries, &[]).unwrap();
+    let routines = text.start.at[SIZE];
+    let bytes = text.bytes();
+    let calls = &text.program.placements[0];
+    assert_eq!(call_target(&bytes, calls[0].end), routines + 54);
+    assert_eq!(call_target(&bytes, calls[1].end), routines + 124);
+}
+
+#[test]
+fn a_report_has_no_routine_yet_and_is_refused() {
+    let (mut functions, entries) = program();
+    let mut calls = Listing::new();
+    calls.emit(Op::CallService(Service::Report));
+    calls.emit(Op::Return);
+    functions[0] = function(calls, &[]);
+    assert!(lay_text(BASE, &provisional(), None, &functions, &entries, &[]).is_none());
+}

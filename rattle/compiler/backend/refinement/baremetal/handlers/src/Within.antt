@@ -1,0 +1,75 @@
+-- What the shared core is to prove of a function whose code an interrupt may preempt: `Within`'s
+-- statement, over `ReachesAnyway`. It is the stronger one: with no handler, nothing is clobbered.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use ReachesAnyway
+from RattleBaremetalStack.Frames use Covers, Frames, contains
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit, routine_of
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use State
+from RattleLanguage.Syntax use FunctionId
+from std.Bool use true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Below what the callee needs, and so below `sp`, the stack has `spare` bytes more, for handlers.
+abbrev pub HasRoomOver : (processor : Processor) (setting : Setting)
+    (sp_of : processor.Registers → ℕ) (spare : ℕ) (need : FunctionId → ℕ)
+    → CallSite → State processor → Type 0
+HasRoomOver processor setting sp_of spare need site now =
+    (setting.stack.start + spare + need site.callee.id
+      ≤ processor.frame_top setting (routine_of site) site.arguments now.cpu)
+    × (setting.stack.start + spare ≤ sp_of now.cpu.registers)
+
+-- `CallsWithin`, with that room.
+abbrev pub CallsOver : (processor : Processor) (setting : Setting) (sp_of : processor.Registers → ℕ)
+    (spare : ℕ) (frames : Frames) (need : FunctionId → ℕ) (caller : FunctionId)
+    → (Then : State processor → Type 0) → State processor → Type 0
+CallsOver processor setting sp_of spare frames need caller Then start =
+    (site : CallSite) × IsEntry processor setting site start
+    × HasRoomOver processor setting sp_of spare need site start
+    × (contains (frames.calls caller) site.callee.id ≡ true)
+    × ((after : State processor) → IsExit processor setting site start after → Then after)
+
+mod _ (processor : Processor) (setting : Setting) (sp_of : processor.Registers → ℕ) (spare : ℕ)
+    where
+  mod _ (frames : Frames) (need : FunctionId → ℕ) where
+    pub record SimulationAnyway (caller : FunctionId) (start : State processor)
+        (Done : State processor → Type 0) : Type 1 where
+      pub Invariant : State processor → Type 0
+      pub at_start : Invariant start
+      pub is_kept : (now : State processor)
+          → Invariant now
+          → ReachesAnyway processor setting sp_of spare
+              (λ next.
+                Done next
+                ⊎ (BothMoved processor setting now next
+                    × (Invariant next
+                      ⊎ CallsOver processor setting sp_of spare frames need caller Invariant next)))
+              now
+
+    abbrev pub ImplementsAnyway : FunctionId → Type 1
+    ImplementsAnyway id =
+        (site : CallSite) (start : State processor)
+        → site.callee.id ≡ id
+        → IsEntry processor setting site start
+        → HasRoomOver processor setting sp_of spare need site start
+        → SimulationAnyway id start (IsExit processor setting site start)
+
+  -- The simulation of a whole context, `main`'s or a handler's, once its functions are composed.
+  pub record WholeAnyway (start : State processor) (Done : State processor → Type 0) : Type 1 where
+    pub Invariant : State processor → Type 0
+    pub at_start : Invariant start
+    pub is_kept : (now : State processor)
+        → Invariant now
+        → ReachesAnyway processor setting sp_of spare
+            (λ next. Done next ⊎ (BothMoved processor setting now next × Invariant next)) now
+
+-- For any amounts that cover the frames that the core reported, and whatever is to be spared.
+abbrev pub CoreImplementsAnyway : (processor : Processor) (setting : Setting)
+    (sp_of : processor.Registers → ℕ) (frames : Frames)
+    → Type 1
+CoreImplementsAnyway processor setting sp_of frames =
+    (spare : ℕ) (need : FunctionId → ℕ)
+    → Covers frames need
+    → (f : FunctionId) → ImplementsAnyway processor setting sp_of spare frames need f

@@ -14,7 +14,8 @@ from Rattle.specializer.specs.Internal.Terms.Meaning use
 from Rattle.specializer.specs.Internal.Terms.Steps use Grows, IsOwnType
 from Rattle.specializer.specs.Internal.Terms.Table use HasKind, IsGraph, IsTable, graph_of
 from Rattle.specializer.specs.Lemmas.Building use scalar_layout
-from Rattle.specializer.specs.Lemmas.Terms.Growing use can_still_use, still_mean, still_reads
+from Rattle.specializer.specs.Lemmas.Terms.Growing use
+    can_still_use, on_declared, still_mean, still_reads
 from Rattle.specializer.specs.Lemmas.Terms.Kinds use kind_of_value
 from Rattle.specializer.specs.Lemmas.Terms.Lists use is_there, map_alike
 from Rattle.specializer.specs.Lemmas.Terms.Meanings use as_valued, closed_holds, meant_by_values
@@ -44,6 +45,7 @@ from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleLanguage.Target use Target
 
 pub own_lasts : {declarations : Declarations} {old new : Terms} (generics : Mir.Generics)
     → Grows old new × (new.own ≡ old.own)
@@ -51,7 +53,7 @@ pub own_lasts : {declarations : Declarations} {old new : Terms} (generics : Mir.
     → HasOwn declarations new generics
 own_lasts {declarations} generics (grows, same) (reads, shut) =
     rw same (λ p. still_reads grows.graph declarations generics _ (reads p),
-      λ p. (still_mean grows.graph (shut p).0,
+      λ p. (rw grows.target (still_mean grows.graph (shut p).0),
         λ term listed. can_still_use declarations term grows ((shut p).1 term listed)))
 
 pub own_inside : {declarations : Declarations} (terms : Terms) (generics : Mir.Generics)
@@ -70,8 +72,8 @@ IsLaidIn declarations scope graph term =
     × (is_some (layout_of declarations own) ≡ true)
 
 -- A term that is a type has a type as its value.
-pub typed_value : {graph : Graph} (scope : Scope) (term : ℕ) (value : Concrete)
-    → IsGraph graph
+pub typed_value : {target : Target} {graph : Graph} (scope : Scope) (term : ℕ) (value : Concrete)
+    → IsGraph target graph
     → HasKind graph term (λ kind. is_type kind ≡ true)
     → meant scope graph term ≡ some (of_value value)
     → is_type (kind_of_value value) ≡ true
@@ -86,7 +88,7 @@ typed_value {graph} scope term value is_graph (head, there, typed) means =
         → is_type kind ≡ true
         → combined scope (record head { kind = kind }) values ≡ some (of_value value)
         → is_type (kind_of_value value) ≡ true
-    by_kind _ Kind.Scalar _ p = rw (scalar_form head.payload value p).1 refl
+    by_kind _ Kind.Scalar _ p = rw (scalar_form {target = scope.target} head.payload value p).1 refl
     by_kind [] Kind.MaybeUninit _ never = absurd (none-ne-some _ never)
     by_kind (inner ∷ _) Kind.MaybeUninit _ p =
         let same : maybe_uninit_of inner ≡ value = cc only p in rw (← same) refl
@@ -102,7 +104,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
   abbrev graph : Graph
   graph = graph_of terms
 
-  mod _ {scope : Scope} (environment : Environment)
+  mod _ {scope : Scope} (on : scope.target ≡ declarations.target) (environment : Environment)
       (means : Mean scope graph terms.own (map valued environment)) where
     pub type_value : (ty : Ty) (term : ℕ)
         → IsOwnType terms.own ty term
@@ -110,6 +112,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
     type_value ty term is =
         ap (λ it. bind it as_value) (own_type_means terms table environment means ty term is).1
         ∙ as_valued _
+        ∙ ap (λ to. concrete_type to environment (ty_of ty)) on
 
     pub own_value :
         all is_some environment ≡ true
@@ -177,14 +180,16 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         all_mapped test (first ∷ rest) each =
             rw (each first (inl refl)) (all_mapped test rest λ ty p. each ty (inr p))
 
-  pub scalar_is_laid_in : (scope : Scope) (term : ℕ) (ty : Mir.Ty)
+  pub scalar_is_laid_in : (scope : Scope) → scope.target ≡ declarations.target
+      → (term : ℕ) (ty : Mir.Ty)
       → get_elem? scalars term ≡ some ty
       → IsLaidIn declarations scope graph term
-  scalar_is_laid_in scope term ty found =
-      let (own, is, laid) = scalar_layout declarations table.lists.is_for_x86 term ty found in
+  scalar_is_laid_in scope on term ty found =
+      let (own, is, laid) = scalar_layout declarations term ty found in
       (own,
         ap (λ it. bind it as_value) (scalar_means terms table scope term ty found).1
           ∙ as_valued _
+          ∙ ap (λ to. concrete_type to [] ty) on
           ∙ is,
         laid)
 
@@ -219,8 +224,12 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
             (all (λ ty. is_some (type_layout context ty)) (f.result ∷ Mir.local_types f))
             starts.has_layouts in
         let empty = λ (p : count ≡ 0). is_empty arguments (counted ∙ p) in
-        let shut : count ≡ 0 → Mean closed graph terms.own (map valued environment) =
-          λ p. rw (← is, empty p) (has.1 p).0 in
+        let shut : count ≡ 0 → Mean (closed declarations.target) graph terms.own (map valued environment) =
+          λ p. rw (← is, empty p) (
+            on_declared table
+              (λ it. Mean (closed it) graph terms.own
+                (map valued (terms_at declarations declarations.limits.max_type_depth f.generics [])))
+              (has.1 p).0) in
         let reads : Mean (scope_at declarations declarations.limits.max_type_depth arguments) graph
             terms.own (map valued environment) =
           by_test (eqb count 0)
@@ -229,7 +238,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
               record {
                 are_in = (shut p).are_in;
                 each =
-                    map_alike _ (meant closed graph) terms.own (λ term listed.
+                    map_alike _ (meant (closed declarations.target) graph) terms.own (λ term listed.
                       let (_, means) = is_there _ ((has.1 p).1 term listed).0.means in
                       closed_holds _ graph term means ∙ sym means)
                     ∙ (shut p).each;

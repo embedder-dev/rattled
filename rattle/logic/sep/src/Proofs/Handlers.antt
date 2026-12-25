@@ -1,0 +1,83 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What proofs need about `guarantees/src/Handlers.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Platform use Event, calls_in, replied, requested
+from RattleGuarantees.Handlers use Apart, IsHandledEvent, KeptOf, Registers
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+none_there : (place : ℕ) (register : ℕ × ℕ) → ¬ (get_elem? {A = ℕ × ℕ} [] place ≡ some register)
+none_there zero _ e = cc only e
+none_there (suc _) _ e = cc only e
+
+mod _ (registers : Registers) where
+  pub keeps_all : (trace : List Event) → KeptOf registers trace trace
+  keeps_all [] = refl
+  keeps_all (_ ∷ rest) = inl (rest, refl, keeps_all rest)
+
+  mod _ (last : Event) where
+    pub keeps_last : (trace kept : List Event)
+        → KeptOf registers trace kept
+        → KeptOf registers (trace ++ [ last ]) (kept ++ [ last ])
+    keeps_last [] _ e = inl ([], ap (λ (it : List Event). it ++ [ last ]) e, refl)
+    keeps_last (_ ∷ trace) _ (inl (rest, e, kept)) =
+        inl
+          (rest ++ [ last ], ap (λ (it : List Event). it ++ [ last ]) e, keeps_last trace rest kept)
+    keeps_last (_ ∷ trace) kept (inr (handled, rest)) = inr (handled, keeps_last trace kept rest)
+
+    pub leaves_last :
+        IsHandledEvent registers last
+        → (trace kept : List Event) → KeptOf registers trace kept
+        → KeptOf registers (trace ++ [ last ]) kept
+    leaves_last handled [] _ e = inr (handled, e)
+    leaves_last handled (_ ∷ trace) _ (inl (rest, e, kept)) =
+        inl (rest, e, leaves_last handled trace rest kept)
+    leaves_last handled (_ ∷ trace) kept (inr (one, rest)) =
+        inr (one, leaves_last handled trace kept rest)
+
+  -- Without a handler, the claim leaves nothing out.
+  mod _ (none_declared : registers ≡ []) where
+    never_handled : (event : Event) → ¬ (IsHandledEvent registers event)
+    never_handled (requested _ _) (_, _, place, register, _, found, _) = absurd (
+        none_there place register (
+          subst (λ (these : Registers). get_elem? these place ≡ some register) none_declared found))
+    never_handled (replied _ _) (_, _, place, register, _, found, _) = absurd (
+        none_there place register (
+          subst (λ (these : Registers). get_elem? these place ≡ some register) none_declared found))
+    never_handled _ never = never
+
+    pub all_kept : (trace kept : List Event) → KeptOf registers trace kept → kept ≡ trace
+    all_kept [] _ e = e
+    all_kept (event ∷ trace) _ (inl (rest, e, kept)) =
+        e ∙ ap (λ (it : List Event). event ∷ it) (all_kept trace rest kept)
+    all_kept (event ∷ _) _ (inr (handled, _)) = absurd (never_handled event handled)
+
+    pub nothing_apart {κ} : {Holds : List Event → Type κ} (trace : List Event)
+        → Apart registers Holds trace
+        → Holds trace
+    nothing_apart {Holds} trace (kept, is_kept, holds) =
+        subst Holds (all_kept trace kept is_kept) holds
+
+-- A claim reads only the system calls of a trace.
+pub kept_calls : (registers : Registers) (trace kept : List Event)
+    → KeptOf registers trace kept
+    → KeptOf registers (calls_in trace) (calls_in kept)
+kept_calls _ [] _ e = ap calls_in e
+kept_calls registers (requested thread call ∷ trace) _ (inl (rest, e, kept)) =
+    inl (calls_in rest, ap calls_in e, kept_calls registers trace rest kept)
+kept_calls registers (requested _ _ ∷ trace) kept (inr (handled, rest)) =
+    inr (handled, kept_calls registers trace kept rest)
+kept_calls registers (replied thread call ∷ trace) _ (inl (rest, e, kept)) =
+    inl (calls_in rest, ap calls_in e, kept_calls registers trace rest kept)
+kept_calls registers (replied _ _ ∷ trace) kept (inr (handled, rest)) =
+    inr (handled, kept_calls registers trace kept rest)
+kept_calls registers (_ ∷ trace) _ (inl (rest, e, kept)) =
+    subst (KeptOf registers (calls_in trace)) (sym (ap calls_in e))
+      (kept_calls registers trace rest kept)
+kept_calls _ (_ ∷ _) _ (inr (never, _)) = absurd never

@@ -1,0 +1,165 @@
+-- What each part of the proof gives the others. `Theorem` puts them together, with the interrupts'
+-- own part (`Tower`).
+
+use ChipThumb.Exceptions.{XResets, XState, XStep}
+use ChipThumb.Nvic.{XTracks, xmodel}
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use possible
+from RattleBaremetalClaim.Handlers use IsExplainedOnCore
+from RattleBaremetalH5.Start use main_site
+from RattleBaremetalHandlers.Awake use AwakeSteps
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local
+from RattleBaremetalInterrupted.Build use Build, Facts, low, program, vectors
+from RattleBaremetalInterrupted.Code use
+    Calling, Exited, Origin, Panicked, Running, Settled, Stopped
+from RattleBaremetalInterrupted.Scene use
+    Activity, Carries, CarriesAt, Contexts, Goes, Pictures, Scene
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleDenotation.Program use Program
+from RattleInterrupts.Core use Chip, Core, Vectors
+from RattleLanguage.Bytes use Range, end_of
+from RattleLanguage.Syntax use FunctionId
+from RattleThumbMachine.Execute use read
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- A run of the core explains the accesses, and no handler returns asleep in it, so a program that
+-- this one stands for has such a run too.
+abbrev pub IsExplainedAwake :
+    (program : Program) (chip : Chip) (vectors : Vectors) (main : FunctionId)
+    → List DeviceEvent
+    → (at_hook : Bool) → Type 0
+IsExplainedAwake program chip vectors main accesses at_hook =
+    (it : IsExplainedOnCore program chip vectors main accesses at_hook) × AwakeSteps program chip
+      vectors it.first it.last
+
+mod _ (b : Build) where
+  -- A context's stack: the lowest part of the whole.
+  pub record IsPart (stack : Range) : Type 0 where
+    pub same_start : stack.start ≡ low b
+    pub ends_inside : end_of stack ≤ end_of b.setting.stack
+
+  -- The devices are where the model says after the chip's accesses, as in every run (`xtracked`).
+  abbrev pub IsTracked : XState b.rev → Type 0
+  IsTracked s = XTracks b.rev (possible (xmodel b.rev) s.exc.accesses) s.core.dev
+
+  abbrev pub Explained : XState b.rev → Type 0
+  Explained s =
+      ∥ IsExplainedAwake (program b) b.chip (vectors b) b.main s.exc.accesses
+        (eqb s.core.cpu.registers.pc b.hook) ∥₁
+
+mod _ (b : Build) (facts : Facts b) where
+  -- ## The generated code
+  pub record CodePart : Type 0 where
+    -- MIR makes its own steps, and the chip none.
+    pub settles : {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → (origin : Origin b facts stack spare) {s : XState b.rev} {core : Core} {g : Global}
+          {contexts : Contexts b} {locals : Pictures b} {own : Local}
+        → Scene b s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Running b facts stack spare origin
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → Goes b core contexts locals own (Settled b facts stack spare origin) s
+    pub carries : {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → (origin : Origin b facts stack spare)
+        → Carries b stack spare
+            (Stopped b facts stack spare origin)
+            (Running b facts stack spare origin)
+            λ _. ⊥
+
+  -- ## The routines
+  pub record RoutinePart : Type 1 where
+    -- In a routine that this context's code called.
+    pub InRoutine : (stack : Range) (spare : ℕ) → Origin b facts stack spare → Activity
+    pub begins : {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → (origin : Origin b facts stack spare) {s : XState b.rev} {core : Core} {g : Global}
+          {contexts : Contexts b} {locals : Pictures b} {own : Local}
+        → Scene b s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Calling b facts stack spare origin
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → InRoutine stack spare origin (contexts (length core.active)) own s.core.cpu.registers
+    pub carries : {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → (origin : Origin b facts stack spare)
+        → Carries b stack spare
+            (InRoutine stack spare origin)
+            (λ thread own registers.
+              InRoutine stack spare origin thread own registers
+              ⊎ Running b facts stack spare origin thread own registers)
+            λ _. ⊥
+
+  -- ## The start code
+  -- `main`'s call, as the start code made it.
+  pub record IsMain (origin : Origin b facts b.setting.stack b.spare_main) : Type 0 where
+    pub site_is : origin.site ≡ main_site b.main
+    pub has_sp : thumb_sp origin.start.cpu.registers ≡ b.settings.stack_top - 4
+    pub has_link : read origin.start.cpu.bytes (b.settings.stack_top - 4) 4 ≡ thumb.link (b.at 19)
+
+  pub record StartPart : Type 1 where
+    -- Before `main`. No line may preempt, since the start code enables none.
+    pub Booting : XState b.rev → Type 0
+    -- `main` has returned, or some context has panicked, and interrupts aren't masked yet.
+    pub Ending : (depth : ℕ) (stack : Range) (spare : ℕ) → Activity
+    -- They are masked, so no handler starts any more.
+    pub Masked : XState b.rev → Type 0
+    pub boot_reset : (s : XState b.rev) → XResets b.rev b.flash s → Booting s
+    pub boot_explained : (s : XState b.rev) → Booting s → Explained b s
+    -- The core gets to `main`, and MIR has called it.
+    pub boot_steps : (s : XState b.rev) (accesses : List DeviceEvent) (t : XState b.rev)
+        → IsTracked b s
+        → Booting s
+        → XStep b.rev s accesses t
+        → Booting t
+          ⊎ ((origin : Origin b facts b.setting.stack b.spare_main) × IsMain origin
+              × (core : Core) × (g : Global) × (contexts : Contexts b) × (locals : Pictures b)
+              × (own : Local) × (core.active ≡ [])
+              × Scene b t core g contexts locals
+              × (locals 0 ≡ some own)
+              × Running b facts b.setting.stack b.spare_main origin
+                  (contexts 0)
+                  own t.core.cpu.registers)
+    pub ends : (origin : Origin b facts b.setting.stack b.spare_main)
+        → IsMain origin
+        → {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+          {locals : Pictures b} {own : Local}
+        → Scene b s core g contexts locals
+        → core.active ≡ []
+        → locals 0 ≡ some own
+        → Exited b facts b.setting.stack b.spare_main origin (contexts 0) own s.core.cpu.registers
+        → Ending 0 b.setting.stack b.spare_main (contexts 0) own s.core.cpu.registers
+    pub panics : {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → 8 ≤ spare
+        → {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+          {locals : Pictures b} {own : Local}
+        → Scene b s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Panicked b facts stack spare (contexts (length core.active)) own s.core.cpu.registers
+        → Ending
+            (length core.active)
+            stack spare
+            (contexts (length core.active))
+            own s.core.cpu.registers
+    pub carries : (depth : ℕ) {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → CarriesAt b depth stack spare (Ending depth stack spare) (Ending depth stack spare) Masked
+    pub masked_explained : (s : XState b.rev) → Masked s → Explained b s
+    pub masked_steps : (s : XState b.rev) (accesses : List DeviceEvent) (t : XState b.rev)
+        → IsTracked b s
+        → Masked s
+        → ¬ (s.core.cpu.registers.pc ≡ b.hook)
+        → XStep b.rev s accesses t
+        → Masked t

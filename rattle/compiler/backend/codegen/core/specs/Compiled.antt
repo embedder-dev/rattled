@@ -1,0 +1,80 @@
+-- What the generator gives for a whole function: its listing meets `FunctionCode`, for every
+-- reading of its types as concrete ones, and every plug-in of its word size.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Frames use IsPlanOf
+from Rattle.cm_backend.specs.Listing use Draft, MeetsAt
+from Rattle.cm_backend.specs.Meaning use shapes_of, word_of
+from Rattle.cm_backend.specs.Statements use Lists
+from Rattle.cm_backend.types use
+    frame-Word as Word, function-Compiled as Generic-Compiled, listing-Op as Op
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from RattleCoreMachine.Ops use word_bytes
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Call use BodyListed, body_room, frame_size
+from RattleCoreRefinement.Frame use IsHoused, Plan, locals_depth, no_repr, repr_of
+from RattleLanguage.Syntax use Ty, local_types
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Lists use flat_map
+from native.List use get_elem?, length
+from RattleCoreRefinement.Statement use FunctionCode
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub Compiled : Type 0
+Compiled = Generic-Compiled Draft
+
+-- The functions that the code makes pointers to, in the code's order, once for each pointer.
+abbrev pub pointees : Op → List ℕ
+pointees (Op.FunctionAddress _ id) = [ id ]
+pointees _ = []
+
+abbrev pub pointed_by : Compiled → List ℕ
+pointed_by code = flat_map pointees code.listing.items
+
+-- Those of the whole program, so every function that a pointer may hold.
+abbrev pub pointed_in : List Compiled → List ℕ
+pointed_in = flat_map pointed_by
+
+-- The plans that the generator's inputs give, with the fixed part that it chose.
+abbrev pub IsPlanFor : Plan → Compiled → Word → Function → Layouts → Type 0
+IsPlanFor plan compiled word function layouts =
+    IsPlanOf plan word function layouts × (plan.greatest_depth ≡ compiled.depth)
+
+-- If the op is a call, its result has a home, however the types are read as concrete ones. So its
+-- type has a shape, which makes it concrete wherever the layouts are sound.
+abbrev pub HasResult : Word → Layouts → Op → Type 0
+HasResult word layouts (Op.Call _ ty) =
+    (concrete : Ty → Option Concrete)
+    → ¬ (repr_of (word_of word) (shapes_of layouts concrete) (ty_of ty) ≡ no_repr)
+HasResult _ _ _ = Unit {0}
+
+abbrev pub HasResults : Word → Layouts → List Op → Type 0
+HasResults word layouts items =
+    (k : ℕ) (op : Op) → get_elem? items k ≡ some op → HasResult word layouts op
+
+pub record IsCompiled (compiled : Compiled) (word : Word) (function : Function) (layouts : Layouts)
+    : Type 1 where
+  pub meets : (plan : Plan) → IsPlanFor plan compiled word function layouts
+      → (p : Plugin) → p.word ≡ plan.word
+      → MeetsAt plan.shapes.concrete compiled.listing (FunctionCode {p = p} plan)
+  -- The bare-metal claim's frame, and the functions that it calls.
+  pub frame : (plan : Plan) → IsPlanFor plan compiled word function layouts
+      → (p : Plugin) → p.word ≡ plan.word
+      → compiled.frame_size ≡ frame_size {p = p} plan
+  pub listed : (lists : ℕ → Bool) (Pointers : Type 0) → Lists lists Pointers compiled.calls
+      → (plan : Plan) → IsPlanFor plan compiled word function layouts
+      → (p : Plugin) → p.word ≡ plan.word
+      → BodyListed {p = p} plan lists Pointers (body_room {p = p} plan plan.f.body) plan.f.body
+  -- What the activation needs of the plan.
+  pub has_reprs : (plan : Plan) → IsPlanFor plan compiled word function layouts
+      → (local : ℕ) → local < length (local_types plan.f) → IsHoused plan local
+  pub has_locals : (plan : Plan) → IsPlanFor plan compiled word function layouts
+      → locals_depth plan ≤ plan.greatest_depth
+  pub is_whole : compiled.depth % word_bytes (word_of word) ≡ 0
+  -- What the image needs to enter each callee at its result's type.
+  pub has_results : HasResults word layouts compiled.listing.items

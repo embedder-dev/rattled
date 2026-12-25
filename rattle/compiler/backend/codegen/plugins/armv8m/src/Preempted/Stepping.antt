@@ -1,0 +1,243 @@
+-- An op's instructions one at a time, with handlers between them, for the ops that `Walking`
+-- doesn't cover.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Preempted.Walking use fetches
+from RattleArmv8m.Straight use code-rest, holds-append
+use RattleCoreMachine.Interrupted as P
+from RattleCoreMachine.Interrupted use Disturbs, Endures, HasPerformed, rights_above
+from RattleCoreMachine.Machine use Holds, Performs, bytes_of, count_bytes, view
+from RattleCoreMachine.Ops use Op
+from RattleCoreMachine.Preempted use is_dead_from
+from RattleFunction.Processor use Cpu, Image
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use encode, entry_of
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Execute use Effect, execute, only
+from RattleThumbMachine.Run use after_effect, step-inst, usable, usable-parts
+from RattleThumbMachine.State use Registers, value
+from RattleThumbMachine.Step use is_calm, permits, step_of
+from native.Bool use all_below, of_all_below
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The instructions here are in the image's code.
+pub record Placed (image : Image) (at : ℕ) (insts : List Inst) : Type 0 where
+  pub holds : Holds image.bytes at (bytes_of thumb insts)
+  pub is_code :
+      all_below (count_bytes (bytes_of thumb insts)) (λ k. in_range image.code (at + k)) ≡ true
+
+pub placed-rest : {image : Image} {at : ℕ} {i : Inst} {is : List Inst}
+    → Placed image at (i ∷ is)
+    → Placed image (at + count_bytes (encode i)) is
+unfolding bytes_of
+placed-rest {image} {at} {i} {is} here = record {
+  holds = (holds-append image.bytes at (encode i) (bytes_of thumb is) here.holds).1;
+  is_code = code-rest image at (encode i) (bytes_of thumb is) here.is_code;
+}
+
+mod _ (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers) (op : Op) (next : ℕ) where
+  abbrev pub Ends : Bool → Cpu Registers → Type 0
+  Ends =
+      Endures thumb start image readable writable Shielded (HasPerformed thumb start op next before)
+
+  -- The memory that a handler may leave where the stack pointer is `top`.
+  pub record Leaves (top : ℕ) (bytes mem : ℕ → ℕ) : Type 0 where
+    pub same : (a : ℕ) → is_dead_from start top a ≡ false → mem a ≡ bytes a
+    pub small : (a : ℕ) → mem a < 256
+
+  -- One instruction, from whatever memory a handler leaves.
+  pub record Goes (i : Inst) (regs : Registers) (mem : ℕ → ℕ) : Type 0 where
+    pub effect : Effect
+    pub ran : execute i (entry_of i).size regs mem ≡ some effect
+    pub allowed : permits (rights_above start readable writable (value regs T.sp)) effect ≡ true
+    pub shielded : Shielded (value effect.registers T.sp)
+    pub later : (left : ℕ → ℕ)
+        → Leaves (value effect.registers T.sp) effect.bytes left
+        → Ends true (record { registers = effect.registers; bytes = left })
+
+  pub by-one : (started : Bool) (i : Inst) (is : List Inst) (regs : Registers) (bytes : ℕ → ℕ)
+      → Placed image regs.pc (i ∷ is)
+      → usable is_calm i ≡ true
+      → Shielded (value regs T.sp)
+      → ((mem : ℕ → ℕ) → Leaves (value regs T.sp) bytes mem → Goes i regs mem)
+      → Ends started (record { registers = regs; bytes = bytes })
+  unfolding view reg
+  by-one started i is regs bytes here ok shielded goes =
+      let now : Cpu Registers = record { registers = regs; bytes = bytes } in
+      let rights = rights_above start readable writable (value regs T.sp) in
+      let code = fetches image i is regs.pc here.holds ok image.code λ k l.
+        of_all_below (count_bytes (bytes_of thumb (i ∷ is)))
+          (λ k. in_range image.code (regs.pc + k)) here.is_code k l in
+      let left_by : (cpu : Cpu Registers)
+          → Disturbs thumb start now cpu
+          → Leaves (value regs T.sp) bytes cpu.bytes =
+        λ cpu disturbs. record { same = disturbs.same_bytes; small = disturbs.has_bytes } in
+      let stepped : (cpu : Cpu Registers) (disturbs : Disturbs thumb start now cpu)
+          → step_of is_calm image rights cpu
+            ≡ some (after_effect (goes cpu.bytes (left_by cpu disturbs)).effect) =
+        λ cpu disturbs.
+          let goes_so = goes cpu.bytes (left_by cpu disturbs) in
+          ap (λ r. step_of is_calm image rights (record { registers = r; bytes = cpu.bytes }))
+            disturbs.same_registers
+          ∙ step-inst image rights (record { registers = regs; bytes = cpu.bytes }) i
+              (entry_of i).size goes_so.effect (usable-parts is_calm i ok).0 code goes_so.ran goes_so.allowed in
+      P.steps shielded
+        (λ cpu disturbs.
+          (after_effect (goes cpu.bytes (left_by cpu disturbs)).effect, stepped cpu disturbs))
+        (λ cpu after disturbs went.
+          subst (λ c. Shielded (value c.registers T.sp))
+            (some-injective _ _ (sym (stepped cpu disturbs) ∙ went))
+            (goes cpu.bytes (left_by cpu disturbs)).shielded)
+        λ cpu after left disturbs went again.
+          let goes_so = goes cpu.bytes (left_by cpu disturbs) in
+          let again' : Disturbs thumb start (after_effect goes_so.effect) left =
+            subst⁻¹ (λ c. Disturbs thumb start c left)
+              (some-injective _ _ (sym (stepped cpu disturbs) ∙ went)) again in
+          subst⁻¹ (λ r. Ends true (record { registers = r; bytes = left.bytes }))
+            again'.same_registers
+            (goes_so.later left.bytes
+              (record { same = again'.same_bytes; small = again'.has_bytes }))
+
+  -- An instruction that leaves memory alone.
+  pub by-quiet :
+      (started : Bool) (i : Inst) (is : List Inst) (regs then : Registers) (bytes : ℕ → ℕ)
+      → Placed image regs.pc (i ∷ is)
+      → usable is_calm i ≡ true
+      → Shielded (value regs T.sp)
+      → ((mem : ℕ → ℕ) → execute i (entry_of i).size regs mem ≡ only then mem)
+      → Shielded (value then T.sp)
+      → ((mem left : ℕ → ℕ)
+          → Leaves (value regs T.sp) bytes mem
+          → Leaves (value then T.sp) mem left
+          → Ends true (record { registers = then; bytes = left }))
+      → Ends started (record { registers = regs; bytes = bytes })
+  unfolding only permits RattleThumbMachine.Step.all
+  by-quiet started i is regs then bytes here ok shielded ran shielded_then later =
+      by-one started i is regs bytes here ok shielded λ mem leaves. record {
+        effect = record { registers = then; bytes = mem; reads = []; writes = [] };
+        ran = ran mem;
+        allowed = refl;
+        shielded = shielded_then;
+        later = λ left again. later mem left leaves again;
+      }
+
+  -- While `sp` stays at `under`, the memory from it up is `base`.
+  mod _ (under : ℕ) (shielded : Shielded under) (base : ℕ → ℕ) where
+    abbrev pub Kept : (bytes : ℕ → ℕ) → Type 0
+    Kept bytes = (a : ℕ) → is_dead_from start under a ≡ false → bytes a ≡ base a
+
+    pub by-kept :
+        (started : Bool) (i : Inst) (is : List Inst) (regs then : Registers) (bytes : ℕ → ℕ)
+        → Placed image regs.pc (i ∷ is)
+        → usable is_calm i ≡ true
+        → value regs T.sp ≡ under
+        → Kept bytes
+        → ((mem : ℕ → ℕ) → execute i (entry_of i).size regs mem ≡ only then mem)
+        → value then T.sp ≡ under
+        → ((left : ℕ → ℕ)
+            → Kept left
+            → ((a : ℕ) → left a < 256)
+            → Ends true (record { registers = then; bytes = left }))
+        → Ends started (record { registers = regs; bytes = bytes })
+    by-kept started i is regs then bytes here ok same_sp kept ran then_sp later =
+        by-quiet started i is regs then bytes here ok (subst⁻¹ Shielded same_sp shielded) ran
+          (subst⁻¹ Shielded then_sp shielded)
+          λ mem left first second.
+            later left
+              (λ a live.
+                second.same a (subst⁻¹ (λ t. is_dead_from start t a ≡ false) then_sp live)
+                ∙ first.same a (subst⁻¹ (λ t. is_dead_from start t a ≡ false) same_sp live)
+                ∙ kept a live)
+              second.small
+
+    pub by-end :
+        (started : Bool) (i : Inst) (is : List Inst) (regs then : Registers) (bytes : ℕ → ℕ)
+        → Placed image regs.pc (i ∷ is)
+        → usable is_calm i ≡ true
+        → value regs T.sp ≡ under
+        → Kept bytes
+        → ((mem : ℕ → ℕ) → execute i (entry_of i).size regs mem ≡ only then mem)
+        → value then T.sp ≡ under
+        → ((left : ℕ → ℕ)
+            → Kept left
+            → ((a : ℕ) → left a < 256)
+            → HasPerformed thumb start op next before (record { registers = then; bytes = left }))
+        → Ends started (record { registers = regs; bytes = bytes })
+    by-end started i is regs then bytes here ok same_sp kept ran then_sp done =
+        by-kept started i is regs then bytes here ok same_sp kept ran then_sp
+          λ left kept small. P.arrives (done left kept small)
+
+  -- While `sp` stays, all that handlers did could have been done before the op.
+  mod _ (shielded : Shielded (value before.registers T.sp))
+      (shielded_after : (cpu after : Cpu Registers)
+        → Disturbs thumb start before cpu
+        → Performs thumb next op cpu after
+        → Shielded (value after.registers T.sp)) where
+    abbrev top : ℕ
+    top = value before.registers T.sp
+
+    abbrev pub Early : (bytes : ℕ → ℕ) → Type 0
+    Early bytes = (a : ℕ) → is_dead_from start top a ≡ false → bytes a ≡ before.bytes a
+
+    pub by-still :
+        (started : Bool) (i : Inst) (is : List Inst) (regs then : Registers) (bytes : ℕ → ℕ)
+        → Placed image regs.pc (i ∷ is)
+        → usable is_calm i ≡ true
+        → value regs T.sp ≡ top
+        → Early bytes
+        → ((mem : ℕ → ℕ) → execute i (entry_of i).size regs mem ≡ only then mem)
+        → value then T.sp ≡ top
+        → ((left : ℕ → ℕ) → Early left → Ends true (record { registers = then; bytes = left }))
+        → Ends started (record { registers = regs; bytes = bytes })
+    by-still started i is regs then bytes here ok same_sp early ran then_sp later =
+        by-kept top shielded before.bytes started i is regs then bytes here ok same_sp early ran
+          then_sp λ left kept _. later left kept
+
+    pub by-last :
+        (started : Bool) (i : Inst) (is : List Inst) (regs then : Registers) (bytes : ℕ → ℕ)
+        → Placed image regs.pc (i ∷ is)
+        → usable is_calm i ≡ true
+        → value regs T.sp ≡ top
+        → Early bytes
+        → ((mem : ℕ → ℕ) → execute i (entry_of i).size regs mem ≡ only then mem)
+        → ((mem : ℕ → ℕ)
+            → Performs thumb next op
+                (record { registers = before.registers; bytes = mem })
+                (record { registers = then; bytes = mem }))
+        → Ends started (record { registers = regs; bytes = bytes })
+    unfolding view reg only permits RattleThumbMachine.Step.all
+    by-last started i is regs then bytes here ok same_sp early ran performs =
+        by-one started i is regs bytes here ok (subst⁻¹ Shielded same_sp shielded) λ mem leaves.
+          let cpu : Cpu Registers = record { registers = before.registers; bytes = mem } in
+          let after : Cpu Registers = record { registers = then; bytes = mem } in
+          let first : Disturbs thumb start before cpu = record {
+            same_registers = refl;
+            same_bytes = λ a live.
+                leaves.same a (subst⁻¹ (λ t. is_dead_from start t a ≡ false) same_sp live)
+                ∙ early a live;
+            has_bytes = leaves.small;
+          } in
+          record {
+            effect = record { registers = then; bytes = mem; reads = []; writes = [] };
+            ran = ran mem;
+            allowed = refl;
+            shielded = shielded_after cpu after first (performs mem);
+            later = λ left again. P.arrives (record {
+              cpu = cpu;
+              after = after;
+              first = first;
+              performs = performs mem;
+              last = record {
+                same_registers = refl;
+                same_bytes = again.same;
+                has_bytes = again.small;
+              };
+            });
+          }

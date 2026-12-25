@@ -1,0 +1,151 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where each part goes. Flash holds the vector table, `.text`, `.rodata` and then the initial
+//! values of `.data`. RAM holds `.data`, `.bss` and then the stack, which ends at the top of RAM.
+
+ghost { from RattleLemmas.Results use IfOk };
+
+/// `size` bytes from `start`.
+#[derive(Clone, Copy)]
+pub struct Region {
+    pub start: u32,
+    pub size: u32,
+}
+
+/// What the linker takes from the chip map.
+#[derive(Clone, Copy)]
+pub struct Chip {
+    pub flash: Region,
+    pub ram: Region,
+    /// How many words of the vector table follow the initial stack pointer.
+    pub vectors: u32,
+}
+
+/// The program, before it has addresses.
+#[derive(Drop)]
+pub struct Parts {
+    /// The `.vector_table` static: the reset handler, then the other handlers.
+    pub vectors: Vec<u8>,
+    pub text: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    /// The size of `.bss`.
+    pub bss: u32,
+    /// The stack bound that the verdict states.
+    pub stack: u32,
+    /// The reset handler's address, with bit 0 set.
+    pub entry: u32,
+}
+
+/// Why the program doesn't fit the chip.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Misfit {
+    /// The vector table doesn't have the chip's number of words.
+    Vectors,
+    /// The vector table, `.text`, `.rodata` and the initial values of `.data` don't fit in flash.
+    Flash,
+    /// `.data`, `.bss` and the stack don't fit in RAM.
+    Ram,
+}
+
+/// The program at its addresses. Each address is where that part starts.
+#[derive(Drop)]
+pub struct Image {
+    pub parts: Parts,
+    pub flash: u32,
+    pub text: u32,
+    pub rodata: u32,
+    /// Where the initial values of `.data` are, in flash.
+    pub load: u32,
+    pub data: u32,
+    pub bss: u32,
+    pub stack_top: u32,
+    ghost laid_out: {
+        (flash + 4 + length parts.vectors ≡ text)
+        × (text + length parts.text ≤ rodata)
+        × (rodata + length parts.rodata ≤ load)
+        × (load + length parts.«data» < 2 ^ 32)
+        × (load + length parts.«data» ≤ flash + 2 ^ 30)
+        × («data» + length parts.«data» ≤ bss)
+        × (bss + parts.bss ≤ stack_top)
+    },
+}
+
+/// Flash images are at most 1 GiB, so that offsets in the ELF file fit in 32 bits.
+pub const MAX_IMAGE: u64 = 1 << 30;
+
+pub fn lay_out(chip: Chip, parts: Parts) -> Result<Image, Misfit>
+    ensures {
+        IfOk result λ image.
+          (image.parts ≡ parts)
+          × (image.flash ≡ chip.flash.start)
+          × (image.load + length image.parts.«data» ≤ chip.flash.start + chip.flash.size)
+          × (chip.ram.start ≤ image.«data»)
+          × (image.bss + image.parts.bss + image.parts.stack ≤ image.stack_top)
+          × (image.stack_top ≤ chip.ram.start + chip.ram.size)
+          × (image.stack_top % 8 ≡ 0)
+    }
+{
+    if parts.vectors.len() as u64 != 4 * chip.vectors as u64 {
+        return Err(Misfit::Vectors);
+    }
+    if parts.text.len() as u64 > MAX_IMAGE
+        || parts.rodata.len() as u64 > MAX_IMAGE
+        || parts.data.len() as u64 > MAX_IMAGE
+    {
+        return Err(Misfit::Flash);
+    }
+
+    let flash = chip.flash.start as u64;
+    let text = flash + 4 + parts.vectors.len() as u64;
+    let rodata = align8(text + parts.text.len() as u64);
+    let load = align8(rodata + parts.rodata.len() as u64);
+    let flash_end = load + parts.data.len() as u64;
+    if flash_end > flash + chip.flash.size as u64 || flash_end > flash + MAX_IMAGE || flash_end >= 1 << 32 {
+        return Err(Misfit::Flash);
+    }
+
+    let data = align8(chip.ram.start as u64);
+    let bss = align8(data + parts.data.len() as u64);
+    let stack_top = (chip.ram.start as u64 + chip.ram.size as u64) / 8 * 8;
+    if bss + parts.bss as u64 + parts.stack as u64 > stack_top || stack_top >= 1 << 32 {
+        return Err(Misfit::Ram);
+    }
+
+    Ok(Image {
+        parts,
+        flash: flash as u32,
+        text: text as u32,
+        rodata: rodata as u32,
+        load: load as u32,
+        data: data as u32,
+        bss: bss as u32,
+        stack_top: stack_top as u32,
+    })
+}
+
+impl Image {
+    /// What flash holds from `flash` to `load`: the initial stack pointer, the vector table, `.text`
+    /// and `.rodata`, with zeros between them.
+    pub fn read_only(&self) -> Vec<u8>
+        ensures { result ≡ specs.read_only self.now }
+    {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.stack_top.to_le_bytes());
+        bytes.extend_from_slice(&self.parts.vectors);
+        bytes.extend_from_slice(&self.parts.text);
+        bytes.resize((self.rodata - self.flash) as usize, 0);
+        bytes.extend_from_slice(&self.parts.rodata);
+        bytes.resize((self.load - self.flash) as usize, 0);
+        bytes
+    }
+}
+
+/// The first multiple of 8 from `address`.
+fn align8(address: u64) -> u64
+    requires { address < 2 ^ 40 }
+    ensures { (address ≤ result) × (result < address + 8) }
+{
+    (address + 7) / 8 * 8
+}

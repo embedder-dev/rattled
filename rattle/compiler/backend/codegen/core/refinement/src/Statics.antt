@@ -1,0 +1,159 @@
+-- A static's address: the code has the word that the image put it at, and MIR finds the static's
+-- block, which starts there. The core's counterpart of baseline's `static_pointer_computes` in its
+-- `lemmas/Intrinsics/Addresses.antt`.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleBaremetalHandlers.Reaching use IsShieldedOver
+from RattleCoreMachine.Machine use counter_after, is_plain, memory_after, permits, registers_after
+from RattleCoreMachine.Ops use r0, sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Activation, Aim, along, passed, the_context, world_at
+from RattleCoreRefinement.Continuations use Position, at, at_root
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use local_ty
+from RattleCoreRefinement.Loads use finishing, pointer_fits, r0_is_scratch
+from RattleCoreRefinement.Operands use loaded, put-same, ready_loaded
+from RattleCoreRefinement.Running use From, assume_valid, forget_instruction, run_is, use_memory
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Typing use address_is_inside
+from RattleDenotation.Denotation use finish_with
+from RattleFunction.Agreement use is_real
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Moves use from_done
+from RattleLanguage.MemoryOp use find_static
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, StaticId, local_types
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Pointer, Value, ptr
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block, Memory, find_block, holds_static, perform_memory, pointer_into
+use RattleMemory.Result as Results
+from RattleMemory.Result use Result, done, impossible, required
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+found_block : (test : Block → Bool) (first : ℕ) (memory : Memory) (id : BlockId) (it : Block)
+    → find_block test first memory ≡ some (id, it)
+    → (index : ℕ) × (id ≡ first + index) × (get_elem? memory index ≡ some it) × (test it ≡ true)
+found_block _ _ [] _ _ found = absurd (cc only found)
+found_block test first (head ∷ rest) id it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ found in
+    by_test (test head)
+      (λ passes.
+        let same : ◌≡◌ {A = BlockId × Block} (first, head) (id, it) =
+          cc only (by_head true passes) in
+        let is_head = ap (λ (pair : BlockId × Block). pair.1) same in
+        (0, omega only (ap (λ (pair : BlockId × Block). pair.0) same), ap some is_head,
+          ap test (sym is_head) ∙ passes))
+      λ fails.
+        let (index, is_id, has_block, passes) =
+          found_block test (first + 1) rest id it (by_head false fails) in
+        (suc index, omega only is_id, has_block, passes)
+
+abbrev static_result : Memory → Option (BlockId × Block) → Result (Pointer × Memory)
+static_result memory option =
+    Results.◌>>=◌ (required option)
+      λ found. done (pointer_into found.0 found.1.addresses.start, memory)
+
+abbrev is_some_real : Option Block → Bool
+is_some_real found = elim found [ some it ↦ is_real it | none ↦ false ]
+
+mod _ (target : Target) (id : StaticId) (memory : Memory) where
+  static_is_possible : ¬ (perform_memory target (find_static id) tt memory ≡ impossible)
+  static_is_possible =
+      elim (find_block (holds_static id) 0 memory)
+        as (λ found. ¬ (static_result memory found ≡ impossible)) [
+          | some _ ↦ λ wrong. absurd (cc only wrong)
+          | none ↦ λ wrong. absurd (cc only wrong)
+        ]
+
+  static_found : (answer : Pointer × Memory)
+      → perform_memory target (find_static id) tt memory ≡ done answer
+      → (own : BlockId) × (it : Block) × (get_elem? memory own ≡ some it)
+        × (holds_static id it ≡ true)
+        × ◌≡◌ {A = Pointer × Memory} (pointer_into own it.addresses.start, memory) answer
+  static_found answer =
+      elim (find_block (holds_static id) 0 memory)
+          as (λ option.
+            find_block (holds_static id) 0 memory ≡ option
+            → static_result memory option ≡ done answer
+            → (own : BlockId) × (it : Block) × (get_elem? memory own ≡ some it)
+              × (holds_static id it ≡ true)
+              × ◌≡◌ {A = Pointer × Memory} (pointer_into own it.addresses.start, memory) answer) [
+                | some found ↦ λ is_found gives.
+                    let (index, is_id, has_block, passes) =
+                      found_block (holds_static id) 0 memory found.0 found.1 is_found in
+                    let same : found.0 ≡ index = omega only is_id in
+                    (found.0, found.1, ap (get_elem? memory) same ∙ has_block, passes,
+                      from_done _ _ gives)
+                | none ↦ λ _ gives. absurd (cc only gives)
+              ]
+        refl
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub static_pointer_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (id : StaticId)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.static_pointer id)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.static_pointer id))
+  unfolding permits registers_after memory_after counter_after is_plain
+  static_pointer_performs aim here from to local id code locals h s rest ready after =
+      let w = this.host.plugin.word in
+      let address = this.host.setting.image.static_address id in
+      let word = W.wrap w (W.wrap w address) in
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      along (bind_assoc _ _ rest) (
+        along (node-bind _ next) (
+          at_root _ (
+            assume_valid λ valid.
+              use_memory (find_static id) _ this.site.callers refl tt tt
+                (λ _. static_is_possible this.host.plugin.target id h.shared.memory)
+                λ _ answer memory gives.
+                  let (own, it, has_block, is_static, same) =
+                    static_found this.host.plugin.target id h.shared.memory (answer, memory)
+                      gives in
+                  let (is_really, is_placed) =
+                    valid.well_formed.has_statics own it id has_block is_static in
+                  let pointer = pointer_into own it.addresses.start in
+                  subst
+                    (λ (pair : Pointer × Memory).
+                      IsShieldedOver this.host.setting this.spare pair.1 (s.view sp)
+                      × From aim.goal
+                          (world_at this aim.frames (pure (ptr pair.0) >>= next)
+                            (record (passed h) { shared.memory = pair.1 }))
+                          this.start.cpu.registers from s)
+                    same (valid.stands.is_shielded,
+                      (along {this = this} {aim = aim}
+                        {h = record (passed h) { shared.memory = h.shared.memory }}
+                        (pure-bind (ptr pointer) next)
+                        (record {
+                          from = run_is code.first refl refl (
+                              forget_instruction
+                                (finishing labels this aim here local (ptr pointer) locals
+                                  (passed h) (loaded r0 word s) rest code.rest
+                                  (ready_loaded r0 word r0_is_scratch ready)
+                                  (λ can_hold.
+                                    let inside =
+                                      address_is_inside (the_context this) pointer
+                                        (local_ty this.plan local) can_hold.is_typed in
+                                    let (fits, unwrapped) = pointer_fits this pointer inside in
+                                    let same_wrap : W.wrap w address ≡ pointer.address =
+                                      ap (W.wrap w) (sym is_placed) ∙ unwrapped in
+                                    let is_word : (loaded r0 word s).view r0 ≡ pointer.address =
+                                      put-same s.view r0 word
+                                      ∙ ap (W.wrap w) same_wrap
+                                      ∙ unwrapped in
+                                    (omega only (is_word, fits), is_word,
+                                      ap is_some_real has_block ∙ is_really))
+                                  after).from);
+                        })).from))))

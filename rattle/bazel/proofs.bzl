@@ -10,7 +10,7 @@ changes which thread locals a function needs.
 """
 
 load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
-load(":limits.bzl", "limit_words")
+load(":limits.bzl", "builds_for_linux", "for_the_host", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
 
@@ -195,7 +195,12 @@ def selection(ctx):
     options = _processor(ctx)
     for module in ctx.attr.unproved:
         options += ["--unproved-module", module]
-    return options
+    return options + chip_theorem(ctx)
+
+def chip_theorem(ctx):
+    """The option for a program with its own theorem about a chip, which its theorem and its verdict take."""
+    module = getattr(ctx.attr, "chip_theorem", "")
+    return ["--chip-theorem", module] if module else []
 
 def is_io_harness(ctx):
     """Whether it only runs its dependencies' tests that have `io` clauses. With none, its theorem and executable are empty files."""
@@ -263,7 +268,13 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         untyped = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct + [contracts], options, passed + [passed_on, records] + proofs)
         arguments = ctx.actions.args().add_all(below, before_each = "--contracts").add(untyped)
         arguments.add_all(["--sliced"] if ctx.attr.sliced else [])
-        theorem = _run_step(ctx, "typing", [arguments], [untyped] + below + layouts_below.to_list())
+
+        # For a chip, a sliced crate may hold what only a host has, such as 64-bit atomics. A verdict
+        # type checks what it reaches, so the whole crate isn't checked.
+        if ctx.attr.sliced and not builds_for_linux(ctx):
+            theorem = untyped
+        else:
+            theorem = _run_step(ctx, "typing", [arguments], [untyped] + below + layouts_below.to_list())
 
         # A verdict type checks its own slice, so it needn't wait for the whole crate's check.
         linked = untyped if ctx.attr.sliced else theorem
@@ -322,6 +333,7 @@ def _checked_logic_impl(ctx):
 checked_logic = rule(
     doc = "Checks the logic once per build of the compiler, for every crate's proofs to reuse.",
     implementation = _checked_logic_impl,
+    cfg = for_the_host,
     attrs = CHECKED_ATTRIBUTES | {
         "axioms": attr.string_list(),
         "base": attr.label(doc = "The checked_logic of a logic that this one adds to.", providers = [LogicInfo]),

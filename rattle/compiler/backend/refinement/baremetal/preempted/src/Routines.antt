@@ -1,0 +1,193 @@
+-- The four routines on the chip with exceptions, with a handler allowed before any of their
+-- instructions: each `Follows` its undisturbed run, from its entry to its return. What the
+-- routine's act may be is in `MaskActs` and the three beside it, and the undisturbed core at the end is
+-- `Returned`, as without handlers, so `RattleBaremetalH5.Convention` gives the call's return from
+-- it as before.
+--
+-- PRIMASK is the routine's own from its entry to its act: `mask_interrupts` reads it and only then
+-- sets it, and answers what it read. That is right since a handler gives PRIMASK back as it found
+-- it, which `Disturbed` asks of every point where the routine goes on.
+
+use ChipBridge.H5 as H5
+use ChipThumb.Chip.{State}
+use ChipThumb.Memory.{readable_mem}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Platform use is_word_or_less
+from RattleBaremetalH5.Device use
+    ReadAlong, ReadGoal, WriteAlong, WriteGoal, read-script, write-script
+from RattleBaremetalH5.Interrupts use mask-script, restore-script, restores
+from RattleBaremetalH5.Script use Called, Script
+from RattleBaremetalPreempted.Follows use Acts, Follows, Keeps, follows
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use Returned, mask_insts, restore_insts
+from RattleCoreMachine.Machine use bytes_of
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu
+use RattleThumb.Inst as T
+from RattleThumb.RoundTrip use lies_at
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.State use Registers, value
+from Stm32h5Lean.Stm32h5.Config use Revision
+from std.Bool use Bool, false, true
+from std.List use List, [], nil≢cons, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Back at the link, with `v` in the word `place` above sp, PRIMASK `masked`, and the rest as it was.
+abbrev pub Answered :
+    (before : Cpu Registers) (place : ℕ) (masked : Bool) → ℕ → Cpu Registers → Type 0
+Answered before place masked v after =
+    Returned before masked (W.write before.bytes (value before.registers T.sp + place) 4 v) after
+
+-- ## What each act may be
+
+abbrev pub MaskActs : Cpu Registers → Acts
+MaskActs before v accesses masked =
+    (accesses ≡ []) × (v ≡ E.bit before.registers.primask) × (masked ≡ true)
+
+-- `to` is what the argument makes PRIMASK.
+abbrev pub RestoreActs : (to : Bool) → Acts
+RestoreActs to v accesses masked = (accesses ≡ []) × (v ≡ 0) × (masked ≡ to)
+
+abbrev pub ReadActs : Cpu Registers → (A z : ℕ) → Acts
+ReadActs before A z v accesses masked =
+    (v < 256 ^ z) × (accesses ≡ [ device_read A z v ]) × (masked ≡ before.registers.primask)
+
+abbrev pub WriteActs : Cpu Registers → (A z V : ℕ) → Acts
+WriteActs before A z V v accesses masked =
+    (accesses ≡ [ device_write A z V ]) × (v ≡ 0) × (masked ≡ before.registers.primask)
+
+-- What a read answered.
+abbrev answer_in : List DeviceEvent → ℕ
+answer_in [ device_read _ _ v ] = v
+answer_in _ = 0
+
+-- ## The routines
+
+mod _ (rev : Revision) (before : Cpu Registers) {low : ℕ} {kept : ℕ → Bool} where
+  -- Any devices: a script says nothing of them.
+  abbrev start : State rev
+  start = record { cpu = before; dev = H5.reset rev }
+
+  pub mask-follows :
+      Called before 24 2
+      → Keeps before 24 2 low kept
+      → lies_at before.bytes before.registers.pc (bytes_of thumb mask_insts)
+      → Follows rev before 24 2 low kept (MaskActs before) (Answered before 4 true) none before
+  mask-follows called keeps here =
+      follows called omega keeps (λ made s along. (along.0, along.1))
+        (λ to sets. (E.bit before.registers.primask, (refl, refl, sym (some-injective _ _ sets)),
+          λ t goal. goal.1))
+        (λ e allowed. absurd (elim (allowed.1) [
+          | inl along ↦ nil≢cons (sym along.2)
+          | inr goal ↦ nil≢cons (sym goal.0)
+        ]))
+        refl (mask-script start called here)
+
+  pub restore-follows :
+      Called before 30 3
+      → Keeps before 30 3 low kept
+      → lies_at before.bytes before.registers.pc (bytes_of thumb restore_insts)
+      → Follows rev before 30 3 low kept
+          (RestoreActs (restores before))
+          (Answered before 8 (restores before))
+          none before
+  restore-follows called keeps here =
+      follows called omega keeps (λ made s along. (along.0, along.1))
+        (λ to sets. (0, (refl, refl, sym (some-injective _ _ sets)), λ t goal. goal.1))
+        (λ e allowed. absurd (elim (allowed.1) [
+          | inl along ↦ nil≢cons (sym along.2)
+          | inr goal ↦ nil≢cons (sym goal.0)
+        ]))
+        refl (restore-script start called here)
+
+  mod _ (A z : ℕ) (address : W.read before.bytes (value before.registers T.sp + 4) 4 ≡ A)
+      (size : W.read before.bytes (value before.registers T.sp + 8) 4 ≡ z)
+      (word : is_word_or_less z ≡ true) (away : readable_mem A ≡ false) where
+    pub read-follows :
+        Called before 70 4
+        → Keeps before 70 4 low kept
+        → lies_at before.bytes before.registers.pc (bytes_of thumb read_insts)
+        → Follows rev before 70 4 low kept
+            (ReadActs before A z)
+            (Answered before 12 before.registers.primask)
+            none before
+    read-follows called keeps here =
+        let B = before.bytes in
+        let a = value before.registers T.sp in
+        let at = before.registers.pc in
+        let script : Script before 70 4 none (ReadAlong at A z) (ReadGoal before A z) false []
+            start =
+          subst
+            (λ x. Script before 70 4 none (ReadAlong at x z) (ReadGoal before x z) false [] start)
+            address
+            (subst
+              (λ y.
+                Script before 70 4 none (ReadAlong at (W.read B (a + 4) 4) y)
+                  (ReadGoal before (W.read B (a + 4) 4) y) false [] start)
+              size (read-script start called here (rw size word) (rw address away))) in
+        follows called omega keeps (λ made s along. (along.0, along.1))
+          (λ to sets. absurd (none-ne-some to sets))
+          (λ e allowed.
+            let one : (v : ℕ) × (v < 256 ^ z) × ([ e ] ≡ [ device_read A z v ]) = elim (allowed.1) [
+              | inl along ↦ elim (along.2) [
+                | inl empty ↦ absurd (nil≢cons (sym empty))
+                | inr made ↦ made
+              ]
+              | inr goal ↦ (goal.0, goal.1, goal.2)
+            ] in
+            (one.0, (one.1, one.2, refl),
+              λ t goal.
+                subst (λ v. Answered before 12 before.registers.primask v t.cpu)
+                  (ap answer_in (sym goal.2 ∙ one.2)) goal.3))
+          refl script
+
+    pub write-follows : (V : ℕ)
+        → W.read before.bytes (value before.registers T.sp + 12) 4 ≡ V
+        → V < 256 ^ z
+        → Called before 86 5
+        → Keeps before 86 5 low kept
+        → lies_at before.bytes before.registers.pc (bytes_of thumb write_insts)
+        → Follows rev before 86 5 low kept
+            (WriteActs before A z V)
+            (Answered before 16 before.registers.primask)
+            none before
+    write-follows V stored fits called keeps here =
+        let B = before.bytes in
+        let a = value before.registers T.sp in
+        let at = before.registers.pc in
+        let A' = W.read B (a + 4) 4 in
+        let z' = W.read B (a + 8) 4 in
+        let script : Script before 86 5 none (WriteAlong at A z V) (WriteGoal before A z V) false []
+            start =
+          subst
+            (λ x.
+              Script before 86 5 none (WriteAlong at x z V) (WriteGoal before x z V) false [] start)
+            address
+            (subst
+              (λ y.
+                Script before 86 5 none (WriteAlong at A' y V) (WriteGoal before A' y V) false []
+                  start)
+              size
+              (subst
+                (λ u.
+                  Script before 86 5 none (WriteAlong at A' z' u) (WriteGoal before A' z' u) false
+                    [] start)
+                stored
+                (write-script start called here (rw size word) (rw address away)
+                  (rw (size, stored) fits)))) in
+        follows called omega keeps (λ made s along. (along.0, along.1))
+          (λ to sets. absurd (none-ne-some to sets))
+          (λ e allowed.
+            let one : [ e ] ≡ [ device_write A z V ] = elim (allowed.1) [
+              | inl along ↦ elim (along.2) [
+                | inl empty ↦ absurd (nil≢cons (sym empty))
+                | inr made ↦ made
+              ]
+              | inr goal ↦ goal.0
+            ] in
+            (0, (one, refl, refl), λ t goal. goal.1))
+          refl script

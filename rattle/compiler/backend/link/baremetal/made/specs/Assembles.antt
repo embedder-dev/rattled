@@ -1,0 +1,153 @@
+-- What `assemble` makes (`Assembles`): the driver's results, `.text` and its parts as `lay_text`
+-- laid them, the handlers' veneers and the hook after them, the image as `lay_out` placed it, and the settings the image's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Compiled use Compiled
+from Rattle.cm_backend.types use frame-Word as Word, listing-Op as Op
+from Rattle.cm_program.specs.Program use Driven, link_of
+from Rattle.cm_program.specs.Stack use frames_of, ids, index_of, knows, rank_of
+from Rattle.cm_program.types use program-Item as Item, stack-Entry as Entry
+from Rattle.cm_program_thumb.specs use
+    Chained, HasNoBarred, ProgramLands, entry_at, routines_at, routines_code
+from Rattle.cm_program_thumb.types use ops-StaticPlace as StaticPlace
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Lines use AreLines, table, taken, vector_of, veneers_of
+from Rattle.link_baremetal_made.types use Assembled, Statics
+from Rattle.link_baremetal_start.specs use at_of, laid, settings_of
+from Rattle.link_baremetal_start.types use Settings
+from RattleBaremetalStack.Frames use fits, need, need as need_by
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- The hook's bytes: `wfi`, and a branch back to it.
+abbrev pub hook_bytes : List ℕ
+hook_bytes = [ 48, 191, 253, 231 ]
+
+-- A function's start that a pointer can hold and a call through one goes to: it is even, so that the
+-- Thumb bit is free, and not 0, which is no address.
+abbrev pub is_pointable : ℕ → Bool
+is_pointable start = ltb 0 start && eqb (start % 2) 0 && ltb start 4294967296
+
+-- A call names a function that `entries` lists, and so does an op that makes a pointer to one.
+abbrev pub is_known_target : List Entry → List ℕ → Op → Bool
+is_known_target entries _ (Op.Call callee _) = elim (index_of entries callee) [
+  | some _ ↦ true
+  | none ↦ false
+]
+is_known_target entries starts (Op.FunctionAddress _ id) = is_pointable (entry_at entries starts id)
+is_known_target _ _ _ = true
+
+abbrev pub TargetsKnown : List Compiled → List Entry → List ℕ → Type 0
+TargetsKnown functions entries starts =
+    (i k : ℕ) (code : Compiled) (op : Op)
+    → get_elem? functions i ≡ some code
+    → get_elem? code.listing.items k ≡ some op
+    → is_known_target entries starts op ≡ true
+
+-- Each static's place is below 2^32.
+abbrev pub PlacesFit : List StaticPlace → Type 0
+PlacesFit places =
+    (j : ℕ) (place : StaticPlace) → get_elem? places j ≡ some place → place.address < 4294967296
+
+-- The start code's 30 ops are at ascending addresses.
+abbrev pub StartAscends : List ℕ → Type 0
+StartAscends at = (k : ℕ) → k < 30 → get_or at k 0 < get_or at (suc k) 0
+
+-- Where `.text` starts: after the initial stack pointer and the vector table.
+abbrev pub base_of : Chip → ℕ
+base_of chip = chip.flash.start + 4 + 4 * chip.vectors
+
+-- The start code's bytes, the routines' and the functions', from `base_of chip`.
+abbrev pub code_part : Assembled → List ℕ
+code_part it = it.text.start.bytes ++ (it.text.routines ++ it.text.program.bytes)
+
+pub record Assembles (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ))
+    (chip : Chip) (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled)
+    : Type 1 where
+  -- The driver's results and the stack check.
+  pub driven : Driven word items it.program.functions it.program.entries
+  pub fits :
+      fits
+        (frames_of (link_of word) it.program.entries)
+        (rank_of it.program.entries it.program.bound.ranks)
+        (ids it.program.entries)
+        main stack
+      ≡ true
+  pub need :
+      it.program.bound.need ≡ need
+        (frames_of (link_of word) it.program.entries)
+        (rank_of it.program.entries it.program.bound.ranks)
+        main
+  pub knows : knows it.program.entries it.program.entries ≡ true
+  pub main_known : (i : ℕ) × (index_of it.program.entries main ≡ some i)
+  pub targets_known :
+      TargetsKnown it.program.functions it.program.entries it.text.program.starts
+  pub need_least : 4 ≤ it.program.bound.need
+  pub places_fit : PlacesFit statics.places
+  -- `.text`: the start code at `base_of chip`, the routines right after it, then the functions.
+  pub starts : get_or it.text.start.at 0 0 ≡ base_of chip
+  pub start_laid :
+      laid (at_of it.text.start.at) (settings_of settings) 30 ≡ some it.text.start.bytes
+  pub start_ends : base_of chip + length it.text.start.bytes ≡ get_or it.text.start.at 30 0
+  pub ascends : StartAscends it.text.start.at
+  pub code : it.text.code ≡ get_or it.text.start.at 30 0
+  pub routines : it.text.routines ≡ routines_code
+  pub lands :
+      ProgramLands it.text.program.bytes
+        (it.text.code + length routines_code)
+        it.program.functions it.text.program.at it.program.entries it.text.program.starts
+        statics.places
+        (routines_at it.text.start.at it.text.code)
+  pub chained :
+      Chained (it.text.code + length routines_code) it.program.functions it.text.program.at
+  pub barred : HasNoBarred it.program.functions
+  -- The handlers' veneers right after the code, then the hook, and the image's parts.
+  pub are_lines :
+      AreLines chip.vectors it.program.entries it.text.program.starts handlers
+        (base_of chip + length (code_part it))
+        it.lines
+  pub spare_is :
+      it.spare ≡ 8
+        + taken
+            (need_by
+              (frames_of (link_of word) it.program.entries)
+              (rank_of it.program.entries it.program.bound.ranks))
+            it.lines
+  pub hook : it.hook ≡ base_of chip + length (code_part it ++ veneers_of it.lines)
+  pub text_is : it.image.parts.text ≡ (code_part it ++ veneers_of it.lines) ++ hook_bytes
+  pub vectors_is :
+      it.image.parts.vectors ≡ table chip.vectors
+        (vector_of (base_of chip + 1) (get_or it.text.start.at 25 0 + 1) it.lines)
+  pub even : (base_of chip % 2 ≡ 0) × (get_or it.text.start.at 25 0 % 2 ≡ 0)
+  pub rodata_is : it.image.parts.rodata ≡ statics.rodata
+  pub data_is : it.image.parts.«data» ≡ statics.«data»
+  pub bss_is : it.image.parts.bss ≡ statics.bss
+  pub stack_is : it.image.parts.stack ≡ it.program.bound.need + it.spare
+  pub in_room : it.program.bound.need + it.spare ≤ stack
+  -- `lay_out`'s image: where its parts start, as its type has them, and what its contract says.
+  pub after_vectors : it.image.flash + 4 + length it.image.parts.vectors ≡ it.image.text
+  pub after_text : it.image.text + length it.image.parts.text ≤ it.image.rodata
+  pub after_rodata : it.image.rodata + length it.image.parts.rodata ≤ it.image.load
+  pub in_word : it.image.load + length it.image.parts.«data» < 4294967296
+  pub after_data : it.image.«data» + length it.image.parts.«data» ≤ it.image.bss
+  pub after_bss : it.image.bss + it.image.parts.bss ≤ it.image.stack_top
+  pub at_flash : it.image.flash ≡ chip.flash.start
+  pub flash_fits : it.image.load + length it.image.parts.«data» ≤ chip.flash.start + chip.flash.size
+  pub data_in_ram : chip.ram.start ≤ it.image.«data»
+  pub reserves : it.image.bss + it.image.parts.bss + it.image.parts.stack ≤ it.image.stack_top
+  pub top_in_ram : it.image.stack_top ≤ chip.ram.start + chip.ram.size
+  pub top_aligned : it.image.stack_top % 8 ≡ 0
+  -- The settings are the image's.
+  pub top : settings.stack_top ≡ it.image.stack_top
+  pub load : settings.load ≡ it.image.load
+  pub data_start : settings.data_start ≡ it.image.«data»
+  pub data_end : settings.data_end ≡ it.image.«data» + length it.image.parts.«data»
+  pub bss_start : settings.bss ≡ it.image.bss
+  pub bss_end : settings.bss_end ≡ it.image.bss + it.image.parts.bss
+  pub main_at : settings.main ≡ entry_at it.program.entries it.text.program.starts main
+  pub hook_at : settings.hook ≡ it.hook
+  pub mask_at : settings.mask ≡ it.text.code

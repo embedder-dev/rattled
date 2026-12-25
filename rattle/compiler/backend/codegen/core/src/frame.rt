@@ -1,0 +1,288 @@
+//! Where a function keeps its locals: the plan's homes (`specs/Frame` of the core's refinement).
+//!
+//! A parameter's home is where its caller put it, above `fp`. Every other local has a home below
+//! `fp`, in order. Words are four or eight bytes, by the target.
+
+ghost { from Rattle.cm_backend.specs.Meaning use IsSmall, home_from, repr_from, shapes_of, word_of };
+ghost { from Rattle.mir.specs.Meaning use int_ty_of };
+ghost { from Rattle.limits.specs.TheConstants use MAX_FIXED_VALUE_BYTES, MAX_OFFSET };
+ghost { from Rattle.cm_backend.types use frame-Repr as R };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { use RattleCoreRefinement.Frame as spec };
+ghost { from RattleCoreRefinement.Convention use padded };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from Rattle.cm_backend.specs.Frames use AddsHome, Fits, HasHomes, Housed, IsPlanOf, Lacks };
+ghost { from Rattle.mir.specs.Items use function_of, written_function_of };
+ghost { from Rattle.mir.types use item-Entry as E };
+ghost { from native.List use get_elem? as slice_get, length };
+ghost { from std.List use List as Items, map, ◌++◌ };
+ghost { from RattleLanguage.Syntax use Ty as Written };
+ghost { from std.Bool use cond };
+ghost { use RattleCoreMachine.Ops as Ops };
+
+use crate::refusal::Refusal;
+use layout::{Kind, Layouts, ShapeId};
+use limits::{MAX_FIXED_VALUE_BYTES, MAX_OFFSET};
+use mir::{Entry, Function, IntTy, List, Ty};
+
+/// How wide the Core Machine's words are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Word {
+    W32,
+    W64,
+}
+
+impl Word {
+    #[inline]
+    pub fn bytes(self) -> u64
+        ensures { result ≡ Ops.word_bytes (word_of self) }
+    {
+        match self {
+            Word::W32 => 4,
+            Word::W64 => 8,
+        }
+    }
+
+    /// `usize` and the pointers.
+    #[inline]
+    fn unsigned(self) -> IntTy
+        ensures { int_ty_of result ≡ spec.unsigned_word (word_of self) }
+    {
+        match self {
+            Word::W32 => IntTy::U32,
+            Word::W64 => IntTy::U64,
+        }
+    }
+
+    #[inline]
+    fn signed(self) -> IntTy
+        ensures { int_ty_of result ≡ spec.signed_word (word_of self) }
+    {
+        match self {
+            Word::W32 => IntTy::I32,
+            Word::W64 => IntTy::I64,
+        }
+    }
+
+    /// A size, rounded up to whole words.
+    #[inline]
+    pub fn padded(self, size: u64) -> u64
+        requires { size ≤ MAX_FIXED_VALUE_BYTES }
+        ensures { result ≡ padded (word_of self) size }
+    {
+        let bytes = self.bytes();
+        (size + bytes - 1) / bytes * bytes
+    }
+}
+
+/// A value that fits a word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scalar {
+    Bool,
+    Int(IntTy),
+}
+
+/// What the code knows of a type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Repr {
+    Unit,
+    Scalar(Scalar),
+    /// Two words, low first, of a signed or an unsigned number.
+    Long(bool),
+    /// This many bytes, at most `MAX_FIXED_VALUE_BYTES`, with this shape.
+    Fixed(u64, ShapeId),
+    /// A type that the core can't be given.
+    Nothing,
+}
+
+/// An address in the frame, above or below `fp`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Home {
+    Above(u64),
+    Below(u64),
+}
+
+/// A local's home, and what it holds.
+#[derive(Clone, Copy, Drop)]
+pub struct Slot {
+    pub home: Home,
+    pub repr: Repr,
+}
+
+impl Repr {
+    /// What a type needs on this word size.
+    pub fn of(word: Word, ty: Ty, layouts: &Layouts<'_>) -> Repr
+        ensures small { IsSmall result }
+        ensures returns {
+            (concrete : _)
+            → repr_from result
+              ≡ spec.repr_of (word_of word) (shapes_of layouts.now concrete) (ty_of ty)
+        }
+    {
+        let Some(shape) = layouts.shape(ty) else {
+            return Repr::Nothing;
+        };
+        match layouts.kind(shape) {
+            Kind::Scalar(scalar) => Repr::of_scalar(word, scalar),
+            _ => {
+                let size = layouts.layout(shape).size();
+                if size <= MAX_FIXED_VALUE_BYTES {
+                    Repr::Fixed(size, shape)
+                } else {
+                    Repr::Nothing
+                }
+            }
+        }
+    }
+
+    fn of_scalar(word: Word, ty: Ty) -> Repr
+        ensures { repr_from result ≡ spec.repr_of_scalar (word_of word) (ty_of ty) }
+    {
+        match ty {
+            Ty::Unit => Repr::Unit,
+            Ty::Bool => Repr::Scalar(Scalar::Bool),
+            Ty::Usize | Ty::RawPointer | Ty::NonNull => Repr::Scalar(Scalar::Int(word.unsigned())),
+            Ty::Isize => Repr::Scalar(Scalar::Int(word.signed())),
+            Ty::Int(int) => Repr::of_int(word, int),
+            Ty::Float(_) | Ty::MaybeNan(_) | Ty::Term(_) => Repr::Nothing,
+        }
+    }
+
+    fn of_int(word: Word, ty: IntTy) -> Repr
+        ensures { repr_from result ≡ spec.int_repr (word_of word) (int_ty_of ty) }
+    {
+        match (word, ty) {
+            (Word::W32, IntTy::U128 | IntTy::I128) => Repr::Nothing,
+            (Word::W32, IntTy::U64) => Repr::Long(false),
+            (Word::W32, IntTy::I64) => Repr::Long(true),
+            (Word::W64, IntTy::U128) => Repr::Long(false),
+            (Word::W64, IntTy::I128) => Repr::Long(true),
+            _ => Repr::Scalar(Scalar::Int(ty)),
+        }
+    }
+
+    /// The bytes that a home of this type takes.
+    pub fn home_size(self, word: Word) -> u64
+        requires { IsSmall self }
+        ensures { result ≡ spec.home_size (word_of word) (repr_from self) }
+    {
+        match self {
+            Repr::Unit => 0,
+            Repr::Fixed(size, _) => word.padded(size),
+            Repr::Long(_) => 2 * word.bytes(),
+            Repr::Scalar(_) | Repr::Nothing => word.bytes(),
+        }
+    }
+
+    /// Whether the core can't be given a value of this type.
+    pub(crate) fn is_nothing(self) -> bool
+        ensures { result ≡ false → ¬ (self ≡ R.Nothing) }
+    {
+        matches!(self, Repr::Nothing)
+    }
+
+    #[inline(always)]
+    pub fn expect_scalar(self) -> Result<Scalar, Refusal>
+        ensures { IfOk result λ it. self ≡ R.Scalar it }
+    {
+        match self {
+            Repr::Scalar(scalar) => Ok(scalar),
+            _ => Err(Refusal::IllTyped),
+        }
+    }
+}
+
+/// The homes of a function's locals, in order.
+#[derive(Drop)]
+pub struct Frame {
+    pub(crate) homes: Vec<Slot>,
+    /// How many locals are parameters.
+    pub(crate) parameters: usize,
+    /// `parameter_offset` of the locals so far: the bytes of their homes.
+    pub(crate) above: u64,
+    /// `depth_after` of the locals so far: the bytes of the homes of those that aren't parameters.
+    pub(crate) below: u64,
+    /// `parameter_offset` of all the parameters: the bytes that the caller passes.
+    pub(crate) arguments: u64,
+}
+
+impl Frame {
+    /// Refuses a coroutine, and a local that the core can't be given.
+    pub fn new(word: Word, function: &Function<'_>, layouts: &Layouts<'_>) -> Result<Frame, Refusal>
+        ensures homes {
+            IfOk result λ it. (plan : spec.Plan)
+              → IsPlanOf plan word function.now layouts.now
+              → HasHomes plan it
+        }
+        ensures starts { OnOk result (function.now.entry ≡ E.Start) }
+        ensures housed { IfOk result λ it. Housed it }
+        ensures arguments {
+            IfOk result λ it. (plan : spec.Plan)
+              → IsPlanOf plan word function.now layouts.now
+              → it.arguments ≡ spec.parameter_offset plan (length plan.f.parameters)
+        }
+    {
+        if !matches!(function.entry, Entry::Start) {
+            return Err(Refusal::Unsupported);
+        }
+        let mut frame = Frame {
+            homes: Vec::new(),
+            parameters: function.parameters.len(),
+            above: 0,
+            below: 0,
+            arguments: 0,
+        };
+        frame.add_all(word, function.parameters.clone(), layouts)?;
+        let arguments = frame.above;
+        frame.add_all(word, function.variables.clone(), layouts)?;
+        frame.arguments = arguments;
+        Ok(frame)
+    }
+
+    fn add_all(&mut self, word: Word, types: List<'_, Ty>, layouts: &Layouts<'_>) -> Result<(), Refusal>
+        requires fits { Fits self.old }
+        requires housed { Housed self.old }
+        ensures fits { OnOk result (Fits self.new) }
+        ensures housed { OnOk result (Housed self.new) }
+        ensures homes {
+            OnOk result (
+              (plan : spec.Plan) (rest : Items Written)
+              → plan.word ≡ word_of word
+              → plan.shapes ≡ shapes_of layouts.now plan.shapes.concrete
+              → Lacks plan self.old (map ty_of types ++ rest)
+              → Lacks plan self.new rest)
+        }
+    {
+        for ty in types {
+            let repr = Repr::of(word, ty, layouts);
+            if repr.is_nothing() {
+                return Err(Refusal::LargeType);
+            }
+            self.add(word, repr)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, word: Word, repr: Repr) -> Result<(), Refusal>
+        requires small { IsSmall repr }
+        requires fits { Fits self.old }
+        ensures fits { OnOk result (Fits self.new) }
+        ensures adds { OnOk result (AddsHome (word_of word) self.old self.new repr) }
+    {
+        let size = repr.home_size(word);
+        if size > MAX_OFFSET as u64 - self.above || size > MAX_OFFSET as u64 - self.below {
+            return Err(Refusal::LargeFrame);
+        }
+        let home = if self.homes.len() < self.parameters {
+            Home::Above(2 * word.bytes() + self.above)
+        } else {
+            Home::Below(self.below + size)
+        };
+        if self.homes.len() >= self.parameters {
+            self.below = self.below + size;
+        }
+        self.above = self.above + size;
+        self.homes.push(Slot { home, repr });
+        Ok(())
+    }
+}

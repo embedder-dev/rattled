@@ -1,0 +1,361 @@
+-- The frame that an exception's entry stacks, and its return: whatever ran in between, if the
+-- frame's bytes are intact and the registers that entry leaves alone are back, the return gives the
+-- preempted code its registers back (`Alike`), sp included, and changes no memory. Entry itself
+-- writes only the frame's 32 bytes, which end at sp, or a word below it where sp isn't aligned to 8.
+
+use ChipThumb.Exceptions.{
+  Entry, XState, bit_of, bit_set, callee_saved, frame_align, frame_base, frame_ok, frame_words,
+  ipsr_of, put_words, stacked_xpsr, unstacked, word_at,
+}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArmv8m.Stack use sp-aligned
+from RattleArmv8m.Straight use value-small
+from RattleBaremetal.Machine use both_true
+from RattleBaremetalException.Alike use Alike, held
+from RattleThumb.Encode use reg_number
+use RattleThumb.Inst as T
+from RattleThumbMachine.Execute use inverted, read, wrap, write
+from RattleThumbMachine.State use Flags, Registers, value
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Words in memory
+
+pub read-kept : (bytes later : ℕ → ℕ) (a n : ℕ)
+    → a + n ≤ 4294967296
+    → ((x : ℕ) → a ≤ x → x < a + n → later x ≡ bytes x)
+    → read later a n ≡ read bytes a n
+unfolding read wrap
+read-kept bytes later a zero room same = refl
+read-kept bytes later a (suc n) room same =
+    let low : a % 4294967296 ≡ a = omega in
+    rw
+      (low, same a omega omega, read-kept bytes later (a + 1) n omega λ x lo hi. same x omega omega)
+      refl
+
+pub write-outside : (bytes : ℕ → ℕ) (a n v x : ℕ)
+    → a + n ≤ 4294967296
+    → (x < a) ⊎ (a + n ≤ x)
+    → write bytes a n v x ≡ bytes x
+unfolding write wrap
+write-outside bytes a zero v x room out = refl
+write-outside bytes a (suc n) v x room out =
+    let rest =
+      write-outside bytes (a + 1) n (v / 256) x omega
+        (elim out [ inl l ↦ inl omega | inr r ↦ inr omega ]) in
+    let not_here : eqb x (a % 4294967296) ≡ false = grind (room, out) in rw (not_here, rest) refl
+
+pub write-small :
+    (bytes : ℕ → ℕ) (a n v : ℕ) → ((x : ℕ) → bytes x < 256) → (x : ℕ) → write bytes a n v x < 256
+unfolding write
+write-small bytes a zero v small x = small x
+write-small bytes a (suc n) v small x = grind (write-small bytes (a + 1) n (v / 256) small x)
+
+pub read-written :
+    (bytes : ℕ → ℕ) (a v : ℕ) → a + 4 ≤ 4294967296 → read (write bytes a 4 v) a 4 ≡ v % 4294967296
+unfolding read write wrap
+read-written bytes a v room = grind
+
+-- ## Entry
+
+pub base-is : (regs : Registers)
+    → 36 ≤ value regs T.sp
+    → frame_base regs + 32 + 4 * frame_align regs ≡ value regs T.sp
+unfolding inverted wrap
+base-is regs room = omega (value-small regs T.sp, room)
+
+pub base-below : (regs : Registers)
+    → 36 ≤ value regs T.sp
+    → (value regs T.sp ≤ frame_base regs + 36)
+      × (frame_base regs + 32 ≤ value regs T.sp)
+      × (frame_base regs % 8 ≡ 0)
+base-below regs room =
+    let is = base-is regs room in
+    let four = sp-aligned regs in (omega is, omega is, omega (is, four))
+
+abbrev pub count : List ℕ → ℕ
+count [] = 0
+count (_ ∷ ws) = suc (count ws)
+
+pub put-outside : (ws : List ℕ) (bytes : ℕ → ℕ) (a x : ℕ)
+    → a + 4 * count ws ≤ 4294967296
+    → (x < a) ⊎ (a + 4 * count ws ≤ x)
+    → put_words bytes a ws x ≡ bytes x
+put-outside [] bytes a x room out = refl
+put-outside (w ∷ ws) bytes a x room out =
+    put-outside ws (write bytes a 4 w) (a + 4) x omega
+      (elim out [ inl l ↦ inl omega | inr r ↦ inr omega ])
+    ∙ write-outside bytes a 4 w x omega (elim out [ inl l ↦ inl l | inr r ↦ inr omega ])
+
+pub put-small : (ws : List ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → ((x : ℕ) → bytes x < 256)
+    → (x : ℕ) → put_words bytes a ws x < 256
+put-small [] bytes a small = small
+put-small (w ∷ ws) bytes a small =
+    put-small ws (write bytes a 4 w) (a + 4) (write-small bytes a 4 w small)
+
+put-first : (w : ℕ) (ws : List ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → a + 4 * count (w ∷ ws) ≤ 4294967296
+    → read (put_words bytes a (w ∷ ws)) a 4 ≡ wrap w
+unfolding wrap
+put-first w ws bytes a room =
+    read-kept (write bytes a 4 w) (put_words (write bytes a 4 w) (a + 4) ws) a 4 omega
+      (λ x lo hi. put-outside ws (write bytes a 4 w) (a + 4) x omega (inl omega))
+    ∙ read-written bytes a w omega
+
+-- The frame that was stacked for `before`, still whole.
+pub record Stacked (before : Registers) (ipsr : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+  pub r0 : word_at bytes (frame_base before) 0 ≡ wrap (before.r 0)
+  pub r1 : word_at bytes (frame_base before) 1 ≡ wrap (before.r 1)
+  pub r2 : word_at bytes (frame_base before) 2 ≡ wrap (before.r 2)
+  pub r3 : word_at bytes (frame_base before) 3 ≡ wrap (before.r 3)
+  pub r12 : word_at bytes (frame_base before) 4 ≡ wrap (before.r 12)
+  pub lr : word_at bytes (frame_base before) 5 ≡ wrap (before.r 14)
+  pub pc : word_at bytes (frame_base before) 6 ≡ wrap before.pc
+  pub xpsr : word_at bytes (frame_base before) 7 ≡ wrap (stacked_xpsr before ipsr)
+
+wrap-twice : (n : ℕ) → wrap (wrap n) ≡ wrap n
+unfolding wrap
+wrap-twice n = omega
+
+abbrev pub nth : ℕ → List ℕ → ℕ
+nth i [] = 0
+nth zero (w ∷ _) = w
+nth (suc i) (_ ∷ ws) = nth i ws
+
+pub put-word : (i : ℕ) (ws : List ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → i < count ws
+    → a + 4 * count ws ≤ 4294967296
+    → read (put_words bytes a ws) (a + 4 * i) 4 ≡ wrap (nth i ws)
+put-word i [] bytes a lt room = absurd omega
+put-word zero (w ∷ ws) bytes a lt room =
+    ap (λ x. read (put_words bytes a (w ∷ ws)) x 4) omega ∙ put-first w ws bytes a room
+put-word (suc i) (w ∷ ws) bytes a lt room =
+    ap (λ x. read (put_words bytes a (w ∷ ws)) x 4) omega
+    ∙ put-word i ws (write bytes a 4 w) (a + 4) omega omega
+
+pub stacks : (before : Registers) (ipsr : ℕ) (bytes : ℕ → ℕ)
+    → 36 ≤ value before T.sp
+    → Stacked before ipsr (put_words bytes (frame_base before) (frame_words before ipsr))
+stacks before ipsr bytes room =
+    let ws = frame_words before ipsr in
+    let fits : frame_base before + 32 ≤ 4294967296 =
+      omega (base-below before room, value-small before T.sp) in
+    let word = λ (i : ℕ) (lt : i < 8). put-word i ws bytes (frame_base before) lt fits in
+    record {
+      r0 = word 0 omega ∙ wrap-twice (before.r 0);
+      r1 = word 1 omega ∙ wrap-twice (before.r 1);
+      r2 = word 2 omega ∙ wrap-twice (before.r 2);
+      r3 = word 3 omega ∙ wrap-twice (before.r 3);
+      r12 = word 4 omega ∙ wrap-twice (before.r 12);
+      lr = word 5 omega ∙ wrap-twice (before.r 14);
+      pc = word 6 omega;
+      xpsr = word 7 omega;
+    }
+
+pub stacked-kept : (before : Registers) (ipsr : ℕ) (bytes later : ℕ → ℕ)
+    → 36 ≤ value before T.sp
+    → ((a : ℕ) → frame_base before ≤ a → a < frame_base before + 32 → later a ≡ bytes a)
+    → Stacked before ipsr bytes
+    → Stacked before ipsr later
+stacked-kept before ipsr bytes later room same it =
+    let base = frame_base before in
+    let fits : base + 32 ≤ 4294967296 = omega (base-below before room, value-small before T.sp) in
+    let word = λ (i : ℕ) (lt : i < 8).
+      read-kept bytes later (base + 4 * i) 4 omega λ x lo hi. same x omega omega in
+    record {
+      r0 = word 0 omega ∙ it.r0;
+      r1 = word 1 omega ∙ it.r1;
+      r2 = word 2 omega ∙ it.r2;
+      r3 = word 3 omega ∙ it.r3;
+      r12 = word 4 omega ∙ it.r12;
+      lr = word 5 omega ∙ it.lr;
+      pc = word 6 omega ∙ it.pc;
+      xpsr = word 7 omega ∙ it.xpsr;
+    }
+
+-- What entry leaves: the frame, and every other byte as it was.
+pub entry-stacks : {rev : Revision} {s t : XState rev} {line : ℕ}
+    → Entry rev s line t
+    → 36 ≤ value s.core.cpu.registers T.sp
+    → Stacked s.core.cpu.registers (ipsr_of s.exc.active) t.core.cpu.bytes
+entry-stacks {s = s} en room =
+    subst (Stacked s.core.cpu.registers (ipsr_of s.exc.active)) (sym en.bytes)
+      (stacks s.core.cpu.registers (ipsr_of s.exc.active) s.core.cpu.bytes room)
+
+pub entry-keeps : {rev : Revision} {s t : XState rev} {line : ℕ}
+    → Entry rev s line t
+    → 36 ≤ value s.core.cpu.registers T.sp
+    → (a : ℕ) → (a < frame_base s.core.cpu.registers) ⊎ (frame_base s.core.cpu.registers + 32 ≤ a)
+    → t.core.cpu.bytes a ≡ s.core.cpu.bytes a
+entry-keeps {s = s} en room a out =
+    let regs = s.core.cpu.registers in
+    ap (λ f. f a) en.bytes
+    ∙ put-outside (frame_words regs (ipsr_of s.exc.active)) s.core.cpu.bytes (frame_base regs) a
+        (omega (base-below regs room, value-small regs T.sp)) out
+
+-- In particular from `sp` up.
+pub entry-keeps-live : {rev : Revision} {s t : XState rev} {line : ℕ}
+    → Entry rev s line t
+    → 36 ≤ value s.core.cpu.registers T.sp
+    → (a : ℕ) → value s.core.cpu.registers T.sp ≤ a
+    → t.core.cpu.bytes a ≡ s.core.cpu.bytes a
+entry-keeps-live {s = s} en room a live =
+    entry-keeps en room a (inr (omega (base-below s.core.cpu.registers room, live)))
+
+pub entry-small : {rev : Revision} {s t : XState rev} {line : ℕ}
+    → Entry rev s line t
+    → ((a : ℕ) → s.core.cpu.bytes a < 256)
+    → (a : ℕ) → t.core.cpu.bytes a < 256
+entry-small {s = s} en small a =
+    let regs = s.core.cpu.registers in
+    rw en.bytes (
+      put-small (frame_words regs (ipsr_of s.exc.active)) s.core.cpu.bytes (frame_base regs) small
+        a)
+
+-- ## Return
+
+bit-of-set : (b : Bool) → eqb (bit_of b) 1 ≡ b
+bit-of-set true = refl
+bit-of-set false = refl
+
+pub record Read (f : Flags) (align ipsr x : ℕ) : Type 0 where
+  pub n : bit_set x 31 ≡ f.n
+  pub z : bit_set x 30 ≡ f.z
+  pub c : bit_set x 29 ≡ f.c
+  pub v : bit_set x 28 ≡ f.v
+  pub skipped : x / 512 % 2 ≡ align
+
+read-bits : (n z c v align ipsr : ℕ)
+    → n < 2
+    → z < 2
+    → c < 2
+    → v < 2
+    → align < 2
+    → ipsr < 512
+    → let x =
+        2147483648 * n
+        + 1073741824 * z
+        + 536870912 * c
+        + 268435456 * v
+        + 16777216
+        + 512 * align
+        + ipsr in
+      (wrap x / 2 ^ 31 % 2 ≡ n)
+      × (wrap x / 2 ^ 30 % 2 ≡ z)
+      × (wrap x / 2 ^ 29 % 2 ≡ c)
+      × (wrap x / 2 ^ 28 % 2 ≡ v)
+      × (wrap x / 512 % 2 ≡ align)
+unfolding wrap
+read-bits n z c v align ipsr hn hz hc hv ha hi = (omega, omega, omega, omega, omega)
+
+bit-small : (b : Bool) → bit_of b < 2
+bit-small true = omega
+bit-small false = omega
+
+align-small : (regs : Registers) → frame_align regs < 2
+align-small regs = omega
+
+ipsr-small : (regs : Registers) (ipsr : ℕ) → wrap (stacked_xpsr regs ipsr) % 512 ≡ ipsr → ipsr < 512
+ipsr-small regs ipsr h = omega h
+
+reads-xpsr : (regs : Registers) (ipsr x : ℕ)
+    → x ≡ wrap (stacked_xpsr regs ipsr)
+    → x % 512 ≡ ipsr
+    → Read regs.flags (frame_align regs) ipsr x
+reads-xpsr regs ipsr x is names =
+    let f = regs.flags in
+    let b =
+      read-bits (bit_of f.n) (bit_of f.z) (bit_of f.c) (bit_of f.v) (frame_align regs) ipsr
+        (bit-small f.n) (bit-small f.z) (bit-small f.c) (bit-small f.v) (align-small regs)
+        (ipsr-small regs ipsr (ap (λ y. y % 512) (sym is) ∙ names)) in
+    record {
+      n = ap (λ y. bit_set y 31) is ∙ ap (λ y. eqb y 1) b.0 ∙ bit-of-set f.n;
+      z = ap (λ y. bit_set y 30) is ∙ ap (λ y. eqb y 1) b.1 ∙ bit-of-set f.z;
+      c = ap (λ y. bit_set y 29) is ∙ ap (λ y. eqb y 1) b.2 ∙ bit-of-set f.c;
+      v = ap (λ y. bit_set y 28) is ∙ ap (λ y. eqb y 1) b.3 ∙ bit-of-set f.v;
+      skipped = ap (λ y. y / 512 % 2) is ∙ b.4;
+    }
+
+value-is : (regs : Registers) → value regs T.sp ≡ regs.r 13 % 4294967296 / 4 * 4
+unfolding value reg_number
+value-is regs = refl
+
+-- The registers that the frame and the handler give back, one by one.
+same-file : (before r : ℕ → ℕ) (w0 w1 w2 w3 w12 w14 w13 : ℕ)
+    → w0 ≡ before 0 % 4294967296
+    → w1 ≡ before 1 % 4294967296
+    → w2 ≡ before 2 % 4294967296
+    → w3 ≡ before 3 % 4294967296
+    → w12 ≡ before 12 % 4294967296
+    → w14 ≡ before 14 % 4294967296
+    → w13 % 4294967296 / 4 * 4 ≡ before 13 % 4294967296 / 4 * 4
+    → ((k : ℕ) → callee_saved k ≡ true → held r k ≡ held before k)
+    → (k : ℕ) → k < 15
+    → held
+        (λ k. cond (eqb k 0) w0 (
+          cond (eqb k 1) w1 (
+            cond (eqb k 2) w2 (
+              cond
+                (eqb k 3)
+                w3
+                (cond (eqb k 12) w12 (cond (eqb k 14) w14 (cond (eqb k 13) w13 (r k))))))))
+        k
+      ≡ held before k
+same-file before r w0 w1 w2 w3 w12 w14 w13 e0 e1 e2 e3 e12 e14 e13 kept k lt =
+    go (callee_saved k) refl
+  where
+    go : (z : Bool)
+        → callee_saved k ≡ z
+        → held
+            (λ k. cond (eqb k 0) w0 (
+              cond (eqb k 1) w1 (
+                cond (eqb k 2) w2 (
+                  cond
+                    (eqb k 3)
+                    w3
+                    (cond (eqb k 12) w12 (cond (eqb k 14) w14 (cond (eqb k 13) w13 (r k))))))))
+            k
+          ≡ held before k
+    go true is = grind only (is, kept k is)
+    go false is = grind only (is, lt, e0, e1, e2, e3, e12, e14, e13)
+
+pub pops-frame : (before regs : Registers) (ipsr : ℕ) (bytes : ℕ → ℕ)
+    → 36 ≤ value before T.sp
+    → before.pc < 4294967296
+    → Stacked before ipsr bytes
+    → value regs T.sp ≡ frame_base before
+    → ((k : ℕ) → callee_saved k ≡ true → held regs.r k ≡ held before.r k)
+    → regs.primask ≡ before.primask
+    → frame_ok regs bytes ipsr ≡ true
+    → Alike (unstacked regs bytes) before
+unfolding wrap
+pops-frame before regs ipsr bytes room pc_small it at_frame kept primask ok =
+    let base = frame_base before in
+    let last = (both_true _ _ ok).1 in
+    let names : word_at bytes base 7 % 512 ≡ ipsr =
+      subst (λ b. word_at bytes b 7 % 512 ≡ ipsr) at_frame ((eqb-eq-true_iff _ ipsr).0 last) in
+    let x = reads-xpsr before ipsr (word_at bytes base 7) it.xpsr names in
+    let sp_back : value regs T.sp + 32 + 4 * (word_at bytes (value regs T.sp) 7 / 512 % 2)
+        ≡ value before T.sp =
+      rw (at_frame, x.skipped) (base-is before room) in
+    let to = λ (i : ℕ). ap (λ b. word_at bytes b i) at_frame in
+    let flag = λ (i : ℕ). ap (λ b. bit_set (word_at bytes b 7) i) at_frame in
+    record {
+      same =
+          same-file before.r regs.r _ _ _ _ _ _ _ (to 0 ∙ it.r0) (to 1 ∙ it.r1) (to 2 ∙ it.r2)
+            (to 3 ∙ it.r3) (to 4 ∙ it.r12) (to 5 ∙ it.lr)
+            (omega (sp_back, value-small before T.sp, value-is before)) kept;
+      same_pc = to 6 ∙ it.pc ∙ omega pc_small;
+      same_flags = λ t. record {
+        n = (flag 31 ∙ x.n) t;
+        z = (flag 30 ∙ x.z) t;
+        c = (flag 29 ∙ x.c) t;
+        v = (flag 28 ∙ x.v) t;
+      };
+      same_primask = primask;
+    }

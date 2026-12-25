@@ -1,0 +1,228 @@
+-- What `assemble`'s contract gives of the image it makes, as `RattleBaremetalMade.Linked` asks it
+-- (`linked`), for a chip whose regions are the H563's flash and SRAM (`ChipFits`), with the statics
+-- given (`StaticsGiven`): `link/baremetal/statics` proves where the build places them and what they
+-- start as.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.specs.Stack use index_of
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Assembles use
+    Assembles, StartAscends, base_of, code_part, hook_bytes
+from Rattle.link_baremetal_made.specs.Lines use table, vector_of, veneers_of
+from Rattle.link_baremetal_made.specs.Made use made_of, start_listing
+from Rattle.link_baremetal_made.types use Assembled, Statics
+from Rattle.link_baremetal_start.specs use at_of, settings_of
+from Rattle.link_baremetal_start.types use Settings
+from RattleBaremetalMade.Linked use LaidOut, Linked
+from RattleBaremetalMade.Made use Made
+use RattleBaremetalRuntime.Start as S
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use has_byte
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use thumbv8m_main
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.List use get_elem?, get_or, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The chip's flash is the H563's, from 0x0800_0000 to at most 0x0820_0000, its RAM is in SRAM
+-- (0x2000_0000 to 0x200A_0000) with a word to spare above it, and its vector table has the reset
+-- vector and no more than the H563's 146 words, the last for line 130.
+pub record ChipFits (chip : Chip) : Type 0 where
+  pub flash_at : chip.flash.start ≡ 134217728
+  pub flash_end : chip.flash.start + chip.flash.size ≤ 136314880
+  pub ram_at : 536870912 ≤ chip.ram.start
+  pub ram_end : chip.ram.start + chip.ram.size + 4 ≤ 537526272
+  pub has_vectors : 0 < chip.vectors
+  pub vectors_end : chip.vectors ≤ 146
+
+-- What `Linked` asks of the statics: where the build places them, and MIR's first memory.
+pub record StaticsGiven (m : Made) : Type 0 where
+  pub on_target : m.program.declarations.target ≡ thumbv8m_main
+  pub placement : Placement m.program.declarations.target
+  pub places : (id : StaticId) → placement.of_static id ≡ m.static_address id
+  pub has_statics : initial_memory m.program placement ≡ done m.statics
+  pub statics_off_stack : (a : ℕ) → any (has_byte a) m.statics ≡ true → in_range m.stack a ≡ false
+
+-- ## Lists
+
+get-append : (xs ys : List ℕ) (j : ℕ) → j < length xs → get_elem? (xs ++ ys) j ≡ get_elem? xs j
+get-append [] ys j h = absurd omega
+get-append (x ∷ xs) ys zero h = refl
+get-append (x ∷ xs) ys (suc j) h = get-append xs ys j omega
+
+get-at : (xs ys : List ℕ) (i j : ℕ) → i ≡ length xs + j → get_elem? (xs ++ ys) i ≡ get_elem? ys j
+get-at [] ys i j is = ap (get_elem? ys) (omega is)
+get-at (_ ∷ _) ys zero j is = absurd (omega is)
+get-at (_ ∷ xs) ys (suc i) j is = get-at xs ys i j (omega is)
+
+-- ## The vector table
+
+table-length : (n : ℕ) (entry : ℕ → ℕ) → length (table n entry) ≡ 4 * n
+unfolding table
+table-length zero _ = refl
+table-length (suc n) entry = length-append (table n entry) _ ∙ omega only (table-length n entry)
+
+-- The table's word `j`.
+pub table-word : (n : ℕ) (entry : ℕ → ℕ) (j k : ℕ)
+    → j < n
+    → k < 4
+    → get_elem? (table n entry) (4 * j + k) ≡ get_elem? (little_endian 4 (entry j)) k
+unfolding table
+table-word zero _ _ _ below _ = absurd (omega below)
+table-word (suc n) entry j k below small = elim (dec_lt j n) [
+  | yes before ↦
+      get-append (table n entry) _ (4 * j + k) (omega only (table-length n entry, before, small))
+      ∙ table-word n entry j k before small
+  | no last ↦
+      let same : j ≡ n = omega in
+      get-at (table n entry) (little_endian 4 (entry n)) (4 * j + k) k
+        (omega only (table-length n entry, same))
+      ∙ ap (λ i. get_elem? (little_endian 4 (entry i)) k) (sym same)
+]
+
+pub le-byte : (r k : ℕ) → k < 4 → get_elem? (little_endian 4 r) k ≡ some (r / 2 ^ (8 * k) % 256)
+le-byte r zero small = ap some (ap (λ x. x % 256) grind)
+le-byte r (suc zero) small = ap some (ap (λ x. x % 256) grind)
+le-byte r (suc (suc zero)) small = ap some (ap (λ x. x % 256) grind)
+le-byte r (suc (suc (suc zero))) small = ap some (ap (λ x. x % 256) grind)
+le-byte r (suc (suc (suc (suc k)))) small = absurd omega
+
+-- ## The start code's listing
+
+-- The start code's addresses ascend, so the `k`th is above each one before it.
+ascending :
+    (at : List ℕ) → StartAscends at → (j k : ℕ) → j < k → k ≤ 30 → get_or at j 0 < get_or at k 0
+ascending at up j zero lt le = absurd omega
+ascending at up j (suc k) lt le = elim (dec_lt j k) [
+  | yes below ↦ omega only (ascending at up j k below omega, up k omega)
+  | no not_below ↦ let same : j ≡ k = omega in rw same (up k omega)
+]
+
+-- The last of the first `n` ops at the `k`th op's address is the `k`th.
+listed : (at : List ℕ) (s : S.Settings)
+    → StartAscends at
+    → (n k : ℕ) → k < n
+    → n ≤ 30
+    → start_listing (at_of at) s n (at_of at k) ≡ S.op (at_of at) s k
+unfolding start_listing
+listed at s up zero k lt le = absurd omega
+listed at s up (suc n) k lt le = elim (dec_lt k n) [
+  | yes below ↦
+      let apart : eqb (get_or at n 0) (get_or at k 0) ≡ false =
+        grind only (ascending at up k n below (omega only le)) in
+      rw apart (listed at s up n k below omega)
+  | no not_below ↦
+      let same : k ≡ n = omega in
+      rw same let here : eqb (get_or at n 0) (get_or at n 0) ≡ true = grind in rw here refl
+]
+
+-- ## What `assemble` gives
+
+mod _ (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ)) (chip : Chip)
+    (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled) (program : Program)
+    (memory : Memory) (made : Assembles word items main handlers chip settings statics stack it)
+    (fit : ChipFits chip) where
+  abbrev pub m : Made
+  m = made_of word chip settings statics it program main memory
+
+  abbrev pub out : LaidOut
+  out = record {
+    vectors = it.image.parts.vectors;
+    text = it.image.parts.text;
+    rodata = it.image.parts.rodata;
+    «data» = it.image.parts.«data»;
+    bss = it.image.parts.bss;
+    stack = it.image.parts.stack;
+    flash = it.image.flash;
+    text_at = it.image.text;
+    rodata_at = it.image.rodata;
+    load = it.image.load;
+    data_at = it.image.«data»;
+    bss_at = it.image.bss;
+    stack_top = it.image.stack_top;
+    after_vectors = made.after_vectors;
+    after_text = made.after_text;
+    after_rodata = made.after_rodata;
+    in_word = made.in_word;
+    after_data = made.after_data;
+    after_bss = made.after_bss;
+    at_flash = made.at_flash ∙ fit.flash_at;
+    flash_fits = omega only (made.flash_fits, fit.flash_end);
+    data_in_sram = omega only (made.data_in_ram, fit.ram_at);
+    reserves = made.reserves;
+    top_in_sram = omega only (made.top_in_ram, fit.ram_end);
+    top_aligned = made.top_aligned;
+  }
+
+  vectors-length : length it.image.parts.vectors ≡ 4 * chip.vectors
+  vectors-length = ap length made.vectors_is ∙ table-length chip.vectors _
+
+  base-is : it.image.text ≡ base_of chip
+  base-is = omega only (made.after_vectors, vectors-length, made.at_flash)
+
+  pub linked : StaticsGiven m → Linked m
+  unfolding vector_of
+  linked given = record {
+    out = out;
+    flash_is = λ a. refl;
+    start = it.text.start.bytes;
+    laid = made.start_laid;
+    base = made.starts ∙ sym base-is;
+    begins = λ j below.
+        let code : j < length (code_part it) =
+          omega only (length-append it.text.start.bytes (it.text.routines ++ it.text.program.bytes),
+            below) in
+        let all : j < length (code_part it ++ veneers_of it.lines) =
+          omega only (length-append (code_part it) (veneers_of it.lines), code) in
+        ap (λ text. get_elem? text j) made.text_is
+        ∙ get-append (code_part it ++ veneers_of it.lines) hook_bytes j all
+        ∙ get-append (code_part it) (veneers_of it.lines) j code
+        ∙ get-append it.text.start.bytes (it.text.routines ++ it.text.program.bytes) j below;
+    reset = λ k small.
+        ap (λ v. get_elem? v k) made.vectors_is
+        ∙ ap (get_elem? _) (let first : k ≡ 4 * 0 + k = omega in first)
+        ∙ table-word chip.vectors _ 0 k fit.has_vectors small
+        ∙ le-byte (base_of chip + 1) k small
+        ∙ ap (λ x. some ((x + 1) / 2 ^ (8 * k) % 256)) (sym made.starts);
+    vectors_even = omega only vectors-length;
+    code_is = rw (made.starts, made.hook_at) refl;
+    start_in_code = omega only (made.starts, made.hook_at, made.hook,
+        length-append (code_part it) (veneers_of it.lines),
+        length-append it.text.start.bytes (it.text.routines ++ it.text.program.bytes));
+    stub_in_text =
+        let long : length it.image.parts.text ≡ length (code_part it ++ veneers_of it.lines) + 4 =
+          ap length made.text_is ∙ length-append (code_part it ++ veneers_of it.lines) hook_bytes in
+        omega only (made.hook_at, made.hook, long, base-is);
+    listed =
+        λ k lt o is. listed it.text.start.at (settings_of settings) made.ascends 30 k lt omega ∙ is;
+    top = made.top;
+    load = made.load;
+    data_start = made.data_start;
+    data_end = made.data_end;
+    bss_start = made.bss_start;
+    bss_end = made.bss_end;
+    stack_is = refl;
+    needs = omega only (made.need, made.stack_is);
+    spare_below = omega only (made.stack_is, made.need_least);
+    spare = omega only made.spare_is;
+    panic_at = refl;
+    mask_at = ap some (sym made.mask_at);
+    enters_main = rw (made.main_at, made.main_known.1) refl;
+    on_target = given.on_target;
+    placement = given.placement;
+    places = given.places;
+    has_statics = given.has_statics;
+    statics_off_stack = given.statics_off_stack;
+  }

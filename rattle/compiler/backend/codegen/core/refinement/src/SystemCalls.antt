@@ -1,0 +1,515 @@
+-- An assignment from a system call over the Core Machine. The code calls the linker's routine for
+-- it, by the core's convention, and MIR asks the platform: the simulation takes the routine as one
+-- step (`by_routine`), and once the routine has returned with the answer in the place for the
+-- result, the code reads it into the target's home and frees the room, as after a call.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBaremetalHandlers.Reaching use IsShieldedOver, assumes, by_routine, is_dead_below
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, pushed, put, readable_all, registers_after,
+    view
+from RattleCoreMachine.Ops use WordSize, add, alu_imm, fp, sp, sub, word32, word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, DescribedIn, Aim, At, Heap, HoldsIn, Shared, along, at_address, at_fault, frame_base,
+    no_reserves, past_reserves, the_context, the_declarations, the_runner, word,
+    world_at
+from RattleCoreRefinement.Codegen use IsScalar, Read
+from RattleCoreRefinement.Fragments use Is
+from RattleCoreRefinement.Frame use home_size, local_repr
+from RattleCoreRefinement.Convention use arguments_size
+from RattleCoreRefinement.Entering use
+    Passes, arguments_whole, below_whole, blocks_are_above, callers_stay_private, has_arguments,
+    home_whole, pass_each, private_is_writable, pushed_is, read-written_word, statements_room, sub_small, sum_whole
+from RattleCoreRefinement.Fragments use Is, Label
+from RattleCoreRefinement.Frame use home_size, local_repr
+from RattleCoreRefinement.Invariant use IsFrame, IsOwn, Ready, stack_limit
+from RattleCoreRefinement.Moves use Moves
+from RattleCoreRefinement.Preempting use frame_shields, frame_stands, link_stays
+from RattleCoreRefinement.Representing use written-outside
+from RattleCoreRefinement.Return use wrap_small
+from RattleCoreRefinement.Running use
+    Core, From, Gets, assume_valid, core_of, forget_instruction, read-agrees, run_moving,
+    run_raising, the_processor
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use frame_is_addressable, word_is_positive
+from RattleCoreRefinement.Return use wrap_small
+from RattleCoreRefinement.Calls use finishing
+from RattleCoreRefinement.Addresses use above_address
+from RattleCoreRefinement.Top use aligned_of, whole_minus
+from RattleDenotation.Expressions use update
+from RattleCoreRefinement.Representing use written-outside
+from RattleCoreRefinement.Running use Core, From, assume_valid, forget_instruction, core_of, the_processor
+from RattleDenotation.Denotation use Flow, normally, or_fault
+from RattleDenotation.Operations use Builtin, system_call
+from RattleFunction.Operations use is_writable
+from RattleFunction.Agreement use is_private
+from RattleFunction.Simulation use by_routine, is_kept
+from RattleFunction.Proofs.Frame use Grows, frame_after_others
+from RattleFunction.Operations use resumed
+from RattleCoreRefinement.Convention use bytes_from
+from RattleFunction.Processor use Cpu
+from std.List use []
+from RattleFunction.Operations use calls_system
+use RattleFunction.Processor as P
+from RattleLanguage.Value use int
+from RattleMachine.Thread use at_node
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use node-bind, root-node
+from RattleTrees.Tree use node
+from native.Bool use all_below_of_forall, leb, ltb
+from std.Bool use true, ◌&&◌
+from std.Logic use inl, inr
+from RattleCoreRefinement.Call use
+    CallRoutine, arguments_room, body_room, rvalue_room
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Convention use padded, type_size
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Moves use Moves
+from RattleCoreRefinement.Changes use
+    arguments_in_stack, in_part, is_unreachable, local_is_own, scope_order,
+    still_has_value, with_scratch, with_values
+from RattleCoreRefinement.Invariant use IsFrame, IsOwn, Ready, stack_limit
+from RattleDenotation.Expressions use Locals
+from RattleCoreRefinement.Typing use by_option
+from RattleCoreRefinement.Statement use AssignCode
+from RattleDenotation.Denotation use finish_with, run_action
+from RattleDenotation.Expressions use read
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Grows, frame_after_others
+from RattleFunction.Simulation use is_kept
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Ty, local_types
+from RattleLanguage.Target use Target, has_intrinsic, signed_word
+use RattleLanguage.Target as T
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Value, int
+from RattleMachine.Thread use Computation, at_node
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use all_below_of_forall, leb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+fills_word : (w : WordSize) (n : ℕ) → n ≡ word_bytes w → padded w n ≤ word_bytes w
+fills_word word32 n same = omega only same
+fills_word word64 n same = omega only same
+
+-- A system call's answer, a signed word, fills one word of the place for the result.
+pub answer_fits : (declarations : Declarations) (target : Target) (w : WordSize)
+    → T.word_bytes target ≡ word_bytes w
+    → padded w (type_size declarations (scalar (Ty.int (signed_word target)))) ≤ word_bytes w
+answer_fits declarations target w same = by_size target.pointer_size refl
+  where
+    by_size : (size : T.PointerSize) → target.pointer_size ≡ size
+        → padded w (type_size declarations (scalar (Ty.int (signed_word target)))) ≤ word_bytes w
+    by_size T.bits32 is = rw (is) (fills_word w 4 (rw is at same))
+    by_size T.bits64 is = rw (is) (fills_word w 8 (rw is at same))
+
+mod _ (labels : Label → ℕ) (this : Activation) (moves : Moves this) where
+  -- With the arguments in place, the code calls the routine, and MIR asks the platform. Once the
+  -- routine is back, the code reads its answer into the target's home and frees the room.
+  pub enters_routine : {aim : Aim this} {here : Position labels this} {to : ℕ}
+      {rest : Flow → Computation} {locals : Locals} {h : Heap} {pc : ℕ} {s : Core}
+      (target : Local) (name : String) (values : List Value) (base passed room middle next : ℕ)
+      → CallRoutine {p = this.host.plugin} (P.system_call name) (at labels this) pc next
+      → Read {p = this.host.plugin} this.plan target
+          (record { base = sp; offset = W.wrap this.host.plugin.word passed }) (at labels this) next
+          middle
+      → Is {p = this.host.plugin} (alu_imm add sp room) (at labels this) middle to
+      → IsScalar (local_repr this.plan target)
+      → passed + home_size this.plan.word (local_repr this.plan target) ≡ room
+      → base + room ≡ here.scope.bottom
+      → stack_limit this + room + word this ≤ here.scope.bottom
+      → arguments_size this.host.plugin.word (the_declarations this) values ≡ passed
+      → room % word this ≡ 0
+      → (next % 2 ≡ 0) × (this.host.plugin.link next < W.modulus this.host.plugin.word)
+      → Ready here.scope base locals h.shared s
+      → Passes this h.shared base values s.bytes
+      → ((changed : Locals) (after : Heap) (t : Core)
+          → Ready here.scope here.scope.bottom changed after.shared t
+          → At aim (rest (normally changed)) after to t)
+      → At aim
+          (node (op (inl (system_call name values)) (λ answer.
+              or_fault (some (int (signed_word (the_context this).declarations.target) answer))))
+            >>= (λ value.
+              finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest))
+          h pc s
+  unfolding permits is_plain readable_all registers_after memory_after counter_after put pushed W.alu
+  enters_routine {aim} {here} {to} {rest} {locals} {h} {pc} {s} target name values base passed room
+    middle next call_code reads frees is_scalar has_room frees_to roomy sized whole links ready passes
+    after =
+      let p = this.host.plugin in
+      let w = p.word in
+      let wb = word this in
+      let runner = the_runner this in
+      let setting = this.host.setting in
+      let ty = signed_word (the_context this).declarations.target in
+      let caller : Value → Computation = λ value.
+        finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest in
+      let answering : ℤ → Computation = λ answer. or_fault (some (int ty answer)) >>= caller in
+      let o : Builtin = system_call name values in
+      let order = scope_order ready.frame in
+      let limit = frame_is_addressable ready in
+      let positive = word_is_positive w in
+      let (address, has_entry, call_op) = call_code in
+      let pushed_at : W.wrap w (s.view sp + W.modulus w - wb) ≡ base - wb =
+        ap (λ b. W.wrap w (b + W.modulus w - wb)) ready.has_sp.0
+        ∙ pushed_is w base (omega only (order, roomy, frees_to))
+            (omega only (order, limit, frees_to, positive)) in
+      let has_word : leb wb (s.view sp) ≡ true =
+        grind_qf only (ready.has_sp.0, order, roomy, frees_to) in
+      let written : ℕ → ℕ = λ a. W.write s.bytes (base - wb) wb (p.link next) a in
+      let IsLeft : (ℕ → ℕ) → Type 0 =
+        λ bytes. (a : ℕ) → is_dead_below setting (base - wb) a ≡ false → bytes a ≡ written a in
+      let h_passed : Heap = record h { reserves = no_reserves } in
+      let w_at = world_at this aim.frames (node (op (inl o) answering)) h_passed in
+      along (node-bind _ caller) (
+        past_reserves (record {
+          from = assume_valid λ valid.
+              let pushed_frame : (bytes : ℕ → ℕ)
+                  → IsLeft bytes
+                  → IsFrame here.scope locals h.shared bytes =
+                λ bytes same. with_scratch ready.frame valid.well_formed bytes λ a.
+                  by_test (leb setting.stack.start a && ltb a base)
+                    (λ inside. inr (inl (grind_qf only (inside, order, roomy, frees_to)),
+                      grind_qf only (inside, order, frees_to, roomy)))
+                    λ outside. inl (
+                      same a (grind_qf only outside)
+                      ∙ written-outside s.bytes (base - wb) wb (p.link next) a
+                          (grind_qf only (outside, order, roomy, frees_to))) in
+              subst⁻¹
+                (λ n.
+                  From aim.goal (record w_at { thread = at_node n this.site.callers })
+                    this.start.cpu.registers pc s)
+                (root-node (op (inl o) answering))
+                (run_moving call_op
+                  (rw (has_word, pushed_at) (
+                    all_below_of_forall wb
+                      (λ i. is_writable setting h.shared.memory h.touched (base - wb + i))
+                      λ i is_in. private_is_writable setting h (base - wb + i) (
+                        is_unreachable ready.frame valid.well_formed (base - wb + i)
+                          (inr (inl (omega only (is_in, order, roomy, frees_to)))))))
+                  λ between first.
+                    (rw pushed_at (
+                        frame_shields ready.frame (base - wb)
+                          (omega only (order, roomy, frees_to))),
+                      record {
+                        reaches = λ registers bytes steps count shows keeps counts second.
+                            let left : IsLeft bytes =
+                              link_stays setting base (base - wb) wb (p.link next) s.bytes between
+                                bytes (omega only (order, roomy, frees_to))
+                                (λ a alive. first.agrees a (
+                                  subst⁻¹ (λ at. is_dead_below setting at a ≡ false) ready.has_sp.0
+                                    alive))
+                                λ a alive.
+                                  second.agrees a (
+                                    subst⁻¹ (λ at. is_dead_below setting at a ≡ false) pushed_at
+                                      alive)
+                                  ∙ ap (λ at. W.write between at wb (p.link next) a) pushed_at in
+                            let sp_is : view p registers sp ≡ base - wb =
+                              ap (λ v. v sp) shows.view ∙ pushed_at in
+                            let fp_is : view p registers fp ≡ frame_base this =
+                              ap (λ v. v fp) shows.view ∙ ready.has_fp in
+                            let top_is : view p registers sp + wb ≡ base =
+                              omega only (sp_is, order, roomy, frees_to) in
+                            let home_is : home_size this.plan.word (local_repr this.plan target)
+                                ≡ wb =
+                              ap (home_size this.plan.word) is_scalar
+                              ∙ ap word_bytes this.has_word in
+                            let fits : padded w (
+                                  type_size (the_declarations this)
+                                    (scalar (Ty.int (signed_word p.target))))
+                                ≤ wb =
+                              answer_fits (the_declarations this) p.target w
+                                this.host.pointer_is_word in
+                            let frame_now = pushed_frame bytes left in
+                            by_routine
+                              (subst⁻¹ (IsShieldedOver setting this.spare h.shared.memory)
+                                (ap (λ v. v sp) shows.view) second.is_shielded)
+                              refl calls_system
+                              (record {
+                                is_at = has_entry ∙ ap some (sym shows.is_at);
+                                in_sync = frame_now.in_frame.agree;
+                                passes = record {
+                                  has_arguments = rw top_is (
+                                      has_arguments this h.shared values base
+                                        (record { registers = registers; bytes = bytes })
+                                        (is_private setting h.shared.memory) passes
+                                        λ a low _.
+                                          left a (grind_qf only (low, positive))
+                                          ∙ written-outside s.bytes (base - wb) wb (p.link next) a
+                                              (inr (omega only (low, order, roomy, frees_to))));
+                                  has_result_place = record {
+                                    is_above = (omega,
+                                        omega only (sp_is, top_is, sized, has_room, fits, home_is,
+                                          frees_to, order, arguments_in_stack this));
+                                    each = λ a inside.
+                                        is_unreachable ready.frame valid.well_formed a (
+                                          inr (inl (
+                                            omega only (in_part _ a inside, top_is, sized, has_room,
+                                              fits, home_is, frees_to, ready.has_sp, order,
+                                              roomy))));
+                                  };
+                                  is_aligned = rw sp_is (
+                                      subst (λ b. (b - wb) % wb ≡ 0) (omega only frees_to)
+                                        (below_whole w here.scope.bottom room
+                                          ready.frame.is_scope.has_bottom.2 whole
+                                          (omega only (order, roomy))));
+                                  is_in_stack = omega only (sp_is, order, roomy, frees_to);
+                                  fp_is_word = omega only (fp_is, order, limit, positive);
+                                };
+                                stack_is_free = λ block_id block found.
+                                    blocks_are_above ready.frame _ block_id block
+                                      (omega only (top_is, sized, has_room, frees_to)) found;
+                              })
+                              λ answer later returning.
+                                let returned = returning.returns in
+                                let becomes = returning.memory in
+                                let v : Value = int ty answer in
+                                let after_shared : Shared = record { memory = later.memory } in
+                                let h_after : Heap = record {
+                                  shared = after_shared;
+                                  touched = [];
+                                  reserves = no_reserves;
+                                } in
+                                let start_cpu : Cpu p.chip.Registers = record {
+                                  registers = registers;
+                                  bytes = bytes;
+                                } in
+                                let link_back : W.read start_cpu.bytes (view p registers sp) wb
+                                    ≡ p.link next =
+                                  ap (λ a. W.read start_cpu.bytes a wb) sp_is
+                                  ∙ read-agrees bytes written (base - wb) wb
+                                      (λ i _. left (base - wb + i) grind_qf)
+                                  ∙ read-written_word w s.bytes (base - wb) (p.link next) links.1 in
+                                let back_at : p.chip.program_counter later.cpu.registers ≡ next =
+                                  returned.is_back
+                                  ∙ ap p.code_address link_back
+                                  ∙ p.links_back next links.0 in
+                                let kept_above : (a : ℕ)
+                                    → here.scope.bottom ≤ a
+                                    → is_kept (the_processor runner) setting (P.system_call name)
+                                        values start_cpu a
+                                      ≡ true =
+                                  λ a is_above.
+                                    grind_qf only (is_above, top_is, sized, has_room, fits, home_is,
+                                      frees_to) in
+                                let own_above : (a : ℕ)
+                                    → IsOwn here.scope a
+                                    → here.scope.bottom ≤ a =
+                                  λ a own. elim own [
+                                    | inl in_homes ↦ omega only (in_homes, order)
+                                    | inr (n, is_pinned) ↦
+                                        omega only
+                                          ((ready.frame.is_scope.has_pinned a n is_pinned).0, order)
+                                  ] in
+                                let same_own : (a : ℕ)
+                                    → IsOwn here.scope a
+                                    → later.cpu.bytes a ≡ start_cpu.bytes a =
+                                  λ a own.
+                                    becomes.same_private_bytes a (kept_above a (own_above a own))
+                                      (is_unreachable frame_now valid.well_formed a (inl own)) in
+                                let advances : Grows setting h.shared.memory later.memory = record {
+                                  keeps = becomes.same_addresses;
+                                } in
+                                let ready_after : Ready here.scope base locals after_shared
+                                    (core_of runner later.cpu) =
+                                  record {
+                                    frame =
+                                        with_values frame_now after_shared later.cpu.bytes advances
+                                          locals
+                                          (frame_after_others frame_now.in_frame (DescribedIn this)
+                                            (callers_stay_private {this = this} frame_now.in_frame
+                                              valid.well_formed)
+                                            becomes
+                                            (λ a is_above _.
+                                              kept_above a (omega only (is_above, order)))
+                                            returning.in_sync)
+                                          (λ a own _ _. same_own a own)
+                                          λ local value is_set.
+                                            still_has_value frame_now after_shared later.cpu.bytes
+                                              advances local value is_set
+                                              λ a inside.
+                                                same_own a
+                                                  (local_is_own frame_now local a
+                                                    (frame_now.has_values local value
+                                                      is_set).can_hold.exists
+                                                    inside).0;
+                                    has_sp =
+                                        (returned.pops
+                                            ∙ ap (λ a. W.wrap w (a + wb)) sp_is
+                                            ∙ wrap_small w (base - wb + wb) (
+                                                omega only
+                                                  (order, limit, frees_to, roomy, positive))
+                                            ∙ omega only (order, roomy, frees_to),
+                                          ready.has_sp.1, ready.has_sp.2);
+                                    has_fp = returned.keeps_frame ∙ fp_is;
+                                  } in
+                                let has_result : HoldsIn this after_shared v
+                                    (bytes_from (base + passed) later.cpu.bytes) =
+                                  subst
+                                    (λ t.
+                                      HoldsIn this after_shared (int (signed_word t) answer)
+                                        (bytes_from (base + passed) later.cpu.bytes))
+                                    (sym this.host.has_target)
+                                    (subst
+                                      (λ a.
+                                        HoldsIn this after_shared
+                                          (int (signed_word p.target) answer)
+                                          (bytes_from a later.cpu.bytes))
+                                      (omega only (top_is, sized)) returned.has_result) in
+                                let resumes : At aim (caller v) h_after next
+                                    (core_of runner later.cpu) =
+                                  finishing locals target v rest λ can_hold.
+                                    moves.reads_in labels target
+                                      (record { base = sp; offset = W.wrap w passed }) v
+                                      (base + passed) reads ready_after can_hold (λ e. cc only e)
+                                      (ap (λ b. W.wrap w (b + W.wrap w passed)) ready_after.has_sp.0
+                                        ∙ above_address w base passed (
+                                            omega only
+                                              (frees_to, has_room, order, limit, positive)))
+                                      has_result
+                                      (λ a is_above is_below. inl (
+                                        omega only (ready_after.has_sp, is_above, is_below,
+                                          has_room, frees_to, order)))
+                                      (omega only ready_after.has_sp)
+                                      λ t sp_kept fp_kept still.
+                                        let sp_after : W.wrap w (t.view sp + room)
+                                            ≡ here.scope.bottom =
+                                          ap (λ b. W.wrap w (b + room)) still.has_sp.0
+                                          ∙ wrap_small w (base + room)
+                                              (omega only (frees_to, order, limit, positive))
+                                          ∙ frees_to in
+                                        record {
+                                          from =
+                                              run_raising frees
+                                                (rw sp_after (
+                                                  aligned_of w _ still.frame.is_scope.has_bottom.2))
+                                                (λ _ _. (refl, refl))
+                                                (omega only (sp_after, still.has_sp, frees_to))
+                                                (rw sp_after (
+                                                  frame_shields still.frame here.scope.bottom
+                                                    (omega only order)))
+                                                (forget_instruction (
+                                                  (after (update locals target v) h_after _
+                                                    (record {
+                                                      frame = still.frame;
+                                                      has_sp = (sp_after,
+                                                          omega only (still.has_sp, frees_to),
+                                                          omega);
+                                                      has_fp = still.has_fp;
+                                                    })).from));
+                                        } in
+                                subst⁻¹
+                                  (λ tree. Gets runner aim.goal.Holds (record later {
+                                    thread = resumed tree this.site.callers;
+                                    frames = aim.frames;
+                                    touched = [];
+                                    steps = suc steps;
+                                    instructions = count;
+                                  }))
+                                  (pure-bind v caller)
+                                  (assumes λ ok.
+                                    (at_address (sym back_at) resumes).from.reaches
+                                      later.cpu.registers later.cpu.bytes (suc steps) count
+                                      (record { is_at = refl; view = refl })
+                                      (p.keeps_trans keeps returned.keeps)
+                                      (omega only counts, omega only counts)
+                                      (record {
+                                        agrees = λ _ _. refl;
+                                        has_bytes = ok.0.has_bytes;
+                                        is_shielded =
+                                            frame_shields ready_after.frame _
+                                              (omega only (ready_after.has_sp, order));
+                                      }));
+                      }));
+        }))
+
+  pub system_call_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (name : String)
+      (sources : List Operand)
+      → rvalue_room {p = this.host.plugin} this.plan local (Mir.intrinsic (Mir.system_call name) sources)
+        ≤ body_room {p = this.host.plugin} this.plan this.plan.f.body
+      → AssignCode {p = this.host.plugin} this.plan local (Mir.intrinsic (Mir.system_call name) sources)
+          (at labels this) from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.intrinsic (Mir.system_call name) sources))
+  unfolding registers_after memory_after counter_after permits put is_plain
+  system_call_performs aim here from to local name sources bounded code locals h s rest ready after =
+      along (bind_assoc _ _ rest) (
+        by_test (has_intrinsic (the_context this).declarations.target (Mir.system_call name))
+          (λ allowed. rw allowed (
+            by_option (traverse (read (the_context this) locals) sources)
+              (λ is_none. rw is_none if_fault)
+              λ values found.
+                rw found
+                  let p = this.host.plugin in
+                    let w = p.word in
+                    let around = code.code in
+                    let sub_op = around.code.first in
+                    let pass = around.code.rest.first in
+                    let call_code = around.code.rest.rest.first in
+                    let reads = around.code.rest.rest.rest.first in
+                    let frees = around.code.rest.rest.rest.rest in
+                    let passed = arguments_room {p = p} this.plan sources in
+                    let room = passed + home_size w (local_repr this.plan local) in
+                    let order = scope_order ready.frame in
+                    let limit = frame_is_addressable ready in
+                    let bound = statements_room ready.frame in
+                    let roomy : stack_limit this + room + word this ≤ here.scope.bottom =
+                      omega only (bound, bounded) in
+                    let base = here.scope.bottom - room in
+                    let room_whole : room % word_bytes w ≡ 0 =
+                      sum_whole w _ _ (arguments_whole {p = p} this.plan sources)
+                        (home_whole w _) in
+                    let sub_whole : (here.scope.bottom - room) % word_bytes w ≡ 0 =
+                      whole_minus w _ _ ready.frame.is_scope.has_bottom.2 room_whole in
+                    let sp_now : W.alu w sub (s.view sp) room ≡ here.scope.bottom - room =
+                      ap (λ v. W.alu w sub v room) ready.has_sp.0
+                      ∙ sub_small w here.scope.bottom room (omega only roomy)
+                          (omega only (order, limit, word_is_positive w)) in
+                    record {
+                      from = assume_valid λ valid.
+                          run_moving sub_op (rw sp_now (aligned_of w _ sub_whole)) λ bytes stands.
+                            (rw sp_now (frame_shields ready.frame base (omega only roomy)),
+                              forget_instruction (
+                                (pass_each labels moves base sources 0 values pass
+                                  (record {
+                                    frame =
+                                        (frame_stands valid.well_formed ready bytes
+                                          stands.agrees).frame;
+                                    has_sp = (sp_now, omega only roomy, omega);
+                                    has_fp = ready.has_fp;
+                                  })
+                                  found (omega only roomy)
+                                  λ t ready_t _ passes sized.
+                                    let call_op = call_code.2 in
+                                    enters_routine {aim = aim} {here = here} local name values base
+                                      passed room around.code.rest.rest.rest.middle
+                                      around.code.rest.rest.middle call_code reads frees code.fact
+                                      (ap (λ v. passed + home_size v (local_repr this.plan local))
+                                        this.has_word)
+                                      (omega only roomy) roomy sized room_whole
+                                      (this.host.links_after _ _ _ call_op.is_listed
+                                        call_op.is_expanded)
+                                      ready_t
+                                      (subst (λ at. Passes this h.shared at values t.bytes) omega
+                                        passes)
+                                      after).from));
+                    }))
+          λ refused. rw refused if_fault)
+    where
+      next : Value → Computation
+      next value =
+          finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest
+
+      if_fault : At aim (run_action none >>= next) h from s
+      if_fault = along (fault-bind next) at_fault

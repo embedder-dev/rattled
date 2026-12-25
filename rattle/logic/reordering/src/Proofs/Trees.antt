@@ -1,16 +1,18 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: a system call is also present when it is a device access.
 
 -- No function's tree awaits a reply. If its body has been `Checked`, it also panics after any report.
+-- It spawns, waits or has a thread local only on a target with those, and so only if `Threaded`.
 
-mod Trees (Checked : Type 0) where
+mod Trees (Checked Threaded : Type 0) where
 from Prim.Native.Nat use suc, zero, ℕ
 from Prim.Native.String use String
 from RattleDenotation.Bulk use Transfer, finally, loading
 from RattleDenotation.Constants use Held, by_static, by_table
 from RattleDenotation.Context use Action, Context
 from RattleDenotation.Denotation use
-    Flow, aborting, and_then, by_tries, choose_nans, denotation, exiting, finish_with,
+    Flow, aborting, and_then, by_tries, choose_nans, context_of, denotation, exiting, finish_with,
     load_constant, normally, or_fault, reserving, returning, run_action, run_actions, run_arms,
     run_body, run_fetch, run_rvalue, run_statement, run_transfer, write
 from RattleDenotation.Expressions use Locals, evaluate, read
@@ -25,12 +27,13 @@ from RattleLanguage.MemoryOp use find_static
 from RattleLanguage.Options use bind, is_some, traverse
 from RattleLanguage.Syntax use
     AbortKind, Arms, BinaryOp, Body, Function, Intrinsic, Ordering, Rvalue, Statement, Ty, skip, ◌⨾◌
-from RattleLanguage.Target use Target, is_report, signed_word
+from RattleLanguage.Target use Target, is_bare_metal_call, is_report, signed_word
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Pointer, Value
-from RattleReordering.Proofs.Actions use
-    AllOrdinary, IfAny, IsNoIo, IsOrdinary, Ordinary, TransfersOrdinarily, UnlessIo, a_load, a_plan,
-    a_store, a_transfer, absent, after, an_rvalue, beginning, finishing, present, unless_io
+from RattleReordering.Proofs.Actions Threaded use
+    AllOrdinary, AsksOfThreads, HasItsThreads, IfAny, IsNoIo, IsOrdinary, Ordinary,
+    TransfersOrdinarily, UnlessIo, a_load, a_plan, a_store, a_transfer, absent, after, an_rvalue,
+    beginning, finishing, present, unless_io
 from RattleReordering.Reports use IsPanic
 from RattleTrees.Node use Node, choose, fault, fin, graft, op, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use
@@ -269,12 +272,12 @@ transferred : (it : Transfer) → TransfersOrdinarily it → NeverAwaits (run_tr
 transferred (loading _ _ next) each = a_node _ (tt, λ bytes. transferred (next bytes) (each bytes))
 transferred (finally _) is = an_action is
 
-a_constant :
-    (context : Context) (ty : Ty) (held : Held) → NeverAwaits (load_constant context ty held)
-a_constant _ _ (by_table _) = ends _
-a_constant context ty (by_static id) =
+a_constant : (context : Context) (threaded : HasItsThreads context) (ty : Ty) (held : Held)
+    → NeverAwaits (load_constant context ty held)
+a_constant _ _ _ (by_table _) = ends _
+a_constant context threaded ty (by_static id) =
     one_operation (inl (on_memory (find_static id))) tt ▸ λ pointer.
-    an_action (a_load context ty pointer)
+    an_action (a_load context threaded ty pointer)
 
 going_on : {rest : Locals → Code Flow}
     → ((locals : Locals) → NeverAwaits (rest locals))
@@ -353,7 +356,9 @@ mod _ (context : Context) (types : List Ty) where
         evaluate context locals (Rvalue.intrinsic (Intrinsic.system_call name) sources) in
       subst NeverAwaits (sym (bind_assoc (run_action action) finish later)) (
         a_call name (λ value. finish value >>= later)
-          (context.declarations.target.has_system_calls || is_report name)
+          (context.declarations.target.has_system_calls
+            || is_report name
+            || is_bare_metal_call name)
           (traverse (read context locals) sources) (λ _. checked _ ▸ going_on each)
           λ is_checked reports value.
             then_panics rest (write context types locals target value)
@@ -362,93 +367,114 @@ mod _ (context : Context) (types : List Ty) where
       reserved (is_some (late_method first)) Room.for_tables (own ok) ▸ going_on each
 
 mutual
-  a_statement : (context : Context) (types : List Ty) (it : Statement) (locals : Locals)
+  a_statement :
+      (context : Context) (threaded : HasItsThreads context) (types : List Ty) (it : Statement)
+      (locals : Locals)
       → Passed (inner_reports_ok it)
       → UnlessCall it (NeverAwaits (run_statement context types it locals))
-  a_statement context types (Statement.assign target rvalue) locals _ =
+  a_statement context threaded types (Statement.assign target rvalue) locals _ =
       unless_io {P = Ordinary (evaluate context locals rvalue)}
         {Q = NeverAwaits (run_statement context types (Statement.assign target rvalue) locals)}
         rvalue (λ is. evaluated context.declarations.target rvalue is ▸ λ _. checked _)
-        (an_rvalue context locals rvalue)
-  a_statement context _ (Statement.store place source) locals _ =
+        (an_rvalue context threaded locals rvalue)
+  a_statement context threaded _ (Statement.store place source) locals _ =
       any_nans (read context locals source) ▸ λ nans.
-      an_action (a_store context locals place source nans) ▸ λ _. ends _
-  a_statement context _ (Statement.vector _ operation) locals _ =
+      an_action (a_store context threaded locals place source nans) ▸ λ _. ends _
+  a_statement context threaded _ (Statement.vector _ operation) locals _ =
       any_nans (bind (becomes_bytes operation) (read context locals)) ▸ λ nans.
-      given (after _ λ ty. a_plan context locals ty nans operation)
+      given (after _ λ ty. a_plan context threaded locals ty nans operation)
         λ plan all. all_actions plan.lanes all ▸ λ _. checked _
-  a_statement context _ (Statement.bulk _ operation _) _ _ =
+  a_statement context threaded _ (Statement.bulk _ operation _) _ _ =
       given (after _ (a_transfer context operation)) λ it is. transferred it is ▸ λ _. checked _
-  a_statement _ _ (Statement.call _ _ _) _ _ = branches _ (an_abort _) (checked _) ▸ λ callee.
-      checked _ ▸ λ values. checked _ ▸ λ result.
+  a_statement _ threaded _ (Statement.call _ _ _) _ _ =
+      branches _ (an_abort _) (checked _) ▸ λ callee. checked _ ▸ λ values. checked _ ▸ λ result.
       one_operation (inr (Invocation.call callee values result)) tt ▸ λ _. checked _
-  a_statement context _ (Statement.read_constant _ _ _ _) _ _ =
+  a_statement context threaded _ (Statement.read_constant _ _ _ _) _ _ =
       branches _ (an_abort _) (checked _) ▸ λ _.
-      checked _ ▸ λ held. checked _ ▸ λ ty. a_constant context ty held ▸ λ _. checked _
-  a_statement context types (Statement.with_storage _ ty body) _ ok =
-      an_action (beginning context ty) ▸ λ pointer. checked _ ▸ λ inner.
-      a_body context types body inner ok ▸ λ _.
-      an_action (finishing context ty pointer) ▸ λ _. ends _
-  a_statement _ _ (Statement.with_witness _ _ _ _ body) locals ok = checked _ ▸ λ _.
+      checked _ ▸ λ held. checked _ ▸ λ ty. a_constant context threaded ty held ▸ λ _. checked _
+  a_statement context threaded types (Statement.with_storage _ ty body) _ ok =
+      an_action (beginning context threaded ty) ▸ λ pointer. checked _ ▸ λ inner.
+      a_body context threaded types body inner ok ▸ λ _.
+      an_action (finishing context threaded ty pointer) ▸ λ _. ends _
+  a_statement _ threaded _ (Statement.with_witness _ _ _ _ body) locals ok = checked _ ▸ λ _.
       reserved true _ (
-        branches _ (reserved true _ (a_body _ _ body locals ok ▸ λ _. reserved true _ (ends _)))
+        branches _
+          (reserved true _ (a_body _ threaded _ body locals ok ▸ λ _. reserved true _ (ends _)))
           (an_abort _))
-  a_statement context types (Statement.cond _ on_true on_false) locals ok = checked _ ▸ λ _.
-      branches _ (a_body context types on_true locals (first_passed (reports_ok on_true) _ ok))
-        (a_body context types on_false locals (second_passed (reports_ok on_true) _ ok))
-  a_statement context types (Statement.switch _ arms) locals ok =
-      checked _ ▸ λ bits. some_arm context types arms bits locals ok
-  a_statement context types (Statement.block body) locals ok =
-      a_body context types body locals ok ▸ λ _. ends _
-  a_statement context types (Statement.loop body) locals ok =
-      a_loop (λ current. a_body context types body current ok ▸ λ _. ends _) locals
-  a_statement _ _ (Statement.exit _) _ _ = ends _
-  a_statement _ _ (Statement.return _) _ _ = checked _
-  a_statement _ _ (Statement.label _) _ _ = ends _
-  a_statement _ _ (Statement.abort _) _ _ = an_abort _
-  a_statement _ _ Statement.unreachable _ _ = a_node fault tt
+  a_statement context threaded types (Statement.cond _ on_true on_false) locals ok =
+      checked _ ▸ λ _.
+      branches _
+        (a_body context threaded types on_true locals (first_passed (reports_ok on_true) _ ok))
+        (a_body context threaded types on_false locals (second_passed (reports_ok on_true) _ ok))
+  a_statement context threaded types (Statement.switch _ arms) locals ok =
+      checked _ ▸ λ bits. some_arm context threaded types arms bits locals ok
+  a_statement context threaded types (Statement.block body) locals ok =
+      a_body context threaded types body locals ok ▸ λ _. ends _
+  a_statement context threaded types (Statement.loop body) locals ok =
+      a_loop (λ current. a_body context threaded types body current ok ▸ λ _. ends _) locals
+  a_statement _ threaded _ (Statement.exit _) _ _ = ends _
+  a_statement _ threaded _ (Statement.return _) _ _ = checked _
+  a_statement _ threaded _ (Statement.label _) _ _ = ends _
+  a_statement _ threaded _ (Statement.abort _) _ _ = an_abort _
+  a_statement _ threaded _ Statement.unreachable _ _ = a_node fault tt
 
-  a_body : (context : Context) (types : List Ty) (it : Body) (locals : Locals)
+  a_body :
+      (context : Context) (threaded : HasItsThreads context) (types : List Ty) (it : Body)
+      (locals : Locals)
       → Passed (reports_ok it)
       → NeverAwaits (run_body context types it locals)
-  a_body _ _ skip _ _ = ends _
-  a_body context types (first ⨾ rest) locals ok =
+  a_body _ threaded _ skip _ _ = ends _
+  a_body context threaded types (first ⨾ rest) locals ok =
       let test = cond (makes_report first) (panics_at_once rest) (inner_reports_ok first) in
       in_turn context types first rest locals (first_passed test _ ok)
-        (a_statement context types first locals)
-        λ later. a_body context types rest later (second_passed test _ ok)
+        (a_statement context threaded types first locals)
+        λ later. a_body context threaded types rest later (second_passed test _ ok)
 
-  some_arm : (context : Context) (types : List Ty) (it : Arms) (bits : ℕ) (locals : Locals)
+  some_arm :
+      (context : Context) (threaded : HasItsThreads context) (types : List Ty) (it : Arms)
+      (bits : ℕ) (locals : Locals)
       → Passed (arms_reports_ok it)
       → NeverAwaits (run_arms context types it bits locals)
-  some_arm context types (Arms.arm _ body rest) bits locals ok =
-      branches _ (a_body context types body locals (first_passed (reports_ok body) _ ok))
-        (some_arm context types rest bits locals (second_passed (reports_ok body) _ ok))
-  some_arm context types (Arms.otherwise body) _ locals ok = a_body context types body locals ok
+  some_arm context threaded types (Arms.arm _ body rest) bits locals ok =
+      branches _ (a_body context threaded types body locals (first_passed (reports_ok body) _ ok))
+        (some_arm context threaded types rest bits locals (second_passed (reports_ok body) _ ok))
+  some_arm context threaded types (Arms.otherwise body) _ locals ok =
+      a_body context threaded types body locals ok
+
+its_context : (declarations : Declarations) (f : Function) (generic_args : List Concrete)
+    → IfAny
+        (λ (it : Context). it.declarations ≡ declarations)
+        (context_of declarations f generic_args)
+its_context _ _ _ = after _ λ _. present refl
 
 a_function :
     (declarations : Declarations) (f : Function) (generic_args : List Concrete)
     (arguments : List Value) (result : Concrete)
+    → AsksOfThreads declarations.target
     → Passed (reports_ok f.body)
     → NeverAwaits (denotation declarations f generic_args arguments result)
-a_function _ f _ _ _ ok = reserved true _ (
+a_function declarations f generic_args _ _ threaded ok = reserved true _ (
     reserved _ _ (
-      checked _ ▸ λ context.
-      branches _
-        (checked _ ▸ λ _. checked _ ▸ λ locals. a_body context _ f.body locals ok ▸ λ _. checked _)
-        (an_abort _)))
+      given (its_context declarations f generic_args) λ context is.
+        let its_threads : HasItsThreads context =
+          subst (λ (d : Declarations). AsksOfThreads d.target) (sym is) threaded in
+        branches _
+          (checked _ ▸ λ _.
+            checked _ ▸ λ locals. a_body context its_threads _ f.body locals ok ▸ λ _. checked _)
+          (an_abort _)))
 
 pub a_callee : (program : Program)
     → no_foreign_code ≡ program.foreign
+    → AsksOfThreads program.declarations.target
     → (Checked → (id : ℕ) (f : Function) → program.functions id ≡ some f → reports_ok f.body ≡ true)
     → (it : Invocation) → NeverAwaits (enter program it)
-a_callee program is_own all_pass (Invocation.call callee arguments result) =
+a_callee program is_own threaded all_pass (Invocation.call callee arguments result) =
     (elim (program.functions callee.id)
         as (λ found.
           program.functions callee.id ≡ found
           → NeverAwaits (tree_for program found (Invocation.call callee arguments result))) [
             | some f ↦ λ is.
-                a_function program.declarations f callee.generic_args arguments result
+                a_function program.declarations f callee.generic_args arguments result threaded
                   λ is_checked. all_pass is_checked callee.id f is
             | none ↦ λ _.
                 reserved true _

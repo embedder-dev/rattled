@@ -1,0 +1,465 @@
+-- Runs of the Core Machine and of the Thumb processor as runs of the chip. A Core Machine run
+-- becomes the processor's (`cm-leads`, from the plug-in's `Isa`), and a processor run becomes the
+-- chip's (`lift`): where the plain rights read only memory and write only SRAM, each step of the
+-- chip makes no access and is the processor's step (`ChipThumb.View.as_processor`). From a plain
+-- state the chip also has that step, and stays plain (`lift-plain`). The code's bytes stay as the
+-- image has them, since no instruction writes a byte that the rights don't let it write
+-- (`execute-frame`).
+
+use ChipThumb.Chip.{State, Step, chip}
+use ChipThumb.Memory.{readable_mem}
+use ChipThumb.Plain.{LeavesClocks, Plain, progress-plain, step-plain}
+use ChipThumb.View.{InMemory, as_processor, ran}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use both_true, false≢true
+from RattleBaremetalH5.Leads use Leads, arrives, steps
+from RattleBaremetalRuntime.Steps use leads-then, machine
+use RattleCoreMachine.Isa as I
+from RattleCoreMachine.Isa use Isa, runs-cm
+from RattleCoreMachine.Machine use Listing
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use decode, table
+from RattleThumb.Format use Entry, decode_with, unpack
+use RattleThumb.Inst as T
+from RattleThumb.Inst use
+    Inst, addw, b, b_cond, bl, blx, bx, clz, cmp_imm, cmp_reg, cpsid, cpsie, dp_imm, dp_reg, extend,
+    load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop, pop,
+    push, rbit, sdiv, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull, wfi,
+    yield
+from RattleThumbMachine.Execute use
+    Effect, Expanded, addresses, execute, interworks, length_of, listed, load_all, only, store_all,
+    words_from, wrap, write
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+use RattleThumbMachine.Step as TS
+from RattleThumbMachine.Step use all, code_bytes, step
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bits use test_bit
+from native.Bool use all_below, eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, of_all_below
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The Core Machine's runs as the processor's
+
+pub cm-leads :
+    (isa : Isa) (listing : Listing) (image : Image) (rights : Rights)
+    {Goal : Cpu isa.plugin.chip.Registers → Type 0} {now : Cpu isa.plugin.chip.Registers}
+    → I.Leads (machine isa.plugin listing) image rights Goal now
+    → I.Leads isa.plugin.chip image rights Goal now
+cm-leads isa listing image rights (I.arrives g) = I.arrives g
+cm-leads isa listing image rights {now = now} (I.steps may go) =
+    let r = runs-cm isa listing image rights now may in
+    I.steps r.0 λ c s.
+      leads-then isa.plugin.chip image rights
+        (λ c' st. cm-leads isa listing image rights (go c' st)) (r.1 c s)
+
+-- ## Every instruction is two or four bytes long
+
+unfoldable pub sized : {A : Type 0} → List (Entry A) → Bool
+sized [] = true
+sized (e ∷ rest) = leb 2 e.size && sized rest
+
+size-built : {A : Type 0} (e : Entry A) (vs : List ℕ) (f : A × ℕ)
+    → 2 ≤ e.size
+    → (b : Option A) → e.build vs ≡ b
+    → elim (e.build vs) [ none ↦ none | some a ↦ some (a, e.size) ] ≡ some f
+    → 2 ≤ f.1
+size-built e vs f big none u h = absurd (none-ne-some f (rw u at h))
+size-built e vs f big (some a) u h =
+    let same : (a, e.size) ≡ f = some-injective _ _ (rw u at h) in rw (← same) big
+
+size-entry : {A : Type 0} (e : Entry A) (rest : List (Entry A)) (n : ℕ) (f : A × ℕ)
+    → 2 ≤ e.size
+    → (decode_with rest n ≡ some f → 2 ≤ f.1)
+    → (u : Option (List ℕ)) → unpack e.format n ≡ u
+    → decode_with (e ∷ rest) n ≡ some f
+    → 2 ≤ f.1
+unfolding decode_with
+size-entry e rest n f big later none u h = later (rw u at h)
+size-entry e rest n f big later (some vs) u h = size-built e vs f big (e.build vs) refl (rw u at h)
+
+pub decode_with-size : {A : Type 0} (es : List (Entry A)) (n : ℕ) (f : A × ℕ)
+    → sized es ≡ true
+    → decode_with es n ≡ some f
+    → 2 ≤ f.1
+unfolding sized decode_with
+decode_with-size [] n f ok h = absurd (none-ne-some f h)
+decode_with-size (e ∷ rest) n f ok h =
+    let parts = both_true (leb 2 e.size) (sized rest) ok in
+    size-entry e rest n f ((leb-eq-true_iff 2 e.size).0 parts.0) (decode_with-size rest n f parts.1)
+      (unpack e.format n) refl h
+
+pub table-sized : sized table ≡ true
+unfolding sized table RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.dp_imm_entry
+    RattleThumb.Encode.plain_entry RattleThumb.Encode.register_entry
+    RattleThumb.Encode.multiply_entry RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.push_pop_entry RattleThumb.Encode.bx_entry
+    RattleThumb.Encode.cps_entry
+table-sized = refl
+
+pub decode-size : (bytes : ℕ → ℕ) (at : ℕ) (f : Inst × ℕ) → decode bytes at ≡ some f → 2 ≤ f.1
+unfolding decode
+decode-size bytes at f h = decode_with-size table _ f table-sized h
+
+-- ## An instruction writes only the bytes that it says it writes
+
+unfoldable pub Framed : (p : ℕ → Bool) (bytes : ℕ → ℕ) → Option Effect → Type 0
+Framed p bytes none = Unit
+Framed p bytes (some e) = all p e.writes ≡ true → (a : ℕ) → p a ≡ false → e.bytes a ≡ bytes a
+
+pub framed-none : (p : ℕ → Bool) (bytes : ℕ → ℕ) → Framed p bytes none
+unfolding Framed
+framed-none p bytes = tt
+
+pub framed-cond : (p : ℕ → Bool) (bytes : ℕ → ℕ) (b : Bool) (x y : Option Effect)
+    → Framed p bytes x
+    → Framed p bytes y
+    → Framed p bytes (cond b x y)
+framed-cond p bytes true x y fx fy = fx
+framed-cond p bytes false x y fx fy = fy
+
+pub framed-only :
+    (p : ℕ → Bool) (bytes : ℕ → ℕ) (regs : Registers) → Framed p bytes (only regs bytes)
+unfolding only Framed
+framed-only p bytes regs = λ _ a _. refl
+
+pub framed-guarded : (p : ℕ → Bool) (bytes : ℕ → ℕ) (test : Bool) (regs : Registers)
+    → Framed p bytes (cond test (only regs bytes) none)
+framed-guarded p bytes test regs =
+    framed-cond p bytes test _ _ (framed-only p bytes regs) (framed-none p bytes)
+
+pub framed-read : (p : ℕ → Bool) (bytes : ℕ → ℕ) (test : Bool) (regs : Registers) (reads : List ℕ)
+    → Framed p bytes (
+        cond test
+          (some (record { registers = regs; bytes = bytes; reads = reads; writes = [] }))
+          none)
+unfolding Framed
+framed-read p bytes test regs reads =
+    framed-cond p bytes test _ _ (λ _ a _. refl) (framed-none p bytes)
+
+pub framed-kept : (p : ℕ → Bool) (bytes : ℕ → ℕ) (regs : Registers) (reads : List ℕ)
+    → Framed p bytes (some (record { registers = regs; bytes = bytes; reads = reads; writes = [] }))
+unfolding Framed
+framed-kept p bytes regs reads = λ _ a _. refl
+
+pub framed-expanded :
+    (p : ℕ → Bool) (bytes : ℕ → ℕ) (x : Option Expanded) (k : Expanded → Option Effect)
+    → ((e : Expanded) → Framed p bytes (k e))
+    → Framed p bytes (
+        (elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+          | none ↦ λ k. none
+          | some e ↦ λ k. k e
+        ])
+          k)
+framed-expanded p bytes none k f = framed-none p bytes
+framed-expanded p bytes (some e) k f = f e
+
+pub framed-interworks : (p : ℕ → Bool) (bytes : ℕ → ℕ) (x : Option Registers)
+    → Framed p bytes (
+        (elim x as (λ x. (ℕ → ℕ) → Option Effect) [
+          | none ↦ λ bytes'. none
+          | some r ↦ λ bytes'. only r bytes'
+        ])
+          bytes)
+framed-interworks p bytes none = framed-none p bytes
+framed-interworks p bytes (some r) = framed-only p bytes r
+
+pub framed-popped : (p : ℕ → Bool) (bytes : ℕ → ℕ) (x : Option Registers) (reads : List ℕ)
+    → Framed p bytes (
+        (elim x as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+          | none ↦ λ bytes' reads. none
+          | some r ↦ λ bytes' reads.
+              some (record { registers = r; bytes = bytes'; reads = reads; writes = [] })
+        ])
+          bytes reads)
+framed-popped p bytes none reads = framed-none p bytes
+framed-popped p bytes (some r) reads = framed-kept p bytes r reads
+
+pub all-append : (p : ℕ → Bool) (xs ys : List ℕ)
+    → all p (xs ++ ys) ≡ true
+    → (all p xs ≡ true) × (all p ys ≡ true)
+unfolding all
+all-append p [] ys h = (refl, h)
+all-append p (x ∷ xs) ys h =
+    let parts = both_true (p x) (all p (xs ++ ys)) h in
+    let rest = all-append p xs ys parts.1 in (rw (parts.0, rest.0) refl, rest.1)
+
+write-pick : (p : ℕ → Bool) (bytes : ℕ → ℕ) (address v a : ℕ) (rest : ℕ → ℕ)
+    → p (wrap address) ≡ true
+    → p a ≡ false
+    → rest a ≡ bytes a
+    → (b : Bool) → eqb a (wrap address) ≡ b
+    → cond b (v % 256) (rest a) ≡ bytes a
+write-pick p bytes address v a rest here na later true e =
+    absurd (false≢true (sym na ∙ ap p ((eqb-eq-true_iff a (wrap address)).0 e) ∙ here))
+write-pick p bytes address v a rest here na later false e = later
+
+-- A write of `n` bytes from `address` changes no byte outside them.
+pub write-frame : (p : ℕ → Bool) (bytes : ℕ → ℕ) (address n v a : ℕ)
+    → all p (addresses address n) ≡ true
+    → p a ≡ false
+    → write bytes address n v a ≡ bytes a
+unfolding write addresses all
+write-frame p bytes address zero v a h na = refl
+write-frame p bytes address (suc n) v a h na =
+    let parts = both_true (p (wrap address)) (all p (addresses (address + 1) n)) h in
+    write-pick p bytes address v a (write bytes (address + 1) n (v / 256)) parts.0 na
+      (write-frame p bytes (address + 1) n (v / 256) a parts.1 na) (eqb a (wrap address)) refl
+
+-- And so does a `push` of the registers `rs` from `address`.
+pub store_all-frame : (p : ℕ → Bool) (regs : Registers) (bytes : ℕ → ℕ) (address : ℕ) (rs : List ℕ)
+    → all p (words_from address rs) ≡ true
+    → (a : ℕ) → p a ≡ false
+    → store_all regs bytes address rs a ≡ bytes a
+unfolding store_all words_from
+store_all-frame p regs bytes address [] h a na = refl
+store_all-frame p regs bytes address (k ∷ rs) h a na =
+    let parts = all-append p (addresses address 4) (words_from (address + 4) rs) h in
+    store_all-frame p regs (write bytes address 4 (regs.r k)) (address + 4) rs parts.1 a na
+    ∙ write-frame p bytes address 4 (regs.r k) a parts.0 na
+
+pub framed-write : (p : ℕ → Bool) (bytes : ℕ → ℕ) (test : Bool) (regs : Registers) (address n v : ℕ)
+    → Framed p bytes (
+        cond test
+          (some (record {
+            registers = regs;
+            bytes = write bytes address n v;
+            reads = [];
+            writes = addresses address n;
+          }))
+          none)
+unfolding Framed
+framed-write p bytes test regs address n v =
+    framed-cond p bytes test _ _ (λ h a na. write-frame p bytes address n v a h na)
+      (framed-none p bytes)
+
+pub framed-push :
+    (p : ℕ → Bool) (bytes : ℕ → ℕ) (test : Bool) (regs regs' : Registers) (base : ℕ) (rs : List ℕ)
+    → Framed p bytes (
+        cond test
+          (some (record {
+            registers = regs';
+            bytes = store_all regs bytes base rs;
+            reads = [];
+            writes = words_from base rs;
+          }))
+          none)
+unfolding Framed
+framed-push p bytes test regs regs' base rs =
+    framed-cond p bytes test _ _ (λ h a na. store_all-frame p regs bytes base rs h a na)
+      (framed-none p bytes)
+
+pub framed-execute : (p : ℕ → Bool) (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → Framed p bytes (execute i size regs bytes)
+unfolding execute
+framed-execute p (dp_reg op s d n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (mov_reg d m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (cmp_reg n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (shift_imm kind d m amount) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (dp_imm op s d n imm12) size regs bytes =
+    framed-cond p bytes _ _ _ (framed-expanded p bytes _ _ λ e. framed-only p bytes _)
+      (framed-none p bytes)
+framed-execute p (mov_imm d imm12) size regs bytes =
+    framed-cond p bytes _ _ _ (framed-expanded p bytes _ _ λ e. framed-only p bytes _)
+      (framed-none p bytes)
+framed-execute p (cmp_imm n imm12) size regs bytes =
+    framed-cond p bytes _ _ _ (framed-expanded p bytes _ _ λ e. framed-only p bytes _)
+      (framed-none p bytes)
+framed-execute p (addw d n imm12) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (subw d n imm12) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (movw d imm16) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (movt d imm16) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (shift_reg kind d n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (mul d n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (mls d n m a) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (umull lo hi n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (smull lo hi n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (udiv d n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (sdiv d n m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (clz d m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (rbit d m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (extend signed T.byte d m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (extend signed T.half d m) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (extend signed T.word d m) size regs bytes = framed-none p bytes
+framed-execute p (load w t n offset) size regs bytes = framed-read p bytes _ _ _
+framed-execute p (load_neg w t n offset) size regs bytes = framed-read p bytes _ _ _
+framed-execute p (store w t n offset) size regs bytes = framed-write p bytes _ _ _ _ _
+framed-execute p (store_neg w t n offset) size regs bytes = framed-write p bytes _ _ _ _ _
+framed-execute p (b offset) size regs bytes = framed-only p bytes _
+framed-execute p (bl offset) size regs bytes = framed-only p bytes _
+framed-execute p (b_cond c offset) size regs bytes = framed-only p bytes _
+framed-execute p (bx m) size regs bytes =
+    framed-cond p bytes _ _ _ (framed-interworks p bytes _) (framed-none p bytes)
+framed-execute p (blx m) size regs bytes =
+    framed-cond p bytes _ _ _ (framed-interworks p bytes _) (framed-none p bytes)
+framed-execute p (udf imm16) size regs bytes = framed-none p bytes
+framed-execute p yield size regs bytes = framed-only p bytes _
+framed-execute p wfi size regs bytes = framed-only p bytes _
+framed-execute p nop size regs bytes = framed-only p bytes _
+framed-execute p (push mask) size regs bytes = framed-push p bytes _ _ _ _ _
+framed-execute p (pop mask) size regs bytes =
+    let rs = listed 16 0 mask in
+    let base = value regs T.sp in
+    let loaded =
+      load_all (assign (with_pc regs (regs.pc + size)) T.sp (base + 4 * length_of rs)) bytes base
+        rs in
+    framed-cond p bytes
+      (leb 2 (length_of rs)
+        && not (test_bit mask 13)
+        && not (test_bit mask 14 && test_bit mask 15)
+        && eqb (base % 4) 0)
+      _ _
+      (framed-cond p bytes (test_bit mask 15) _ _
+        (framed-popped p bytes (interworks loaded loaded.pc) (words_from base rs))
+        (framed-kept p bytes loaded (words_from base rs)))
+      (framed-none p bytes)
+framed-execute p cpsid size regs bytes = framed-only p bytes _
+framed-execute p cpsie size regs bytes = framed-only p bytes _
+framed-execute p (mrs_primask d) size regs bytes = framed-guarded p bytes _ _
+framed-execute p (msr_primask n) size regs bytes = framed-guarded p bytes _ _
+
+pub execute-frame :
+    (p : ℕ → Bool) (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) (e : Effect)
+    → execute i size regs bytes ≡ some e
+    → all p e.writes ≡ true
+    → (a : ℕ) → p a ≡ false
+    → e.bytes a ≡ bytes a
+unfolding Framed
+execute-frame p i size regs bytes e h =
+    subst (Framed p bytes) h (framed-execute p i size regs bytes)
+
+-- ## The processor's runs as the chip's
+
+-- The chip's bytes hold the image's code, and the three bytes after each byte of it, which `decode`
+-- reads too.
+abbrev pub Agrees : Image → (ℕ → ℕ) → Type 0
+Agrees image bytes =
+    (a k : ℕ) → in_range image.code a ≡ true → k < 4 → bytes (a + k) ≡ code_bytes image (a + k)
+
+-- At every point of the run: no access since `made`.
+abbrev pub Quiet : {rev : Revision} → List DeviceEvent → List DeviceEvent → State rev → Type 0
+Quiet made now s = now ≡ made
+
+-- At the end: no access since `made`, the goal on the core, and the code in place.
+abbrev pub Lifted : {rev : Revision}
+    → Image
+    → (Cpu Registers → Type 0)
+    → (made : List DeviceEvent) → List DeviceEvent
+    → State rev
+    → Type 0
+Lifted image Goal made now s = (now ≡ made) × Goal s.cpu × Agrees image s.cpu.bytes
+
+-- The same, with the chip plain at every point, and the processor's step one that the chip has.
+abbrev pub Moving : {rev : Revision} → List DeviceEvent → List DeviceEvent → State rev → Type 0
+Moving {rev} made now s = (now ≡ made) × Plain s × ((t : State rev) × Step rev s [] t)
+
+abbrev pub LiftedPlain : {rev : Revision}
+    → Image
+    → (Cpu Registers → Type 0)
+    → (made : List DeviceEvent) → List DeviceEvent
+    → State rev
+    → Type 0
+LiftedPlain image Goal made now s = Lifted image Goal made now s × Plain s
+
+-- Where the chip's bytes hold the code, the core decodes what the processor fetched.
+pub decodes-same : (image : Image) (c : Cpu Registers)
+    → Agrees image c.bytes
+    → (f : Inst × ℕ) → decode (code_bytes image) c.registers.pc ≡ some f
+    → all_below f.1 (λ i. in_range image.code (c.registers.pc + i)) ≡ true
+    → decode (code_bytes image) c.registers.pc ≡ decode c.bytes c.registers.pc
+unfolding decode
+decodes-same image c ag f found in_code =
+    let pc = c.registers.pc in
+    let here : in_range image.code pc ≡ true =
+      subst (λ x. in_range image.code x ≡ true) omega
+        (of_all_below f.1 (λ i. in_range image.code (pc + i)) in_code 0
+          (omega only (decode-size (code_bytes image) pc f found))) in
+    let e0 : c.bytes pc ≡ code_bytes image pc =
+      ap c.bytes omega ∙ ag pc 0 here omega ∙ ap (code_bytes image) omega in
+    let e1 = ag pc 1 here omega in
+    let e2 = ag pc 2 here omega in let e3 = ag pc 3 here omega in rw (e0, e1, e2, e3) refl
+
+-- A step with plain rights keeps the code where no byte of it, or of the three after it, is writable.
+pub agrees-step : (image : Image) (readable writable : ℕ → Bool)
+    → ((a k : ℕ) → in_range image.code a ≡ true → k < 4 → writable (a + k) ≡ false)
+    → (c c' : Cpu Registers) → Agrees image c.bytes
+    → step image (plain readable writable) c ≡ some c'
+    → Agrees image c'.bytes
+agrees-step image readable writable fixed c c' ag h a k inside lt =
+    let r = ran image readable writable c c' h in
+    ap (λ x. x.bytes (a + k)) r.then
+    ∙ execute-frame writable r.found.0 r.found.1 c.registers c.bytes r.effect r.runs r.writes
+        (a + k) (fixed a k inside lt)
+    ∙ ag a k inside lt
+
+-- A step of the chip that makes no access keeps `made`.
+pub same-made :
+    {rev : Revision} {Along Goal : List DeviceEvent → State rev → Type 0}
+    (made accesses : List DeviceEvent) (t : State rev)
+    → accesses ≡ []
+    → Leads (chip rev) Along Goal made t
+    → Leads (chip rev) Along Goal (made ++ accesses) t
+same-made {rev} {Along} {Goal} made accesses t empty next =
+    subst (λ xs. Leads (chip rev) Along Goal xs t)
+      (sym (append-nil made) ∙ ap (λ xs. made ++ xs) (sym empty)) next
+
+-- Every run of the processor that gets to `Goal` with plain rights over memory, from a chip state
+-- whose core it is, is a run of the chip that makes no access and gets there too, or stops.
+pub lift : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → ((a k : ℕ) → in_range image.code a ≡ true → k < 4 → writable (a + k) ≡ false)
+    → {Goal : Cpu Registers → Type 0} {c : Cpu Registers}
+    → I.Leads TS.chip image (plain readable writable) Goal c
+    → (made : List DeviceEvent) (s : State rev) → s.cpu ≡ c
+    → Agrees image s.cpu.bytes
+    → Leads (chip rev) (Quiet made) (Lifted image Goal made) made s
+lift {rev} image readable writable rights fixed {Goal} (I.arrives g) made s same ag =
+    arrives (refl, subst Goal (sym same) g, ag)
+lift {rev} image readable writable rights fixed {Goal} {c} (I.steps may go) made s same ag =
+    let may' : TS.MayRun image (plain readable writable) s.cpu =
+      subst (TS.MayRun image (plain readable writable)) (sym same) may in
+    let r = ran image readable writable s.cpu may'.0 may'.1 in
+    let dec = decodes-same image s.cpu ag r.found r.decodes r.in_code in
+    steps refl λ accesses t st.
+      let p = as_processor image readable writable rights s dec may' accesses t st in
+      let moved : step image (plain readable writable) c ≡ some t.cpu =
+        subst (λ x. step image (plain readable writable) x ≡ some t.cpu) same p.1 in
+      same-made made accesses t p.0 (
+        lift image readable writable rights fixed (go t.cpu moved) made t refl
+          (agrees-step image readable writable fixed s.cpu t.cpu ag p.1))
+
+-- The same from a plain state, where the code is memory: the chip stays plain, and it has each of
+-- the processor's steps. Keeping it plain rests on chip-model's translated proofs of the H5's trees,
+-- which use `Stm32h5Lean.Base.Choice.eps`.
+pub lift-plain : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → ((a : ℕ) → in_range image.code a ≡ true → readable_mem a ≡ true)
+    → ((a k : ℕ) → in_range image.code a ≡ true → k < 4 → writable (a + k) ≡ false)
+    → {Goal : Cpu Registers → Type 0} {c : Cpu Registers}
+    → I.Leads TS.chip image (plain readable writable) Goal c
+    → (made : List DeviceEvent) (s : State rev) → s.cpu ≡ c
+    → Plain s
+    → Agrees image s.cpu.bytes
+    → Leads (chip rev) (Moving made) (LiftedPlain image Goal made) made s
+lift-plain {rev} image readable writable rights code fixed {Goal} (I.arrives g) made s same calm
+      ag =
+    arrives ((refl, subst Goal (sym same) g, ag), calm)
+lift-plain {rev} image readable writable rights code fixed {Goal} {c} (I.steps may go) made s same
+      calm ag =
+    let may' : TS.MayRun image (plain readable writable) s.cpu =
+      subst (TS.MayRun image (plain readable writable)) (sym same) may in
+    let r = ran image readable writable s.cpu may'.0 may'.1 in
+    let dec = decodes-same image s.cpu ag r.found r.decodes r.in_code in
+    steps (refl, calm, (record { cpu = may'.0; dev = s.dev },
+        progress-plain image readable writable rights code s calm dec may'.0 may'.1))
+      λ accesses t st.
+        let p = as_processor image readable writable rights s dec may' accesses t st in
+        let moved : step image (plain readable writable) c ≡ some t.cpu =
+          subst (λ x. step image (plain readable writable) x ≡ some t.cpu) same p.1 in
+        same-made made accesses t p.0 (
+          lift-plain image readable writable rights code fixed (go t.cpu moved) made t refl
+            (step-plain s accesses t calm (subst LeavesClocks (sym p.0) tt) st)
+            (agrees-step image readable writable fixed s.cpu t.cpu ag p.1))

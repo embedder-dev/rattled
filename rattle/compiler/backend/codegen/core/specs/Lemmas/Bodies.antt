@@ -1,0 +1,170 @@
+-- A body's code, one statement at a time.
+
+from Prim.Native.Nat use max, ℕ, ◌≤◌, ◌<◌
+from native.Bool use eqb
+from native.Nat use le_refl
+from RattleCoreRefinement.Call use body_room
+from std.Bool use Bool, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from Rattle.cm_backend.specs.Emits use Agrees, Codegen, Emits, Keeps, Uncounted
+from Rattle.cm_backend.types use listing-Callee as Callee
+from RattleCoreMachine.Plugin use Plugin
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLemmas.Results use OnOk
+from RattleCoreRefinement.Frame use Plan
+from RattleCoreRefinement.Call use BodyListed
+from Rattle.cm_backend.specs.Labels use Settles
+from Rattle.cm_backend.specs.Lemmas.Emitting use emits_nothing, emits_then, emits_weaker
+from Rattle.cm_backend.specs.Listing use Draft
+from Rattle.cm_backend.specs.Statements use
+    BodyPiece, CanJump, Counts, CountsBody, CountsLead, CountsStatement, Leads, Lists, RunNesting,
+    StatementPiece, is_call_free
+from RattleCoreRefinement.Fragments use ◌▹◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use skip, ◌⨾◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub can_jump_more : (old new : Draft) (nesting : RunNesting)
+    → CanJump old nesting → Settles old new → CanJump new nesting
+can_jump_more old new nesting jumps settles = λ i default inside. omega (jumps i default inside, settles.1)
+
+pub leads_start : (a : Codegen) (nesting : RunNesting) (whole : Mir.Body)
+    → Emits a a (Leads nesting whole whole)
+leads_start a nesting whole =
+    emits_weaker a a _ _ (emits_nothing a)
+      λ plan _ p _ at from middle same to code. subst (λ x. BodyPiece nesting whole p plan at x to) same code
+
+pub leads_step : (a b c : Codegen) (nesting : RunNesting) (whole rest later : Mir.Body)
+    (statement : Mir.Statement)
+    → Emits a b (Leads nesting whole rest)
+    → Emits b c (StatementPiece nesting statement)
+    → rest ≡ (statement ⨾ later)
+    → Emits a c (Leads nesting whole later)
+leads_step a b c nesting whole rest later statement before step is_rest =
+    emits_weaker a c _ _ (emits_then a b c _ _ before step)
+      λ plan _ p _ at from middle both to code.
+        both.first to
+          (subst (λ body. BodyPiece nesting body p plan at both.middle to) (sym is_rest)
+            (record { middle = middle; first = both.rest; rest = code }))
+
+pub leads_end : (a b : Codegen) (nesting : RunNesting) (whole rest : Mir.Body)
+    → Emits a b (Leads nesting whole rest)
+    → rest ≡ skip
+    → Emits a b (BodyPiece nesting whole)
+leads_end a b nesting whole rest before is_skip =
+    emits_weaker a b _ _ before
+      λ plan _ p _ at from to leads.
+        leads to (subst (λ body. BodyPiece nesting body p plan at to to) (sym is_skip) refl)
+
+pub lists_front : (lists : ℕ → Bool) (Pointers : Type 0) (front back : List Callee)
+    → Lists lists Pointers (front ++ back) → Lists lists Pointers front
+lists_front lists Pointers [] back _ = tt
+lists_front lists Pointers (first ∷ rest) back all =
+    (all.0, lists_front lists Pointers rest back all.1)
+
+pub counts_same : (a b : Codegen) → b.room ≡ a.room → b.calls ≡ a.calls
+    → Counts a b (λ _ _. 0) (λ _ _ _ _ _. Unit)
+counts_same a b same_room same_calls = record {
+  room = λ plan _ p _. omega (same_room);
+  more = ([], same_calls ∙ sym (append-nil a.calls));
+  listed = λ _ _ _ _ _ _ _ _ _. tt;
+}
+
+-- An assignment that calls nothing takes no room, and names no function.
+pub counts_assign : (a b : Codegen) (local : Mir.Local) (rvalue : Mir.Rvalue)
+    → is_call_free rvalue ≡ true → b.room ≡ a.room → b.calls ≡ a.calls
+    → CountsStatement a b (Mir.assign local rvalue)
+counts_assign _ _ _ (Mir.intrinsic (Mir.system_call _) _) free _ _ = absurd (cc only free)
+counts_assign a b _ _ _ same_room same_calls = counts_same a b same_room same_calls
+
+pub counts_lead_start : (a : Codegen) (whole : Mir.Body) → CountsLead a a whole whole
+counts_lead_start a whole = record {
+  room = λ _ _ _ _. refl;
+  more = ([], sym (append-nil a.calls));
+  shrinks = λ plan _ p _. le_refl (body_room {p = p} plan whole);
+  listed = λ _ _ _ _ _ _ _ _ _ body. body;
+}
+
+pub counts_lead_step : (a b c : Codegen) (whole rest later : Mir.Body) (statement : Mir.Statement)
+    → Keeps a b
+    → CountsLead a b whole rest
+    → CountsStatement b c statement
+    → rest ≡ (statement ⨾ later)
+    → CountsLead a c whole later
+counts_lead_step a b c whole rest later statement keeps lead step is_rest = record {
+  room = λ plan agrees p same.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym keeps.0) agrees in
+      let before = rw is_rest at lead.room plan agrees p same in
+      let now = step.room plan agrees_b p same in
+      omega (before, now);
+  more =
+      (lead.more.0 ++ step.more.0,
+        rw (step.more.1, lead.more.1, append_assoc) refl);
+  shrinks = λ plan agrees p same.
+      let before = rw is_rest at lead.shrinks plan agrees p same in
+      omega (before);
+  listed = λ lists Pointers all plan agrees p same bound fits body.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym keeps.0) agrees in
+      let earlier = lists_front lists Pointers b.calls step.more.0 (rw step.more.1 at all) in
+      let before = rw is_rest at lead.shrinks plan agrees p same in
+      let first = step.listed lists Pointers all plan agrees_b p same bound (omega (before, fits)) in
+      lead.listed lists Pointers earlier plan agrees p same bound fits (rw is_rest (first, body));
+}
+
+pub counts_lead_end : (a b : Codegen) (whole rest : Mir.Body)
+    → CountsLead a b whole rest
+    → rest ≡ skip
+    → CountsBody a b whole
+counts_lead_end a b whole rest lead is_skip = record {
+  room = λ plan agrees p same. omega (rw is_skip at lead.room plan agrees p same);
+  more = lead.more;
+  listed = λ lists Pointers all plan agrees p same bound fits.
+      lead.listed lists Pointers all plan agrees p same bound fits (rw is_skip tt);
+}
+
+-- Two bodies, with code that calls nothing before, between and after them.
+pub counts_two : (a b c d e : Codegen) (t f : Mir.Body)
+    → Uncounted a b → Keeps a b
+    → CountsBody b c t → Keeps b c
+    → Uncounted c d → Keeps c d
+    → CountsBody d e f
+    → Counts a e (λ p plan. max (body_room {p = p} plan t) (body_room {p = p} plan f))
+        (λ p plan lists Pointers bound.
+          BodyListed {p = p} plan lists Pointers bound t
+          × BodyListed {p = p} plan lists Pointers bound f)
+counts_two a b c d e t f before kab first kbc between kcd second = record {
+  room = λ plan agrees p same.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym kab.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym kbc.0) agrees_b in
+      let agrees_d : Agrees plan d = subst (Agrees plan) (sym kcd.0) agrees_c in
+      omega (before.0, first.room plan agrees_b p same, between.0, second.room plan agrees_d p same);
+  more =
+      (first.more.0 ++ second.more.0,
+        rw (second.more.1, between.1, first.more.1, before.1, append_assoc) refl);
+  listed = λ lists Pointers all plan agrees p same bound fits.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym kab.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym kbc.0) agrees_b in
+      let agrees_d : Agrees plan d = subst (Agrees plan) (sym kcd.0) agrees_c in
+      let up_to_c = lists_front lists Pointers c.calls second.more.0 (rw (second.more.1, between.1) at all) in
+      (first.listed lists Pointers up_to_c plan agrees_b p same bound (omega (fits)),
+        second.listed lists Pointers all plan agrees_d p same bound (omega (fits)));
+}
+
+-- Code that calls nothing, after the counted code.
+pub counts_after : (a b c : Codegen) (taken : (p : Plugin) → Plan → ℕ)
+    (Listed : (p : Plugin) → Plan → (ℕ → Bool) → (Pointers : Type 0) → ℕ → Type 0)
+    → Counts a b taken Listed → Uncounted b c → Counts a c taken Listed
+counts_after a b c taken Listed counts after = record {
+  room = λ plan agrees p same. after.0 ∙ counts.room plan agrees p same;
+  more = (counts.more.0, after.1 ∙ counts.more.1);
+  listed = λ lists Pointers all. counts.listed lists Pointers (rw after.1 at all);
+}
+
+pub uncounted_then : (a b c : Codegen) → Uncounted a b → Uncounted b c → Uncounted a c
+uncounted_then a b c before after = (after.0 ∙ before.0, after.1 ∙ before.1)
+
+-- A fact that holds anyway holds if it succeeded.
+pub on_ok_anyway {ℓ} : {T E : Type 0} (result : Result T E) (Fact : Type ℓ) → Fact
+    → OnOk result Fact
+on_ok_anyway (Ok _) Fact fact = fact
+on_ok_anyway (Err _) Fact fact = tt

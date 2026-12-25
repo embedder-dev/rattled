@@ -1,0 +1,66 @@
+//! The executor's run loop for a program whose handlers wake its tasks (WS5's E4). Handlers set flags in an
+//! `executor::Wakes` that the program keeps in a `static`. Each turn, `run` takes each task's flag, queues
+//! the woken tasks in its own `ReadySet`, skipping any that have finished, and polls the next queued one. So
+//! whatever a handler wakes, a finished task is never polled again.
+//!
+//! It is a crate of its own because its tasks are pinned from `alloc`, which supports only `x86_64-linux` so
+//! far, while `executor` and the handlers' crates list the Thumb target.
+
+ghost { from native.List use get_elem?, get_or, replicate, set };
+ghost { from Rattle.executor.specs use AllReach, EitherReaches, SomePollPanics };
+
+use alloc::pin::PinBox;
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+use executor::{ReadySet, Task, Wakes};
+
+/// Runs the tasks for `turns` turns, and gives how many finished. Each turn takes the wakes that handlers
+/// made, queues each woken task that hasn't finished, and polls the next queued task. Every task is queued
+/// at the start. A `main` that never returns calls this in a loop.
+#[partial]
+pub fn run<A: Future<Output = ()> + Drop, B: Future<Output = ()> + Drop, const N: usize>(
+    mut turns: u32,
+    tasks: &mut [PinBox<Task<A, B>>; N],
+    wakes: &Wakes,
+) -> usize
+    requires { 0 < N }
+    requires { N ≤ 32 }
+    requires { (i : ℕ) (start : _) → get_elem? tasks.old i ≡ Some start → EitherReaches A-Future B-Future start start Poll.Pending }
+    ensures { result ≤ N }
+    ensures { AllReach (EitherReaches A-Future B-Future) tasks.old tasks.new }
+    panics_only_if { SomePollPanics A-Future B-Future this-call tasks.old }
+{
+    let mut queue: ReadySet<N> = ReadySet::full();
+    let mut done = [false; N];
+    let mut context = Context::from_waker(Waker::noop());
+
+    while turns > 0 {
+        turns -= 1;
+        let mut task = 0;
+        while task < N {
+            if wakes.take(task) && !done[task] {
+                queue.wake(task);
+            }
+            task += 1;
+        }
+        if let Some(i) = queue.next() {
+            let result = match tasks[i].as_mut() {
+                Task::First(first) => A::poll(first, &mut context),
+                Task::Second(second) => B::poll(second, &mut context),
+            };
+            if let Poll::Ready(()) = result {
+                done[i] = true;
+            }
+        }
+    }
+
+    let mut finished = 0;
+    let mut i = 0;
+    while i < N {
+        if done[i] {
+            finished += 1;
+        }
+        i += 1;
+    }
+    finished
+}

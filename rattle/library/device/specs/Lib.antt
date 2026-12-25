@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+pub mod Allows
+
+-- What the calls of `device` say. The shared table of signatures (`chip_shapes`) says what each may
+-- answer, and the chip model says the rest, through the program's claim.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Io use
+    Does, DoesMasked, but_last, devices_of, ends_restoring, only_device_calls, restores
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Target use is_device_access
+from RattleLanguage.Value use to_bits
+pub from RattleDenotation.Platform use Exchange
+from RattleDenotation.Platform use SystemRequest
+from RattleDescriptions.Io.Sessions use Log, OfLastStep, OwnStep
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from RattleLinuxSignatures.Signatures use named
+from RattleSpecs.SystemCalls use IsAnswer, passes
+from std.Bool use Bool, and_assoc, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- For `always io`: the function's own calls meet the claim after each of them.
+abbrev pub Own {κ} : (Claim : List Exchange → Type κ) → Log → Type κ
+Own Claim = OfLastStep (OwnStep Claim)
+
+-- A chip's calls send no buffers.
+abbrev pub request : (name : String) (arguments : List ℕ) → SystemRequest
+request name arguments = record { name = name; arguments = arguments; sent = [] }
+
+abbrev pub may_pass : (name : String) (arguments : List ℕ) → Bool
+may_pass name = passes (named name)
+
+abbrev pub IsCall : SystemRequest → Exchange → Type 0
+IsCall asked call = (call.request ≡ asked) × IsAnswer (named asked.name) call call.result
+
+pub record Appends (asked : SystemRequest) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_call : IsCall asked call
+  pub is_next : before ++ [ call ] ≡ after
+
+-- What `mask` gave: the call's answer, which it promises is 0 or 1.
+abbrev pub GaveWord : Exchange → ℕ → Type 0
+GaveWord call result = pos result ≡ call.result
+
+abbrev pub Gave : Exchange → ℤ → Type 0
+Gave call result = result ≡ call.result
+
+-- For a caller that keeps no log.
+abbrev pub Made : SystemRequest → ℤ → Type 0
+Made asked result = (call : Exchange) × IsCall asked call × Gave call result
+
+-- ---- As device events
+
+-- A read appended its one call, whose event has the value that it answered.
+pub reads_as : {address size : ℕ} {old new : List Exchange} {result : ℤ}
+    → (it : Appends (request "device_read" [ address, size ]) old new) → Gave it.call result
+    → Does old new [ device_read address size (to_bits i32 result) ]
+reads_as it gave = record {
+  calls = [ it.call ];
+  appended = it.is_next;
+  did = (rw it.is_call.0 refl, rw (it.is_call.0, gave) refl);
+}
+
+pub writes_as : {address size value : ℕ} {old new : List Exchange}
+    → (it : Appends (request "device_write" [ address, size, value ]) old new)
+    → Does old new [ device_write address size value ]
+writes_as it = record {
+  calls = [ it.call ];
+  appended = it.is_next;
+  did = (rw it.is_call.0 refl, rw it.is_call.0 refl);
+}
+
+-- ---- One driver after another
+
+pub devices_of-++ : (first second : List Exchange)
+    → devices_of (first ++ second) ≡ devices_of first ++ devices_of second
+devices_of-++ [] _ = refl
+devices_of-++ (call ∷ rest) second =
+    rw (devices_of-++ rest second) (sym (append_assoc _ (devices_of rest) (devices_of second)))
+
+pub only_device_calls-++ : (first second : List Exchange)
+    → only_device_calls (first ++ second) ≡ (only_device_calls first && only_device_calls second)
+only_device_calls-++ [] _ = refl
+only_device_calls-++ (call ∷ rest) second =
+    rw (only_device_calls-++ rest second) (sym (and_assoc (is_device_access call.request.name) (only_device_calls rest) (only_device_calls second)))
+
+-- What a caller states of two calls in a row: the events of the first, then those of the second.
+pub then : {old middle new : List Exchange} {first second : List DeviceEvent}
+    → Does old middle first → Does middle new second → Does old new (first ++ second)
+then one two = record {
+  calls = one.calls ++ two.calls;
+  appended = sym (append_assoc _ one.calls two.calls) ∙ rw one.appended two.appended;
+  did = (
+    only_device_calls-++ one.calls two.calls ∙ rw (one.did.0, two.did.0) refl,
+    devices_of-++ one.calls two.calls ∙ rw (one.did.1, two.did.1) refl);
+}
+
+-- ---- A critical section
+
+pub but_last-++ : (first : List Exchange) (last : Exchange) → but_last (first ++ [ last ]) ≡ first
+but_last-++ [] _ = refl
+but_last-++ [ _ ] _ = refl
+but_last-++ (call ∷ next ∷ rest) last = ap (λ calls. call ∷ calls) (but_last-++ (next ∷ rest) last)
+
+pub ends_restoring-++ : (mask : Exchange) (first : List Exchange) (last : Exchange)
+    → ends_restoring mask (first ++ [ last ]) ≡ restores mask last
+ends_restoring-++ _ [] _ = refl
+ends_restoring-++ _ [ _ ] _ = refl
+ends_restoring-++ mask (_ ∷ next ∷ rest) last = ends_restoring-++ mask (next ∷ rest) last
+
+gives_itself : (value : ℕ) → eqb_ℤ (pos value) (pos value) ≡ true
+gives_itself value = grind_qf
+
+-- What a caller states of a critical section: `mask`, which gave `gave`, the calls inside, and a
+-- `restore_interrupts` of `gave`.
+pub masked : {old start end new : List Exchange} {events : List DeviceEvent} {gave : ℕ}
+    → (mask : Appends (request "mask_interrupts" []) old start) → GaveWord mask.call gave
+    → (inside : Does start end events)
+    → Appends (request "restore_interrupts" [ gave ]) end new
+    → DoesMasked old new events
+masked {old} {start} {gave = value} mask is_gave inside restore = record {
+  calls = mask.call ∷ (inside.calls ++ [ restore.call ]);
+  appended =
+    sym (append_assoc old [ mask.call ] (inside.calls ++ [ restore.call ]))
+      ∙ ap (λ calls. calls ++ (inside.calls ++ [ restore.call ])) mask.is_next
+      ∙ sym (append_assoc start inside.calls [ restore.call ])
+      ∙ ap (λ calls. calls ++ [ restore.call ]) inside.appended
+      ∙ restore.is_next;
+  did = (
+    rw (mask.is_call.0, ends_restoring-++ mask.call inside.calls restore.call, restore.is_call.0, sym is_gave,
+        gives_itself value) refl,
+    rw (but_last-++ inside.calls restore.call) inside.did);
+}

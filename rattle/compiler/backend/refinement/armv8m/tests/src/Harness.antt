@@ -1,0 +1,97 @@
+-- What a test case starts from and what it looks at, as `tests/qemu.py` sets them up on QEMU.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌%◌
+from native.Bits use test_bit
+from native.Bool use eqb
+from RattleThumb.Encode use decode
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Execute use Effect, bit, execute
+from RattleThumbMachine.State use Registers
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- The RAM window's bytes before the instruction runs, outside the instruction's own bytes.
+abbrev pub window : ℕ → ℕ
+window a = ((a - 939524096) * 167 + 13) % 256
+
+abbrev pub nth : List ℕ → ℕ → ℕ
+nth [] k = 0
+nth (x ∷ xs) zero = x
+nth (x ∷ xs) (suc k) = nth xs k
+
+-- r0 to r14, then the program counter, and the flags as NZCV. PRIMASK starts clear: QEMU's gdb
+-- stub can't write it.
+abbrev pub start : List ℕ → (pc nzcv : ℕ) → Registers
+start values pc nzcv =
+    record {
+      r = λ k. nth values k;
+      pc = pc;
+      flags = record { n = test_bit nzcv 3; z = test_bit nzcv 2; c = test_bit nzcv 1; v = test_bit nzcv 0 };
+      primask = false
+    }
+
+abbrev pub registers_of : (k : ℕ) → Registers → List ℕ
+registers_of zero regs = []
+registers_of (suc k) regs = registers_of k regs ++ (regs.r k ∷ [])
+
+abbrev pub written : (bytes : ℕ → ℕ) → List ℕ → List ℕ
+written bytes [] = []
+written bytes (a ∷ rest) = a ∷ bytes a ∷ written bytes rest
+
+-- r0 to r14, the program counter, the flags as NZCV, PRIMASK, then each byte written and its value.
+abbrev pub observe : Option Effect → Option (List ℕ)
+observe none = none
+observe (some e) =
+    some (registers_of 15 e.registers
+      ++ (e.registers.pc
+        ∷ (bit e.registers.flags.n * 8 + bit e.registers.flags.z * 4 + bit e.registers.flags.c * 2
+            + bit e.registers.flags.v)
+        ∷ bit e.registers.primask
+        ∷ written e.bytes e.writes))
+
+-- Runs what was decoded.
+abbrev pub ran : (bytes : ℕ → ℕ) → Registers → Option (Inst × ℕ) → Option Effect
+ran bytes regs none = none
+ran bytes regs (some found) = execute found.0 found.1 regs bytes
+
+-- Decodes the instruction at the program counter from the code, which starts at `at`, and runs it.
+abbrev pub fetch_run : (code : List ℕ) → (at : ℕ) → (bytes : ℕ → ℕ) → Registers → Option Effect
+fetch_run code at bytes regs = ran bytes regs (decode (λ k. nth code k) (regs.pc - at))
+
+abbrev pub then_run : (code : List ℕ) → (at : ℕ) → Option Effect → Option Effect
+then_run code at none = none
+then_run code at (some e) = fetch_run code at e.bytes e.registers
+
+-- Runs `extra + 1` instructions from the start of the code, as fetching would. Only the last one's
+-- writes are listed, so the ones before it must write nothing.
+abbrev pub run : (extra : ℕ) → List ℕ → Registers → Option Effect
+run zero code regs = fetch_run code regs.pc window regs
+run (suc k) code regs = then_run code regs.pc (run k code regs)
+
+abbrev pub equal_lists : List ℕ → List ℕ → Bool
+equal_lists [] [] = true
+equal_lists [] (y ∷ ys) = false
+equal_lists (x ∷ xs) [] = false
+equal_lists (x ∷ xs) (y ∷ ys) = eqb x y && equal_lists xs ys
+
+abbrev pub agrees : Option (List ℕ) → Option (List ℕ) → Bool
+agrees none none = true
+agrees none (some ys) = false
+agrees (some xs) none = false
+agrees (some xs) (some ys) = equal_lists xs ys
+
+-- Whether running `extra + 1` instructions from these registers, with the code at the program
+-- counter, gives what QEMU gave.
+abbrev pub check_steps : (extra : ℕ) → (code values : List ℕ) → (pc nzcv : ℕ) → Option (List ℕ) → Bool
+check_steps extra code values pc nzcv expected =
+    agrees (observe (run extra code (start values pc nzcv))) expected
+
+abbrev pub check : (code values : List ℕ) → (pc nzcv : ℕ) → Option (List ℕ) → Bool
+check code values pc nzcv expected = check_steps 0 code values pc nzcv expected
+
+-- The positions of the checks that fail, counted from k.
+abbrev pub failures : ℕ → List Bool → List ℕ
+failures k [] = []
+failures k (true ∷ rest) = failures (suc k) rest
+failures k (false ∷ rest) = k ∷ failures (suc k) rest

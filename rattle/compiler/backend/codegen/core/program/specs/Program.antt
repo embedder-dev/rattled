@@ -1,0 +1,67 @@
+-- What the driver gives the stack check for each compiled function.
+
+from Prim.Native.Nat use ℕ, ◌*◌
+from Rattle.cm_backend.specs.Compiled use Compiled, IsCompiled, pointed_in
+from Rattle.cm_backend.types use listing-Callee as Callee
+from Rattle.cm_program.specs.Stack use Distinct
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.cm_backend.specs.Meaning use shapes_of, word_of
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Entry as Entry-variants
+from RattleCoreRefinement.Frame use no_repr, repr_of
+from RattleLanguage.Syntax use Ty as Written, unit
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Tests use IsTrue
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.types use stack-Entry as Entry
+from RattleCoreMachine.Ops use word_bytes
+
+-- A function that isn't listed counts as one with a link and a saved `fp` in its frame.
+abbrev pub link_of : Word → ℕ
+link_of word = 2 * word_bytes (word_of word)
+
+-- The functions that a call may go to. Through a pointer it may be any in `pointed`, the functions
+-- that the program makes pointers to.
+abbrev pub callees_in : (pointed : List ℕ) → Callee → List ℕ
+callees_in _ (Callee.Function id) = [ id ]
+callees_in pointed Callee.Pointer = pointed
+
+abbrev pub entry_for : (pointed : List ℕ) → ℕ → Compiled → Entry
+entry_for pointed id code = record {
+  id = id;
+  frame = code.frame_size;
+  calls = flat_map (callees_in pointed) code.calls;
+}
+
+-- A function that the whole-program theorem can open in every call that the image enters: it
+-- starts at the top, has no generic parameters, its terms have values, and its result is `()` or
+-- has a home.
+pub record IsPlain (word : Word) (function : Function) (layouts : Layouts) : Type 0 where
+  pub starts : function.entry ≡ Entry-variants.Start
+  pub no_parameters : function.generics.parameter_count ≡ 0
+  pub has_values : IsTrue (answers_of layouts).terms_have_values
+  pub has_result : (ty_of function.result ≡ unit) ⊎ ((concrete : Written → Option Concrete)
+      → ¬ (repr_of (word_of word) (shapes_of layouts concrete) (ty_of function.result) ≡ no_repr))
+
+-- What `compile_program` ensures, for the whole-program theorem.
+pub record Driven (word : Word) (items : List Item) (functions : List Compiled)
+    (entries : List Entry) : Type 1 where
+  pub compiled : (i : ℕ) (item : Item) (code : Compiled)
+      → get_elem? items i ≡ some item
+      → get_elem? functions i ≡ some code
+      → IsCompiled code word item.function.now item.layouts.now
+        × (get_elem? entries i ≡ some (entry_for (pointed_in functions) item.id code))
+  pub has_functions : length functions ≡ length items
+  pub has_entries : length entries ≡ length items
+  pub plain : (i : ℕ) (item : Item) → get_elem? items i ≡ some item
+      → IsPlain word item.function.now item.layouts.now
+  pub distinct : Distinct entries

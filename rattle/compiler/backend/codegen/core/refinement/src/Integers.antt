@@ -1,0 +1,357 @@
+-- Arithmetic on Core Machine words agrees with arithmetic on the integers that they stand for, for
+-- either word size. It follows `lemmas/Scalars/Integers` of the baseline generator.
+
+from Prim.Native.Nat use suc, bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleCoreMachine.Ops use
+    Condition, DivideOp, ShiftOp, WordSize, sar, sdiv, shl, shr, srem, udiv, urem, add, and, eq, mul, ne, or, sge, sgt, sle, slt, sub, uge, ugt, ule, ult, word32,
+    word64, word_bits, xor
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Ranges use fits-wrap, to_bits-add, to_bits-mul, to_bits-sub, to_bits-wrap
+from RattleCoreRefinement.Values use IsWordSized, int_width, modulus-word_type, to_word, word_type
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use IntTy, i32, i64
+from RattleLanguage.Value use fits, from_bits, is_signed, to_bits, width
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Operators use bitwise
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-zero, bit_and_self, bit_or-div-two-pow,
+    bit_or-mod-two-pow, bit_or-zero, bit_or_self, bit_xor-div-two-pow, bit_xor-mod-two-pow,
+    bit_xor-zero, bit_xor_self, zero-bit_and, zero-bit_or, zero-bit_xor, bit_and-le_left, bit_or-lt-two-pow,
+    bit_xor-lt-two-pow
+from native.Nat use div-le_self, mod-eq_of_lt, mod-le, mul-mod-mod
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub to_word-lt : (w : WordSize) (n : ℤ) → to_word w n < W.modulus w
+to_word-lt w n = rw (modulus-word_type w) (to_bits-lt (word_type w) n)
+
+pub wrap-to_word : (w : WordSize) (n : ℤ) → W.wrap w (to_word w n) ≡ to_word w n
+unfolding W.wrap
+wrap-to_word w n = mod-eq_of_lt (to_word-lt w n)
+
+pub low_bits-to_word :
+    (w : WordSize) (ty : IntTy) (n : ℤ) → IsWordSized w ty → to_word w n % 2 ^ width ty ≡ to_bits ty n
+low_bits-to_word _ _ n sized = grind_qf
+
+pub add-to_word : (w : WordSize) (a b : ℤ) → W.alu w add (to_word w a) (to_word w b) ≡ to_word w (a +ℤ b)
+unfolding W.alu W.wrap
+add-to_word w a b = rw (modulus-word_type w, to_bits-add (word_type w) a b) refl
+
+pub sub-to_word : (w : WordSize) (a b : ℤ) → W.alu w sub (to_word w a) (to_word w b) ≡ to_word w (a -ℤ b)
+unfolding W.alu
+sub-to_word w a b =
+    rw (wrap-to_word w a, wrap-to_word w b) (
+      unfold W.wrap in rw (modulus-word_type w, to_bits-sub (word_type w) a b) refl)
+
+pub mul-to_word : (w : WordSize) (a b : ℤ) → W.alu w mul (to_word w a) (to_word w b) ≡ to_word w (a *ℤ b)
+unfolding W.alu W.wrap
+mul-to_word w a b = rw (modulus-word_type w, to_bits-mul (word_type w) a b) refl
+
+-- ## Extending
+
+pub extend-low_bits : (w : WordSize) (ty : IntTy) (n : ℤ) (word : ℕ)
+    → IsWordSized w ty
+    → fits ty n ≡ true
+    → word < W.modulus w
+    → word % 2 ^ width ty ≡ to_bits ty n
+    → W.extend w (is_signed ty) (int_width ty) word ≡ to_word w n
+unfolding W.extend W.wrap W.modulus W.width_bits
+extend-low_bits word32 _ n word sized in_range is_word low_bits = grind_qf
+extend-low_bits word64 _ n word sized in_range is_word low_bits = grind_qf
+
+pub extend-to_word : (w : WordSize) (ty : IntTy) (n : ℤ)
+    → IsWordSized w ty
+    → W.extend w (is_signed ty) (int_width ty) (to_word w n) ≡ to_word w (Mir.wrap ty n)
+extend-to_word w ty n sized =
+    extend-low_bits w ty (Mir.wrap ty n) (to_word w n) sized (fits-wrap ty n) (to_word-lt w n)
+      (low_bits-to_word w ty n sized ∙ sym (to_bits-wrap ty n))
+
+-- ## Bitwise operators
+
+-- An operator that works on each bit alone.
+pub record IsBitwise (f : ℕ → ℕ → ℕ) : Type 0 where
+  pub on_low : (k a b : ℕ) → f a b % 2 ^ k ≡ f (a % 2 ^ k) (b % 2 ^ k)
+  pub on_high : (k a b : ℕ) → f a b / 2 ^ k ≡ f (a / 2 ^ k) (b / 2 ^ k)
+  pub on_signs :
+      (ones a b : ℕ) → (a ≡ 0) ⊎ (a ≡ ones) → (b ≡ 0) ⊎ (b ≡ ones) → (f a b ≡ 0) ⊎ (f a b ≡ ones)
+
+pub and_is_bitwise : IsBitwise bit_and
+and_is_bitwise = record {
+  on_low = bit_and-mod-two-pow;
+  on_high = bit_and-div-two-pow;
+  on_signs = λ ones a b. grind_qf (zero-bit_and b, bit_and-zero a, bit_and_self ones);
+}
+
+pub or_is_bitwise : IsBitwise bit_or
+or_is_bitwise = record {
+  on_low = bit_or-mod-two-pow;
+  on_high = bit_or-div-two-pow;
+  on_signs = λ ones a b. grind_qf (zero-bit_or b, bit_or-zero a, bit_or_self ones);
+}
+
+pub xor_is_bitwise : IsBitwise bit_xor
+xor_is_bitwise = record {
+  on_low = bit_xor-mod-two-pow;
+  on_high = bit_xor-div-two-pow;
+  on_signs = λ ones a b. grind_qf (zero-bit_xor b, bit_xor-zero a, bit_xor_self ones);
+}
+
+abbrev value_bits : IntTy → ℕ
+value_bits ty = cond (is_signed ty) (width ty - 1) (width ty)
+
+abbrev sign_bits : WordSize → IntTy → ℕ
+sign_bits w ty = cond (is_signed ty) (2 ^ (word_bits w - value_bits ty) - 1) 0
+
+-- The bits above the value are all zeros or, for a signed type, all ones.
+abbrev IsExtended : WordSize → IntTy → (word : ℕ) → Type 0
+IsExtended w ty word = (word / 2 ^ value_bits ty ≡ 0) ⊎ (word / 2 ^ value_bits ty ≡ sign_bits w ty)
+
+to_word_is_extended : (w : WordSize) (ty : IntTy) (n : ℤ)
+    → IsWordSized w ty → fits ty n ≡ true → IsExtended w ty (to_word w n)
+to_word_is_extended word32 _ n sized in_range = grind_qf
+to_word_is_extended word64 _ n sized in_range = grind_qf
+
+to_word-from_bits : (w : WordSize) (ty : IntTy) (word : ℕ)
+    → IsWordSized w ty
+    → word < W.modulus w
+    → IsExtended w ty word
+    → word ≡ to_word w (from_bits ty (word % 2 ^ width ty))
+unfolding W.modulus
+to_word-from_bits word32 _ word sized is_word is_extended = grind_qf
+to_word-from_bits word64 _ word sized is_word is_extended = grind_qf
+
+pub bitwise-to_word : {f : ℕ → ℕ → ℕ} (laws : IsBitwise f) (w : WordSize) (ty : IntTy) (a b : ℤ)
+    → IsWordSized w ty
+    → fits ty a ≡ true
+    → fits ty b ≡ true
+    → f (to_word w a) (to_word w b) < W.modulus w
+    → f (to_word w a) (to_word w b) ≡ to_word w (bitwise f ty a b)
+bitwise-to_word {f} laws w ty a b sized a_fits b_fits is_word =
+    let is_extended : IsExtended w ty (f (to_word w a) (to_word w b)) =
+      rw (laws.on_high (value_bits ty) (to_word w a) (to_word w b)) (
+        laws.on_signs _ _ _ (to_word_is_extended w ty a sized a_fits)
+          (to_word_is_extended w ty b sized b_fits)) in
+    let low_bits : f (to_word w a) (to_word w b) % 2 ^ width ty ≡ f (to_bits ty a) (to_bits ty b) =
+      rw (laws.on_low (width ty) (to_word w a) (to_word w b), low_bits-to_word w ty a sized,
+        low_bits-to_word w ty b sized) in
+    to_word-from_bits w ty _ sized is_word is_extended
+    ∙ ap (λ bits. to_word w (from_bits ty bits)) low_bits
+
+-- The Core Machine's `and`, `or` and `xor` on the words of two numbers of a type.
+pub and-to_word : (w : WordSize) (ty : IntTy) (a b : ℤ)
+    → IsWordSized w ty → fits ty a ≡ true → fits ty b ≡ true
+    → W.alu w and (to_word w a) (to_word w b) ≡ to_word w (bitwise bit_and ty a b)
+unfolding W.alu
+and-to_word w ty a b sized a_fits b_fits =
+    rw (wrap-to_word w a, wrap-to_word w b) (
+      bitwise-to_word and_is_bitwise w ty a b sized a_fits b_fits
+        (omega (bit_and-le_left (to_word w a) (to_word w b), to_word-lt w a)))
+
+pub or-to_word : (w : WordSize) (ty : IntTy) (a b : ℤ)
+    → IsWordSized w ty → fits ty a ≡ true → fits ty b ≡ true
+    → W.alu w or (to_word w a) (to_word w b) ≡ to_word w (bitwise bit_or ty a b)
+unfolding W.alu
+or-to_word w ty a b sized a_fits b_fits =
+    rw (wrap-to_word w a, wrap-to_word w b) (
+      bitwise-to_word or_is_bitwise w ty a b sized a_fits b_fits
+        (rw (modulus-word_type w) (
+          bit_or-lt-two-pow (width (word_type w)) _ _
+            (rw (modulus-word_type w) at (to_word-lt w a))
+            (rw (modulus-word_type w) at (to_word-lt w b)))))
+
+pub xor-to_word : (w : WordSize) (ty : IntTy) (a b : ℤ)
+    → IsWordSized w ty → fits ty a ≡ true → fits ty b ≡ true
+    → W.alu w xor (to_word w a) (to_word w b) ≡ to_word w (bitwise bit_xor ty a b)
+unfolding W.alu
+xor-to_word w ty a b sized a_fits b_fits =
+    rw (wrap-to_word w a, wrap-to_word w b) (
+      bitwise-to_word xor_is_bitwise w ty a b sized a_fits b_fits
+        (rw (modulus-word_type w) (
+          bit_xor-lt-two-pow (width (word_type w)) _ _
+            (rw (modulus-word_type w) at (to_word-lt w a))
+            (rw (modulus-word_type w) at (to_word-lt w b)))))
+
+-- ## Operators that depend only on whether the type is signed
+
+-- The signed type of a whole word.
+abbrev pub signed_word_type : WordSize → IntTy
+signed_word_type word32 = i32
+signed_word_type word64 = i64
+
+abbrev pub FitsWord : WordSize → (signed : Bool) → ℤ → Type 0
+FitsWord w signed n = fits (cond signed (signed_word_type w) (word_type w)) n ≡ true
+
+pub fits_word : (w : WordSize) (ty : IntTy) (n : ℤ)
+    → IsWordSized w ty → fits ty n ≡ true → FitsWord w (is_signed ty) n
+fits_word word32 _ n sized in_range = grind_qf
+fits_word word64 _ n sized in_range = grind_qf
+
+abbrev pub less : (signed : Bool) → Condition
+less signed = cond signed slt ult
+
+abbrev pub at_most : (signed : Bool) → Condition
+at_most signed = cond signed sle ule
+
+abbrev pub greater : (signed : Bool) → Condition
+greater signed = cond signed sgt ugt
+
+abbrev pub at_least : (signed : Bool) → Condition
+at_least signed = cond signed sge uge
+
+pub equal-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → W.compare w eq (to_word w a) (to_word w b) ≡ eqb_ℤ a b
+unfolding W.compare W.wrap W.biased W.half W.modulus
+equal-to_word word32 true a b a_fits b_fits = grind_qf
+equal-to_word word32 false a b a_fits b_fits = grind_qf
+equal-to_word word64 true a b a_fits b_fits = grind_qf
+equal-to_word word64 false a b a_fits b_fits = grind_qf
+
+pub unequal-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → W.compare w ne (to_word w a) (to_word w b) ≡ not (eqb_ℤ a b)
+unfolding W.compare W.wrap W.biased W.half W.modulus
+unequal-to_word word32 true a b a_fits b_fits = grind_qf
+unequal-to_word word32 false a b a_fits b_fits = grind_qf
+unequal-to_word word64 true a b a_fits b_fits = grind_qf
+unequal-to_word word64 false a b a_fits b_fits = grind_qf
+
+pub less-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → W.compare w (less signed) (to_word w a) (to_word w b) ≡ ltb_ℤ a b
+unfolding W.compare W.wrap W.biased W.half W.modulus
+less-to_word word32 true a b a_fits b_fits = grind_qf
+less-to_word word32 false a b a_fits b_fits = grind_qf
+less-to_word word64 true a b a_fits b_fits = grind_qf
+less-to_word word64 false a b a_fits b_fits = grind_qf
+
+pub at_most-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → W.compare w (at_most signed) (to_word w a) (to_word w b) ≡ leb_ℤ a b
+unfolding W.compare W.wrap W.biased W.half W.modulus
+at_most-to_word word32 true a b a_fits b_fits = grind_qf
+at_most-to_word word32 false a b a_fits b_fits = grind_qf
+at_most-to_word word64 true a b a_fits b_fits = grind_qf
+at_most-to_word word64 false a b a_fits b_fits = grind_qf
+
+pub greater-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → W.compare w (greater signed) (to_word w a) (to_word w b) ≡ ltb_ℤ b a
+unfolding W.compare W.wrap W.biased W.half W.modulus
+greater-to_word word32 true a b a_fits b_fits = grind_qf
+greater-to_word word32 false a b a_fits b_fits = grind_qf
+greater-to_word word64 true a b a_fits b_fits = grind_qf
+greater-to_word word64 false a b a_fits b_fits = grind_qf
+
+pub at_least-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → W.compare w (at_least signed) (to_word w a) (to_word w b) ≡ leb_ℤ b a
+unfolding W.compare W.wrap W.biased W.half W.modulus
+at_least-to_word word32 true a b a_fits b_fits = grind_qf
+at_least-to_word word32 false a b a_fits b_fits = grind_qf
+at_least-to_word word64 true a b a_fits b_fits = grind_qf
+at_least-to_word word64 false a b a_fits b_fits = grind_qf
+
+-- ## Shifts
+
+pub shift_left-to_word : (w : WordSize) (a : ℤ) (amount : ℕ)
+    → amount < word_bits w
+    → W.shift w shl (to_word w a) amount ≡ to_word w (a *ℤ pos (2 ^ amount))
+unfolding W.shift W.wrap
+shift_left-to_word w a amount small =
+    rw (mod-eq_of_lt small, wrap-to_word w a, modulus-word_type w, to_bits-mul (word_type w) a (pos (2 ^ amount)))
+      (sym (mul-mod-mod (to_word w a) (2 ^ amount) (2 ^ width (word_type w))))
+
+abbrev pub shift_right : (signed : Bool) → ShiftOp
+shift_right signed = cond signed sar shr
+
+pub shift_right-to_word : (w : WordSize) (signed : Bool) (a : ℤ) (amount : ℕ)
+    → amount < word_bits w
+    → FitsWord w signed a
+    → W.shift w (shift_right signed) (to_word w a) amount ≡ to_word w (floor_div a (2 ^ amount))
+unfolding W.shift W.wrap W.is_negative W.half W.modulus
+shift_right-to_word word32 true (pos m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word32 true (negsuc m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word32 false (pos m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word32 false (negsuc m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word64 true (pos m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word64 true (negsuc m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word64 false (pos m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+shift_right-to_word word64 false (negsuc m) amount small a_fits = grind_qf (div-le_self m (2 ^ amount))
+
+-- ## Division
+
+abbrev pub quotient : (signed : Bool) → DivideOp
+quotient signed = cond signed sdiv udiv
+
+abbrev pub remainder : (signed : Bool) → DivideOp
+remainder signed = cond signed srem urem
+
+pub can_divide-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → eqb_ℤ b (pos 0) ≡ false
+    → FitsWord w signed (a /ℤ b)
+    → W.divides w (quotient signed) (to_word w a) (to_word w b) ≡ true
+unfolding W.divides W.signed_divides W.wrap W.half W.modulus
+can_divide-to_word word32 true (negsuc m) (negsuc n) a_fits b_fits not_zero fits = grind_qf
+can_divide-to_word word32 true (pos m) (pos n) a_fits b_fits not_zero fits = grind_qf
+can_divide-to_word word32 _ _ _ a_fits b_fits not_zero fits = grind_qf
+can_divide-to_word word64 true (negsuc m) (negsuc n) a_fits b_fits not_zero fits = grind_qf
+can_divide-to_word word64 true (pos m) (pos n) a_fits b_fits not_zero fits = grind_qf
+can_divide-to_word word64 _ _ _ a_fits b_fits not_zero fits = grind_qf
+
+pub quotient-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → eqb_ℤ b (pos 0) ≡ false
+    → W.divide w (quotient signed) (to_word w a) (to_word w b) ≡ to_word w (a /ℤ b)
+unfolding W.divide W.wrap W.is_negative W.magnitude W.negate W.half W.modulus W.eqb_bool
+quotient-to_word word32 true (pos m) (pos n) a_fits b_fits nz = grind_qf (div-le_self m n)
+quotient-to_word word32 true (pos m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self m (suc n))
+quotient-to_word word32 true (negsuc m) (pos n) a_fits b_fits nz = grind_qf (div-le_self (suc m) n)
+quotient-to_word word32 true (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self (suc m) (suc n))
+quotient-to_word word32 false (pos m) (pos n) a_fits b_fits nz = grind_qf (div-le_self m n)
+quotient-to_word word32 false (pos m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self m (suc n))
+quotient-to_word word32 false (negsuc m) (pos n) a_fits b_fits nz = grind_qf (div-le_self (suc m) n)
+quotient-to_word word32 false (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self (suc m) (suc n))
+quotient-to_word word64 true (pos m) (pos n) a_fits b_fits nz = grind_qf (div-le_self m n)
+quotient-to_word word64 true (pos m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self m (suc n))
+quotient-to_word word64 true (negsuc m) (pos n) a_fits b_fits nz = grind_qf (div-le_self (suc m) n)
+quotient-to_word word64 true (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self (suc m) (suc n))
+quotient-to_word word64 false (pos m) (pos n) a_fits b_fits nz = grind_qf (div-le_self m n)
+quotient-to_word word64 false (pos m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self m (suc n))
+quotient-to_word word64 false (negsuc m) (pos n) a_fits b_fits nz = grind_qf (div-le_self (suc m) n)
+quotient-to_word word64 false (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (div-le_self (suc m) (suc n))
+
+pub remainder-to_word : (w : WordSize) (signed : Bool) (a b : ℤ)
+    → FitsWord w signed a
+    → FitsWord w signed b
+    → eqb_ℤ b (pos 0) ≡ false
+    → W.divide w (remainder signed) (to_word w a) (to_word w b) ≡ to_word w (a %ℤ b)
+unfolding W.divide W.wrap W.is_negative W.magnitude W.negate W.half W.modulus W.eqb_bool
+remainder-to_word word32 true (pos m) (pos n) a_fits b_fits nz = grind_qf (mod-le m n)
+remainder-to_word word32 true (pos m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le m (suc n))
+remainder-to_word word32 true (negsuc m) (pos n) a_fits b_fits nz = grind_qf (mod-le (suc m) n)
+remainder-to_word word32 true (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le (suc m) (suc n))
+remainder-to_word word32 false (pos m) (pos n) a_fits b_fits nz = grind_qf (mod-le m n)
+remainder-to_word word32 false (pos m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le m (suc n))
+remainder-to_word word32 false (negsuc m) (pos n) a_fits b_fits nz = grind_qf (mod-le (suc m) n)
+remainder-to_word word32 false (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le (suc m) (suc n))
+remainder-to_word word64 true (pos m) (pos n) a_fits b_fits nz = grind_qf (mod-le m n)
+remainder-to_word word64 true (pos m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le m (suc n))
+remainder-to_word word64 true (negsuc m) (pos n) a_fits b_fits nz = grind_qf (mod-le (suc m) n)
+remainder-to_word word64 true (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le (suc m) (suc n))
+remainder-to_word word64 false (pos m) (pos n) a_fits b_fits nz = grind_qf (mod-le m n)
+remainder-to_word word64 false (pos m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le m (suc n))
+remainder-to_word word64 false (negsuc m) (pos n) a_fits b_fits nz = grind_qf (mod-le (suc m) n)
+remainder-to_word word64 false (negsuc m) (negsuc n) a_fits b_fits nz = grind_qf (mod-le (suc m) (suc n))

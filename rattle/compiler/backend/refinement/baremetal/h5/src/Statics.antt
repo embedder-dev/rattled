@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: from the threads' `Proofs/Sharing/Start.antt`, for one core and with
+-- each block's address.
+
+-- MIR's first memory (`initial_memory`). Every block is a static's: it starts where the placement
+-- puts that static, it is inside the target's address space, and it shares no byte with another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Blocks use when_done
+from RattleLanguage.Bytes use Bytes, end_of, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, allocate, has_address, holds_static, is_clear_of, new_block, static
+from RattleMemory.Proofs.Memory use IfDone, all_passes, if_done-bind, is_clear
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The block is a static's, and starts where that static is.
+abbrev pub is_static_at : (of_static : StaticId → ℕ) → BlockKind → (start : ℕ) → Bool
+is_static_at of_static (static id) start = eqb start (of_static id)
+is_static_at _ _ _ = false
+
+abbrev pub is_placed : (of_static : StaticId → ℕ) → Target → Block → Bool
+is_placed of_static target block =
+    is_static_at of_static block.kind block.addresses.start
+    && (ltb 0 block.addresses.start && ltb (end_of block.addresses) (address_space target))
+
+pub record OnlyStatics (of_static : StaticId → ℕ) (target : Target) (memory : Memory) : Type 0 where
+  pub each : all (is_placed of_static target) memory ≡ true
+  pub disjoint : (a b : BlockId) (one two : Block) (address : ℕ)
+      → get_elem? memory a ≡ some one
+      → get_elem? memory b ≡ some two
+      → has_address one address ≡ true
+      → has_address two address ≡ true
+      → a ≡ b
+
+get-snoc : {A : Type 0} (list : List A) (last : A) (index : ℕ) (it : A)
+    → get_elem? (list ++ [ last ]) index ≡ some it
+    → (get_elem? list index ≡ some it) ⊎ ((index ≡ length list) × (it ≡ last))
+get-snoc [] last zero it found = inr (refl, sym (some-injective _ _ found))
+get-snoc [] last (suc index) it found = absurd (none-ne-some it found)
+get-snoc (first ∷ rest) last zero it found = inl found
+get-snoc (first ∷ rest) last (suc index) it found = elim (get-snoc rest last index it found) [
+  | inl before ↦ inl before
+  | inr (at, same) ↦ inr (ap suc at, same)
+]
+
+all-snoc : {A : Type 0} (test : A → Bool) (list : List A) (last : A)
+    → all test list ≡ true
+    → test last ≡ true
+    → all test (list ++ [ last ]) ≡ true
+all-snoc test [] last _ passes = grind_qf only passes
+all-snoc test (first ∷ rest) last each passes =
+    grind_qf only (each, all-snoc test rest last (grind_qf only each) passes)
+
+mod _ (of_static : StaticId → ℕ) (target : Target) where
+  allocate-keeps : (new : Block) (align : ℕ) (memory : Memory) (it : Pointer × Memory)
+      → allocate target new align memory ≡ done it
+      → OnlyStatics of_static target memory
+      → is_static_at of_static new.kind new.addresses.start ≡ true
+      → OnlyStatics of_static target it.1
+  allocate-keeps new _ memory it went before is_new =
+      let test = is_clear_of new.addresses in
+      let parts :
+          (all test memory ≡ true)
+          × (ltb 0 new.addresses.start ≡ true)
+          × (ltb (end_of new.addresses) (address_space target) ≡ true)
+          × (memory ++ [ new ] ≡ it.1) =
+        grind_qf only went in
+      let clear : (id : BlockId) (old : Block) (address : ℕ)
+          → get_elem? memory id ≡ some old
+          → has_address new address ≡ true
+          → ¬ (has_address old address ≡ true) =
+        λ id old address found has had. false≢true (
+          sym (is_clear new.addresses old address (all_passes test memory id old parts.0 found)
+              (grind_qf only has))
+          ∙ had) in
+      subst (OnlyStatics of_static target) parts.3 (record {
+        each =
+            all-snoc (is_placed of_static target) memory new before.each
+              (grind_qf only (is_new, parts.1, parts.2));
+        disjoint = λ a b one two address at_a at_b has_one has_two.
+            elim (get-snoc memory new a one at_a) [
+              | inl old_a ↦ elim (get-snoc memory new b two at_b) [
+                | inl old_b ↦ before.disjoint a b one two address old_a old_b has_one has_two
+                | inr (_, is_two) ↦
+                    absurd (clear a one address old_a
+                      (ap (λ it. has_address it address) (sym is_two) ∙ has_two) has_one)
+              ]
+              | inr (last_a, is_one) ↦ elim (get-snoc memory new b two at_b) [
+                | inl old_b ↦
+                    absurd (clear b two address old_b
+                      (ap (λ it. has_address it address) (sym is_one) ∙ has_one) has_two)
+                | inr (last_b, _) ↦ last_a ∙ sym last_b
+              ]
+            ];
+      })
+
+  placing-keeps : (memory : Memory)
+      → OnlyStatics of_static target memory
+      → (check : Result (Unit {0})) (terms : Result Environment)
+        (layouts : Environment → Result Layout) (values : Environment → Layout → Result Bytes)
+        (new : Layout → Bytes → Block)
+      → ((layout : Layout) (bytes : Bytes)
+          → is_static_at of_static (new layout bytes).kind (new layout bytes).addresses.start ≡ true)
+      → IfDone
+          (check >>= λ _. terms >>= λ environment. layouts environment >>= λ layout.
+            values environment layout >>= λ bytes.
+            allocate target (new layout bytes) layout.align memory >>= λ it. done it.1)
+          (OnlyStatics of_static target)
+  placing-keeps memory before check terms layouts values new is_new =
+      let Good = OnlyStatics of_static target in
+      let placing : Layout → Bytes → Result Memory =
+        λ layout bytes. allocate target (new layout bytes) layout.align memory >>= λ it. done it.1 in
+      let filling : Environment → Layout → Result Memory =
+        λ environment layout. values environment layout >>= placing layout in
+      let laying : Environment → Result Memory =
+        λ environment. layouts environment >>= filling environment in
+      if_done-bind Good check (λ _. terms >>= laying)
+        λ _ _. if_done-bind Good terms laying λ environment _.
+          if_done-bind Good (layouts environment) (filling environment) λ layout _.
+            if_done-bind Good (values environment layout) (placing layout) λ bytes _.
+              if_done-bind Good (allocate target (new layout bytes) layout.align memory)
+                (λ it. done it.1)
+                λ it went.
+                  allocate-keeps (new layout bytes) layout.align memory it went before
+                    (is_new layout bytes)
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev Good : Memory → Type 0
+  Good = OnlyStatics placement.of_static program.declarations.target
+
+  add-one-keeps :
+      (contents : Static → Context → Layout → Option Bytes) (item : Static) (memory : Memory)
+      → Good memory
+      → IfDone (add_static program placement contents item memory) Good
+  add-one-keeps contents item memory before =
+      let context_of : Environment → Context =
+        λ environment. record { declarations = program.declarations; environment = environment } in
+      placing-keeps placement.of_static program.declarations.target memory before
+        (require (all (λ old. not (holds_static item.id old)) memory))
+        (required (
+          instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []))
+        (λ environment. required (type_layout (context_of environment) item.type))
+        (λ environment layout. required (contents item (context_of environment) layout))
+        (λ layout bytes.
+          let addresses = range (placement.of_static item.id) layout.size in
+          record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+            writable = item.writable;
+          })
+        λ _ _. grind_qf
+
+  add-keeps :
+      (contents : Static → Context → Layout → Option Bytes) (items : List Static) (memory : Memory)
+      → Good memory
+      → IfDone (add_statics program placement contents items memory) Good
+  add-keeps _ [] _ before = before
+  add-keeps contents (item ∷ rest) memory before =
+      if_done-bind Good (add_static program placement contents item memory) _ λ larger went.
+        add-keeps contents rest larger
+          (when_done Good _ went (add-one-keeps contents item memory before))
+
+  pub initially : (statics : Memory) → initial_memory program placement ≡ done statics → Good statics
+  initially statics went =
+      when_done Good _ went (
+        if_done-bind Good (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [])
+          _ λ _ _.
+            add-keeps
+              (λ item context layout.
+                bind (value_of_constant program placement item.id context item.initial)
+                  (layout.encode (placement.of_nans item.id)))
+              program.statics []
+              (record {
+                each = refl;
+                disjoint = λ a _ one _ _ found _ _ _. absurd (none-ne-some one found);
+              }))
+
+-- ## What a block of it is
+
+mod _ (of_static : StaticId → ℕ) (target : Target) (memory : Memory)
+    (only : OnlyStatics of_static target memory) (id : BlockId) (block : Block)
+    (found : get_elem? memory id ≡ some block) where
+  placed : is_placed of_static target block ≡ true
+  placed = all_passes (is_placed of_static target) memory id block only.each found
+
+  pub is-static : (item : StaticId) × (block.kind ≡ static item)
+      × (block.addresses.start ≡ of_static item)
+  is-static = go block.kind refl
+    where
+      go : (kind : BlockKind)
+          → block.kind ≡ kind
+          → (item : StaticId) × (block.kind ≡ static item) × (block.addresses.start ≡ of_static item)
+      go (static item) is = (item, is, grind_qf only (rw is at placed))
+      go _ is = absurd (false≢true (grind_qf only (rw is at placed)))
+
+  pub starts-above-zero : 0 < block.addresses.start
+  starts-above-zero = grind only placed
+
+  pub ends-below : end_of block.addresses < address_space target
+  ends-below = grind only placed
+
+pub above-zero : (of_static : StaticId → ℕ) (target : Target) (memory : Memory)
+    → OnlyStatics of_static target memory
+    → all (λ (it : Block). ltb 0 it.addresses.start) memory ≡ true
+above-zero of_static target memory only = go memory only.each
+  where
+    go : (list : Memory)
+        → all (is_placed of_static target) list ≡ true
+        → all (λ (it : Block). ltb 0 it.addresses.start) list ≡ true
+    go [] _ = refl
+    go (first ∷ rest) each = grind_qf only (each, go rest (grind_qf only each))

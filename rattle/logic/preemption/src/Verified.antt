@@ -1,0 +1,183 @@
+-- The verdict on a Thumb program with interrupt handlers, from the checks that the compiler makes of
+-- one without (`RattleStatements.Linking.EveryChip`), and of each handler's contract.
+mod Verified {κ μ (𝓁 ≥ κ ⊔ μ)} where
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Proofs.OnTheChip use on_the_chip
+from RattleBaremetal.Verified use chip_calls
+from RattleDescriptions.Crate {𝓁} use Every
+from RattleDescriptions.Program use MainContract
+from RattleDescriptions.Use {𝓁} use Host, Use
+from RattleDenotation.Platform use Event, calls_in
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Handlers use Registers
+from RattleInterrupts.Proofs.Faults use without_faults_on_core
+from RattleInterrupts.Proofs.Registers use in_any_order, of_every
+from RattleInterrupts.Registers use once_enabled
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use thumbv8m_main
+from RattleSep.Proofs.Claim use correct_as_whole, still_always, still_ends
+from RattlePreemption.Programs {κ, μ, 𝓁} use AllHandled, handled_on_core, uses_of
+from RattleInterrupts.EveryCore use IsVerifiedOnEveryCore
+from RattleStatements.Linking.Chip {𝓁} use chip_host, known_chip
+from RattleStatements.Linking.ChipClaim use chip_claim
+from RattleStatements.Linking.EveryChip {κ, μ, 𝓁} use chip_code, verified_on_every_chip
+from RattleStatements.Linking.Headers {𝓁} use
+    FitTogether, HeadersAreFound, TypedCrate, program_loads
+from RattleStatements.Linking.Launching {𝓁} use no_loader
+from RattleStatements.Linking.Programs {𝓁} use every_import, depths_within
+from RattleStatements.Linking.Staged {𝓁} use
+    AllImportsFound, AreExportedBy, IdsAreApart, StagedCrate, all_linked, are_exported
+from RattleStatements.Linking.Staged.Program {κ, μ, 𝓁} use
+    HasMain, HaveTheCode, RulesAgree, staged_links
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use ∥∥₁_map
+from std.Path use refl, ◌≡◌
+
+-- A call asks for no `max_type_depth`.
+no_depths :
+    (host : Host) (main : MainContract {κ, μ}) (limit : ℕ) (registers : Registers)
+    (table : List (ℕ × FunctionId)) (handled : AllHandled main limit registers table)
+    (P : Use → Type (𝓁 + 3))
+    → Every P (depths_within host (uses_of main limit registers table handled))
+no_depths _ _ _ _ [] _ _ = tt
+no_depths host main limit registers (_ ∷ rest) handled P =
+    no_depths host main limit registers rest handled.1 P
+
+mod _ (limits : CompilationConfig) (typed : List (TypedCrate thumbv8m_main limits))
+    (found : Every (HeadersAreFound thumbv8m_main limits typed no_loader) typed)
+    (fit : FitTogether thumbv8m_main limits typed no_loader) where
+  abbrev the_code : List CrateCode
+  the_code = chip_code limits typed found fit
+
+  -- The checks of the program without its handlers.
+  pub record IsChecked (crates : List StagedCrate) (main : MainContract {κ, μ}) (lock_limit : ℕ)
+      : Type (𝓁 + 3) where
+    pub have_code : (model : DeviceModel)
+        → HaveTheCode (chip_host model limits) (known_chip model limits) crates main the_code
+    pub has_main : (model : DeviceModel)
+        → HasMain (chip_host model limits) (known_chip model limits) crates main lock_limit
+    pub imports : (model : DeviceModel)
+        → AllImportsFound (chip_host model limits) (known_chip model limits) crates
+    pub apart : IdsAreApart crates
+    pub rules : (model : DeviceModel)
+        → RulesAgree (chip_host model limits) (known_chip model limits) crates main
+
+  -- What the program does, where its handlers may access these registers.
+  abbrev pub handled_claim : MainContract {κ, μ} → Registers → Unit {0} → Claim {κ, κ ⊔ μ}
+  handled_claim main registers it = once_enabled registers (chip_claim main it)
+
+  pub verified_with_registers :
+      (crates : List StagedCrate) (main : MainContract {κ, μ}) (lock_limit : ℕ)
+      → IsChecked crates main lock_limit
+      → main.wanted.is_total ≡ false
+      → (handler_limit : ℕ) (registers : Registers) (table : List (ℕ × FunctionId))
+        (handled : AllHandled main handler_limit registers table)
+      → ((model : DeviceModel)
+          → AreExportedBy
+              (chip_host model limits)
+              (known_chip model limits)
+              crates
+              (uses_of main handler_limit registers table handled))
+      → IsVerifiedOnEveryCore limits the_code main.id table (handled_claim main registers)
+  verified_with_registers crates main lock_limit checked endless handler_limit registers table
+        handled exported chip all rules_out =
+      let model = chip.model in
+      let host = chip_host model limits in
+      let known = known_chip model limits in
+      let loads =
+        program_loads thumbv8m_main limits typed no_loader found fit (chip_calls model) refl in
+      let links =
+        staged_links host known crates main the_code lock_limit (checked.have_code model)
+          (checked.has_main model) (checked.imports model) checked.apart loads
+          (checked.rules model) in
+      let on_core =
+        handled_on_core chip limits the_code (all_linked crates) main lock_limit links
+          (loads.given main.id tt (loads.starts main.id).1) endless handler_limit registers table
+          handled
+          (are_exported host known (every_import (all_linked crates)) crates
+            (uses_of main handler_limit registers table handled)
+            (no_depths host main handler_limit registers table handled _) (exported model))
+          all in
+      let on_any_chip =
+        verified_on_every_chip limits typed found fit crates main lock_limit checked.have_code
+          checked.has_main checked.imports checked.apart checked.rules in
+      (record {
+        bare =
+            on_the_chip (handled_claim main registers tt)
+              (λ any.
+                let it = on_any_chip any in
+                record {
+                  typed = it.typed;
+                  loads = it.loads;
+                  correct = record {
+                    starts = it.correct.starts;
+                    given = λ input starts.
+                        let own = it.correct.given input starts in
+                        let whole = correct_as_whole registers own in
+                        record {
+                          starts = whole.starts;
+                          always = λ trace run.
+                              ∥∥₁_map (own.always trace run)
+                                (of_every registers (chip_claim main tt) (calls_in trace));
+                          ends_well = whole.ends_well;
+                          terminates = whole.terminates;
+                          threads_return = whole.threads_return;
+                          keeps_limit = whole.keeps_limit;
+                        };
+                  };
+                })
+              model rules_out;
+        correct = without_faults_on_core (λ _. refl) rules_out on_core.0;
+      },
+        on_core.1)
+
+  -- Where no handler accesses a device, the claim is `main`'s own.
+  pub verified_on_core : (crates : List StagedCrate) (main : MainContract {κ, μ}) (lock_limit : ℕ)
+      → IsChecked crates main lock_limit
+      → main.wanted.is_total ≡ false
+      → (handler_limit : ℕ) (table : List (ℕ × FunctionId))
+        (handled : AllHandled main handler_limit [] table)
+      → ((model : DeviceModel)
+          → AreExportedBy
+              (chip_host model limits)
+              (known_chip model limits)
+              crates
+              (uses_of main handler_limit [] table handled))
+      → IsVerifiedOnEveryCore limits the_code main.id table (chip_claim main)
+  verified_on_core crates main lock_limit checked endless handler_limit table handled exported chip
+        all rules_out =
+      let claim = chip_claim main tt in
+      let own = λ (events : List Event) (it : (handled_claim main [] tt).always events).
+        still_always claim [] refl events (it.0, in_any_order [] [] events it.0 it.1, it.2) in
+      let (verified, unmasked) =
+        verified_with_registers crates main lock_limit checked endless handler_limit [] table
+          handled exported chip
+          (record {
+            nmi_apart = all.nmi_apart;
+            no_nmi = λ events holds. all.no_nmi events (own events holds);
+            enabled = λ events line holds. all.enabled events line (own events holds);
+          })
+          λ events holds. rules_out events (own events holds) in
+      (record {
+        bare =
+            on_the_chip claim
+              (verified_on_every_chip limits typed found fit crates main lock_limit
+                checked.have_code checked.has_main checked.imports checked.apart checked.rules)
+              chip.model rules_out;
+        correct =
+            let it = verified.correct in
+            record {
+              starts = it.starts;
+              always = λ trace run.
+                  ∥∥₁_map (it.always trace run)
+                    λ (holds, clear). (own (calls_in trace) holds, clear);
+              ends_well = λ outcome trace run.
+                  ∥∥₁_map (it.ends_well outcome trace run) (still_ends claim [] refl outcome trace);
+              terminates = it.terminates;
+            };
+      },
+        unmasked)

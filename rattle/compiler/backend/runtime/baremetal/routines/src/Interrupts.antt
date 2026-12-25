@@ -1,0 +1,346 @@
+-- `mask_interrupts` and `restore_interrupts`, the two rows that WS1 adds to the platform's table of
+-- system calls (`RattleBaremetal.Interrupts`): the first sets PRIMASK and answers its old value, and
+-- the second puts back a value that the first gave and answers 0.
+--
+-- Each routine starts with sp at the link that the call pushed. `restore_interrupts`'s argument is
+-- the word above the link, and each routine's answer goes in the word above its arguments, the
+-- place for the result that the caller lends. Each uses only ip, and returns as the core's `return`
+-- does. Neither uses the stack below its link.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use all_below, eqb
+from RattleArmv8m.Expand use reg
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Memory use addresses-all, read-agrees, write-agrees
+from RattleArmv8m.Plugin use Keeps, keeps_trans, kept, thumb
+from RattleArmv8m.Stack use read-small
+from RattleArmv8m.Straight use Straight, exec-movw, general-ip, prefix-runs
+from RattleBaremetalRoutines.Return use return-runs, return_insts
+from RattleCoreMachine.Isa use Runs, steps
+from RattleCoreMachine.Machine use Holds, bytes_of, count_bytes
+from RattleCoreMachine.Ops use Register, same_register, sp, word32
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute, only
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc, with_primask
+from RattleThumbMachine.Step use all, chip, permits
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## The code
+
+-- `mrs ip, primask`, `str.w ip, [sp, #4]`, `cpsid i`, then the return.
+unfoldable pub mask_insts : List Inst
+mask_insts =
+    X.append (T.mrs_primask T.r12 ∷ T.store T.word T.r12 T.sp 4 ∷ T.cpsid ∷ []) return_insts
+
+-- `ldr.w ip, [sp, #4]`, `msr primask, ip`, `movw ip, #0`, `str.w ip, [sp, #8]`, then the return.
+unfoldable pub restore_insts : List Inst
+restore_insts =
+    X.append
+      (T.load T.word T.r12 T.sp 4 ∷ T.msr_primask T.r12 ∷ T.movw T.r12 0 ∷ T.store T.word T.r12 T.sp 8 ∷ [])
+      return_insts
+
+-- ## What they leave
+
+-- Back at the link as a return goes, with the view and the kept registers as they were but for
+-- sp, PRIMASK as `masked` says, and memory as `bytes` says.
+pub record Returned (before : Cpu Registers) (masked : Bool) (bytes : ℕ → ℕ) (after : Cpu Registers)
+    : Type 0 where
+  pub is_back : after.registers.pc ≡ W.read before.bytes (value before.registers T.sp) 4 / 2 * 2
+  pub pops :
+      (r : Register)
+      → value after.registers (reg r)
+        ≡ cond (same_register r sp) (W.wrap word32 (value before.registers T.sp + 4))
+            (value before.registers (reg r))
+  pub keeps : Keeps before.registers after.registers
+  pub sets_mask : after.registers.primask ≡ masked
+  pub writes : (address : ℕ) → after.bytes address ≡ bytes address
+
+-- `mask_interrupts`: masked, and PRIMASK's old value in the word above the link.
+abbrev pub Masked : (before after : Cpu Registers) → Type 0
+Masked before after =
+    Returned before true
+      (W.write before.bytes (value before.registers T.sp + 4) 4 (E.bit before.registers.primask)) after
+
+-- `restore_interrupts`: PRIMASK as bit 0 of the argument says, and 0 in the word above it.
+abbrev pub Restored : (before after : Cpu Registers) → Type 0
+Restored before after =
+    Returned before (eqb (W.read before.bytes (value before.registers T.sp + 4) 4 % 2) 1)
+      (W.write before.bytes (value before.registers T.sp + 8) 4 0) after
+
+-- ## Steps
+
+pub exec-mrs-ip :
+    (regs : Registers) (bytes : ℕ → ℕ)
+    → execute (T.mrs_primask T.r12) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) T.r12 (E.bit regs.primask)) bytes
+unfolding execute E.general RattleThumb.Encode.reg_number
+exec-mrs-ip regs bytes = refl
+
+pub exec-msr-ip :
+    (regs : Registers) (bytes : ℕ → ℕ)
+    → execute (T.msr_primask T.r12) 4 regs bytes
+      ≡ only (with_primask (with_pc regs (regs.pc + 4)) (eqb (value regs T.r12 % 2) 1)) bytes
+unfolding execute E.general RattleThumb.Encode.reg_number
+exec-msr-ip regs bytes = refl
+
+pub exec-cpsid :
+    (regs : Registers) (bytes : ℕ → ℕ)
+    → execute T.cpsid 2 regs bytes ≡ only (with_primask (with_pc regs (regs.pc + 2)) true) bytes
+unfolding execute
+exec-cpsid regs bytes = refl
+
+pub exec-store-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+    → execute (T.store T.word T.r12 T.sp k) 4 regs bytes
+      ≡ some (record {
+           registers = with_pc regs (regs.pc + 4);
+           bytes = E.write bytes (E.wrap (value regs T.sp + k)) 4 (value regs T.r12);
+           reads = []; writes = E.addresses (E.wrap (value regs T.sp + k)) 4 })
+unfolding execute E.general E.general_or_sp E.width_size RattleThumb.Encode.reg_number
+exec-store-ip regs bytes k = refl
+
+pub exec-load-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+    → execute (T.load T.word T.r12 T.sp k) 4 regs bytes
+      ≡ some (record {
+           registers = assign (with_pc regs (regs.pc + 4)) T.r12 (E.read bytes (E.wrap (value regs T.sp + k)) 4);
+           bytes = bytes; reads = E.addresses (E.wrap (value regs T.sp + k)) 4; writes = [] })
+unfolding execute E.general E.general_or_sp E.width_size RattleThumb.Encode.reg_number
+exec-load-ip regs bytes k = refl
+
+-- ## What the steps leave
+
+-- ip, pc and PRIMASK are outside the view, so writing them leaves it.
+pub view-ip-pc :
+    (regs : Registers) (p0 x p1 p2 : ℕ) (m : Bool) (r : Register)
+    → value (with_primask (with_pc (with_pc (assign (with_pc regs p0) T.r12 x) p1) p2) m) (reg r)
+      ≡ value regs (reg r)
+unfolding value assign with_pc with_primask reg RattleThumb.Encode.reg_number
+view-ip-pc regs p0 x p1 p2 m r = grind
+
+pub keeps-ip-pc :
+    (regs : Registers) (p0 x p1 p2 : ℕ) (m : Bool)
+    → Keeps regs (with_primask (with_pc (with_pc (assign (with_pc regs p0) T.r12 x) p1) p2) m)
+unfolding kept assign with_pc with_primask RattleThumb.Encode.reg_number
+keeps-ip-pc regs p0 x p1 p2 m k h = grind (h)
+
+pub sp-ip-pc :
+    (regs : Registers) (p0 x p1 p2 : ℕ) (m : Bool)
+    → value (with_primask (with_pc (with_pc (assign (with_pc regs p0) T.r12 x) p1) p2) m) T.sp
+      ≡ value regs T.sp
+unfolding value assign with_pc with_primask RattleThumb.Encode.reg_number
+sp-ip-pc regs p0 x p1 p2 m = grind
+
+pub ip-sp : (regs : Registers) (p0 x : ℕ) → value (assign (with_pc regs p0) T.r12 x) T.sp ≡ value regs T.sp
+unfolding value assign with_pc RattleThumb.Encode.reg_number
+ip-sp regs p0 x = grind
+
+pub ip-value : (regs : Registers) (p0 x : ℕ) → x < 4294967296 → value (assign (with_pc regs p0) T.r12 x) T.r12 ≡ x
+unfolding value assign with_pc RattleThumb.Encode.reg_number
+ip-value regs p0 x h = grind (h)
+
+pub bit-small : (b : Bool) → E.bit b < 4294967296
+unfolding E.bit
+bit-small true = omega
+bit-small false = omega
+
+-- Reading looks only at the bytes.
+pub read-same : (f g : ℕ → ℕ) (a n : ℕ) → ((x : ℕ) → f x ≡ g x) → W.read f a n ≡ W.read g a n
+unfolding W.read
+read-same f g a zero h = refl
+read-same f g a (suc n) h = rw (h a, read-same f g (suc a) n h) refl
+
+-- A word below a word that was written reads as it did.
+pub read-below :
+    (bytes : ℕ → ℕ) (a b v : ℕ) → a + 4 ≤ b → W.read (W.write bytes b 4 v) a 4 ≡ W.read bytes a 4
+unfolding W.read W.write
+read-below bytes a b v h = grind (h)
+
+pub wrap-small : (a : ℕ) → a < 4294967296 → E.wrap a ≡ a
+unfolding E.wrap
+wrap-small a h = omega
+
+-- ## `mask_interrupts`
+
+pub mask-runs :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers)
+    → Holds image.bytes before.registers.pc (bytes_of thumb mask_insts)
+    → all_below (count_bytes (bytes_of thumb mask_insts)) (λ k. in_range image.code (before.registers.pc + k))
+      ≡ true
+    → value before.registers T.sp + 8 ≤ 4294967296
+    → all_below 4 (λ i. readable (value before.registers T.sp + i)) ≡ true
+    → all_below 4 (λ i. writable (value before.registers T.sp + 4 + i)) ≡ true
+    → Runs chip image (plain readable writable) (Masked before) before
+unfolding
+    mask_insts X.append Straight RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.cps_entry encodable permits all count_bytes
+    RattleThumbMachine.Run.usable
+    RattleThumb.Encode.encode RattleThumb.Encode.bytes_of bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.Encode.reg_number only assign with_pc with_primask
+mask-runs image readable writable before here code room reads writes =
+    let rights = plain readable writable in
+    let R = before.registers in
+    let at = R.pc in
+    let a = value R T.sp in
+    let v = E.bit R.primask in
+    let r1 = assign (with_pc R (at + 4)) T.r12 v in
+    let e1 : Effect = record { registers = r1; bytes = before.bytes; reads = []; writes = [] } in
+    let sp1 : value r1 T.sp ≡ a = ip-sp R (at + 4) v in
+    let place : E.wrap (value r1 T.sp + 4) ≡ a + 4 = rw (sp1) (wrap-small (a + 4) omega) in
+    let ip1 : value r1 T.r12 ≡ v = ip-value R (at + 4) v (bit-small R.primask) in
+    let b2 = E.write before.bytes (E.wrap (value r1 T.sp + 4)) 4 (value r1 T.r12) in
+    let r2 = with_pc r1 (r1.pc + 4) in
+    let e2 : Effect = record { registers = r2; bytes = b2; reads = []; writes = E.addresses (E.wrap (value r1 T.sp + 4)) 4 } in
+    let r3 = with_primask (with_pc r2 (r2.pc + 2)) true in
+    let e3 : Effect = record { registers = r3; bytes = b2; reads = []; writes = [] } in
+    let stores : all writable (E.addresses (E.wrap (value r1 T.sp + 4)) 4) ≡ true =
+        rw (place) (addresses-all writable (a + 4) 4 omega writes) in
+    let mid = after_effect e3 in
+    let sp3 : value r3 T.sp ≡ a = sp-ip-pc R (at + 4) v (r1.pc + 4) (r2.pc + 2) true in
+    let memory : (x : ℕ) → b2 x ≡ W.write before.bytes (a + 4) 4 v x =
+        λ x. rw (place, ip1) (write-agrees before.bytes (a + 4) 4 v x omega) in
+    prefix-runs image rights (T.mrs_primask T.r12) (T.store T.word T.r12 T.sp 4 ∷ T.cpsid ∷ []) return_insts
+      before mid here code
+      (e1, exec-mrs-ip R before.bytes, refl, refl, refl,
+       (e2, exec-store-ip r1 before.bytes 4, refl, rw (stores) refl, refl,
+        (e3, exec-cpsid r2 b2, refl, refl, refl, refl)))
+      omega
+      (λ hr cr.
+        let run = return-runs image readable writable {Goal = Masked before} mid hr cr
+            (rw (sp3) reads)
+            (λ after back. record {
+               is_back =
+                 back.is_back
+                   ∙ ap (λ z. z / 2 * 2)
+                       (rw (sp3)
+                          (read-same b2 (W.write before.bytes (a + 4) 4 v) a 4 memory
+                             ∙ read-below before.bytes a (a + 4) v omega));
+               pops = λ r. back.pops r ∙ rw (sp3, view-ip-pc R (at + 4) v (r1.pc + 4) (r2.pc + 2) true r) refl;
+               keeps =
+                 keeps_trans {a = R} {b = r3} {c = after.registers}
+                   (keeps-ip-pc R (at + 4) v (r1.pc + 4) (r2.pc + 2) true) back.keeps;
+               sets_mask = back.keeps_mask;
+               writes = λ x. ap (λ f. f x) back.keeps_memory ∙ memory x }) in
+        steps run.0 run.1)
+
+-- ## `restore_interrupts`
+
+-- What its four instructions leave in the registers: ip twice, the pc at each step, and PRIMASK.
+abbrev pub restoring : (regs : Registers) (p0 x p1 : ℕ) (m : Bool) (p2 p3 : ℕ) → Registers
+restoring regs p0 x p1 m p2 p3 =
+    with_pc (assign (with_pc (with_primask (with_pc (assign (with_pc regs p0) T.r12 x) p1) m) p2) T.r12 0) p3
+
+pub view-restoring :
+    (regs : Registers) (p0 x p1 : ℕ) (m : Bool) (p2 p3 : ℕ) (r : Register)
+    → value (restoring regs p0 x p1 m p2 p3) (reg r) ≡ value regs (reg r)
+unfolding value assign with_pc with_primask reg RattleThumb.Encode.reg_number
+view-restoring regs p0 x p1 m p2 p3 r = grind
+
+pub keeps-restoring :
+    (regs : Registers) (p0 x p1 : ℕ) (m : Bool) (p2 p3 : ℕ) → Keeps regs (restoring regs p0 x p1 m p2 p3)
+unfolding kept assign with_pc with_primask RattleThumb.Encode.reg_number
+keeps-restoring regs p0 x p1 m p2 p3 k h = grind (h)
+
+pub sp-restoring :
+    (regs : Registers) (p0 x p1 : ℕ) (m : Bool) (p2 : ℕ)
+    → value (assign (with_pc (with_primask (with_pc (assign (with_pc regs p0) T.r12 x) p1) m) p2) T.r12 0) T.sp
+      ≡ value regs T.sp
+unfolding value assign with_pc with_primask RattleThumb.Encode.reg_number
+sp-restoring regs p0 x p1 m p2 = grind
+
+pub pc-sp : (regs : Registers) (p : ℕ) → value (with_pc regs p) T.sp ≡ value regs T.sp
+unfolding value with_pc
+pc-sp regs p = refl
+
+pub mask-restoring :
+    (regs : Registers) (p0 x p1 : ℕ) (m : Bool) (p2 p3 : ℕ) → (restoring regs p0 x p1 m p2 p3).primask ≡ m
+unfolding assign with_pc with_primask
+mask-restoring regs p0 x p1 m p2 p3 = refl
+
+pub restore-runs :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers)
+    → Holds image.bytes before.registers.pc (bytes_of thumb restore_insts)
+    → all_below (count_bytes (bytes_of thumb restore_insts)) (λ k. in_range image.code (before.registers.pc + k))
+      ≡ true
+    → value before.registers T.sp + 12 ≤ 4294967296
+    → all_below 4 (λ i. readable (value before.registers T.sp + i)) ≡ true
+    → all_below 4 (λ i. readable (value before.registers T.sp + 4 + i)) ≡ true
+    → all_below 4 (λ i. writable (value before.registers T.sp + 8 + i)) ≡ true
+    → Runs chip image (plain readable writable) (Restored before) before
+unfolding
+    restore_insts X.append Straight RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.plain_entry encodable permits all count_bytes
+    RattleThumbMachine.Run.usable
+    RattleThumb.Encode.encode RattleThumb.Encode.bytes_of bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.Encode.reg_number only assign with_pc with_primask
+restore-runs image readable writable before here code room link argument writes =
+    let rights = plain readable writable in
+    let R = before.registers in
+    let B = before.bytes in
+    let at = R.pc in
+    let a = value R T.sp in
+    let w = E.read B (E.wrap (value R T.sp + 4)) 4 in
+    let wv : w ≡ W.read B (a + 4) 4 = rw (wrap-small (a + 4) omega) (read-agrees B (a + 4) 4 omega) in
+    let loads : all readable (E.addresses (E.wrap (value R T.sp + 4)) 4) ≡ true =
+        rw (wrap-small (a + 4) omega) (addresses-all readable (a + 4) 4 omega argument) in
+    let r1 = assign (with_pc R (at + 4)) T.r12 w in
+    let e1 : Effect =
+        record { registers = r1; bytes = B; reads = E.addresses (E.wrap (value R T.sp + 4)) 4; writes = [] } in
+    let ip1 : value r1 T.r12 ≡ w = ip-value R (at + 4) w (rw (wv) (read-small B (a + 4))) in
+    let m = eqb (value r1 T.r12 % 2) 1 in
+    let r2 = with_primask (with_pc r1 (r1.pc + 4)) m in
+    let e2 : Effect = record { registers = r2; bytes = B; reads = []; writes = [] } in
+    let r3 = assign (with_pc r2 (r2.pc + 4)) T.r12 0 in
+    let e3 : Effect = record { registers = r3; bytes = B; reads = []; writes = [] } in
+    let sp3 : value r3 T.sp ≡ a = sp-restoring R (at + 4) w (r1.pc + 4) m (r2.pc + 4) in
+    let ip3 : value r3 T.r12 ≡ 0 = ip-value r2 (r2.pc + 4) 0 omega in
+    let place : E.wrap (value r3 T.sp + 8) ≡ a + 8 = rw (sp3) (wrap-small (a + 8) omega) in
+    let b4 = E.write B (E.wrap (value r3 T.sp + 8)) 4 (value r3 T.r12) in
+    let r4 = with_pc r3 (r3.pc + 4) in
+    let e4 : Effect =
+        record { registers = r4; bytes = b4; reads = []; writes = E.addresses (E.wrap (value r3 T.sp + 8)) 4 } in
+    let stores : all writable (E.addresses (E.wrap (value r3 T.sp + 8)) 4) ≡ true =
+        rw (place) (addresses-all writable (a + 8) 4 omega writes) in
+    let mid = after_effect e4 in
+    let sp4 : value r4 T.sp ≡ a = pc-sp r3 (r3.pc + 4) ∙ sp3 in
+    let memory : (x : ℕ) → b4 x ≡ W.write B (a + 8) 4 0 x =
+        λ x. rw (place, ip3) (write-agrees B (a + 8) 4 0 x omega) in
+    prefix-runs image rights (T.load T.word T.r12 T.sp 4)
+      (T.msr_primask T.r12 ∷ T.movw T.r12 0 ∷ T.store T.word T.r12 T.sp 8 ∷ []) return_insts
+      before mid here code
+      (e1, exec-load-ip R B 4, refl, rw (loads) refl, refl,
+       (e2, exec-msr-ip r1 B, refl, refl, refl,
+        (e3, exec-movw r2 B T.r12 0 general-ip, refl, refl, refl,
+         (e4, exec-store-ip r3 B 8, refl, rw (stores) refl, refl, refl))))
+      omega
+      (λ hr cr.
+        let run = return-runs image readable writable {Goal = Restored before} mid hr cr
+            (rw (sp4) link)
+            (λ after back. record {
+               is_back =
+                 back.is_back
+                   ∙ ap (λ z. z / 2 * 2)
+                       (rw (sp4)
+                          (read-same b4 (W.write B (a + 8) 4 0) a 4 memory
+                             ∙ read-below B a (a + 8) 0 omega));
+               pops = λ r.
+                 back.pops r
+                   ∙ rw (sp4, view-restoring R (at + 4) w (r1.pc + 4) m (r2.pc + 4) (r3.pc + 4) r) refl;
+               keeps =
+                 keeps_trans {a = R} {b = r4} {c = after.registers}
+                   (keeps-restoring R (at + 4) w (r1.pc + 4) m (r2.pc + 4) (r3.pc + 4)) back.keeps;
+               sets_mask =
+                 back.keeps_mask ∙ mask-restoring R (at + 4) w (r1.pc + 4) m (r2.pc + 4) (r3.pc + 4)
+                   ∙ rw (ip1, wv) refl;
+               writes = λ x. ap (λ f. f x) back.keeps_memory ∙ memory x }) in
+        steps run.0 run.1)

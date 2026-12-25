@@ -1,0 +1,755 @@
+-- A `with_storage` over the Core Machine: the core's counterpart of baseline's
+-- `Lemmas/Control/Storage.antt` and `WithStorage.antt`, for any target. MIR makes the block in the
+-- fixed part of the frame, below `fp`, so `sp` doesn't move; the code puts the room's address in
+-- the pointer's home, and however MIR leaves the body, it frees the block.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use IsShieldedOver
+from RattleCoreMachine.Machine use counter_after, is_plain, memory_after, permits, registers_after
+use RattleCoreMachine.Ops as Ops
+from RattleCoreMachine.Ops use Register, fp, r0, sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, PublicIn, Shared, along, frame_base,
+    no_reserves, the_context, the_runner, unless_fault, word
+from RattleCoreRefinement.Addresses use below_address
+from RattleCoreRefinement.Branches use r0_is_scratch
+from RattleCoreRefinement.Correct use CorrectBody, CorrectStatement
+from RattleCoreRefinement.Frame use deeper
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-same, ready_loaded, scratch_is_not_sp, stored_value
+from RattleCoreRefinement.Statement use storage_align
+from RattleCoreRefinement.Values use Represents
+from RattleCoreRefinement.Changes use arguments_in_stack, of_in_part, scope_order
+from RattleCoreRefinement.Continuations use
+    Continues, Position, aiming, at_root, goal_in, storage_ends
+from RattleCoreRefinement.Holding use still_holds, still_represents
+from RattleCoreRefinement.Homes use same_word
+from RattleCoreRefinement.Invariant use
+    CanHold, HasValue, IsFrame, IsScope, IsTaken, Ready, Scope, arguments_top, the_start
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-same, ready_loaded, scratch_is_not_sp, stored_value
+from RattleCoreRefinement.Preempting use frame_shields
+from RattleCoreRefinement.Representing use word_modulus
+from RattleCoreRefinement.Fragments use Is, Label
+from RattleCoreRefinement.Room use
+    after_storage, aligned_below, allocating, freeing, holding, room_fits, storage_align-is,
+    storage_block, word_below
+from RattleCoreRefinement.Running use
+    Core, Goal, assume_valid, forget_instruction, placement_of, run_is, the_processor, use_memory
+from RattleDenotation.Context use Context, has_type, type_layout
+from RattleDenotation.Denotation use Flow, exiting, normally, returning, write
+from RattleCoreRefinement.Stores use
+    frame_is_addressable, run_store_scalar, stored, word_is_positive
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Frames use Frame, storage_frame
+from RattleFunction.Function use CallSite
+from RattleFunction.Operations use touched_after
+from RattleFunction.Simulation use State
+from RattleFunction.Proofs.Moves use frame_after_free, from_done, mapped_done, may_follow_slot
+from RattleMachine.Thread use Computation
+from RattleMachine.World use plain_access
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use node
+from RattleFunction.Agreement use IsWellFormedOn, address_limit, is_real, lies_on, own_part
+from RattleFunction.Operations use perform_local_on
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    Changes, append_changes, by_equality, by_test, free_is_possible, unknown_block
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Slots, Start, after_change, change_agrees, change_grows, or_else, own_at,
+    own_view, whose_block, with_slot, with_slot_elsewhere, with_slot_here
+from RattleFunction.Proofs.Moves use lies_on_cases
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use Body, Local, Ty, local_types, with_storage
+from RattleLanguage.Options use all, only_if, repeat
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from RattleLanguage.Value use BlockId, Pointer, Provenance, Value, ptr, to_block
+from RattleMemory.Memory use
+    Block, Memory, deallocate, has_address, is_clear_of, is_stack, pointer_into
+from RattleMemory.Result use assume, done, ◌>>◌
+from native.Bits use two-pow-pos
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Allocating on any target
+
+no_overlap : (a b : Range) → (end_of a ≤ b.start) ⊎ (end_of b ≤ a.start) → overlap a b ≡ false
+no_overlap a b apart = grind_qf
+
+-- What a caller's frame holds lies above `top`, or in the stack's shadow, which is higher still.
+above_top : (top high address size : ℕ) (it : Range)
+    → top ≤ high
+    → lies_on (range top (high - top)) it ≡ true
+    → address + size ≤ top
+    → overlap it (range address size) ≡ false
+above_top top high address size it order lies below =
+    no_overlap it (range address size) (
+      elim (lies_on_cases top high it order lies) [
+        | inl real ↦ inr (omega only (real, below))
+        | inr hidden ↦ inr (omega only (hidden, below))
+      ])
+
+clear_unless_shared : (new : Range) (old : Block)
+    → ((address : ℕ) → in_range new address ≡ true → ¬ (has_address old address ≡ true))
+    → is_clear_of new old ≡ true
+clear_unless_shared new old apart =
+    by_test (old.live && overlap old.addresses new)
+      (λ overlaps. rw overlaps (
+        all_below_of_forall new.size (λ i. not (has_address old (new.start + i)))
+          λ i less.
+            by_test (has_address old (new.start + i))
+              (λ has. absurd (apart (new.start + i) (grind_qf only less) has)) (ap not)))
+      λ is_apart. rw is_apart
+
+not_in_both : (a b : Range) (address : ℕ)
+    → overlap a b ≡ false
+    → in_range a address ≡ true
+    → ¬ (in_range b address ≡ true)
+not_in_both a b address apart in_a in_b = grind_qf
+
+same_either_way : (test : _) (block : Block) → cond test block block ≡ block
+same_either_way true _ = refl
+same_either_way false _ = refl
+
+all_unless_found : (test : Block → _) (memory : Memory)
+    → ((id : BlockId) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
+    → all test memory ≡ true
+all_unless_found _ [] _ = refl
+all_unless_found test (first ∷ rest) each =
+    ap₂ ◌&&◌ (each 0 first refl) (all_unless_found test rest λ id. each (suc id))
+
+all_padded : (test : Block → _) (memory : Memory) (skipped : ℕ)
+    → test unknown_block ≡ true
+    → all test memory ≡ true
+    → all test (memory ++ repeat skipped unknown_block) ≡ true
+all_padded _ [] zero _ _ = refl
+all_padded test [] (suc skipped) passes _ = ap₂ ◌&&◌ passes (repeated skipped)
+  where
+    repeated : (count : ℕ) → all test (repeat count unknown_block) ≡ true
+    repeated zero = refl
+    repeated (suc count) = ap₂ ◌&&◌ passes (repeated count)
+all_padded test (first ∷ rest) skipped passes each =
+    grind_qf only (each, all_padded test rest skipped passes (grind_qf only each))
+
+mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
+    {memory : Memory} {bytes : ℕ → ℕ} (frame : InFrame start Describes slots memory bytes) where
+  -- A block goes where no slot is, below the frame's top: `frame_after_allocation`, on any
+  -- target whose addresses the stack's fit.
+  pub frame_after_allocation_on : (target : Target) {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn target setting memory some_bytes
+      → (address size align skipped : ℕ)
+      → 0 < address
+      → setting.stack.start ≤ address
+      → address + size ≤ start.top
+      → start.top ≤ end_of setting.stack
+      → address + size < address_space target
+      → address % align ≡ 0
+      → ((id : BlockId) (part : Block)
+          → slots id ≡ some part
+          → overlap part.addresses (range address size) ≡ false)
+      → (id : BlockId) × (after : Memory)
+        × (perform_local_on target memory (allocate_stack size align) address skipped
+            ≡ done (pointer_into id address, after))
+        × (get_elem? memory id ≡ none)
+        × Changes memory id (storage_block address size) after
+        × Grows setting memory after
+        × InFrame start Describes (with_slot slots id (some (storage_block address size))) after
+            bytes
+  frame_after_allocation_on target well_formed address size align skipped positive low high
+        top_fits fits_space is_aligned apart =
+      let new = storage_block address size in
+      let padded = memory ++ repeat skipped unknown_block in
+      let id = length padded in
+      let (is_fresh, changes) = append_changes memory skipped new in
+      let on_stack : lies_on setting.stack (range address size) ≡ true =
+        grind_qf only (low, high, top_fits) in
+      let in_frame :
+          lies_on (range setting.stack.start (start.top - setting.stack.start)) (range address size)
+          ≡ true =
+        grind_qf only (low, high) in
+      let is_placed : ltb 0 address && eqb (address % align) 0 ≡ true =
+        grind_qf only (positive, is_aligned) in
+      let fits_in : ltb (address + size) (address_space target) ≡ true = grind_qf only fits_space in
+      let is_clear = is_clear_of (range address size) in
+      let all_clear : all is_clear padded ≡ true = all_padded is_clear memory skipped refl (
+        all_unless_found is_clear memory λ other old found.
+          clear_unless_shared (range address size) old λ shared is_in has.
+            let own =
+              well_formed.owns_stack other old shared found has (grind_qf only (on_stack, is_in)) in
+            let part =
+              own_at setting memory other old found
+                (ap₂ ◌&&◌ {x = old.live} {y = true} (grind_qf only has) own) in
+            let disjoint : overlap part.0.addresses (range address size) ≡ false =
+              elim (whose_block frame other part.0 part.1) [
+                | inl is_slot ↦ apart other part.0 is_slot
+                | inr is_old ↦
+                    above_top start.top (end_of setting.stack) address size part.0.addresses
+                      top_fits (start.stack_is_free other part.0 is_old) high
+              ] in
+            not_in_both old.addresses (range address size) shared
+              (ap (λ it. overlap it (range address size)) part.2 ∙ disjoint) (grind_qf only has)
+              is_in) in
+      let grows : Grows setting memory (padded ++ [ new ]) =
+        change_grows changes λ old found. absurd (none-ne-some old (sym is_fresh ∙ found)) in
+      let was_none : (slot : _)
+          → none ≡ or_else slot (own_part setting start.memory id)
+          → own_part setting start.memory id ≡ none =
+        elim [ none ↦ λ same. sym same | some it ↦ λ never. absurd (none-ne-some it never) ] in
+      (id, padded ++ [ new ],
+        λ i.
+          assume (is_placed i)
+          >> (assume (fits_in i)
+              >> (assume (all_clear i) >> done (pointer_into id address, padded ++ [ new ]))),
+        is_fresh, changes, grows,
+        after_change frame (with_slot slots id (some new)) bytes changes grows
+          (change_agrees changes Describes bytes bytes grows frame.agree (λ _ _. tt)
+            λ _ _ _ _ _ _. refl)
+          (λ _ _ _. refl) (with_slot_elsewhere slots id (some new))
+          (ap₂ only_if on_stack (same_either_way (is_real new) new)
+            ∙ ap (λ it. or_else it (own_part setting start.memory id))
+                (sym (with_slot_here slots id (some new))))
+          λ part is_slot.
+            (was_none (slots id) (ap (own_view setting) (sym is_fresh) ∙ frame.blocks id),
+              ap
+                  (λ (it : Block).
+                    lies_on (range setting.stack.start (start.top - setting.stack.start))
+                      it.addresses)
+                  (some-injective part new (sym is_slot ∙ with_slot_here slots id (some new)))
+                ∙ in_frame))
+
+-- No address that MIR uses is as high as `2 ^ 63`, so a block on the stack is real.
+pub limit_is_small : (target : Target) → address_limit target ≤ 2 ^ 47
+limit_is_small target = by_size target.pointer_size
+  where
+    by_size : (size : PointerSize) → elim size [ bits32 ↦ 2 ^ 32 | bits64 ↦ 2 ^ 47 ] ≤ 2 ^ 47
+    by_size bits32 = omega
+    by_size bits64 = omega
+
+-- ## The scope that holds the block
+
+pub in_slots : (blocks : Slots) (id other : BlockId) (new part : Block)
+    → with_slot blocks id (some new) other ≡ some part
+    → (new ≡ part) ⊎ (blocks other ≡ some part)
+in_slots blocks id other new part found =
+    by_equality other id
+      (λ same. inl (
+        cc only
+          (found, ap (with_slot blocks id (some new)) same, with_slot_here blocks id (some new))))
+      λ differs. inr (sym (with_slot_elsewhere blocks id (some new) other differs) ∙ found)
+
+pub without_slot : (blocks : Slots) (id : BlockId) (slot : Option Block)
+    → blocks id ≡ none
+    → with_slot (with_slot blocks id slot) id none ≡ blocks
+without_slot blocks id slot is_new = fun_ext λ other.
+    by_equality other id
+      (λ same.
+        ap (with_slot (with_slot blocks id slot) id none) same
+        ∙ with_slot_here (with_slot blocks id slot) id none
+        ∙ sym (ap blocks same ∙ is_new))
+      λ differs.
+        with_slot_elsewhere (with_slot blocks id slot) id none other differs
+        ∙ with_slot_elsewhere blocks id slot other differs
+
+mod _ {this : Activation} where
+  -- What the enclosing statements hold stays where it is, under a scope with these blocks.
+  pub rescoped : {scope : Scope this} {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+      → IsFrame scope locals shared bytes
+      → (inner : Scope this) (after : Shared)
+      → IsScope inner
+      → ((address n : ℕ) → inner.pinned address ≡ some n → bytes address ≡ n)
+      → Advances this shared after
+      → InFrame (the_start this) (DescribedIn this) inner.blocks after.memory bytes
+      → IsFrame inner locals after bytes
+  rescoped frame inner after is_scope pinned advances in_frame = record {
+    is_scope = is_scope;
+    in_frame = in_frame;
+    has_link = frame.has_link;
+    saves_fp = frame.saves_fp;
+    has_pinned = pinned;
+    has_values = λ local value found.
+        let held = frame.has_values local value found in
+        record {
+          can_hold = held.can_hold;
+          fits = held.fits;
+          holds = still_holds {this = this} advances held.holds;
+          is_extended = λ is_scalar.
+              still_represents {this = this} advances _ value (held.is_extended is_scalar);
+        };
+  }
+
+-- The room is below what the scope has taken, and above all that it may take.
+pub record IsRoom {this : Activation} (scope : Scope this) (depth address size : ℕ) : Type 0 where
+  pub is_deeper : scope.depth ≤ depth
+  pub is_within : depth ≤ this.plan.greatest_depth
+  pub is_low : frame_base this ≤ address + depth
+  pub is_high : address + size + scope.depth ≤ frame_base this
+
+mod _ {this : Activation} {scope : Scope this} {depth address size : ℕ}
+    (is_scope : IsScope scope) (room : IsRoom scope depth address size) where
+  pub taken_deeper : (id : BlockId) (start end : ℕ)
+      → IsTaken scope start end
+      → IsTaken (holding scope depth id address size) start end
+  taken_deeper _ _ _ (inl fixed) = inl (omega only (fixed, room.is_deeper))
+  taken_deeper _ _ _ (inr below) = inr below
+
+  -- What the scope takes is apart from the room.
+  pub apart_from_room : (start end : ℕ)
+      → IsTaken scope start end
+      → start < end
+      → (end ≤ address) ⊎ (address + size ≤ start)
+  apart_from_room start end is_taken is_some =
+      omega only (is_taken, is_some, room, is_scope.has_depth, is_scope.has_bottom)
+
+  pub is_holding : (id : BlockId) → IsScope (holding scope depth id address size)
+  is_holding id = record {
+    has_depth = (omega only (is_scope.has_depth, room.is_deeper), room.is_within);
+    has_bottom = is_scope.has_bottom;
+    has_blocks = λ other part found. elim (in_slots scope.blocks id other _ part found) [
+      | inl same ↦
+          subst
+            (λ (it : Block).
+              IsTaken (holding scope depth id address size) it.addresses.start
+                (end_of it.addresses))
+            same
+            (inl (room.is_low, omega only (room.is_high, is_scope.has_depth)))
+      | inr is_old ↦
+          taken_deeper id part.addresses.start (end_of part.addresses)
+            (is_scope.has_blocks other part is_old)
+    ];
+    has_pinned = λ a n is_pinned.
+        let (is_taken, is_apart) = is_scope.has_pinned a n is_pinned in
+        (taken_deeper id a (a + 1) is_taken,
+          λ other part found. elim (in_slots scope.blocks id other _ part found) [
+            | inl same ↦
+                subst (λ (it : Block). in_range it.addresses a ≡ false) same
+                  (grind_qf only (apart_from_room a (a + 1) is_taken omega))
+            | inr is_old ↦ is_apart other part is_old
+          ]);
+  }
+
+pub no_slot : (slot other : Option Block) → none ≡ or_else slot other → slot ≡ none
+no_slot none _ _ = refl
+no_slot (some _) _ same = sym same
+
+-- ## MIR's moves
+
+mod _ {this : Activation} (goal : Goal (the_runner this)) (frames : List Frame) {h : Heap} {pc : ℕ}
+    {s : Core} {scope : Scope this} {at_sp : ℕ} {locals : Locals} where
+  -- MIR makes the block in the room.
+  pub run_allocate : (depth address size align : ℕ) (next : Pointer → Computation)
+      → Ready scope at_sp locals h.shared s
+      → IsRoom scope depth address size
+      → address % align ≡ 0
+      → ((id : BlockId) (after : Heap)
+          → scope.blocks id ≡ none
+          → Advances this h.shared after.shared
+          → Ready (holding scope depth id address size) at_sp locals after.shared s
+          → PublicIn this after.shared (to_block id)
+          → At (aiming this goal (storage_frame size align ∷ frames))
+              (next (pointer_into id address)) after pc s)
+      → At (aiming this goal frames)
+          (node (op (inl (on_memory (allocate_stack size align))) next)) h pc s
+  run_allocate depth address size align next ready room is_aligned rest = at_root _ (
+    assume_valid λ valid.
+      let frame = ready.frame in
+      let is_scope = frame.is_scope in
+      let order = scope_order frame in
+      let limit = frame_is_addressable ready in
+      let target = this.host.plugin.target in
+      let in_room : (this.host.setting.stack.start ≤ address)
+          × (address + size ≤ frame_base this)
+          × (frame_base this < arguments_top this) =
+        omega only (room, order, is_scope.has_depth, is_scope.has_bottom, word_is_positive
+          this.host.plugin.word, same_word scope.prepared) in
+      let on_stack : in_range this.host.setting.stack address ≡ true =
+        of_in_part this.host.setting.stack address
+          (omega only (in_room, arguments_in_stack this)) in
+      let mapped = valid.well_formed.is_mapped address (grind_qf only on_stack) in
+      let space : W.modulus this.host.plugin.word ≡ address_space target =
+        sym (word_modulus this.host.plugin.word)
+        ∙ ap (λ n. 256 ^ n) (sym this.host.pointer_is_word) in
+      let made = λ (skipped : ℕ).
+        frame_after_allocation_on frame.in_frame target valid.well_formed address size align skipped
+          (omega only (mapped, this.host.has_pages)) in_room.0 (omega only in_room)
+          (arguments_in_stack this) (rw (← space) (omega only (in_room, limit)))
+          is_aligned
+          λ id part is_block.
+            no_overlap part.addresses (range address size)
+              (omega only (is_scope.has_blocks id part is_block, room, is_scope.has_depth,
+                is_scope.has_bottom)) in
+        use_memory (allocate_stack size align) next this.site.callers refl address
+          (grind_qf only (in_room, arguments_in_stack this))
+          (λ skipped fails. cc only (fails, (made skipped).2))
+          λ skipped answer memory gives.
+            let (id, after, allocates, is_fresh, changes, grows, in_frame) = made skipped in
+            let is_result =
+              from_done (pointer_into id address, after) (answer, memory) (sym allocates ∙ gives) in
+            let later : Heap = record {
+              shared = record h.shared { memory = after };
+              touched = touched_after (plain_access (allocate_stack size align) answer) h.touched;
+              reserves = no_reserves;
+            } in
+            let held = holding scope depth id address size in
+            let frame_now : IsFrame held locals later.shared s.bytes =
+              rescoped frame held later.shared (is_holding is_scope room id) frame.has_pinned grows
+                in_frame in
+            let (is_shielded, goes_on) =
+              subst
+                (λ (it : Pointer × Memory).
+                  IsShieldedOver this.host.setting this.spare it.1 (s.view sp)
+                  × At (aiming this goal (storage_frame size align ∷ frames)) (next it.0)
+                      (record later { shared = record h.shared { memory = it.1 } }) pc s)
+                is_result (frame_shields frame_now (s.view sp) (omega only ready.has_sp),
+                  rest id later
+                    (no_slot _ _
+                      (ap (own_view this.host.setting) (sym is_fresh) ∙ frame.in_frame.blocks id))
+                    grows
+                    (record { frame = frame_now; has_sp = ready.has_sp; has_fp = ready.has_fp })
+                    (rw changes.here
+                      (grind_qf only (mapped, limit_is_small target, this.host.has_pages)))) in
+            (is_shielded, goes_on.from))
+
+-- ## Leaving the block
+
+pub removed_slot : (blocks : Slots) (id other : BlockId) (part : Block)
+    → with_slot blocks id none other ≡ some part
+    → blocks other ≡ some part
+removed_slot blocks id other part found =
+    by_equality other id
+      (λ same. absurd (
+        none-ne-some part
+          (sym (with_slot_here blocks id none) ∙ ap (with_slot blocks id none) (sym same) ∙ found)))
+      λ differs. sym (with_slot_elsewhere blocks id none other differs) ∙ found
+
+mod _ {this : Activation} {scope : Scope this} (is_scope : IsScope scope) (id : BlockId) where
+  -- A scope keeps its shape without one of its blocks.
+  pub is_without : IsScope (record scope { blocks = with_slot scope.blocks id none })
+  is_without = record {
+    has_depth = is_scope.has_depth;
+    has_bottom = is_scope.has_bottom;
+    has_blocks = λ other part found.
+        is_scope.has_blocks other part (removed_slot scope.blocks id other part found);
+    has_pinned = λ a n is_pinned. ((is_scope.has_pinned a n is_pinned).0,
+        λ other part found.
+          (is_scope.has_pinned a n is_pinned).1 other part
+            (removed_slot scope.blocks id other part found));
+  }
+
+mod _ {this : Activation} (goal : Goal (the_runner this)) (frames : List Frame) {h : Heap} {pc : ℕ}
+    {s : Core} {scope : Scope this} {at_sp : ℕ} {locals : Locals} where
+  -- MIR frees the block, which leaves the scope without it.
+  pub run_free : (id : BlockId) (address size align : ℕ) (next : Unit {0} → Computation)
+      → scope.blocks id ≡ some (storage_block address size)
+      → Ready scope at_sp locals h.shared s
+      → ((after : Heap)
+          → Advances this h.shared after.shared
+          → InFrame (the_start this) (DescribedIn this) (with_slot scope.blocks id none)
+              after.shared.memory s.bytes
+          → At (aiming this goal frames) (next tt) after pc s)
+      → At
+          (aiming this goal (storage_frame size align ∷ frames))
+          (node (op (inl (on_memory (free_stack (pointer_into id address) size))) next))
+          h pc s
+  run_free id address size align next is_slot ready rest =
+      at_root _
+        let frame = ready.frame in
+          let new = storage_block address size in
+          let order = scope_order frame in
+          let inside : (this.host.setting.stack.start ≤ address)
+              × (address + size ≤ end_of this.host.setting.stack) =
+            omega only (frame.is_scope.has_blocks id new is_slot, frame.is_scope.has_depth,
+              frame.is_scope.has_bottom, order, arguments_in_stack this) in
+          use_memory (free_stack (pointer_into id address) size) next this.site.callers refl tt
+            (may_follow_slot frame.in_frame id new is_slot address size, grind_qf only inside)
+            (λ _. free_is_possible h.shared.memory (pointer_into id address) size)
+            λ _ answer memory gives.
+              let (after, frees, is_result) =
+                mapped_done (deallocate h.shared.memory (pointer_into id address) size is_stack) _ _
+                  gives in
+              let (in_frame, grows) =
+                frame_after_free frame.in_frame id new is_slot address size memory
+                  (frees ∙ ap (λ (it : Unit {0} × Memory). done it.1) is_result) in
+              let later : Heap = record {
+                shared = record h.shared { memory = memory };
+                touched =
+                    touched_after (plain_access (free_stack (pointer_into id address) size) answer)
+                      h.touched;
+                reserves = no_reserves;
+              } in
+              let outer = record scope { blocks = with_slot scope.blocks id none } in
+              (frame_shields
+                  (rescoped frame outer later.shared (is_without frame.is_scope id) frame.has_pinned
+                    grows in_frame)
+                  (s.view sp) (omega only ready.has_sp),
+                (rest later grows in_frame).from)
+
+mod _ {this : Activation} {outer : Scope this} (is_scope : IsScope outer) {depth : ℕ} {id : BlockId}
+    {address size : ℕ} (is_new : outer.blocks id ≡ none) where
+  -- Once MIR has freed the block, the frame is the outer scope's again.
+  pub ready_without : {at_sp : ℕ} {locals : Locals} {shared : Shared} {s : Core}
+      → Ready (holding outer depth id address size) at_sp locals shared s
+      → (after : Shared)
+      → Advances this shared after
+      → InFrame (the_start this) (DescribedIn this)
+          (with_slot (holding outer depth id address size).blocks id none) after.memory s.bytes
+      → Ready outer at_sp locals after s
+  ready_without ready after advances in_frame = record {
+    frame =
+        rescoped ready.frame outer after is_scope ready.frame.has_pinned advances
+          (subst (λ blocks. InFrame (the_start this) (DescribedIn this) blocks after.memory _)
+            (without_slot outer.blocks id _ is_new) in_frame);
+    has_sp = ready.has_sp;
+    has_fp = ready.has_fp;
+  }
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) (here : Position labels this) (to : ℕ)
+    (rest : Flow → Computation)
+    (continues : Continues labels this (goal_in labels this Allowed origin) here to rest) where
+  -- However MIR leaves the body, it frees the block, and the code goes on as it would have.
+  pub continues_in_storage : (depth : ℕ) (id : BlockId) (address : ℕ) (ty : Ty) (layout : Layout)
+      → type_layout (the_context this) ty ≡ some layout
+      → IsScope here.scope
+      → here.scope.blocks id ≡ none
+      → Continues labels this (goal_in labels this Allowed origin)
+          (record here {
+            scope = holding here.scope depth id address layout.size;
+            frames = storage_frame layout.size layout.align ∷ here.frames;
+          })
+          to
+          (after_storage (the_context this) ty (pointer_into id address) rest)
+  continues_in_storage depth id address ty layout has_layout is_scope is_new (normally locals) h pc
+        s (is_end, ready) =
+      along (freeing (the_context this) ty layout (pointer_into id address) rest _ has_layout) (
+        run_free (goal_in labels this Allowed origin) here.frames id address layout.size
+          layout.align _ (with_slot_here here.scope.blocks id _) ready
+          λ after advances in_frame.
+            continues (normally locals) after pc s
+              (is_end, ready_without is_scope is_new ready after.shared advances in_frame))
+  continues_in_storage depth id address ty layout has_layout is_scope is_new (exiting count locals)
+        h pc s (label, end, is_exit, jumps, ready) =
+      along (freeing (the_context this) ty layout (pointer_into id address) rest _ has_layout) (
+        run_free (goal_in labels this Allowed origin) here.frames id address layout.size
+          layout.align _ (with_slot_here here.scope.blocks id _) ready
+          λ after advances in_frame.
+            continues (exiting count locals) after pc s
+              (label, end, is_exit, jumps,
+                ready_without is_scope is_new ready after.shared advances in_frame))
+  continues_in_storage depth id address ty layout has_layout is_scope is_new (returning value) h pc
+        s returns =
+      let is_slot : returns.scope.blocks id ≡ some (storage_block address layout.size) =
+        ap (λ blocks. blocks id) returns.has_blocks ∙ with_slot_here here.scope.blocks id _ in
+      along (freeing (the_context this) ty layout (pointer_into id address) rest _ has_layout) (
+        run_free (goal_in labels this Allowed origin) here.frames id address layout.size
+          layout.align _ is_slot returns.ready
+          λ after advances in_frame.
+            let outer = record returns.scope { blocks = with_slot returns.scope.blocks id none } in
+            continues (returning value) after pc s (record {
+              scope = outer;
+              locals = returns.locals;
+              source = returns.source;
+              end = returns.end;
+              has_blocks =
+                  ap (λ blocks. with_slot blocks id none) returns.has_blocks
+                  ∙ without_slot here.scope.blocks id _ is_new;
+              reads = returns.reads;
+              code = returns.code;
+              ready = record {
+                frame =
+                    rescoped returns.ready.frame outer after.shared
+                      (is_without returns.ready.frame.is_scope id) returns.ready.frame.has_pinned
+                      advances in_frame;
+                has_sp = returns.ready.has_sp;
+                has_fp = returns.ready.has_fp;
+              };
+            }))
+
+-- ## The statement
+
+pub update-same : {A : Type 0} (locals : Local → Option A) (target : Local) (a : A)
+    → update locals target a target ≡ some a
+update-same locals target a = grind_qf
+
+pub update-other : {A : Type 0} (locals : Local → Option A) (target : Local) (a : A) (other : Local)
+    → ¬ (other ≡ target)
+    → update locals target a other ≡ locals other
+update-other locals target a other differs =
+    by_test (eqb other target) (λ same. absurd (differs (grind_qf only same)))
+      λ is_other. rw is_other refl
+
+-- MIR writes the pointer to its local, which has a type that the pointer has.
+pub written_pointer : (context : Context) (types : List Ty) (locals inner : Locals)
+    (target : Local) (value : Value)
+    → write context types locals target value ≡ some inner
+    → (ty : Ty) × (get_elem? types target ≡ some ty) × (has_type context value ty ≡ true)
+      × (update locals target value ≡ inner)
+written_pointer context types locals inner target value is_written =
+    let (ty, found, typed) =
+      bind_found {B = Locals} (get_elem? types target)
+        (λ ty. only_if (has_type context value ty) (update locals target value)) is_written in
+    let (is_typed, is_update) = only_if_found (has_type context value ty) _ typed in
+    (ty, found, is_typed, is_update)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} where
+  -- The code puts an address in a scratch register.
+  pub run_address : (labels : Label → ℕ) (r base : Register) (offset : ℕ) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → Is {p = this.host.plugin} (Ops.address r base offset)
+          (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → (Ready scope at_sp locals h.shared
+            (loaded r (W.wrap this.host.plugin.word (s.view base + offset)) s)
+          → At aim tree h next (loaded r (W.wrap this.host.plugin.word (s.view base + offset)) s))
+      → At aim tree h pc s
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_address labels r base offset scratch code ready rest = record {
+    from =
+        run_is code (rw (scratch_is_not_sp r scratch) refl) (rw (scratch_is_not_sp r scratch) refl)
+          (forget_instruction (rest (ready_loaded r _ scratch ready)).from);
+  }
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) where
+  -- MIR makes the block and writes its pointer to the local, as the code puts the room's address
+  -- in the local's home. The body runs in a scope that holds the block, and however MIR leaves
+  -- it, MIR frees the block.
+  pub storage_correct : (pointer : Local) (ty : Ty) (body : Body)
+      → CorrectBody labels this Allowed origin body
+      → CorrectStatement labels this Allowed origin (with_storage pointer ty body)
+  storage_correct pointer ty body body_correct here nesting _ to (shape, has_shape, given) fits s
+        rest after continues locals h ready =
+      let w = this.host.plugin.word in
+      let using = given.code.first in
+      let store_code = given.code.rest.first in
+      let body_code = given.code.rest.rest in
+      let align = storage_align this.plan.shapes shape in
+      let depth = deeper nesting.depth (this.plan.shapes.size shape) align in
+      let (own, is_concrete, describes) = this.has_shapes.shape ty shape has_shape in
+      let (layout, has_layout, size_is, align_is) = this.has_shapes.layout shape own describes in
+      let declarations = (the_context this).declarations in
+      let power =
+        (is_proper_within declarations (suc declarations.limits.max_type_depth) own layout
+            has_layout).0.align in
+      let positive : 0 < layout.align = omega only (power.1, two-pow-pos power.0) in
+      let align_is_layout : align ≡ layout.align =
+        ap (λ a. max a 1) (sym align_is) ∙ storage_align-is layout.align positive in
+      let (deep_enough, depth_aligned) =
+        room_fits nesting.depth (this.plan.shapes.size shape) align
+          (omega only (align_is_layout, positive)) in
+      let is_scope = ready.frame.is_scope in
+      let order = scope_order ready.frame in
+      let limit = frame_is_addressable ready in
+      let base = frame_base this in
+      let address = base - depth in
+      let fits_depth : depth ≤ base = omega only (using.fact, is_scope.has_bottom) in
+      let is_word : base < W.modulus w =
+        omega only (limit, order, is_scope.has_depth, is_scope.has_bottom,
+          word_is_positive w, same_word here.scope.prepared) in
+      let room : IsRoom here.scope depth address layout.size = record {
+        is_deeper = omega only (fits.has_depth, deep_enough);
+        is_within = using.fact;
+        is_low = omega only fits_depth;
+        is_high = omega only (fits.has_depth, deep_enough, size_is, fits_depth);
+      } in
+      let base_aligned : base % word this ≡ 0 =
+        word_below _ (word this) this.is_entry.is_call.passes.is_aligned in
+      let is_aligned : address % layout.align ≡ 0 =
+        subst (λ a. address % a ≡ 0) align_is_layout
+          (aligned_below base depth align (word this) base_aligned given.fact.1 depth_aligned) in
+      let has_type_layout : type_layout (the_context this) ty ≡ some layout =
+        rw is_concrete has_layout in
+      along (bind_assoc _ _ rest) (
+        along (allocating (the_context this) ty own layout _ is_concrete has_layout) (
+          run_allocate (goal_in labels this Allowed origin) here.frames depth address layout.size
+            layout.align _ ready room is_aligned
+            λ id later is_new advances held is_public.
+              let value = ptr (pointer_into id address) in
+              let inner_scope = holding here.scope depth id address layout.size in
+              let inner_here : Position labels this = record here {
+                scope = inner_scope;
+                frames = storage_frame layout.size layout.align ∷ here.frames;
+              } in
+              along (bind_assoc _ _ rest) (
+                unless_fault _ λ inner is_written.
+                  let (pointer_ty, found, is_typed, is_update) =
+                    written_pointer (the_context this) (local_types this.plan.f) locals inner
+                      pointer value is_written in
+                  let exists = index_in_bounds (local_types this.plan.f) pointer pointer_ty found in
+                  let can_hold : CanHold this pointer value = record {
+                    exists = exists;
+                    is_typed = rw found is_typed;
+                  } in
+                  along (bind_assoc _ _ rest) (
+                    run_address labels r0 fp (W.negate w depth) r0_is_scratch using.code held
+                      λ addressed.
+                        let t = loaded r0 (W.wrap w (s.view fp + W.negate w depth)) s in
+                        let is_address : t.view r0 ≡ address =
+                          put-same s.view r0 _
+                          ∙ ap (λ b. W.wrap w (b + W.negate w depth)) held.has_fp
+                          ∙ below_address w base depth fits_depth is_word in
+                        let represents :
+                            Represents this.plan.word (PublicIn this later.shared) (t.view r0)
+                              value =
+                          (subst (λ v. t.view r0 < W.modulus v) (sym this.has_word)
+                              (omega only (is_address, is_word)),
+                            is_address, is_public) in
+                        run_store_scalar labels pointer r0 exists store_code addressed inner
+                          (λ other v found_other differs.
+                            sym (update-other locals pointer value other differs)
+                            ∙ ap (λ f. f other) is_update ∙ found_other)
+                          (λ v found_pointer.
+                            let is_value : value ≡ v =
+                              some-injective value v
+                                (sym (update-same locals pointer value)
+                                  ∙ ap (λ f. f pointer) is_update ∙ found_pointer) in
+                            subst
+                              (λ it.
+                                HasValue inner_scope later.shared
+                                  (stored {this = this} pointer r0 t).bytes pointer it)
+                              is_value
+                              (stored_value pointer r0 value can_hold store_code.fact addressed
+                                represents))
+                          λ stored_ready.
+                            body_correct inner_here (record nesting { depth = depth }) _ to
+                              body_code (record { has_depth = refl; can_exit = fits.can_exit }) _
+                              (after_storage (the_context this) ty (pointer_into id address) rest)
+                              (storage_ends here depth id address ty layout to rest has_type_layout
+                                is_scope is_new after)
+                              (continues_in_storage labels this Allowed origin here to rest
+                                continues depth id address ty layout has_type_layout is_scope
+                                is_new)
+                              inner later stored_ready))))
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0) where
+  -- Fills `FunctionLeaves.storage`.
+  pub frees_storage : (origin : State (the_processor (the_runner this)))
+      (here : Position labels this) (to : ℕ) (rest : Flow → Computation)
+      → Continues labels this (goal_in labels this Allowed origin) here to rest
+      → (depth : ℕ) (id : BlockId) (address : ℕ) (ty : Ty) (layout : Layout)
+      → type_layout (the_context this) ty ≡ some layout
+      → IsScope here.scope
+      → here.scope.blocks id ≡ none
+      → Continues labels this (goal_in labels this Allowed origin)
+          (record here {
+            scope = holding here.scope depth id address layout.size;
+            frames = storage_frame layout.size layout.align ∷ here.frames;
+          })
+          to
+          (after_storage (the_context this) ty (pointer_into id address) rest)
+  frees_storage = continues_in_storage labels this Allowed

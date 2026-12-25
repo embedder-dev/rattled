@@ -11,7 +11,7 @@ from RattleDenotation.Expressions use scalar_value
 from RattleDenotation.Operations use Invocation, plain
 use RattleDenotation.Program as Mir
 from RattleInstances.Behavior use as_loaded
-from RattleInstances.Machine use Starts, Steps, first_step, pauses, schedules, wakes_up
+from RattleInstances.Machine use Starts, StepBy, Steps, first_step, pauses, schedules, wakes_up
 from RattleInstances.Program use Program, bare, initial_memory
 from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overlap, overwrite, range
 from RattleLanguage.Layout use Layout, layout_of
@@ -38,7 +38,7 @@ from RattleMirOptimizer.Proofs.Discipline.Sleepers use done_parts
 from RattleMirOptimizer.Proofs.Hiding.Memories use snoc_old
 from RattleMirOptimizer.Proofs.Hiding.Tidy use was_found
 from RattleMirOptimizer.Proofs.Lists use snoc_length
-from RattleMirOptimizer.Proofs.Programs.Lasting use AllFit, FitIn, Outlasts, still_fit
+from RattleMirOptimizer.Proofs.Programs.Lasting use AllFit, FitIn, Outlasts, after_move, still_fit
 from RattleMirOptimizer.Proofs.Programs.Quiet use AnswersAsExpected
 from RattleMirOptimizer.Proofs.Refinement.Expected use
     Begins, Denotes, Expecting, IfTold, IsFixed, IsLaid, context_for
@@ -636,11 +636,15 @@ mod _ (program : Program) (config : RuntimeConfig) (main : Invocation)
   was_running (first_step (wakes_up _ _ _ _) _) it = it
   was_running (first_step (pauses _) more) it = was_running more it
 
-  as_placed : (a : State)
+  -- Every static still has its block, as long as the program runs.
+  pub record HoldsStatics (state : State) : Type 0 where
+    fits : HasItsStatics state
+    found : IfRunning state
+
+  pub holds_at_start : (a : State)
       → start main (initial_memory (as_loaded config program) placement) ≡ some a
-      → (threads : List Thread) (w : World) → Steps program a (running threads w)
-      → AnswersAsExpected (some placement.of_static) program w
-  as_placed a starts _ w steps =
+      → HoldsStatics a
+  holds_at_start a starts =
       let (has, unique) =
         at_start a (initial_memory (as_loaded config program) placement)
           (λ memory made.
@@ -655,11 +659,53 @@ mod _ (program : Program) (config : RuntimeConfig) (main : Invocation)
                 (block, ap (get_elem? memory) here ∙ at, fits),
               are_found loaded placement loaded.statics [] memory added))
           starts in
+      record { fits = has; found = unique }
+
+  pub holds_after : {threads : List Thread} {w : World} {me : ℕ} {thread : Thread} {after : State}
+      → StepBy program threads w me thread after
+      → HoldsStatics (running threads w)
+      → HoldsStatics after
+  holds_after {after} step it = record {
+    fits =
+        after_move {I = Listed placement.of_static program.declarations loaded.statics} (λ it. it.0)
+          (λ it. IsBlockOf placement.of_static program.declarations it.1)
+          (λ it. still_of placement.of_static program.declarations it.1) step it.fits;
+    found = still_found after;
+  }
+    where
+      still_found : (after : State) → IfRunning after
+      still_found (running _ _) = it.found
+      still_found (halted _ _) = tt
+
+  -- Only the memory matters.
+  pub holds_in : {threads others : List Thread} (w w' : World)
+      → w.memory ≡ w'.memory
+      → HoldsStatics (running threads w)
+      → HoldsStatics (running others w')
+  holds_in _ _ same it = record {
+    fits = subst (HasStatics placement.of_static program.declarations loaded.statics) same it.fits;
+    found = it.found;
+  }
+
+  pub holds_expected : (begins : Begins) (threads : List Thread) (w : World)
+      → IfTold begins (λ it. it ≡ placement.of_static)
+      → HoldsStatics (running threads w)
+      → AnswersAsExpected begins program w
+  holds_expected begins _ w told it = as_told begins placement.of_static program w told (
       as_expected placement.of_static program loaded.statics w
-        (is_loaded config.inputs program.statics) (was_running steps unique)
+        (is_loaded config.inputs program.statics) it.found it.fits)
+
+  as_placed : (a : State)
+      → start main (initial_memory (as_loaded config program) placement) ≡ some a
+      → (threads : List Thread) (w : World) → Steps program a (running threads w)
+      → AnswersAsExpected (some placement.of_static) program w
+  as_placed a starts _ w steps =
+      let it = holds_at_start a starts in
+      as_expected placement.of_static program loaded.statics w
+        (is_loaded config.inputs program.statics) (was_running steps it.found)
         (still_fit {I = Listed placement.of_static program.declarations loaded.statics} (λ it. it.0)
           (λ it. IsBlockOf placement.of_static program.declarations it.1)
-          (λ it. still_of placement.of_static program.declarations it.1) steps has)
+          (λ it. still_of placement.of_static program.declarations it.1) steps it.fits)
 
 pub answers_as_expected :
     (begins : Begins) (program : Program) (config : RuntimeConfig) (main : Invocation) (a : State)

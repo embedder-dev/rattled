@@ -1,0 +1,72 @@
+-- An op of code that no thread of MIR runs, such as the start code: the runs with handlers are the
+-- Thumb core's own (`Anyway`).
+
+from Prim.Native.Nat use ℕ
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Preempted.Ops use simulates-anyway
+use RattleCoreMachine.Interrupted as P
+from RattleCoreMachine.Interrupted use Disturbs, Endures, rights_above
+from RattleCoreMachine.Machine use Allowed, At, Performs, program_counter, view
+from RattleCoreMachine.Ops use Op, sp
+from RattleCoreMachine.Preempted use Anyway, is_dead_from, steps
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleThumbMachine.State use Registers
+use RattleThumbMachine.Step as Step
+from RattleThumbMachine.Wider use step-keeps-bytes, step-narrows, step-widens
+from std.Bool use Bool, not, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+abbrev sp_of : Registers → ℕ
+sp_of registers = view thumb registers sp
+
+mod _ (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) where
+  abbrev pub Thumbs : (Cpu Registers → Type 0) → Cpu Registers → Type 0
+  Thumbs = Anyway Step.code_chip start sp_of image (plain readable writable) Shielded
+
+  above-wider : (top address : ℕ)
+      → not (is_dead_from start top address) && readable address ≡ true
+      → readable address ≡ true
+  above-wider top address it = grind_qf only it
+
+  pub endured : {Done Goal : Cpu Registers → Type 0} {started : Bool} {now : Cpu Registers}
+      → ((c : Cpu Registers) → Done c → Thumbs Goal c)
+      → Endures thumb start image readable writable Shielded Done started now
+      → Thumbs Goal now
+  endured go (P.arrives {now = c} done) = go c done
+  endured go (P.steps {now = now} shield may _ next) =
+      let top = sp_of now.registers in
+      steps shield
+        (λ cpu left.
+          let it = may cpu left in
+          (it.0,
+            step-widens image _ readable writable (above-wider top) cpu it.0 it.1))
+        λ cpu after left stepped.
+          let narrow =
+            step-narrows image _ readable writable (above-wider top) cpu (may cpu left) after
+              stepped in
+          endured go (next cpu after after left narrow (record {
+            same_registers = refl;
+            same_bytes = λ _ _. refl;
+            has_bytes = step-keeps-bytes image _ cpu after left.has_bytes stepped;
+          }))
+
+  pub op-anyway : {Goal : Cpu Registers → Type 0} (now : Cpu Registers) (op : Op) (next : ℕ)
+      → At thumb image (program_counter thumb now) op next
+      → Allowed thumb (rights_above start readable writable (sp_of now.registers)) op now
+      → Shielded (sp_of now.registers)
+      → ((cpu after : Cpu Registers)
+          → Disturbs thumb start now cpu
+          → Performs thumb next op cpu after
+          → Shielded (sp_of after.registers))
+      → ((cpu after left : Cpu Registers)
+          → Disturbs thumb start now cpu
+          → Performs thumb next op cpu after
+          → Disturbs thumb start after left
+          → Thumbs Goal left)
+      → Thumbs Goal now
+  op-anyway now op next placed allowed shield still go =
+      endured
+        (λ left done. go done.cpu done.after left done.first done.performs done.last)
+        (simulates-anyway start image readable writable Shielded now op next placed allowed shield
+          still)

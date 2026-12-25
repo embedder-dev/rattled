@@ -1,0 +1,98 @@
+-- The part of the theorem that is about compiled code (`CodePart`): MIR settles beside it, and each
+-- step of the chip there is the code's own, or a device's, or an interrupt's.
+
+pub mod Readable
+pub mod Onward
+pub mod Settle
+pub mod Instruction
+pub mod Picture
+pub mod Atomic
+from Prim.Native.Nat use ℕ
+from RattleBaremetalException.Alike use Alike, alike-sp, alike-sym, alike-trans
+from RattleBaremetalHandlers.Reaching use shielded_at
+from RattleBaremetalHandlers.Sharing.Scene use Local
+from RattleBaremetalInterrupted.Build use Build, Facts, P
+from RattleBaremetalInterrupted.Code use Origin, Running, Stands, Stopped, at_atomic, at_instruction
+from RattleBaremetalInterrupted.Compiled.Atomic use atomic-in-code, atomic-steps
+from RattleBaremetalInterrupted.Compiled.Instruction use
+    instruction-in-code, instruction-steps, was_clobbered
+from RattleBaremetalInterrupted.Compiled.Settle use code-settles
+from RattleBaremetalInterrupted.Parts use CodePart, IsPart
+from RattleBaremetalInterrupted.Scene use Carries, Rests
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use Range
+from RattleMachine.Thread use Thread
+from RattleThumbMachine.State use Registers
+from std.Path use ◌∙◌, ◌≡◌
+
+alike_stack : {a b : Registers} → Alike a b → thumb_sp a ≡ thumb_sp b
+unfolding RattleCoreMachine.Machine.view RattleThumbMachine.State.value RattleArmv8m.Expand.reg
+alike_stack = alike-sp
+
+stands-still :
+    {stack : Range} {now : State P} {thread : Thread} {own : Local} {registers other : Registers}
+    → Alike other registers
+    → Stands stack now thread own registers
+    → Stands stack now thread own other
+stands-still alike stands = record {
+  same_thread = stands.same_thread;
+  same_local = stands.same_local;
+  alike = alike-trans stands.alike (alike-sym alike);
+}
+
+mod _ (b : Build) (facts : Facts b) {stack : Range} {spare : ℕ} (part : IsPart b stack)
+    (origin : Origin b facts stack spare) where
+  code-rests : {thread : Thread} {own : Local} {registers : Registers}
+      → Stopped b facts stack spare origin thread own registers
+      → Rests b stack spare own registers
+  code-rests {registers = registers} stopped =
+      let now = stopped.now in
+      let is = stopped.stands.same_local in
+      record {
+        same_stack = λ i. (is i).stack;
+        has_sp = (λ i. (is i).sp) ∙ alike_stack stopped.stands.alike;
+        has_spare = rw is (omega (stopped.shielded.above, part.same_start));
+        shielded = rw is (shielded_at stopped.shielded);
+      }
+
+  code-carries :
+      Carries b stack spare
+        (Stopped b facts stack spare origin)
+        (Running b facts stack spare origin)
+        λ _. ⊥
+  code-carries = record {
+    rests = code-rests;
+    stays = λ alike stopped. record {
+      now = stopped.now;
+      from = stopped.from;
+      stands = stands-still alike stopped.stands;
+      shielded = stopped.shielded;
+      stop = stopped.stop;
+    };
+    in_code = λ scene is_own_local stopped. elim stopped.stop [
+      | at_instruction may _ _ ↦
+          instruction-in-code b facts part origin scene is_own_local {from = stopped.from}
+            stopped.stands
+            (may _ (
+              was_clobbered b facts part origin scene is_own_local {from = stopped.from}
+                stopped.stands))
+      | at_atomic is_access in_sync runs _ ↦
+          atomic-in-code b facts stack part origin scene is_own_local {from = stopped.from}
+            stopped.stands stopped.shielded is_access in_sync runs
+    ];
+    steps = λ scene is_own_local stopped accesses t _ moved. elim stopped.stop [
+      | at_instruction may _ next ↦
+          instruction-steps b facts part origin scene is_own_local {from = stopped.from}
+            stopped.stands may next accesses t moved
+      | at_atomic is_access in_sync runs next ↦
+          atomic-steps b facts stack part origin scene is_own_local {from = stopped.from}
+            stopped.stands stopped.shielded is_access in_sync runs next accesses t moved
+    ];
+  }
+
+pub code_part : (b : Build) (facts : Facts b) → CodePart b facts
+code_part b facts = record {
+  settles = λ part origin. code-settles b facts part origin;
+  carries = λ part origin. code-carries b facts part origin;
+}

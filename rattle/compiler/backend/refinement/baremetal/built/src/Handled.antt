@@ -1,0 +1,346 @@
+-- Part 3 of the chip theorem's facts (`VerdictFacts`) for a program with handlers, from a verdict
+-- on the core's runs (`IsCorrectOnCore`, or `SoundOnCore`, which a specialized program can meet
+-- too). A fault on the core ends a run of the core, which the verdict rules out. A device call's
+-- request is in a trace of the core, so the claim speaks of it. The devices never raise the NMI
+-- after a trace that the claim allows, and no write to the NVIC or handler's entry pends it.
+--
+-- `unmasks` is what a handler's MIR does, so it stays a premise here.
+
+use ChipThumb.Nvic.{h5_nvic, xmodel}
+from Prim.Native.Nat use ℕ, ◌^◌
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceEvent, DeviceModel
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Machine use false≢true, of_machine
+from RattleBaremetal.Platform use device_view, fits_word, in_one_register, is_word_or_less
+from RattleBaremetal.Verified use chip_calls, without_device_faults
+from RattleBaremetalBuilt.Parts use StartFacts, VerdictFacts, b as made_build
+from RattleBaremetalBuilt.Verdict use
+    after-step-pending, away_of_owns, h5_chip, last-request, mask_args, owns-of-request,
+    raises_of_xmodel, read_args, restore_args, small_of_owns, view-of-calls, word-small, write_args
+use RattleBaremetalH5.Start as Start
+from RattleBaremetalH5.Start use Laid
+from RattleBaremetalHandlers.Awake use
+    AwakeSteps, MayEndAwake, MayHaveTraceAwake, awake_at, first_awake_step, no_awake_steps,
+    then_awake_step, then_core_step, then_halts
+from RattleBaremetalHandlers.Sharing.OnCore use MayFault
+from RattleBaremetalHandlers.Sound use SoundOnCore
+from RattleBaremetalInterrupted.Build use Asks, Build, IsKnown, Reached, first, program, vectors
+from RattleBaremetalMade.Made use Made
+from RattleBaremetalPreempted.Replies use read-starts, write-starts
+from RattleDenotation.Operations use await_reply, on_world
+from RattleDenotation.Platform use Event, OpenCall, SystemRequest, calls_in, requested
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use system_call
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleIntegers.Integer use pos
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Core use
+    Core, CoreStep, Frame, StartsOnCore, Vectors, after_step, entered, enters, enters_unhandled,
+    exits, last_reply, pauses, pended, pends, reply_after, runs
+from RattleInterrupts.Nvic use is_line, raises_of_machine
+from RattleLanguage.Syntax use FunctionId, IntTy
+from RattleLanguage.Target use is_device_access
+from RattleLanguage.Value use Value, int
+from RattleMachine.Machine use
+    State, calls_platform, faulted, halted, is_asleep, running, stopped, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World, start_call
+from RattleMemory.Result use done
+from RattleTrees.Node use op, ret
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, drop_left, get_elem?, length, set
+from std.Bool use Bool, Bool-set, cond, false, true, ◌&&◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A request's step adds no reply, so the core's state is the machine's.
+traced :
+    (chip : Mir.Chip) (core : Core) (me : ℕ) (world after : World) (threads : List Thread)
+    (request : SystemRequest)
+    → after.trace ≡ world.trace ++ [ requested me request ]
+    → trace_of
+        (after_step chip core me
+          (reply_after world.trace (running threads after) me)
+          (running threads after)).state
+      ≡ after.trace
+traced chip core me world after threads request is =
+    let no_reply : reply_after world.trace (running threads after) me ≡ none =
+      ap (last_reply me) (ap (drop (length world.trace)) is ∙ drop_left world.trace _) in
+    subst
+      (λ reply.
+        trace_of (after_step chip core me reply (running threads after)).state ≡ after.trace)
+      (sym no_reply) refl
+
+mod _ (b : Build) (laid : Laid b.settings b.setting b.main b.flash b.statics) where
+  abbrev mir_first : State
+  mir_first = Start.first b.main b.statics
+
+  pub starts_on_core : StartsOnCore (program b) b.chip (vectors b) (main_call b.main) (first b)
+  starts_on_core =
+      (mir_first, Start.mir-starts b.setting b.main b.statics laid.placement laid.has_statics, refl)
+
+  -- The trace of a core that MIR may get to.
+  pub traces : (core : Core)
+      → Reached b core
+      → MayHaveTraceAwake (program b) b.chip (vectors b) (main_call b.main) (trace_of core.state)
+  traces core reached = (first b, core, starts_on_core, reached, refl)
+
+  pub never_faults_on_core {κ μ} : {claim : Claim {κ, μ}}
+      → SoundOnCore (program b) b.chip (vectors b) b.main claim
+      → (core : Core) → Reached b core
+      → ¬ MayFault (program b) b.chip (vectors b) core
+  never_faults_on_core sound core reached fault =
+      sound.never_faulted fault.2
+        (first b, fault.0, starts_on_core, then_halts reached fault.1 fault.3, fault.3)
+
+  -- ## The NMI
+  mod _
+      (no_raise : (core : Core) (threads : List Thread) (world : World)
+        → Reached b core
+        → core.state ≡ running threads world
+        → b.chip.raises (device_view world.trace) b.chip.nvic.nmi ≡ false)
+      (nmi_apart : is_line b.chip.nvic b.chip.nvic.nmi ≡ false) where
+    abbrev nmi : ℕ
+    nmi = b.chip.nvic.nmi
+
+    -- No step of a core that MIR may get to pends the NMI.
+    calm_step : (a c : Core)
+        → Reached b a
+        → a.pending nmi ≡ false
+        → CoreStep (program b) b.chip (vectors b) a c
+        → c.pending nmi ≡ false
+    calm_step a _ _ calm (runs _ threads world thread after state is_at awake went) =
+        after-step-pending b.chip a (length a.active)
+          (reply_after world.trace after (length a.active)) after nmi nmi_apart
+        ∙ calm
+    calm_step a _ reached calm (pends _ threads world line state raised) =
+        by_line (eqb nmi line) refl
+      where
+        by_line : (is_nmi : Bool) → eqb nmi line ≡ is_nmi → (pended a line).pending nmi ≡ false
+        by_line false differs = rw differs calm
+        by_line true same = absurd (false≢true (
+              sym (no_raise a threads world reached state)
+              ∙ subst (λ l. b.chip.raises (device_view world.trace) l ≡ true)
+                  (sym ((eqb-eq-true_iff nmi line).0 same)) raised))
+    calm_step a _ _ calm (enters _ threads world line handler _ _ _) = by_line (eqb nmi line) refl
+      where
+        by_line : (is_nmi : Bool)
+            → eqb nmi line ≡ is_nmi
+            → (entered b.chip a threads world line handler).pending nmi ≡ false
+        by_line false differs = rw differs calm
+        by_line true same = rw same refl
+    calm_step a _ _ calm (enters_unhandled _ _ _ _ _ _ _) = calm
+    calm_step a _ _ calm (exits _ _ _ _ _ _ _ _ _) = calm
+    calm_step a _ _ calm (pauses _) = calm
+
+    calm_from : (a c : Core)
+        → Reached b a
+        → a.pending nmi ≡ false
+        → AwakeSteps (program b) b.chip (vectors b) a c
+        → c.pending nmi ≡ false
+    calm_from a _ _ calm (no_awake_steps _) = calm
+    calm_from a c reached calm (first_awake_step {b = next} step awake rest) =
+        calm_from next c (then_awake_step reached step awake) (calm_step a next reached calm step)
+          rest
+
+    pub no_nmi_on_core : (core : Core) → Reached b core → core.pending nmi ≡ false
+    no_nmi_on_core core reached = calm_from (first b) core (no_awake_steps _) refl reached
+
+  -- ## A device's address
+  -- A device call's request is a step of the core, so its trace is the core's.
+  abbrev devices : DeviceModel
+  devices = of_machine (xmodel b.rev)
+
+  owned_on_core {κ μ} :
+      {claim : Claim {κ, μ}} {name : String} {operands : List Value}
+      (sound : SoundOnCore
+        (program b)
+        b.chip
+        (vectors b)
+        b.main
+        (without_device_faults devices claim))
+      (asks : Asks b name operands) (it : OpenCall) (after : World) (A z : ℕ) (rest : List ℕ)
+      → (program b).system_calls name ≡ chip_calls devices name
+      → start_call
+          (program b).declarations.target
+          (length asks.0.active)
+          (chip_calls devices name)
+          name operands
+          (λ n. n)
+          asks.2
+        ≡ done (it, after)
+      → it.row.exits ≡ false
+      → after.trace ≡ asks.2.trace ++ [ requested (length asks.0.active) it.request ]
+      → it.request.name ≡ name
+      → it.request.arguments ≡ A ∷ z ∷ rest
+      → is_device_access name ≡ true
+      → devices.owns A z ≡ true
+  owned_on_core {name = name} {operands = operands} sound asks it after A z rest row started ends
+        trace named arguments device =
+      let me = length asks.0.active in
+      let went = calls_platform name operands asks.3 asks.4 (λ n. n) it after (rw row started) in
+      let waiting = set asks.1 me (at_node (op (inl (on_world (await_reply it))) asks.3) asks.4) in
+      let made = cond it.row.exits (halted stopped after.trace) (running waiting after) in
+      let raw : CoreStep (program b) b.chip (vectors b) asks.0
+          (after_step b.chip asks.0 me (reply_after asks.2.trace made me) made) =
+        runs asks.0 asks.1 asks.2 _ made asks.6 asks.7 asks.8 went in
+      let step =
+        subst
+          (λ exits. CoreStep (program b) b.chip (vectors b) asks.0 (
+            after_step b.chip asks.0 me
+              (reply_after asks.2.trace
+                (cond exits (halted stopped after.trace) (running waiting after)) me)
+              (cond exits (halted stopped after.trace) (running waiting after))))
+          ends raw in
+      let has : MayHaveTraceAwake (program b) b.chip (vectors b) (main_call b.main) after.trace =
+        (first b, _, starts_on_core,
+          then_core_step asks.5 (awake_at {core = asks.0} asks.6 asks.8) step,
+          traced b.chip asks.0 me asks.2 after waiting it.request trace) in
+      ∥∥₁_elim (sound.always after.trace has) (Bool-set _ _) λ holds.
+        let clear =
+          last-request devices [] asks.2.trace me it.request (rw trace at holds.1.lower) in
+        owns-of-request devices clear.0 it.request A z rest (rw named device) arguments clear.1
+
+  pub read_owned_on_core {κ μ} : {claim : Claim {κ, μ}}
+      → SoundOnCore (program b) b.chip (vectors b) b.main (without_device_faults devices claim)
+      → (ty ty' : IntTy) (A z : ℕ) → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → is_word_or_less z ≡ true
+      → (program b).system_calls "device_read" ≡ chip_calls devices "device_read"
+      → Asks b "device_read" [ int ty (pos A), int ty' (pos z) ]
+      → (xmodel b.rev).owns A z ≡ true
+  read_owned_on_core sound ty ty' A z sized sized' word row asks =
+      owned_on_core sound asks _ _ A z [] row
+        (read-starts devices (program b).declarations.target (length asks.0.active) asks.2 ty ty' A
+          z (λ n. n) sized sized' word)
+        refl refl refl refl refl
+
+  pub write_owned_on_core {κ μ} : {claim : Claim {κ, μ}}
+      → SoundOnCore (program b) b.chip (vectors b) b.main (without_device_faults devices claim)
+      → (ty ty' ty'' : IntTy) (A z V : ℕ) → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → in_one_register ty'' ≡ true
+      → (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+      → (program b).system_calls "device_write" ≡ chip_calls devices "device_write"
+      → Asks b "device_write" [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+      → (xmodel b.rev).owns A z ≡ true
+  write_owned_on_core sound ty ty' ty'' A z V sized sized' sized'' fits row asks =
+      owned_on_core sound asks _ _ A z [ V ] row
+        (write-starts devices (program b).declarations.target (length asks.0.active) asks.2 ty ty'
+          ty'' A z V (λ n. n) sized sized' sized'' fits)
+        refl refl refl refl refl
+
+-- What the claim says of what the devices see holds of every trace of the core.
+pub of_claim_on_core {κ μ} :
+    {program : Program} {chip : Mir.Chip} {vectors : Vectors} {main : FunctionId}
+    {claim : Claim {κ, μ}}
+    → SoundOnCore program chip vectors main claim
+    → (holds : List DeviceEvent → Bool)
+    → ((events : List Event) → claim.always events → holds (device_view events) ≡ false)
+    → (trace : List Event) → MayHaveTraceAwake program chip vectors (main_call main) trace
+    → holds (device_view trace) ≡ false
+of_claim_on_core sound holds said trace ran =
+    ∥∥₁_elim (sound.always trace ran) (Bool-set _ _)
+      λ always. subst (λ v. holds v ≡ false) (view-of-calls trace) (said (calls_in trace) always)
+
+-- Part 3 for a program with handlers on the STM32H5 with its NVIC, from a verdict on the core's
+-- runs whose claim says that the H5 never raises the NMI. A handler's return with interrupts
+-- unmasked is what its MIR does, so it is a premise.
+pub core_verdict_facts {κ μ} : (rev : Revision) (m : Made) {claim : Claim {κ, μ}}
+    → StartFacts rev (h5_chip rev) m
+    → SoundOnCore m.program
+        (h5_chip rev)
+        (vectors (made_build rev (h5_chip rev) m))
+        m.main
+        (without_device_faults (of_machine (xmodel rev)) claim)
+    → ((name : String)
+        → IsKnown (made_build rev (h5_chip rev) m) (system_call name)
+        → m.program.system_calls name ≡ chip_calls (of_machine (xmodel rev)) name)
+    → ((events : List Event)
+        → claim.always events
+        → raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false)
+    → ((core : Core) (threads : List Thread) (world : World) (frame : Frame) (rest : List Frame)
+          (value : Value)
+        → Reached (made_build rev (h5_chip rev) m) core
+        → core.state ≡ running threads world
+        → core.active ≡ frame ∷ rest
+        → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+        → is_asleep world (length core.active) ≡ false
+        → is_masked world.trace ≡ false)
+    → VerdictFacts rev (h5_chip rev) m
+core_verdict_facts rev m {claim} start sound row calm returns =
+    let b = made_build rev (h5_chip rev) m in
+    let laid = start.start_code.laid in
+    let never = never_faults_on_core b laid sound in
+    let no_raise =
+      λ (core : Core) (threads : List Thread) (world : World) (reached : Reached b core)
+          (state : core.state ≡ running threads world).
+        of_claim_on_core sound (λ v. raises_of_machine (xmodel rev) v h5_nvic.nmi)
+          (λ events always. calm events always.0) world.trace
+          (subst
+            (λ s. MayHaveTraceAwake (program b) b.chip (vectors b) (main_call b.main) (trace_of s))
+            state (traces b laid core reached)) in
+    record {
+      plain_program = Start.program-plain b.setting b.main b.statics laid.no_instances;
+      on_target = laid.on_target;
+      on_nvic = refl;
+      raises = raises_of_xmodel rev;
+      never_faults = never;
+      no_nmi = no_nmi_on_core b laid no_raise refl;
+      row = row;
+      mask_args = mask_args b row never;
+      restore_args = λ operands asks.
+          let it = restore_args b row never operands asks in
+          record { ty = it.ty; m = it.m; shape = it.shape; sized = it.sized; is_bit = it.is_bit };
+      read_args = λ operands asks.
+          let it = read_args b row never operands asks in
+          let called = subst (Asks b "device_read") it.shape asks in
+          let owns =
+            read_owned_on_core b laid sound it.ty it.ty' it.A it.z it.sized it.sized' it.word
+              (row "device_read" (inr (inr (inl refl)))) called in
+          record {
+            ty = it.ty;
+            ty' = it.ty';
+            A = it.A;
+            z = it.z;
+            shape = it.shape;
+            sized = it.sized;
+            sized' = it.sized';
+            small = small_of_owns rev it.A it.z owns;
+            small' = word-small it.z it.word;
+            word = it.word;
+            away = away_of_owns rev it.A it.z owns;
+          };
+      write_args = λ operands asks.
+          let it = write_args b row never operands asks in
+          let called = subst (Asks b "device_write") it.shape asks in
+          let fits : (is_word_or_less it.z && ltb it.V (256 ^ it.z)) ≡ true =
+            rw (it.word, (ltb-eq-true_iff it.V (256 ^ it.z)).1 it.fits) refl in
+          let owns =
+            write_owned_on_core b laid sound it.ty it.ty' it.ty'' it.A it.z it.V it.sized it.sized'
+              it.sized'' fits (row "device_write" (inr (inr (inr refl)))) called in
+          record {
+            ty = it.ty;
+            ty' = it.ty';
+            ty'' = it.ty'';
+            A = it.A;
+            z = it.z;
+            V = it.V;
+            shape = it.shape;
+            sized = it.sized;
+            sized' = it.sized';
+            sized'' = it.sized'';
+            small = small_of_owns rev it.A it.z owns;
+            small' = word-small it.z it.word;
+            small'' = fits_word it.z it.V it.word it.fits;
+            word = it.word;
+            fits = it.fits;
+            away = away_of_owns rev it.A it.z owns;
+          };
+      unmasks = returns;
+    }

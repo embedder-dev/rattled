@@ -1,0 +1,55 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `start_code BASE SETTINGS` prints the start code at `BASE`: `at=` and each op's address, then
+//! where the last one ends, and `bytes=` and the bytes in hexadecimal. `SETTINGS` is
+//! `stack_top,load,data_start,data_end,bss,bss_end,main,hook,mask`. Numbers may be hexadecimal with `0x`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use link_baremetal_start::{Settings, start_code};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = match &arguments[..] {
+        [base, settings] => run(base, settings),
+        _ => Err(String::from("usage: start_code BASE SETTINGS")),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(base: &str, settings: &str) -> Result<(), String> {
+    let base = number(base)?;
+    let parsed: Result<Vec<u64>, String> = settings.split(',').map(number).collect();
+    let [stack_top, load, data_start, data_end, bss, bss_end, main, hook, mask]: [u64; 9] =
+        parsed?.try_into().map_err(|_| String::from("expected 9 settings"))?;
+    let s = Settings { stack_top, load, data_start, data_end, bss, bss_end, main, hook, mask };
+    let code = start_code(base, &s).ok_or_else(|| String::from("an op of the start code has no expansion there"))?;
+    let at: Vec<String> = code.at.iter().map(|a| format!("{a:#x}")).collect();
+    println!("at={}", at.join(","));
+    let bytes: Vec<String> = code.bytes.iter().map(|b| format!("{b:02x}")).collect();
+    println!("bytes={}", bytes.concat());
+    for p in &code.placements {
+        if p.end <= p.start {
+            return Err(String::from("an op's placement is empty"));
+        }
+    }
+    Ok(())
+}
+
+fn number(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let parsed = match text.strip_prefix("0x") {
+        Some(digits) => u64::from_str_radix(digits, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|_| format!("not a number: {text:?}"))
+}

@@ -4,6 +4,7 @@
 //! Lays types out, as `Layout.antt` does. `depth` is how deeply a type may nest.
 
 ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.layout.specs.Arch use target_of };
 ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
 ghost {
   from Rattle.layout.specs.Internal.Laying use Follows, IsAdmitted, LaysOut, WorksOut, laying, seen
@@ -28,6 +29,7 @@ ghost { from RattleLemmas.Results use IfOk, OnOk };
 ghost { from RattleUsable.Conditions use Each };
 ghost { from std.Option use some };
 
+use crate::arch::Arch;
 use crate::concrete::{Arguments, Concrete, Node};
 use crate::error::Error;
 use crate::evaluate::instantiate;
@@ -56,16 +58,17 @@ pub(crate) struct Table<'a> {
 
 impl<'a> Table<'a> {
     /// Has room for about this many terms.
-    pub(crate) fn with_capacity(terms: usize) -> Self
+    pub(crate) fn with_capacity(arch: Arch, terms: usize) -> Self
         ensures nodes { result.nodes ≡ [] }
         ensures entries { result.kept.memo.entries ≡ [] }
+        ensures arch { result.kept.memo.arch ≡ arch }
         ensures valid {
             (m : Meaning) → IsValid behind m result.kept.memo.entries result.kept.shared
         }
     {
         Table {
             nodes: Interner::with_capacity(terms.saturating_mul(3)),
-            kept: Kept::with_capacity(terms),
+            kept: Kept::with_capacity(arch, terms),
             spares: Spares::new(),
             budget: Budget::new(),
             held: Held::new(),
@@ -74,7 +77,10 @@ impl<'a> Table<'a> {
     }
 
     pub(crate) fn clear(&mut self)
-        ensures { (m : Meaning) → IsValid behind m self.new.kept.memo.entries self.new.kept.shared }
+        ensures valid {
+            (m : Meaning) → IsValid behind m self.new.kept.memo.entries self.new.kept.shared
+        }
+        ensures arch { self.new.kept.memo.arch ≡ self.old.kept.memo.arch }
     {
         self.budget = Budget::new();
         self.nodes.clear();
@@ -101,6 +107,7 @@ impl<'a> Table<'a> {
         ensures places { KeepPlaces self.old.kept.shared self.new.kept.shared }
         ensures kept { OnOk result (IsScalarOrKept self.new.kept.memo ty) }
         ensures size { IfOk result λ it. size_for self.new.kept.memo ty ≡ Some it.layout.size }
+        ensures arch { self.new.kept.memo.arch ≡ self.old.kept.memo.arch }
     {
         let max_depth = max_type_depth(items);
         self.lay_out(items, ty, max_depth as u64 + 1)
@@ -230,7 +237,8 @@ impl<'a> Table<'a> {
         };
 
         let count = self.nodes.count(arguments);
-        if let Some(measured) = found.shared_layout(count, depth) {
+        let arch = self.arch();
+        if let Some(measured) = found.shared_layout(arch, count, depth) {
             let place = self.kept.borrow(found);
             return Ok(Progress::Made(Entry {
                 ty,
@@ -278,9 +286,10 @@ impl<'a> Table<'a> {
                 result
         }
     {
+        let arch = self.arch();
         let spare = self.spares.take_environment();
         let arguments = self.nodes.unpack(arguments, spare);
-        let environment = instantiate(items, &mut self.nodes, &definition.generics, arguments)?;
+        let environment = instantiate(arch, items, &mut self.nodes, &definition.generics, arguments)?;
         Instance::start(
             ty,
             depth,
@@ -299,7 +308,7 @@ impl<'a> Table<'a> {
         outcome: Result<Measured, Error>,
     ) -> Result<Progress<'b>, Error>
         requires shallow { IsShallow waiting }
-        requires within { IfOk outcome (IsWithin waiting.depth waiting.held) }
+        requires within { IfOk outcome (IsWithin (target_of self.old.kept.memo.arch) waiting.depth waiting.held) }
         ensures resumes { Resumes self.old.kept.memo waiting outcome result }
         ensures nodes { self.new.nodes ≡ self.old.nodes }
         ensures kept { self.new.kept ≡ self.old.kept }
@@ -330,6 +339,13 @@ impl<'a> Table<'a> {
         progress
     }
 
+    #[inline]
+    pub(crate) fn arch(&self) -> Arch
+        ensures { result ≡ self.now.kept.memo.arch }
+    {
+        self.kept.memo().arch
+    }
+
     /// Lays out a type at unknown arguments.
     #[partial]
     pub(crate) fn lay_out_generic<S: Lookup<'a>>(
@@ -339,9 +355,11 @@ impl<'a> Table<'a> {
         definition: TypeDefinition<'_>,
     ) -> Result<(Concrete, Measured), Error>
         ensures acyclic { OnOk result (IsAcyclic self.new.nodes) }
+        ensures arch { self.new.kept.memo.arch ≡ self.old.kept.memo.arch }
         ensures root {
             steps.Step S-Lookup.source items.old items.new self.old.nodes self.new.nodes λ m.
-              IsValid behind m self.old.kept.memo.entries self.old.kept.shared
+              m.arch ≡ self.old.kept.memo.arch
+              → IsValid behind m self.old.kept.memo.entries self.old.kept.shared
               → m.program.types id ≡ some (type_definition_of definition)
               → IfOk result λ root.
                 Each (IsRight m) self.new.kept.memo.entries

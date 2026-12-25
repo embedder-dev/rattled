@@ -1,0 +1,219 @@
+-- The core's rules on a made-up chip with 32 lines, 4 priority bits and only an NVIC: which writes
+-- enable, prioritize and pend a line, which line may preempt which context, and what a handler and
+-- the context it preempts see of each other's accesses.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.String use String
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use device_view
+from RattleDenotation.Operations use Invocation, Request, call, plain
+from RattleDenotation.Platform use Event, Exchange, replied
+from RattleIntegers.Integer use pos
+from RattleInterrupts.Core use Chip, Core, Frame, entered, exited, may_take_in, pended, replied_to
+from RattleInterrupts.Nvic use
+    NvicConfig, configured, icer, icpr, ipr, is_enabled, iser, nmi_level, nvic_machine,
+    pending_from, preempts, priority, stir, thread_level
+from RattleLanguage.Bytes use number_bytes
+from RattleLanguage.MemoryOp use allocate_stack, load, store
+from RattleLanguage.Syntax use unit
+from RattleLanguage.Target use little_endian, thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use halted, running
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMemory.Memory use pointer_into
+from RattleMemory.Result use Result, done, undefined, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev config : NvicConfig
+config = record { lines = 32; priority_bits = 4; nmi = 65536 }
+
+-- Line 5's device may always assert it.
+abbrev chip : Chip
+chip = record {
+  model = of_machine (nvic_machine config);
+  raises = λ _ line. eqb line 5;
+  nvic = config;
+}
+
+abbrev exchange : String → List ℕ → Exchange
+exchange name arguments = record {
+  request = record { name = name; arguments = arguments; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+abbrev writes : (address size value : ℕ) → Event
+writes address size value = replied 0 (exchange "device_write" [ address, size, value ])
+
+abbrev masks : Event
+masks = replied 0 (exchange "mask_interrupts" [])
+
+-- ---- Enabling, priorities and pending
+
+enabling :
+    [
+      is_enabled config [] 3,
+      is_enabled config (device_view [ writes iser 4 8 ]) 3,
+      is_enabled config (device_view [ writes iser 4 8, writes icer 4 8 ]) 3,
+      is_enabled config (device_view [ writes iser 4 8 ]) 4,
+      -- Line 32 is in ISER1, and this chip has no such line.
+      is_enabled config (device_view [ writes (iser + 4) 4 1 ]) 32,
+    ]
+    ≡ [ false, true, false, false, false ]
+enabling = refl
+
+-- A byte of IPR per line, of which only the high 4 bits are implemented.
+priorities :
+    [ priority config [] 3, priority config (device_view [ writes (ipr + 3) 1 87 ]) 3,
+      priority config (device_view [ writes ipr 4 1076895760 ]) 2,
+      priority config (device_view [ writes ipr 4 1076895760 ]) 3 ]
+    ≡ [ 0, 80, 48, 64 ]
+priorities = refl
+
+-- STIR and ISPR pend a line, ICPR clears it.
+pending :
+    let nothing = λ (_ : ℕ). false in
+    [ pending_from config nothing (device_view [ writes stir 4 3 ]) 3,
+      pending_from config nothing (device_view [ writes stir 4 3, writes icpr 4 8 ]) 3,
+      pending_from config nothing (device_view [ writes stir 4 3 ]) 4 ]
+    ≡ [ true, false, false ]
+pending = refl
+
+-- ---- Which line may preempt
+
+levels :
+    [ preempts (configured 32) thread_level, preempts (configured 32) (configured 64),
+      preempts (configured 64) (configured 64), preempts (configured 64) (configured 32),
+      preempts nmi_level (configured 0), preempts nmi_level nmi_level,
+      preempts thread_level thread_level ]
+    ≡ [ true, true, false, false, true, false, false ]
+levels = refl
+
+abbrev world_after : List Event → World
+world_after trace = record { memory = []; history = empty_history; sleepers = []; trace = trace }
+
+abbrev core_with : List Event → List Frame → (ℕ → Bool) → Core
+core_with trace active pending = record {
+  state = running [] (world_after trace);
+  active = active;
+  pending = pending;
+  released = [];
+  completed = [];
+}
+
+abbrev takes : List Event → List Frame → (pending : ℕ → Bool) (line : ℕ) → Bool
+takes trace active pending line =
+    may_take_in chip (world_after trace) (core_with trace active pending) line
+
+abbrev only : ℕ → ℕ → Bool
+only line other = eqb other line
+
+-- Line 3 at priority 0x40 and line 4 at 0x20, both enabled.
+abbrev set_up : List Event
+set_up = [ writes iser 4 24, writes (ipr + 3) 1 64, writes (ipr + 4) 1 32 ]
+
+abbrev in_handler : (line priority : ℕ) → Frame
+in_handler line priority = record { line = line; level = configured priority }
+
+preemption :
+    [
+      takes set_up [] (only 3) 3,
+      -- Not pending, or not enabled.
+      takes set_up [] (only 4) 3,
+      takes [] [] (only 3) 3,
+      -- PRIMASK holds every line but the NMI.
+      takes (set_up ++ [ masks ]) [] (only 3) 3,
+      takes [ masks ] [] (only 65536) 65536,
+      -- A higher priority preempts, the same or a lower one waits.
+      takes set_up [ in_handler 3 64 ] (only 4) 4,
+      takes set_up [ in_handler 4 32 ] (only 3) 3,
+      takes set_up [ in_handler 9 64 ] (only 3) 3,
+      -- An active line doesn't start again, though it is pending once more.
+      takes set_up [ in_handler 4 32, in_handler 3 64 ] (only 4) 4,
+    ]
+    ≡ [ true, false, false, false, true, true, false, false, false ]
+preemption = refl
+
+-- A device asserting line 5 pends it.
+pends_five : (pended (core_with [] [] λ _. false) 5).pending 5 ≡ true
+pends_five = refl
+
+-- ---- What contexts see of each other
+
+abbrev Access : Type 0
+Access = (context : ℕ) → World → Result World
+
+abbrev doing : (request : Request) → RequestChoice request → Access
+doing request choice me w = perform thumbv8m_main me request choice w >>= λ reply. done reply.1
+
+abbrev p : Pointer
+p = pointer_into 0 4096
+
+abbrev stores : Access
+stores = doing (plain (store p 4 4 (number_bytes little_endian 4 1 no_provenance))) tt
+
+abbrev loads : Access
+loads = doing (plain (load p 4 4)) tt
+
+abbrev handler : Invocation
+handler = call (record { id = 1; generic_args = [] }) [] (scalar unit)
+
+abbrev on : Core → Result World
+on core = elim core.state [ running _ world ↦ done world | halted _ _ ↦ undefined ]
+
+abbrev world_of : Result World → World
+world_of (done world) = world
+world_of _ = world_after []
+
+abbrev core_on : World → Core
+core_on world = record {
+  state = running [] world;
+  active = [];
+  pending = λ _. false;
+  released = [];
+  completed = [];
+}
+
+-- `main` takes a word and stores to it.
+abbrev stored : World
+stored = world_of (done (world_after []) >>= doing (plain (allocate_stack 4 4)) 4096 0 >>= stores 0)
+
+abbrev starts_handler : Core → Core
+starts_handler core = elim core.state [
+  | running threads world ↦ entered chip core threads world 5 handler
+  | halted _ _ ↦ core
+]
+
+abbrev races : Result World → Bool
+races (done _) = false
+races _ = true
+
+abbrev restored : Core → Core
+restored core = replied_to chip core 0 (exchange "restore_interrupts" [ 0 ]) core.state
+
+abbrev masked : Core → Core
+masked core = replied_to chip core 0 (exchange "mask_interrupts" []) core.state
+
+-- The handler reads `main`'s store: a race, unless `main` unmasked interrupts after it.
+handler_sees_a_release :
+    [ races (on (starts_handler (core_on stored)) >>= loads 1),
+      races (on (starts_handler (restored (core_on stored))) >>= loads 1) ]
+    ≡ [ true, false ]
+handler_sees_a_release = refl
+
+-- The handler stores and returns. `main` reading it races, unless it masks interrupts first.
+abbrev after_handler : Core
+after_handler =
+    let started = starts_handler (restored (core_on stored)) in
+    let ran = world_of (on started >>= stores 1) in
+    exited (record started { state = running [] ran }) ran []
+
+main_sees_a_return :
+    [ races (on after_handler >>= loads 0), races (on (masked after_handler) >>= loads 0) ]
+    ≡ [ true, false ]
+main_sees_a_return = refl

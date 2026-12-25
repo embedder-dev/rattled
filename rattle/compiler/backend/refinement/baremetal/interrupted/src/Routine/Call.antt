@@ -1,0 +1,200 @@
+-- The four calls that a bare-metal program makes of the runtime's routines, as data: an activity
+-- is a `Type 0`, so it can hold which routine runs and with what, but not what the routine may do.
+-- That comes from here.
+
+use ChipThumb.Memory.{readable_mem}
+use ChipThumb.Nvic.{xmodel}
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use mask_row, restore_row
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use is_word_or_less, read_row, write_row
+from RattleBaremetalH5.Interrupts use restores
+from RattleBaremetalH5.Script use Called
+from RattleBaremetalPreempted.Follows use Acts, Follows, Keeps
+from RattleBaremetalPreempted.Replies use mask_request, read_request, restore_request, write_request
+from RattleBaremetalPreempted.Routines use
+    Answered, MaskActs, ReadActs, RestoreActs, WriteActs, mask-follows, read-follows,
+    restore-follows, write-follows
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use mask_insts, restore_insts
+from RattleCoreMachine.Machine use bytes_of
+from RattleCoreMachine.Ops use word32
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Values use IsWordSized
+from RattleDenotation.Platform use OpenCall, SystemCall, SystemRequest
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use IntTy, i32
+from RattleLanguage.Value use Value, from_bits, int
+use RattleThumb.Inst as T
+from RattleThumb.RoundTrip use lies_at
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.State use Registers, value
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+pub data Call : Type 0 where
+  masks : Call
+  restores_to : (ty : IntTy) (m : ℕ) → Call
+  reads : (ty ty' : IntTy) (A z : ℕ) → Call
+  writes : (ty ty' ty'' : IntTy) (A z V : ℕ) → Call
+
+abbrev pub name_of : Call → String
+name_of masks = "mask_interrupts"
+name_of (restores_to _ _) = "restore_interrupts"
+name_of (reads _ _ _ _) = "device_read"
+name_of (writes _ _ _ _ _ _) = "device_write"
+
+abbrev pub operands_of : Call → List Value
+operands_of masks = []
+operands_of (restores_to ty m) = [ int ty (pos m) ]
+operands_of (reads ty ty' A z) = [ int ty (pos A), int ty' (pos z) ]
+operands_of (writes ty ty' ty'' A z V) = [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+
+-- What the routines ask of the operands.
+abbrev pub IsFit : Call → Type 0
+IsFit masks = Unit
+IsFit (restores_to ty m) = IsWordSized word32 ty × (leb m 1 ≡ true)
+IsFit (reads ty ty' A z) =
+    IsWordSized word32 ty
+    × IsWordSized word32 ty'
+    × (A < 4294967296)
+    × (z < 4294967296)
+    × (is_word_or_less z ≡ true)
+    × (readable_mem A ≡ false)
+IsFit (writes ty ty' ty'' A z V) =
+    IsWordSized word32 ty
+    × IsWordSized word32 ty'
+    × IsWordSized word32 ty''
+    × (A < 4294967296)
+    × (z < 4294967296)
+    × (V < 4294967296)
+    × (is_word_or_less z ≡ true)
+    × (V < 256 ^ z)
+    × (readable_mem A ≡ false)
+
+-- ## The routine
+
+-- Its code's bytes, and its words of the caller's frame: the link, the arguments and the result.
+abbrev pub size_of : Call → ℕ
+size_of masks = 24
+size_of (restores_to _ _) = 30
+size_of (reads _ _ _ _) = 70
+size_of (writes _ _ _ _ _ _) = 86
+
+-- The words below the result's, which is the frame's last.
+abbrev pub words_below : Call → ℕ
+words_below masks = 1
+words_below (restores_to _ _) = 2
+words_below (reads _ _ _ _) = 3
+words_below (writes _ _ _ _ _ _) = 4
+
+pub link-below : (call : Call) → 1 ≤ words_below call
+link-below masks = omega
+link-below (restores_to _ _) = omega
+link-below (reads _ _ _ _) = omega
+link-below (writes _ _ _ _ _ _) = omega
+
+abbrev pub words_of : Call → ℕ
+words_of call = words_below call + 1
+
+abbrev pub code_of : Call → List ℕ
+code_of masks = bytes_of thumb mask_insts
+code_of (restores_to _ _) = bytes_of thumb restore_insts
+code_of (reads _ _ _ _) = bytes_of thumb read_insts
+code_of (writes _ _ _ _ _ _) = bytes_of thumb write_insts
+
+-- The arguments' words hold the operands.
+abbrev pub IsPassed : Cpu Registers → Call → Type 0
+IsPassed before masks = Unit
+IsPassed before (restores_to _ m) = W.read before.bytes (value before.registers T.sp + 4) 4 ≡ m
+IsPassed before (reads _ _ A z) =
+    (W.read before.bytes (value before.registers T.sp + 4) 4 ≡ A)
+    × (W.read before.bytes (value before.registers T.sp + 8) 4 ≡ z)
+IsPassed before (writes _ _ _ A z V) =
+    (W.read before.bytes (value before.registers T.sp + 4) 4 ≡ A)
+    × (W.read before.bytes (value before.registers T.sp + 8) 4 ≡ z)
+    × (W.read before.bytes (value before.registers T.sp + 12) 4 ≡ V)
+
+abbrev pub MayAct : Cpu Registers → Call → Acts
+MayAct before masks = MaskActs before
+MayAct before (restores_to _ _) = RestoreActs (restores before)
+MayAct before (reads _ _ A z) = ReadActs before A z
+MayAct before (writes _ _ _ A z V) = WriteActs before A z V
+
+-- PRIMASK once the routine has returned.
+abbrev pub mask_after : Cpu Registers → Call → Bool
+mask_after _ masks = true
+mask_after before (restores_to _ _) = restores before
+mask_after before _ = before.registers.primask
+
+abbrev pub HasAnswered : Cpu Registers → Call → ℕ → Cpu Registers → Type 0
+HasAnswered before call v after =
+    Answered before (4 * words_below call) (mask_after before call) v after
+
+-- The word that the routine answers.
+abbrev pub IsAnswer : Cpu Registers → Call → ℕ → Type 0
+IsAnswer before masks v = v ≡ E.bit before.registers.primask
+IsAnswer _ (restores_to _ _) v = v ≡ 0
+IsAnswer _ (reads _ _ _ z) v = v < 256 ^ z
+IsAnswer _ (writes _ _ _ _ _ _) v = v ≡ 0
+
+pub answers :
+    (before : Cpu Registers) (call : Call) (v : ℕ) (accesses : List DeviceEvent) (masked : Bool)
+    → MayAct before call v accesses masked
+    → IsAnswer before call v
+answers before masks v accesses masked may = may.1
+answers before (restores_to _ _) v accesses masked may = may.1
+answers before (reads _ _ _ _) v accesses masked may = may.0
+answers before (writes _ _ _ _ _ _) v accesses masked may = may.1
+
+pub call-follows :
+    (rev : Revision) (before : Cpu Registers) {low : ℕ} {kept : ℕ → Bool} (call : Call)
+    → IsFit call
+    → IsPassed before call
+    → Called before (size_of call) (words_of call)
+    → Keeps before (size_of call) (words_of call) low kept
+    → lies_at before.bytes before.registers.pc (code_of call)
+    → Follows rev before
+        (size_of call)
+        (words_of call)
+        low kept
+        (MayAct before call)
+        (HasAnswered before call)
+        none before
+call-follows rev before masks _ _ called keeps here = mask-follows rev before called keeps here
+call-follows rev before (restores_to _ _) _ _ called keeps here =
+    restore-follows rev before called keeps here
+call-follows rev before (reads _ _ A z) fit passed called keeps here =
+    read-follows rev before A z passed.0 passed.1 fit.4 fit.5 called keeps here
+call-follows rev before (writes _ _ _ A z V) fit passed called keeps here =
+    write-follows rev before A z passed.0 passed.1 fit.6 fit.8 V passed.2 fit.7 called keeps here
+
+-- ## MIR's side
+
+-- MIR's answer, of a word that the routine answers.
+abbrev pub result_of : Call → ℕ → ℤ
+result_of (reads _ _ _ _) v = from_bits i32 v
+result_of _ v = pos v
+
+abbrev pub request_of : Call → SystemRequest
+request_of masks = mask_request
+request_of (restores_to _ m) = restore_request m
+request_of (reads _ _ A z) = read_request A z
+request_of (writes _ _ _ A z V) = write_request A z V
+
+abbrev pub row_of : Revision → Call → SystemCall
+row_of _ masks = mask_row
+row_of _ (restores_to _ _) = restore_row
+row_of rev (reads _ _ _ _) = read_row (of_machine (xmodel rev))
+row_of rev (writes _ _ _ _ _ _) = write_row (of_machine (xmodel rev))
+
+abbrev pub open_call : Revision → Call → OpenCall
+open_call rev call = record { row = row_of rev call; request = request_of call; filled = [] }

@@ -1,0 +1,125 @@
+//! Demo moment (b): a hand-written model of the STM32H563's PWR and FLASH, as the clock setup sees
+//! them, with ES0565 erratum 2.2.18 as extra behaviour on revisions A and Z. The model is the
+//! contract of the `Power` trait. It is written by hand for the demo, and only tested against
+//! silicon; phase 2's chip model replaces it.
+
+#![total]
+
+/// The silicon revisions of ES0565, by REV_ID: A 0x1000, Z 0x1001, X 0x1007, W 0x100F.
+#[derive(Clone, Copy)]
+pub enum Revision {
+    A,
+    Z,
+    X,
+    W,
+}
+
+/// PWR_VOSCR.VOS (bits 5:4): 0b00 VOS3 (at reset), 0b01 VOS2, 0b10 VOS1, 0b11 VOS0.
+#[derive(Clone, Copy)]
+pub enum Vos {
+    Vos3,
+    Vos2,
+    Vos1,
+    Vos0,
+}
+
+/// What the code that changes PWR and the clocks may do. Each method runs from flash unless the
+/// code has jumped to SRAM.
+pub trait Power {
+    ghost revision: { Self → types.Revision };
+    ghost vos: { Self → types.Vos };
+    ghost in_sram: { Self → Bool };
+
+    /// Writes PWR_VOSCR.VOS and polls PWR_VOSSR.VOSRDY until it is 1.
+    fn set_vos(&mut self, level: Vos)
+        requires { specs.MaySwitch (revision self.old) (in_sram self.old) (vos self.old) level }
+        ensures {
+            (vos self.new ≡ level) × (revision self.new ≡ revision self.old) × (in_sram self.new ≡ in_sram self.old)
+        };
+
+    /// Sets the system clock, raising FLASH_ACR.LATENCY first as RM0481 asks.
+    fn set_sysclk(&mut self, mhz: u32)
+        requires { specs.MayFetch (revision self.old) (in_sram self.old) (vos self.old) × (mhz ≤ specs.max_mhz (vos self.old)) }
+        ensures {
+            (vos self.new ≡ vos self.old) × (revision self.new ≡ revision self.old) × (in_sram self.new ≡ in_sram self.old)
+        };
+
+    /// Continues in a routine that was copied to SRAM.
+    fn jump_to_sram(&mut self)
+        requires { specs.MayFetch (revision self.old) (in_sram self.old) (vos self.old) }
+        ensures { (in_sram self.new ≡ true) × (vos self.new ≡ vos self.old) × (revision self.new ≡ revision self.old) };
+
+    /// Returns to code in flash.
+    fn jump_to_flash(&mut self)
+        requires { specs.MayFetch (revision self.old) false (vos self.old) }
+        ensures { (in_sram self.new ≡ false) × (vos self.new ≡ vos self.old) × (revision self.new ≡ revision self.old) };
+}
+
+/// While this exists, code runs from SRAM. It has no `Drop`, so it is linear: whoever jumps to SRAM
+/// has to hand it back to `leave_sram`, and so return to flash where the model allows it.
+pub struct InSram {
+    _sram: u8,
+}
+
+pub fn enter_sram<P: Power>(chip: &mut P) -> InSram
+    requires { specs.MayFetch (P-Power.revision chip.old) (P-Power.in_sram chip.old) (P-Power.vos chip.old) }
+    ensures {
+        (P-Power.in_sram chip.new ≡ true) × (P-Power.vos chip.new ≡ P-Power.vos chip.old)
+        × (P-Power.revision chip.new ≡ P-Power.revision chip.old)
+    }
+{
+    chip.jump_to_sram();
+    InSram { _sram: 0 }
+}
+
+pub fn leave_sram<P: Power>(chip: &mut P, token: InSram)
+    requires { specs.MayFetch (P-Power.revision chip.old) false (P-Power.vos chip.old) }
+    ensures {
+        (P-Power.in_sram chip.new ≡ false) × (P-Power.vos chip.new ≡ P-Power.vos chip.old)
+        × (P-Power.revision chip.new ≡ P-Power.revision chip.old)
+    }
+{
+    let InSram { _sram } = token;
+    chip.jump_to_flash();
+}
+
+/// A register file that implements the model on the host, for tests. It records what the code did
+/// and does nothing else.
+#[derive(Clone, Copy)]
+pub struct Sim {
+    pub revision: Revision,
+    pub vos: Vos,
+    pub in_sram: bool,
+    pub mhz: u32,
+}
+
+impl Sim {
+    /// The state after reset: VOS3, running from flash at 32 MHz (HSI / 2).
+    pub fn reset(revision: Revision) -> Sim
+        ensures { (result.revision ≡ revision) × (result.vos ≡ types.Vos3) × (result.in_sram ≡ false) }
+    {
+        Sim { revision, vos: Vos::Vos3, in_sram: false, mhz: 32 }
+    }
+}
+
+impl Power for Sim {
+    ghost revision = { λ it. it.revision };
+    ghost vos = { λ it. it.vos };
+    ghost in_sram = { λ it. it.in_sram };
+
+    fn set_vos(&mut self, level: Vos) {
+        self.vos = level;
+    }
+
+    fn set_sysclk(&mut self, mhz: u32) {
+        self.mhz = mhz;
+    }
+
+    fn jump_to_sram(&mut self) {
+        self.in_sram = true;
+    }
+
+    fn jump_to_flash(&mut self) {
+        self.in_sram = false;
+    }
+}

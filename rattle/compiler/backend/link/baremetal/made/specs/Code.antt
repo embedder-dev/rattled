@@ -1,0 +1,644 @@
+-- What `assemble`'s image gives of `CodeGiven`: the generated code on any stack (from the laid-out
+-- program, with what flash holds), the stack check's needs, the routines that the image enters and
+-- the four routines' bytes after the start code. MIR's side (`MirGiven`) is given.
+
+from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String, compare
+from Rattle.cm_backend.specs.Compiled use Compiled, pointed_in
+from Rattle.cm_backend.specs.Listing use service_name
+from Rattle.cm_backend.specs.Meaning use word_of
+from Rattle.cm_backend.types use frame-Word as Word, listing-Op as Op, listing-Service as Service
+from Rattle.cm_program.specs.Image use context_at
+from Rattle.cm_program.specs.Lemmas.Pointed use pointed-at, pointed-from
+from Rattle.cm_program.specs.Lemmas.Stack use index_of-at, index_of-cons
+from Rattle.cm_program.specs.Program use link_of
+from Rattle.cm_program.specs.Stack use bump, entry_of as entry_in, frames_of, ids, index_of, rank_of
+from Rattle.cm_program.types use program-Item as Item, stack-Entry as Entry
+from Rattle.cm_program_thumb.specs use
+    entry_at, is_barred, mask_code, read_code, restore_code, routines_at, routines_code, service_at,
+    static_at, write_code
+use Rattle.cm_program_thumb.specs.Lemmas.Given as G
+from Rattle.cm_program_thumb.specs.Lemmas.Image use Loads
+from Rattle.cm_program_thumb.specs.Lemmas.Routines use
+    mask-code, read-code, restore-code, write-code
+from Rattle.cm_program_thumb.types use ops-Routines as Routines, ops-StaticPlace as StaticPlace
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.link_baremetal.specs use read_only, resized
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Assembles use
+    Assembles, PlacesFit, base_of, code_part, hook_bytes, is_pointable
+from Rattle.link_baremetal_made.specs.Lines use table, veneers_of
+from Rattle.link_baremetal_made.specs.Made use
+    call_entry, entry_of, flash_of, function_entry, made_of, pick
+from Rattle.link_baremetal_made.types use Assembled, Statics
+from Rattle.link_baremetal_start.types use Settings
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalMade.Made use CodeGiven, Known, Lies, Made, image_of, setting_of
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use mask_insts, restore_insts
+from RattleBaremetalStack.Frames use Covers, ListsCallers, contains, fits-sound, need
+from RattleCoreMachine.Machine use bytes_of
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Host
+from RattleDenotation.Context use concrete
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use
+    Routine, function, map_pages, overflow, panic, remap_pages, spawn, system_call, unmap_pages,
+    wait, wake
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleMemory.Memory use Memory
+from RattleThumb.RoundTrip use lies_at
+from RattleThumbMachine.Step use code_bytes
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-append, length-replicate,
+    length-take, replicate, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, get_or as option_or, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- ## Lists
+
+get-append : (xs ys : List ℕ) (j : ℕ) → j < length xs → get_elem? (xs ++ ys) j ≡ get_elem? xs j
+unfolding get_elem? length
+get-append [] ys j below = absurd omega
+get-append (x ∷ xs) ys zero below = refl
+get-append (x ∷ xs) ys (suc j) below = get-append xs ys j omega
+
+get-after : (xs ys : List ℕ) (j : ℕ) → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
+unfolding get_elem? length
+get-after [] ys j = ap (get_elem? ys) omega
+get-after (x ∷ xs) ys j =
+    rw (let step : length (x ∷ xs) + j ≡ suc (length xs + j) = omega in step) (get-after xs ys j)
+
+get-at : (xs ys : List ℕ) (i j : ℕ) → i ≡ length xs + j → get_elem? (xs ++ ys) i ≡ get_elem? ys j
+get-at xs ys i j is = rw is (get-after xs ys j)
+
+get-take : (n : ℕ) (xs : List ℕ) (j : ℕ) → j < n → get_elem? (take n xs) j ≡ get_elem? xs j
+unfolding get_elem? take
+get-take zero xs j below = absurd omega
+get-take (suc n) [] j below = refl
+get-take (suc n) (x ∷ xs) zero below = refl
+get-take (suc n) (x ∷ xs) (suc j) below = get-take n xs j omega
+
+resized-length : (xs : List ℕ) (n : ℕ) → length (resized xs n) ≡ n
+resized-length xs n = grind (length-append, length-take, length-replicate)
+
+resized-get :
+    (xs : List ℕ) (n j : ℕ) → j < n → j < length xs → get_elem? (resized xs n) j ≡ get_elem? xs j
+resized-get xs n j below_n below =
+    get-append (take n xs) (replicate (n - length xs) 0) j
+      (grind only (length-take, below_n, below))
+    ∙ get-take n xs j below_n
+
+le-length : (n : ℕ) → length (little_endian 4 n) ≡ 4
+le-length n = refl
+
+pub table-length : (n : ℕ) (entry : ℕ → ℕ) → length (table n entry) ≡ 4 * n
+unfolding table
+table-length zero _ = refl
+table-length (suc n) entry = grind (length-append, table-length n entry)
+
+-- Each listed static's place is below 2^32, and so is 0.
+static_at-fits :
+    (places : List StaticPlace) (id : ℕ) → PlacesFit places → static_at places id < 4294967296
+unfolding static_at get_elem?
+static_at-fits [] id fit = omega
+static_at-fits (place ∷ rest) id fit =
+    let here = fit 0 place refl in
+    let later = static_at-fits rest id λ j p found. fit (suc j) p found in
+    elim (eqb place.id id) as (λ b. cond b place.address (static_at rest id) < 4294967296) [
+      | true ↦ here
+      | false ↦ later
+    ]
+
+-- An id that isn't among the entries' has no index.
+index_of-missing :
+    (entries : List Entry) (id : ℕ) → contains (ids entries) id ≡ false → index_of entries id ≡ none
+unfolding contains
+index_of-missing [] id missing = refl
+index_of-missing (e ∷ es) id missing =
+    let apart : eqb e.id id ≡ false = grind only missing in
+    let rest : index_of es id ≡ none = index_of-missing es id (grind only missing) in
+    rw (apart, rest) refl
+
+pub lists-callers :
+    (link : ℕ) (entries : List Entry) → ListsCallers (frames_of link entries) (ids entries)
+lists-callers link entries f missing = rw (index_of-missing entries f missing) refl
+
+-- ## The system calls' names
+
+picked : (o : Ordering) (hit next : Option ℕ) (entry : ℕ)
+    → pick o hit next ≡ some entry
+    → (o ≡ Ordering.eq) ⊎ (next ≡ some entry)
+picked Ordering.eq hit next entry found = inl refl
+picked Ordering.lt hit next entry found = inr found
+picked Ordering.gt hit next entry found = inr found
+
+call-known : (r : Routines) (name : String) (entry : ℕ)
+    → call_entry r name ≡ some entry
+    → Known (system_call name)
+call-known r name entry found = elim (picked _ _ _ entry found) [
+  | inl a ↦ inl (path_by_compare name "mask_interrupts" a)
+  | inr found ↦ elim (picked _ _ _ entry found) [
+    | inl b ↦ inr (inl (path_by_compare name "restore_interrupts" b))
+    | inr found ↦ elim (picked _ _ _ entry found) [
+      | inl c ↦ inr (inr (inl (path_by_compare name "device_read" c)))
+      | inr found ↦ elim (picked _ _ _ entry found) [
+        | inl d ↦ inr (inr (inr (path_by_compare name "device_write" d)))
+        | inr found ↦ absurd (cc only found)
+      ]
+    ]
+  ]
+]
+
+-- ## What flash holds
+
+mod _ (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ)) (chip : Chip)
+    (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled)
+    (a : Assembles word items main handlers chip settings statics stack it) where
+  abbrev rom : List ℕ
+  rom = read_only it.image ++ it.image.parts.«data»
+
+  -- Before `.rodata`, flash holds the stack pointer, the vectors and `.text`.
+  rom-head : (i : ℕ)
+      → i < 4 + length it.image.parts.vectors + length it.image.parts.text
+      → get_elem? rom i
+        ≡ get_elem?
+            (little_endian 4 it.image.stack_top ++ it.image.parts.vectors ++ it.image.parts.text)
+            i
+  rom-head i below =
+      let head =
+        little_endian 4 it.image.stack_top ++ it.image.parts.vectors ++ it.image.parts.text in
+      let head_length : length head
+          ≡ 4 + length it.image.parts.vectors + length it.image.parts.text =
+        grind length-append in
+      let middle = resized head (it.image.rodata - it.image.flash) ++ it.image.parts.rodata in
+      let middle_length : length middle
+          ≡ it.image.rodata - it.image.flash + length it.image.parts.rodata =
+        length-append _ it.image.parts.rodata
+        ∙ ap (λ x. x + length it.image.parts.rodata) (resized-length head _) in
+      let in_head : i < it.image.rodata - it.image.flash =
+        omega only (below, a.after_vectors, a.after_text) in
+      get-append (read_only it.image) it.image.parts.«data» i (
+        omega only (resized-length middle (it.image.load - it.image.flash), in_head, a.after_rodata,
+          a.after_text, a.after_vectors, below))
+      ∙ resized-get middle (it.image.load - it.image.flash) i (omega only (in_head, a.after_rodata))
+          (omega only (middle_length, in_head))
+      ∙ get-append (resized head (it.image.rodata - it.image.flash)) it.image.parts.rodata i
+          (omega only (resized-length head (it.image.rodata - it.image.flash), in_head))
+      ∙ resized-get head (it.image.rodata - it.image.flash) i in_head
+          (omega only (head_length, below))
+
+  -- The vector table's bytes, after the stack pointer.
+  pub vectors-flashed : (j : ℕ)
+      → j < length it.image.parts.vectors
+      → flash_of it (it.image.flash + 4 + j) ≡ get_elem? it.image.parts.vectors j
+  vectors-flashed j below =
+      let at : leb it.image.flash (it.image.flash + 4 + j) ≡ true = grind in
+      let index : it.image.flash + 4 + j - it.image.flash ≡ 4 + j = omega in
+      rw (at, index)
+        (rom-head (4 + j) (omega only below)
+          ∙ get-at (little_endian 4 it.image.stack_top)
+              (it.image.parts.vectors ++ it.image.parts.text) _ j
+              (omega only (le-length it.image.stack_top))
+          ∙ get-append it.image.parts.vectors it.image.parts.text j below)
+
+  -- `.text`'s bytes, at their addresses.
+  pub text-flashed : (j : ℕ)
+      → j < length it.image.parts.text
+      → flash_of it (it.image.text + j) ≡ get_elem? it.image.parts.text j
+  text-flashed j below =
+      let at : leb it.image.flash (it.image.text + j) ≡ true = grind only a.after_vectors in
+      let index : it.image.text + j - it.image.flash ≡ 4 + length it.image.parts.vectors + j =
+        omega only a.after_vectors in
+      rw (at, index)
+        (rom-head (4 + length it.image.parts.vectors + j) omega
+          ∙ get-at (little_endian 4 it.image.stack_top)
+              (it.image.parts.vectors ++ it.image.parts.text) _ (length it.image.parts.vectors + j)
+              (omega only (le-length it.image.stack_top))
+          ∙ get-after it.image.parts.vectors it.image.parts.text j)
+
+  -- `.text` starts at `base_of chip`, after the vector table.
+  pub text-at : it.image.text ≡ base_of chip
+  text-at =
+      let vectors : length it.image.parts.vectors ≡ 4 * chip.vectors =
+        ap length a.vectors_is ∙ table-length chip.vectors _ in
+      omega only (a.after_vectors, a.at_flash, vectors)
+
+  -- The code's bytes: the start code's, the routines' and the functions'.
+  pub code-flashed : (j : ℕ)
+      → j < length (code_part it)
+      → flash_of it (base_of chip + j) ≡ get_elem? (code_part it) j
+  code-flashed j below =
+      let all = code_part it ++ veneers_of it.lines in
+      let inside : j < length all =
+        omega only (below, length-append (code_part it) (veneers_of it.lines)) in
+      let long : j < length it.image.parts.text =
+        rw a.text_is (omega only (inside, length-append all hook_bytes)) in
+      rw text-at at (text-flashed j long)
+      ∙ ap (λ text. get_elem? text j) a.text_is
+      ∙ get-append all hook_bytes j inside
+      ∙ get-append (code_part it) (veneers_of it.lines) j below
+
+  -- The handlers' veneers, right after the code.
+  pub veneers-flashed : (j : ℕ)
+      → j < length (veneers_of it.lines)
+      → flash_of it (base_of chip + length (code_part it) + j) ≡ get_elem? (veneers_of it.lines) j
+  veneers-flashed j below =
+      let all = code_part it ++ veneers_of it.lines in
+      let inside : length (code_part it) + j < length all =
+        omega only (below, length-append (code_part it) (veneers_of it.lines)) in
+      let long : length (code_part it) + j < length it.image.parts.text =
+        rw a.text_is (omega only (inside, length-append all hook_bytes)) in
+      let shifted : base_of chip + (length (code_part it) + j)
+          ≡ base_of chip + length (code_part it) + j =
+        omega in
+      rw (text-at, shifted) at (text-flashed (length (code_part it) + j) long)
+      ∙ ap (λ text. get_elem? text (length (code_part it) + j)) a.text_is
+      ∙ get-append all hook_bytes (length (code_part it) + j) inside
+      ∙ get-after (code_part it) (veneers_of it.lines) j
+
+  -- The routines' bytes, where the code begins.
+  pub routines-flashed : (j : ℕ)
+      → j < length routines_code
+      → flash_of it (it.text.code + j) ≡ get_elem? routines_code j
+  routines-flashed j below =
+      let code_at : it.text.code ≡ base_of chip + length it.text.start.bytes =
+        a.code ∙ sym a.start_ends in
+      let rest_length : length (it.text.routines ++ it.text.program.bytes)
+          ≡ length routines_code + length it.text.program.bytes =
+        rw a.routines (length-append routines_code it.text.program.bytes) in
+      let inside : length it.text.start.bytes + j < length (code_part it) =
+        omega only (length-append it.text.start.bytes (it.text.routines ++ it.text.program.bytes),
+          rest_length, below) in
+      let shifted : base_of chip + (length it.text.start.bytes + j) ≡ it.text.code + j =
+        omega only code_at in
+      rw shifted at (code-flashed (length it.text.start.bytes + j) inside)
+      ∙ get-after it.text.start.bytes _ j
+      ∙ rw a.routines (get-append routines_code it.text.program.bytes j below)
+
+  -- The functions' bytes, after the routines.
+  pub program-flashed : (j : ℕ)
+      → j < length it.text.program.bytes
+      → flash_of it (it.text.code + length routines_code + j) ≡ get_elem? it.text.program.bytes j
+  program-flashed j below =
+      let code_at : it.text.code ≡ base_of chip + length it.text.start.bytes =
+        a.code ∙ sym a.start_ends in
+      let rest_length : length (it.text.routines ++ it.text.program.bytes)
+          ≡ length routines_code + length it.text.program.bytes =
+        rw a.routines (length-append routines_code it.text.program.bytes) in
+      let index = length it.text.start.bytes + (length routines_code + j) in
+      let inside : index < length (code_part it) =
+        omega only (length-append it.text.start.bytes (it.text.routines ++ it.text.program.bytes),
+          rest_length, below) in
+      let shifted : base_of chip + index ≡ it.text.code + length routines_code + j =
+        omega only code_at in
+      rw shifted at (code-flashed index inside)
+      ∙ get-after it.text.start.bytes _ (length routines_code + j)
+      ∙ rw a.routines (get-after routines_code it.text.program.bytes j)
+
+  -- The veneers start where the functions end, and the hook is where the veneers do.
+  pub code-ends :
+      it.text.code
+        + length routines_code
+        + length it.text.program.bytes
+        + length (veneers_of it.lines)
+      ≡ it.hook
+  code-ends =
+      let rest_length : length (it.text.routines ++ it.text.program.bytes)
+          ≡ length routines_code + length it.text.program.bytes =
+        rw a.routines (length-append routines_code it.text.program.bytes) in
+      omega only (a.code, a.start_ends, a.hook, length-append (code_part it) (veneers_of it.lines),
+        length-append it.text.start.bytes (it.text.routines ++ it.text.program.bytes), rest_length)
+
+-- A byte reader that has `xs` from `at` reads them as code bytes.
+lies-of : (bytes : ℕ → Option ℕ) (at : ℕ) (xs : List ℕ)
+    → ((j : ℕ) → j < length xs → bytes (at + j) ≡ get_elem? xs j)
+    → lies_at (λ a. option_or (bytes a) 0) at xs
+unfolding lies_at get_elem? length
+lies-of bytes at [] each = tt
+lies-of bytes at (x ∷ xs) each =
+    (rw (let z : at + 0 ≡ at = omega in z) at (ap (λ o. option_or o 0) (each 0 omega)),
+      lies-of bytes (suc at) xs
+        λ j below. rw (let step : at + suc j ≡ suc at + j = omega in step) at (each (suc j) omega))
+
+-- Where the image enters a function, it starts.
+function-enters : (entries : List Entry) (starts : List ℕ) (callee : Callee) (pc : ℕ)
+    → function_entry entries starts callee ≡ some pc
+    → (callee.generic_args ≡ [])
+      × (j : ℕ) × (e : Entry) × (get_elem? entries j ≡ some e)
+      × (e.id ≡ callee.id)
+      × (get_or starts j 0 ≡ pc)
+function-enters entries starts callee pc found =
+    go callee.generic_args refl (index_of entries callee.id) refl
+  where
+    go : (args : List Concrete)
+        → callee.generic_args ≡ args
+        → (x : Option ℕ) → index_of entries callee.id ≡ x
+        → (callee.generic_args ≡ [])
+          × (j : ℕ) × (e : Entry) × (get_elem? entries j ≡ some e)
+          × (e.id ≡ callee.id)
+          × (get_or starts j 0 ≡ pc)
+    go [] p none q = absurd (cc only (rw (p, q) at found))
+    go [] p (some j) q =
+        let (e, at, id) = index_of-at entries callee.id j q in
+        (p, j, e, at, id, cc only (rw (p, q) at found))
+    go (_ ∷ _) p _ _ = absurd (cc only (rw p at found))
+
+-- Where the image enters a function through a pointer: the program makes a pointer to it, and it
+-- starts there too.
+pointed-enters : (pointed : List ℕ) (entries : List Entry) (starts : List ℕ) (r : Routines)
+    (callee : Callee) (result : Concrete) (pc : ℕ)
+    → entry_of pointed entries starts r (function callee result 1) ≡ some pc
+    → (contains pointed callee.id ≡ true) × (function_entry entries starts callee ≡ some pc)
+pointed-enters pointed entries starts r callee result pc found =
+    go (contains pointed callee.id) refl
+  where
+    go : (is : Bool) → contains pointed callee.id ≡ is
+        → (contains pointed callee.id ≡ true) × (function_entry entries starts callee ≡ some pc)
+    go true is = (is, rw is at found)
+    go false is = absurd (cc only (rw is at found))
+
+-- Either way in goes to the function's start.
+way-enters : (pointed : List ℕ) (entries : List Entry) (starts : List ℕ) (r : Routines)
+    (callee : Callee) (result : Concrete) (way pc : ℕ)
+    → entry_of pointed entries starts r (function callee result way) ≡ some pc
+    → function_entry entries starts callee ≡ some pc
+way-enters _ _ _ _ _ _ zero _ found = found
+way-enters pointed entries starts r callee result (suc zero) pc found =
+    (pointed-enters pointed entries starts r callee result pc found).1
+way-enters _ _ _ _ _ _ (suc (suc _)) _ found = absurd (cc only found)
+
+pointable : (start : ℕ) → is_pointable start ≡ true
+    → (0 < start) × (start % 2 ≡ 0) × (start < 4294967296)
+pointable start is = (grind, grind, grind)
+
+-- Each routine that the image enters is one that it may have.
+entry-known :
+    (pointed : List ℕ) (entries : List Entry) (starts : List ℕ) (r : Routines) (routine : Routine) (entry : ℕ)
+    → entry_of pointed entries starts r routine ≡ some entry
+    → Known routine
+entry-known _ _ _ _ (function _ _ _) _ _ = tt
+entry-known _ _ _ _ panic _ _ = tt
+entry-known _ _ _ r (system_call name) entry found = call-known r name entry found
+entry-known _ _ _ _ overflow _ found = absurd (cc only found)
+entry-known _ _ _ _ map_pages _ found = absurd (cc only found)
+entry-known _ _ _ _ unmap_pages _ found = absurd (cc only found)
+entry-known _ _ _ _ remap_pages _ found = absurd (cc only found)
+entry-known _ _ _ _ spawn _ found = absurd (cc only found)
+entry-known _ _ _ _ wait _ found = absurd (cc only found)
+entry-known _ _ _ _ wake _ found = absurd (cc only found)
+
+-- ## `CodeGiven`
+
+-- What MIR's side gives: the core's word, the target, and each item's function and layouts.
+pub record MirGiven (m : Made) (word : Word) (items : List Item) : Type 0 where
+  pub has_word : thumb.word ≡ word_of word
+  pub on_target : m.program.declarations.target ≡ thumbv8m_main
+  pub has_functions : (i : ℕ) (item : Item)
+      → get_elem? items i ≡ some item
+      → m.program.functions item.id ≡ some (function_of item.function.now)
+  pub are_sound : (i : ℕ) (item : Item)
+      → get_elem? items i ≡ some item
+      → IsForOn m.program.declarations.target item.layouts.now m.program.declarations
+          (function_of item.function.now).generics
+
+mod _ (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ)) (chip : Chip)
+    (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled)
+    (a : Assembles word items main handlers chip settings statics stack it) (program : Program)
+    (memory : Memory) (below_ram : chip.flash.start + chip.flash.size ≤ chip.ram.start) where
+  abbrev m : Made
+  m = made_of word chip settings statics it program main memory
+
+  abbrev routines : Routines
+  routines = routines_at it.text.start.at it.text.code
+
+  abbrev base : ℕ
+  base = it.text.code + length routines_code
+
+  abbrev functions : List Compiled
+  functions = it.program.functions
+
+  abbrev entries : List Entry
+  entries = it.program.entries
+
+  code-from : base_of chip ≤ it.text.code
+  code-from = omega only (a.code, a.start_ends)
+
+  -- The code is from `base_of chip` to the hook.
+  in-code : (x : ℕ) → base_of chip ≤ x → x < it.hook → in_range m.code x ≡ true
+  in-code x lo hi =
+      let hi' : x < base_of chip + (it.hook - base_of chip) = omega only (lo, hi) in
+      rw ((leb-eq-true_iff _ _).1 lo, (ltb-eq-true_iff _ _).1 hi') refl
+
+  -- The hook is below the rest of flash, and flash below RAM's `.data`, `.bss` and stack.
+  pub hook-below : it.hook + 4 ≤ it.image.load
+  hook-below =
+      let text_length : length it.image.parts.text
+          ≡ length (code_part it ++ veneers_of it.lines) + 4 =
+        ap length a.text_is ∙ length-append _ hook_bytes in
+      omega only (a.hook, text-at word items main handlers chip settings statics stack it a,
+        a.after_text, a.after_rodata, text_length)
+
+  pub below-stack : it.image.load ≤ m.stack.start
+  below-stack = omega only (a.flash_fits, below_ram, a.data_in_ram, a.after_data)
+
+  -- A routine's bytes, `off` bytes into the routines.
+  routine-lies : (off : ℕ) (xs : List ℕ)
+      → ((j : ℕ) → j < length xs → get_elem? routines_code (off + j) ≡ get_elem? xs j)
+      → off + length xs ≤ length routines_code
+      → (entry : ℕ) → entry ≡ it.text.code + off
+      → Lies m entry xs (length xs)
+  routine-lies off xs same within entry at =
+      let ends = code-ends word items main handlers chip settings statics stack it a in
+      record {
+        in_code = λ k below.
+            in-code (entry + k) (omega only (at, code-from)) (omega only (at, below, within, ends));
+        lies =
+            unfold code_bytes in
+            lies-of m.flash entry xs λ j below.
+              rw (let shift : entry + j ≡ it.text.code + (off + j) = omega only at in shift) (
+                routines-flashed word items main handlers chip settings statics stack it a (off + j)
+                  (omega only (below, within))
+                ∙ same j below);
+        length_is = refl;
+        fits = omega only (at, within, ends, hook-below, a.in_word);
+        apart = inr (omega only (at, within, ends, hook-below, below-stack));
+      }
+
+  mod _ (mir : MirGiven m word items) where
+    abbrev starts : List ℕ
+    starts = it.text.program.starts
+
+    -- A function whose start isn't 0 is listed, and the image enters it there.
+    listed-entry : (id : ℕ)
+        → 0 < entry_at entries starts id
+        → function_entry entries starts (record { id = id; generic_args = [] })
+          ≡ some (entry_at entries starts id)
+    listed-entry id positive = go (index_of entries id) refl
+      where
+        go : (x : Option ℕ) → index_of entries id ≡ x
+            → function_entry entries starts (record { id = id; generic_args = [] })
+              ≡ some (entry_at entries starts id)
+        go none is = absurd (omega only (rw is at positive))
+        go (some j) is = rw is refl
+
+    entry-is : (callee : Callee) (pc : ℕ)
+        → function_entry entries starts callee ≡ some pc
+        → entry_at entries starts callee.id ≡ pc
+    entry-is callee pc found =
+        go callee.generic_args refl (index_of entries callee.id) refl
+      where
+        go : (args : List Concrete) → callee.generic_args ≡ args
+            → (x : Option ℕ) → index_of entries callee.id ≡ x
+            → entry_at entries starts callee.id ≡ pc
+        go [] p none q = absurd (cc only (rw (p, q) at found))
+        go [] p (some j) q = rw q (cc only (rw (p, q) at found))
+        go (_ ∷ _) p _ _ = absurd (cc only (rw p at found))
+
+    in-image :
+        G.InImage m word items functions entries it.text.program.at starts statics.places routines
+          base it.text.program.bytes a.driven a.lands a.chained a.barred
+    in-image = record {
+      loads = record {
+        holds = λ j below.
+            program-flashed word items main handlers chip settings statics stack it a j below;
+        covers = λ j below. in-code (base + j) (omega only code-from) (
+            omega only
+              (below, code-ends word items main handlers chip settings statics stack it a));
+      };
+      calls = λ i k code callee ty result found_code found.
+          let known = a.targets_known i k code (Op.Call callee ty) found_code found in
+          elim (index_of entries callee)
+              as (λ x.
+                index_of entries callee ≡ x
+                → m.entry (function (record { id = callee; generic_args = [] }) result 0)
+                  ≡ some (entry_at entries starts callee)) [
+                    | none ↦ λ is. absurd (cc only (rw is at known))
+                    | some j ↦ λ is. rw is refl
+                  ]
+            refl;
+      finds = λ i k code d id found_code found.
+          unfold W.wrap W.modulus in grind only (static_at-fits statics.places id a.places_fit);
+      panics = refl;
+      services = λ i k code service found_code found.
+          elim service
+              as (λ s.
+                get_elem? code.listing.items k ≡ some (Op.CallService s)
+                → m.entry (system_call (service_name s)) ≡ some (service_at routines s)) [
+                  | Service.Report ↦
+                      λ found. absurd (cc only (a.barred i k code _ found_code found))
+                  | Service.DeviceRead ↦ λ _. refl
+                  | Service.DeviceWrite ↦ λ _. refl
+                  | Service.MaskInterrupts ↦ λ _. refl
+                  | Service.RestoreInterrupts ↦ λ _. refl
+                ]
+            found;
+      pointers = λ i k code d id result found_code found.
+          let known = a.targets_known i k code (Op.FunctionAddress d id) found_code found in
+          let has = pointed-at functions i k code d id found_code found in
+          rw has (listed-entry id (pointable _ known).0);
+      points = λ callee result pc found.
+          (pointed-enters (pointed_in functions) entries starts routines callee result pc found).0;
+      pointers_go = λ callee result address found.
+          let (has, enters) =
+            pointed-enters (pointed_in functions) entries starts routines callee result address
+              found in
+          let (i, k, code, d, found_code, found_op) =
+            pointed-from functions callee.id has in
+          let known = a.targets_known i k code (Op.FunctionAddress d callee.id) found_code found_op in
+          let at : entry_at entries starts callee.id ≡ address = entry-is callee address enters in
+          rw at at (pointable (entry_at entries starts callee.id) known);
+      enters = λ callee result way pc found.
+          function-enters entries starts callee pc
+            (way-enters (pointed_in functions) entries starts routines callee result way pc found);
+      has_word = mir.has_word;
+      on_target = mir.on_target;
+      has_functions = mir.has_functions;
+      are_sound = mir.are_sound;
+    }
+
+    pub code_given : CodeGiven m
+    code_given = record {
+      hosts = λ stack_range.
+          G.hosts m word items functions entries it.text.program.at starts statics.places routines
+            base it.text.program.bytes a.driven a.lands a.chained a.barred in-image stack_range;
+      covers =
+          (fits-sound (frames_of (link_of word) entries) (rank_of entries it.program.bound.ranks)
+            (ids entries) main stack (lists-callers (link_of word) entries) a.fits).1;
+      only = λ routine entry found. entry-known (pointed_in functions) entries starts routines routine entry found;
+      mask_code = λ entry found.
+          subst (λ size. Lies m entry (bytes_of thumb mask_insts) size) (ap length (sym mask-code))
+            (routine-lies 0 (bytes_of thumb mask_insts)
+              (λ j below. rw (sym mask-code) (
+                rw (let z : 0 + j ≡ j = omega in z) (
+                  get-append mask_code (restore_code ++ (read_code ++ write_code)) j
+                    (rw (← mask-code) at below))))
+              (rw (sym mask-code) (omega only (length-append mask_code _))) entry
+              let e : entry ≡ it.text.code = cc only found in omega only e);
+      restore_code = λ entry found.
+          subst (λ size. Lies m entry (bytes_of thumb restore_insts) size)
+            (ap length (sym restore-code))
+            (routine-lies (length mask_code) (bytes_of thumb restore_insts)
+              (λ j below. rw (sym restore-code) (
+                get-after mask_code (restore_code ++ (read_code ++ write_code)) j
+                ∙ get-append restore_code (read_code ++ write_code) j
+                    (rw (← restore-code) at below)))
+              (rw (sym restore-code)
+                (omega only (length-append mask_code _, length-append restore_code _)))
+              entry (cc only found));
+      read_code = λ entry found.
+          subst (λ size. Lies m entry (bytes_of thumb read_insts) size) (ap length (sym read-code))
+            (routine-lies (length mask_code + length restore_code) (bytes_of thumb read_insts)
+              (λ j below. rw (sym read-code) (
+                ap (get_elem? routines_code) (
+                  let assoc : length mask_code + length restore_code + j
+                      ≡ length mask_code + (length restore_code + j) =
+                    omega in
+                  assoc)
+                ∙ get-after mask_code (restore_code ++ (read_code ++ write_code))
+                    (length restore_code + j)
+                ∙ get-after restore_code (read_code ++ write_code) j
+                ∙ get-append read_code write_code j (rw (← read-code) at below)))
+              (rw (sym read-code) (
+                omega only (length-append mask_code _, length-append restore_code _,
+                  length-append read_code _)))
+              entry (cc only found));
+      write_code = λ entry found.
+          subst (λ size. Lies m entry (bytes_of thumb write_insts) size)
+            (ap length (sym write-code))
+            (routine-lies (length mask_code + length restore_code + length read_code)
+              (bytes_of thumb write_insts)
+              (λ j below. rw (sym write-code) (
+                ap (get_elem? routines_code) (
+                  let assoc : length mask_code + length restore_code + length read_code + j
+                      ≡ length mask_code + (length restore_code + (length read_code + j)) =
+                    omega in
+                  assoc)
+                ∙ get-after mask_code (restore_code ++ (read_code ++ write_code))
+                    (length restore_code + (length read_code + j))
+                ∙ get-after restore_code (read_code ++ write_code) (length read_code + j)
+                ∙ get-after read_code write_code j))
+              (rw (sym write-code) (
+                omega only (length-append mask_code _, length-append restore_code _,
+                  length-append read_code _)))
+              entry (cc only found));
+      no_overflow = refl;
+      hook_off_code =
+          let at : settings.hook ≡ it.hook = a.hook_at in
+          let lo : base_of chip ≤ it.hook =
+            omega only
+              (code-from, code-ends word items main handlers chip settings statics stack it a) in
+          rw at (grind only lo);
+    }

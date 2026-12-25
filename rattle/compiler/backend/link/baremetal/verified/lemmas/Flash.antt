@@ -1,0 +1,119 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a flasher puts in flash from the image's file, two runs end to end, as one list of bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.link_baremetal.specs use read_only, resized
+from Rattle.link_baremetal.types use layout-Image as Image
+from Rattle.link_baremetal_made.specs.Made use flash_of
+from Rattle.link_baremetal_made.types use Assembled
+from Rattle.link_baremetal_verified.specs.Built use files_runs
+from RattleBaremetalLoading.Runs use Run, byte_at, count, covers, placed
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?, length, length-append, length-replicate, length-take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+count-length : (xs : List ℕ) → count xs ≡ length xs
+unfolding count
+count-length [] = refl
+count-length (_ ∷ xs) = ap suc (count-length xs)
+
+resized-length : (xs : List ℕ) (n : ℕ) → length (resized xs n) ≡ n
+resized-length xs n = grind (length-append, length-take, length-replicate)
+
+-- The byte at an index, in the words of what a flasher does.
+get-is : (xs : List ℕ) (i : ℕ) → get_elem? xs i ≡ cond (ltb i (count xs)) (some (byte_at xs i)) none
+unfolding count byte_at
+get-is [] i = grind
+get-is (_ ∷ _) zero = grind
+get-is (_ ∷ xs) (suc i) = get-is xs i ∙ grind
+
+get-left : (xs ys : List ℕ) (i : ℕ) → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get-left [] _ _ below = absurd omega
+get-left (_ ∷ _) _ zero _ = refl
+get-left (_ ∷ xs) ys (suc i) below = get-left xs ys i omega
+
+get-right : (xs ys : List ℕ) (i k : ℕ) → i ≡ length xs + k → get_elem? (xs ++ ys) i ≡ get_elem? ys k
+get-right [] ys i k is = ap (get_elem? ys) (omega is)
+get-right (_ ∷ _) _ zero _ is = absurd (omega is)
+get-right (_ ∷ xs) ys (suc i) k is = get-right xs ys i k (omega is)
+
+mod _ (first second : List ℕ) (flash a : ℕ) where
+  abbrev runs : List Run
+  runs = [
+    record { address = flash; bytes = first },
+    record { address = flash + length first; bytes = second },
+  ]
+
+  -- One run that is two others end to end puts the same bytes in flash.
+  placed-is : placed runs a ≡ cond (leb flash a) (get_elem? (first ++ second) (a - flash)) none
+  unfolding placed covers
+  placed-is = rw (count-length first, count-length second) (by_start (leb flash a) refl)
+    where
+      by_end : (within : Bool)
+          → ltb a (flash + length first) ≡ within
+          → leb flash a ≡ true
+          → cond (ltb a (flash + length first)) (some (byte_at first (a - flash))) (
+              cond
+                (leb (flash + length first) a && ltb a (flash + length first + length second))
+                (some (byte_at second (a - (flash + length first))))
+                none)
+            ≡ get_elem? (first ++ second) (a - flash)
+      by_end true inside after =
+          let from : flash ≤ a = (leb-eq-true_iff flash a).0 after in
+          let below : a < flash + length first =
+            (ltb-eq-true_iff a (flash + length first)).0 inside in
+          let known : ltb (a - flash) (count first) ≡ true =
+            (ltb-eq-true_iff (a - flash) (count first)).1 (rw (count-length first) omega) in
+          rw inside (
+            sym
+              (get-left first second (a - flash) omega ∙ get-is first (a - flash) ∙ rw known refl))
+      by_end false outside after =
+          let from : flash ≤ a = (leb-eq-true_iff flash a).0 after in
+          let past : leb (flash + length first) a ≡ true = grind only outside in
+          let above : flash + length first ≤ a =
+            (leb-eq-true_iff (flash + length first) a).0 past in
+          let same : ltb a (flash + length first + length second)
+              ≡ ltb (a - (flash + length first)) (count second) =
+            rw (count-length second) (grind only (from, above)) in
+          rw (outside, past, same)
+            (sym (
+              get-right first second (a - flash) (a - (flash + length first)) omega
+              ∙ get-is second (a - (flash + length first))))
+
+      by_start : (from : Bool)
+          → leb flash a ≡ from
+          → cond (leb flash a && ltb a (flash + length first)) (some (byte_at first (a - flash))) (
+              cond
+                (leb (flash + length first) a && ltb a (flash + length first + length second))
+                (some (byte_at second (a - (flash + length first))))
+                none)
+            ≡ cond (leb flash a) (get_elem? (first ++ second) (a - flash)) none
+      by_start false before =
+          let later : leb (flash + length first) a ≡ false = grind only before in
+          rw (before, later) refl
+      by_start true after = rw after (by_end (ltb a (flash + length first)) refl after)
+
+-- The two runs that the image's file places put in flash what the chip theorem starts from.
+pub flash-is : (it : Assembled)
+    → it.image.flash ≤ it.image.load
+    → (a : ℕ) → placed (files_runs it.image) a ≡ flash_of it a
+flash-is it above a =
+    let first = read_only it.image in
+    let ends : it.image.load ≡ it.image.flash + length first =
+      let size : length first ≡ it.image.load - it.image.flash = resized-length _ _ in
+      omega (size, above) in
+    ap
+      (λ load.
+        placed
+          [
+            record { address = it.image.flash; bytes = first },
+            record { address = load; bytes = it.image.parts.«data» },
+          ]
+          a)
+      ends
+    ∙ placed-is first it.image.parts.«data» it.image.flash a

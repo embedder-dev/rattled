@@ -1,0 +1,167 @@
+-- A call statement over the Core Machine: the core's counterpart of baseline's `Lemmas/Calls`.
+--
+-- The call leaves the simulation at its `call` op, with `CallsOn`, and comes back to it with
+-- `after_a_call`. From there the code reads the result into the target's home and frees the
+-- room, and MIR finishes the statement.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleBaremetalHandlers.Reaching use assumes
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, put, registers_after
+from RattleCoreMachine.Ops use sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, along, no_reserves, the_context, the_runner, unless_fault, world_at
+from RattleCoreRefinement.Continuations use
+    AfterCall, Continues, Position, aiming, goal_in
+from RattleCoreRefinement.Addresses use above_address
+from RattleCoreRefinement.Changes use scope_order
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Invariant use CanHold
+from RattleCoreRefinement.Moves use Moves
+from RattleCoreRefinement.Preempting use frame_shields
+from RattleCoreRefinement.Return use wrap_small
+from RattleCoreRefinement.Running use
+    Core, From, Gets, core_of, forget_instruction, forget_step, run_raising, take_step,
+    the_processor, world_of
+from RattleCoreRefinement.Stores use frame_is_addressable, word_is_positive
+from RattleCoreRefinement.Invariant use CanHold
+from RattleCoreRefinement.Moves use Moves
+from RattleCoreRefinement.Top use aligned_of
+from RattleCoreRefinement.Running use
+    Core, From, core_of, forget_instruction, forget_step, take_step, the_processor,
+    world_of
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, write
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Function use CallSite
+from RattleFunction.Simulation use State
+from RattleInstances.Thread use returns
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.Option use Option, none, some
+from std.Logic use inl
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- MIR assigns a value to a local, unless it has another type.
+pub finishing :
+    {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (locals : Locals) (target : Local) (value : Value) (rest : Flow → Computation)
+    → (CanHold this target value → At aim (rest (normally (update locals target value))) h pc s)
+    → At aim
+        (finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest)
+        h pc s
+finishing {this} {aim} {h} {pc} {s} locals target value rest assigned = along (bind-or_fault _) (
+    unless_fault (write (the_context this) (local_types this.plan.f) locals target value)
+      λ changed is_written.
+        let (ty, has_ty, passes) =
+          bind_found (get_elem? (local_types this.plan.f) target) _ is_written in
+        let (is_typed, same) =
+          only_if_found (has_type (the_context this) value ty) (update locals target value)
+            passes in
+        subst (λ it. At aim (rest (normally it)) h pc s) same
+          (assigned (record {
+            exists = index_in_bounds (local_types this.plan.f) target ty has_ty;
+            is_typed = rw has_ty is_typed;
+          })))
+  where
+    bind-or_fault : (option : Option Locals)
+        → (or_fault (bind option λ changed. some (normally changed)) >>= rest)
+          ≡ (or_fault option >>= λ changed. rest (normally changed))
+    bind-or_fault none = fault-bind rest ∙ sym (fault-bind λ changed. rest (normally changed))
+    bind-or_fault (some changed) =
+        pure-bind (normally changed) rest ∙ sym (pure-bind changed λ it. rest (normally it))
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (moves : Moves this) where
+  -- From the callee's exit, the code reaches the call statement's end, and goes on.
+  pub after_call_reaches : {now : State (the_processor (the_runner this))}
+      {here : Position labels this} {to : ℕ} {rest : Flow → Computation}
+      → AfterCall labels this here to rest now
+      → Continues labels this (goal_in labels this Allowed now) here to rest
+      → Gets (the_runner this) (goal_in labels this Allowed now).Holds now
+  unfolding permits is_plain registers_after memory_after counter_after put W.alu
+  after_call_reaches {now} {here} {to} {rest} after continues =
+      let runner = the_runner this in
+      let goal = goal_in labels this Allowed now in
+      let h : Heap = record {
+        shared = record { memory = now.memory };
+        touched = now.touched;
+        reserves = no_reserves;
+      } in
+      let s = core_of runner now.cpu in
+      let pc = this.host.plugin.chip.program_counter now.cpu.registers in
+      let types = local_types this.plan.f in
+      let caller : Value → Computation = λ value.
+        finish_with (the_context this) types after.locals after.target value >>= rest in
+      let resumes : At (aiming this goal here.frames) (caller after.result) h pc s =
+        finishing after.locals after.target after.result rest λ can_hold.
+          let ready = after.ready in
+          let order = scope_order ready.frame in
+          let limit = frame_is_addressable ready in
+          let w = this.host.plugin.word in
+          let changed = update after.locals after.target after.result in
+          moves.reads_in labels after.target
+            (record { base = sp; offset = W.wrap w after.passed }) after.result
+            (after.at_sp + after.passed) after.reads ready can_hold (λ e. cc only e)
+            (ap (λ base. W.wrap w (base + W.wrap w after.passed)) ready.has_sp.0
+              ∙ above_address w after.at_sp after.passed
+                  (omega only (after.frees_to, after.has_room, order, limit, word_is_positive w)))
+            after.has_result
+            (λ a is_above is_below. inl (
+              omega only (ready.has_sp, is_above, is_below, after.has_room, after.frees_to, order)))
+            (omega only ready.has_sp)
+            λ t sp_kept fp_kept still.
+              let sp_after : W.wrap w (t.view sp + after.room) ≡ here.scope.bottom =
+                ap (λ base. W.wrap w (base + after.room)) still.has_sp.0
+                ∙ wrap_small w (after.at_sp + after.room)
+                    (omega only (after.frees_to, order, limit, word_is_positive w))
+                ∙ after.frees_to in
+              record {
+                from =
+                    run_raising after.frees
+                      (rw sp_after (aligned_of w _ still.frame.is_scope.has_bottom.2))
+                      (λ _ _. (refl, refl)) (omega only (sp_after, still.has_sp, after.frees_to))
+                      (rw sp_after (frame_shields still.frame here.scope.bottom (omega only order)))
+                      (forget_instruction (
+                        (continues (normally changed) h to _ (refl,
+                          record {
+                            frame = still.frame;
+                            has_sp =
+                                (ap (λ base. W.wrap w (base + after.room)) still.has_sp.0
+                                    ∙ wrap_small w (after.at_sp + after.room) (
+                                        omega only
+                                          (after.frees_to, order, limit, word_is_positive w))
+                                    ∙ after.frees_to,
+                                  omega only (still.has_sp, after.frees_to), omega);
+                            has_fp = still.has_fp;
+                          })).from));
+              } in
+      let w = world_of runner now in
+      let from_now : From goal w this.start.cpu.registers pc s =
+        subst⁻¹ (λ thread. From goal (record w { thread = thread }) this.start.cpu.registers pc s)
+          after.is_returning
+          (take_step _ (returns after.result caller this.site.callers) (
+            forget_step (
+              subst⁻¹
+                (λ frames.
+                  From goal (world_at this frames (caller after.result) h)
+                    this.start.cpu.registers pc s)
+                after.has_frames resumes.from))) in
+      assumes λ valid.
+        from_now.reaches now.cpu.registers now.cpu.bytes now.steps now.instructions
+          (record { is_at = refl; view = refl }) after.keeps (omega, omega)
+          (record {
+            agrees = λ _ _. refl;
+            has_bytes = valid.0.has_bytes;
+            is_shielded =
+                frame_shields after.ready.frame _
+                  (omega only (after.ready.has_sp, scope_order after.ready.frame));
+          })

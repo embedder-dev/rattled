@@ -1,0 +1,164 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds the image's ops among those of the build with marks. Without its marks' ops, the second
+//! build mostly has the same ops as the image's, with other frame offsets and labels. The two differ
+//! where the specializer chose otherwise because of the marks.
+
+use cm_backend::{Label, Op, Register};
+
+/// How many ops the two lists may differ in before the search gives up. It takes the square of this in
+/// memory.
+const MOST_DIFFERENCES: usize = 2000;
+
+/// The op without what the marks change: where its label and its slot in the frame are.
+fn key(op: &Op, label: Label) -> Op {
+    match *op {
+        Op::Jump(_) => Op::Jump(label),
+        Op::BranchIf(condition, a, b, _) => Op::BranchIf(condition, a, b, label),
+        Op::Address(to, Register::Fp, _) => Op::Address(to, Register::Fp, 0),
+        Op::Load(width, to, Register::Fp, _) => Op::Load(width, to, Register::Fp, 0),
+        Op::Store(width, Register::Fp, _, from) => Op::Store(width, Register::Fp, 0, from),
+        Op::AluImm(op, Register::Sp, _) => Op::AluImm(op, Register::Sp, 0),
+        it => it,
+    }
+}
+
+/// For each op of `image`, the index of the op of `other` that it goes with, if there is one. They are in
+/// order, and as many as can be (Myers, "An O(ND) Difference Algorithm and Its Variations").
+pub fn matches(image: &[Op], other: &[Op]) -> Vec<Option<usize>> {
+    let label = cm_backend::Listing::new().next_label();
+    let a: Vec<Op> = image.iter().map(|it| key(it, label)).collect();
+    let b: Vec<Op> = other.iter().map(|it| key(it, label)).collect();
+    let mut found = vec![None; a.len()];
+
+    // `furthest[k]` is how far into `a` the paths with `d` differences get on the diagonal `k - middle`,
+    // where `a`'s index less `b`'s is the same all along. Each round's are kept, to trace the path back.
+    let most = MOST_DIFFERENCES.min(a.len() + b.len());
+    let middle = most as isize + 1;
+    let mut furthest = vec![0usize; 2 * most + 3];
+    let mut rounds = Vec::new();
+    let mut reached = false;
+    'rounds: for d in 0..=most as isize {
+        rounds.push(furthest[(middle - d) as usize..=(middle + d) as usize].to_vec());
+        let mut k = -d;
+        while k <= d {
+            let at = (middle + k) as usize;
+            let mut x = if k == -d || (k != d && furthest[at - 1] < furthest[at + 1]) {
+                furthest[at + 1]
+            } else {
+                furthest[at - 1] + 1
+            };
+            while let (Some(p), Some(q)) = (a.get(x), usize::try_from(x as isize - k).ok().and_then(|y| b.get(y))) {
+                if p != q {
+                    break;
+                }
+                x += 1;
+            }
+            furthest[at] = x;
+            if x >= a.len() && x as isize - k >= b.len() as isize {
+                reached = true;
+                break 'rounds;
+            }
+            k += 2;
+        }
+    }
+    if !reached {
+        return found;
+    }
+
+    let (mut x, mut y) = (a.len() as isize, b.len() as isize);
+    for d in (0..rounds.len() as isize).rev() {
+        // What the round began with, by diagonal, from `-d` to `d`.
+        let before = |k: isize| if k.abs() <= d { rounds[d as usize][(k + d) as usize] as isize } else { -1 };
+        let k = x - y;
+        let from = if d == 0 {
+            0
+        } else if k == -d || (k != d && before(k - 1) < before(k + 1)) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let start = if d == 0 { 0 } else { before(from) + if from < k { 1 } else { 0 } };
+        while x > start {
+            x -= 1;
+            y -= 1;
+            found[x as usize] = Some(y as usize);
+        }
+        if d > 0 {
+            x = before(from);
+            y = x - from;
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_backend::listing::{AluOp, Width};
+
+    fn load(offset: u64) -> Op {
+        Op::Load(Width::Bits32, Register::R0, Register::Fp, offset)
+    }
+
+    fn constant(number: u64) -> Op {
+        Op::Constant(Register::R1, number)
+    }
+
+    #[test]
+    fn the_same_ops_match_one_to_one() {
+        let ops = [constant(1), load(4), constant(2)];
+        assert_eq!(matches(&ops, &ops), vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(matches(&[], &ops), Vec::new());
+        assert_eq!(matches(&ops, &[]), vec![None, None, None]);
+    }
+
+    #[test]
+    fn offsets_in_the_frame_do_not_count() {
+        let sub = |size| Op::AluImm(AluOp::Sub, Register::Sp, size);
+        assert_eq!(matches(&[sub(8), load(4)], &[sub(16), load(12)]), vec![Some(0), Some(1)]);
+        let on_stack = |offset| Op::Load(Width::Bits32, Register::R0, Register::Sp, offset);
+        assert_eq!(matches(&[on_stack(4)], &[on_stack(8)]), vec![None]);
+    }
+
+    #[test]
+    fn ops_that_only_one_has_are_left_out() {
+        let image = [constant(1), constant(2), constant(3), constant(4), constant(5)];
+        let other = [constant(9), constant(1), constant(3), constant(8), constant(8), constant(4)];
+        assert_eq!(matches(&image, &other), vec![Some(1), None, Some(2), Some(5), None]);
+    }
+
+    #[test]
+    fn finds_as_many_as_there_are() {
+        // Every pair of lists of up to 5 ops, each one of two.
+        let lists: Vec<Vec<Op>> = (1..64u64)
+            .map(|bits| (0..bits.ilog2()).map(|k| constant(bits >> k & 1)).collect())
+            .collect();
+        for a in &lists {
+            for b in &lists {
+                let found = matches(a, b);
+                let pairs: Vec<(usize, usize)> =
+                    found.iter().enumerate().filter_map(|(k, it)| Some((k, (*it)?))).collect();
+                assert!(pairs.iter().all(|(x, y)| a[*x] == b[*y]));
+                assert!(pairs.windows(2).all(|it| it[0].1 < it[1].1));
+                assert_eq!(pairs.len(), longest(a, b));
+            }
+        }
+    }
+
+    fn longest(a: &[Op], b: &[Op]) -> usize {
+        match (a, b) {
+            ([x, a_rest @ ..], [y, b_rest @ ..]) if x == y => 1 + longest(a_rest, b_rest),
+            ([_, a_rest @ ..], [_, b_rest @ ..]) => longest(a_rest, b).max(longest(a, b_rest)),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn lists_that_differ_too_much_match_nowhere() {
+        let image = vec![constant(1); 1500];
+        let other = vec![constant(2); 1500];
+        assert_eq!(matches(&image, &other), vec![None; 1500]);
+    }
+}

@@ -4,6 +4,7 @@
 -- Steps compose, and every table has a meaning.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Arch use target_of
 from Rattle.layout.specs.Handles use Meaning, scalars, value_of
 from Rattle.layout.specs.Internal.Memos use Has, HasMeaning, IsValid
 from Rattle.layout.specs.Internal.Nodes use Explains, Grows, Keeps, Means, first_node
@@ -13,10 +14,9 @@ from Rattle.layout.specs.Lemmas.Loops use at_end
 from Rattle.layout.specs.Sources use Source
 from Rattle.layout.specs.Types.Item use Item
 from Rattle.layout.specs.Types.MemoEntry use Entry
-from Rattle.layout.types use concrete-Node as Node
+from Rattle.layout.types use arch-Arch as Arch, concrete-Node as Node
 from Rattle.mir.specs.Meaning use ty_of
 from Rattle.mir.types use ty-Ty as Ty
-from RattleLanguage.Target use x86_64
 use RattleLanguage.Types
 from RattleLanguage.Types use Declarations, a_const, scalar
 from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
@@ -120,32 +120,38 @@ mod _ {S : Type 0} {source : Source S} {P : Meaning → Type 0} where
   }
 
 mod _ {S R : Type 0} {source : Source S} {target : R → Item} {y z : S} {b c : List Node}
-    {memo : List Entry} {shared : List R} where
+    {arch : Arch} {memo : List Entry} {shared : List R} where
   unfoldable pub meant_before : {P : Meaning → Type 0}
       → Step source y z b c P
-      → HasMeaning source target z c memo shared
-      → HasMeaning source target y b memo shared
+      → HasMeaning source target z c arch memo shared
+      → HasMeaning source target y b arch memo shared
   meant_before step it = record {
     meaning = it.meaning;
     is_in = source.remembers y z it.meaning.program step.precedes it.is_in;
     explains = (step.at it.meaning it.is_in it.explains).0;
+    on = it.on;
     valid = it.valid;
   }
 
+  -- `next` is the arch of the later memo, which is the earlier one's.
   pub meant_after :
-      {P Q : Meaning → Type 0} {x : S} {a : List Node} {later : List Entry} {more : List R}
-      → Step source x y a b (λ m. IsValid target m memo shared → IsValid target m later more × P m)
+      {P Q : Meaning → Type 0} {x : S} {a : List Node} {next : Arch} {later : List Entry}
+      {more : List R}
+      → Step source x y a b
+          (λ m. m.arch ≡ arch → IsValid target m memo shared → IsValid target m later more × P m)
       → Step source y z b c Q
-      → HasMeaning source target z c memo shared
-      → HasMeaning source target z c later more
+      → next ≡ arch
+      → HasMeaning source target z c arch memo shared
+      → HasMeaning source target z c next later more
   unfolding meant_before
-  meant_after first second it =
+  meant_after first second same it =
       let between = meant_before second it in
       record {
         meaning = it.meaning;
         is_in = it.is_in;
         explains = it.explains;
-        valid = ((first.at it.meaning between.is_in between.explains).1 it.valid).0;
+        on = it.on ∙ sym same;
+        valid = ((first.at it.meaning between.is_in between.explains).1 it.on it.valid).0;
       }
 
 pub still_allows : {S : Type 0} (source : Source S) {before after : S} {depth : ℕ} (less : ℕ)
@@ -233,6 +239,7 @@ list_for _ _ = []
 
 record Extends (count : ℕ) (old new : Meaning) : Type 0 where
   program : new.program ≡ old.program
+  arch : new.arch ≡ old.arch
   unknowns : (term : ℕ) → new.unknowns term ≡ old.unknowns term
   values : (index : ℕ) → index < count → new.values index ≡ old.values index
   lists : (index : ℕ) → index < count → new.lists index ≡ old.lists index
@@ -271,6 +278,7 @@ define m index value list high =
     (new,
       record {
         program = refl;
+        arch = refl;
         unknowns = λ _. refl;
         values = λ other low. rw (ltb_of_lt other index low);
         lists = λ other low. rw (ltb_of_lt other index low);
@@ -287,7 +295,13 @@ explain_from : (nodes : List Node) (start : ℕ) (m : Meaning)
           → get_elem? nodes position ≡ Some node
           → Means new (position + start) node)
 explain_from [] start m _ _ = (m,
-    record { program = refl; unknowns = λ _. refl; values = λ _ _. refl; lists = λ _ _. refl },
+    record {
+      program = refl;
+      arch = refl;
+      unknowns = λ _. refl;
+      values = λ _ _. refl;
+      lists = λ _ _. refl;
+    },
     λ _ _ found. absurd cc)
 explain_from (first ∷ rest) start m high acyclic =
     let next = define m start (value_for m first) (list_for m first) high in
@@ -296,6 +310,7 @@ explain_from (first ∷ rest) start m high acyclic =
         λ position node found. omega only (acyclic (suc position) node found) in
     let extends : Extends start m last.0 = record {
       program = last.1.program ∙ next.1.program;
+      arch = last.1.arch ∙ next.1.arch;
       unknowns = λ term. last.1.unknowns term ∙ next.1.unknowns term;
       values = λ index low. last.1.values index (omega only low) ∙ next.1.values index low;
       lists = λ index low. last.1.lists index (omega only low) ∙ next.1.lists index low;
@@ -314,15 +329,17 @@ explain_from (first ∷ rest) start m high acyclic =
 
 pub has_meaning : (nodes : List Node)
     → IsAcyclic nodes
-    → (program : Declarations) → program.target ≡ x86_64
+    → (program : Declarations) (arch : Arch) → program.target ≡ target_of arch
     → (unknowns : ℕ → Types.Concrete)
     → (m : Meaning) × (m.program ≡ program)
       × Explains m nodes
       × ((term : ℕ) → m.unknowns term ≡ unknowns term)
-has_meaning nodes acyclic program is_x86_64 unknowns =
+      × (m.arch ≡ arch)
+has_meaning nodes acyclic program arch on_arch unknowns =
     let start : Meaning = record {
       program = program;
-      is_x86_64 = is_x86_64;
+      arch = arch;
+      on_arch = on_arch;
       values = λ index. scalar (ty_of (get_or scalars index Ty.Unit));
       lists = λ _. [];
       unknowns = unknowns;
@@ -332,4 +349,4 @@ has_meaning nodes acyclic program is_x86_64 unknowns =
       at_no_arguments = refl;
     } in
     let it = explain_from nodes first_node start (le_refl first_node) acyclic in
-    (it.0, it.1.program, record { at = it.2 }, it.1.unknowns)
+    (it.0, it.1.program, record { at = it.2 }, it.1.unknowns, it.1.arch)

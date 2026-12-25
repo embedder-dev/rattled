@@ -1,0 +1,89 @@
+//! The plug-in's placed ops: each one's effect, and the linker's start code described from them.
+
+use crate::functions::{TEXT, image};
+use armv8m_emit::{AluOp, Op, Register, Width};
+use link_baremetal::write_elf;
+use link_baremetal_debug::armv8m::{effect, placed};
+use link_baremetal_debug::{ARMV8M, Debug, Effect, Function, Position, Rule, add_debug, rows};
+use link_baremetal_start::{PANIC, Settings, start_code};
+
+#[test]
+fn the_frame_ops_have_their_effects() {
+    let (sp, fp, r0) = (Register::Sp, Register::Fp, Register::R0);
+    let cases = [
+        (Op::AluImm { op: AluOp::Sub, d: sp, n: 12 }, Effect::Push(12)),
+        (Op::AluImm { op: AluOp::Add, d: sp, n: 4 }, Effect::Pop(4)),
+        (Op::Store { width: Width::Bits32, b: sp, offset: 0, s: fp }, Effect::SaveFp(0)),
+        (Op::Mov { d: fp, s: sp }, Effect::FpIsSp),
+        (Op::Mov { d: sp, s: fp }, Effect::SpIsFp),
+        (Op::Load { width: Width::Bits32, d: fp, b: sp, offset: 0 }, Effect::RestoreFp),
+        (Op::Return, Effect::Return),
+        (Op::AluImm { op: AluOp::Sub, d: r0, n: 12 }, Effect::None),
+        (Op::Store { width: Width::Bits32, b: fp, offset: 0, s: r0 }, Effect::None),
+        (Op::Load { width: Width::Bits32, d: fp, b: sp, offset: 4 }, Effect::None),
+        (Op::Mov { d: sp, s: r0 }, Effect::None),
+        (Op::Wfi, Effect::None),
+        (Op::Call { target: TEXT as u64 }, Effect::None),
+    ];
+    for (op, expected) in cases {
+        assert_eq!(effect(&op), expected);
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        stack_top: 0x2000_4000,
+        load: 0x0800_4000,
+        data_start: 0x2000_0000,
+        data_end: 0x2000_0010,
+        bss: 0x2000_0010,
+        bss_end: 0x2000_0020,
+        main: 0x0800_0400,
+        hook: 0x0800_0500,
+        mask: 0x0800_0600,
+    }
+}
+
+#[test]
+fn the_start_code_and_its_panic_routine_are_outermost() {
+    let code = start_code(TEXT as u64, &settings()).unwrap();
+    let ops = placed(&code.placements).unwrap();
+    assert_eq!(ops.len(), code.placements.len());
+    for (k, op) in ops.iter().enumerate() {
+        let expected = match k {
+            19 | 25 => Effect::Push(4),
+            21 => Effect::Pop(4),
+            _ => Effect::None,
+        };
+        assert_eq!(op.effect, expected);
+    }
+    let mut ops = ops;
+    let panic = ops.split_off(PANIC);
+    let at = |ops: &Vec<link_baremetal_debug::Placed>| ops[0].start;
+    let function = |name: &str, ops| Function {
+        name: String::from(name),
+        address: at(&ops),
+        position: Position { file: 0, line: 1, column: 0 },
+        ops,
+        inlined: Vec::new(),
+        outermost: true,
+    };
+    let debug = Debug {
+        directory: String::from("/src"),
+        files: vec![String::from("start.rt")],
+        functions: vec![function("rattle::start", ops), function("rattle::panic", panic)],
+        producer: String::from("rattle"),
+    };
+    assert_eq!(debug.functions[1].address as u64, code.at[PANIC]);
+    for f in &debug.functions {
+        assert!(rows(f, &ARMV8M).iter().all(|row| row.link == Rule::Undefined));
+    }
+    assert!(add_debug(&write_elf(&image(code.bytes.len())), &debug, &ARMV8M).is_ok());
+}
+
+#[test]
+fn addresses_past_32_bits_are_refused() {
+    let mut code = start_code(TEXT as u64, &settings()).unwrap();
+    code.placements[3].end = 1 << 32;
+    assert!(placed(&code.placements).is_none());
+}

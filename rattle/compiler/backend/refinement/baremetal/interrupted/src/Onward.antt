@@ -1,0 +1,100 @@
+-- The program is running at `s` (`Live`), and the innermost context has gone on to `t`.
+
+use ChipThumb.Exceptions.{XState}
+from Prim.Native.Nat use suc
+from RattleBaremetalHandlers.Sharing.Scene use Local
+from RattleBaremetalInterrupted.Below use tower_beside
+from RattleBaremetalInterrupted.Build use Build, Facts
+from RattleBaremetalInterrupted.Code use Running
+from RattleBaremetalInterrupted.Further use goes_nowhere, goes_then
+from RattleBaremetalInterrupted.InVeneer use Begins
+from RattleBaremetalInterrupted.Parts use CodePart, RoutinePart, StartPart
+from RattleBaremetalInterrupted.Scene use Activity, Contexts, Goes, Pictures, Scene
+from RattleBaremetalInterrupted.Settle use handler_settles, main_settles
+from RattleBaremetalInterrupted.Tower use Began, Doing, Live, Tower, over
+from RattleInterrupts.Core use Core, Frame
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) (code : CodePart b facts) (routines : RoutinePart b facts)
+    (start : StartPart b facts) where
+  -- MIR may have more to do before the context is where the next instruction finds it.
+  abbrev pub Compiled : (active : List Frame) → Began b facts active → Activity
+  Compiled [] began = Running b facts b.setting.stack b.spare_main began.0
+  Compiled (_ ∷ _) it = Begins b facts it
+
+  abbrev pub Loose : (active : List Frame) → Began b facts active → Activity
+  Loose active began thread own registers =
+      Doing b facts routines start active began thread own registers
+      ⊎ Compiled active began thread own registers
+
+  mod _ {t : XState b.rev} {core : Core} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local} where
+    all_settles : (active : List Frame) (began : Began b facts active)
+        → core.active ≡ active
+        → Tower b facts routines start contexts locals active began
+        → Goes b core contexts locals own (Loose active began) t
+        → Goes b core contexts locals own (Doing b facts routines start active began) t
+    all_settles [] began is_active _ went =
+        goes_then {t = t} {Doing = Loose [] began} {Next = Doing b facts routines start [] began}
+          went
+          λ scene is_own it. elim it [
+            | inl doing ↦
+                goes_nowhere {Doing = Doing b facts routines start [] began} scene is_own doing
+            | inr running ↦
+                main_settles b facts code routines start began.0 began.1 scene
+                  (went.same_active ∙ is_active) is_own running
+          ]
+    all_settles (frame ∷ rest) it is_active (over _ _ _ _ _ is_lower) went =
+        goes_then {t = t} {Doing = Loose (frame ∷ rest) it}
+          {Next = Doing b facts routines start (frame ∷ rest) it} went
+          λ scene is_own it'. elim it' [
+            | inl doing ↦
+                goes_nowhere {Doing = Doing b facts routines start (frame ∷ rest) it} scene is_own
+                  doing
+            | inr (origin, is_handler, running) ↦
+                handler_settles b facts code routines start it origin is_handler scene
+                  (went.same_active ∙ is_active) is_own
+                  (assigned_off locals (some went.own')
+                      (λ same. absurd (omega only (same, ap length is_active)))
+                    ∙ is_lower)
+                  running
+          ]
+
+    -- So the program runs on.
+    pub runs_on : (active : List Frame) (began : Began b facts active)
+        → core.active ≡ active
+        → Tower b facts routines start contexts locals active began
+        → Goes b core contexts locals own (Loose active began) t
+        → Live b facts routines start t
+    runs_on active began is_active tower loose =
+        let went = all_settles active began is_active tower loose in
+        let me_is : length core.active ≡ length active = ap length is_active in
+        record {
+          core = went.core';
+          g = went.g';
+          contexts = assigned contexts (length active) went.thread;
+          locals = assigned locals (length active) (some went.own');
+          scene =
+              subst
+                (λ id.
+                  Scene b t went.core' went.g' (assigned contexts id went.thread)
+                    (assigned locals id (some went.own')))
+                me_is went.scene;
+          active = active;
+          is_active = went.same_active ∙ is_active;
+          began = began;
+          own = went.own';
+          is_own = assigned_at locals (some went.own') refl;
+          doing =
+              subst
+                (λ thread.
+                  Doing b facts routines start active began thread went.own' t.core.cpu.registers)
+                (sym (assigned_at contexts went.thread refl)) went.doing;
+          tower = tower_beside b facts routines start active went.thread (some went.own') tower;
+        }

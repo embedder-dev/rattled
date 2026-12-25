@@ -1,0 +1,516 @@
+-- A scalar in a word and in bytes, for either word size: the core's counterpart of baseline's
+-- `lemmas/Values.antt`. A home holds a scalar's word little-endian, so its bytes are the word's
+-- digits; `holds_of_represents` and `represents_of_holds` go between the two.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleCoreMachine.Ops use WordSize, width_bytes, word32, word64, word_bits, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Codegen use IsScalar, as_scalar, has_sign, scalar_bits, scalar_width
+from RattleCoreRefinement.Convention use Holds, type_of, type_size
+from RattleCoreRefinement.Frame use Scalar, an_int, int_repr, repr_of_scalar, scalar_repr, unsigned_word
+from RattleCoreRefinement.Integers use extend-low_bits, low_bits-to_word, to_word-lt
+from RattleCoreRefinement.Values use IsWordSized, Represents, int_width, to_word
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Bytes use Bytes, digits, number_bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use IntTy, Ty, isize, non_null, raw_pointer, usize, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
+use RattleLanguage.Target as Target
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Declarations, scalar
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, eqb_IntTy_refl, to_bits-lt
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, bool, eqb_IntTy, fits, int, is_signed, no_provenance, ptr,
+    to_bits, width
+from RattleMemory.Memory use Memory
+from std.Bool use Bool, cond, true, ◌&&◌
+from native.Bits use two-pow-le-two-pow
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt, div-add-mod, div-div-eq-div-mul, mul_assoc, pow-add, pow-succ'
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## A word's bytes
+
+-- The word's byte `i`, little-endian.
+unfoldable pub byte_of : (word i : ℕ) → ℕ
+byte_of word zero = word % 256
+byte_of word (suc i) = byte_of (word / 256) i
+
+pub low_bytes-suc : (count n : ℕ) → n % 256 ^ suc count ≡ n % 256 + 256 * (n / 256 % 256 ^ count)
+low_bytes-suc count n = rw (pow-succ' 256 count) (split (256 ^ count))
+  where
+    split : (m : ℕ) → n % (256 * m) ≡ n % 256 + 256 * (n / 256 % m)
+    split m =
+        let whole = rw (mul_assoc, ← div-div-eq-div-mul n 256 m) at (div-add-mod n (256 * m)) in
+        omega only (whole, div-add-mod (n / 256) m)
+
+pub byte_of-shift : (word i : ℕ) → word / 2 ^ (8 * i) % 256 ≡ byte_of word i
+unfolding byte_of
+byte_of-shift word zero = omega
+byte_of-shift word (suc i) =
+    let power : 2 ^ (8 * suc i) ≡ 256 * 2 ^ (8 * i) =
+      ap (λ k. 2 ^ k) {x = 8 * suc i} {y = 8 + 8 * i} omega ∙ pow-add 2 8 (8 * i) in
+    ap (λ d. word / d % 256) power
+    ∙ ap (λ n. n % 256) (sym (div-div-eq-div-mul word 256 (2 ^ (8 * i))))
+    ∙ byte_of-shift (word / 256) i
+
+pub digits-byte_of : (n : ℕ) (provenance : Provenance) (i : ℕ)
+    → digits n provenance i ≡ Byte.byte (byte_of n i) provenance
+unfolding byte_of
+digits-byte_of n origin zero = refl
+digits-byte_of n origin (suc i) = digits-byte_of (n / 256) origin i
+
+pub written-inside : (bytes : ℕ → ℕ) (address size value i : ℕ)
+    → i < size
+    → W.write bytes address size value (address + i) ≡ byte_of value i
+unfolding W.write
+written-inside bytes address size value i is_inside =
+    let moved : address + i - address ≡ i = omega in
+    rw (moved, byte_of-shift value i) (grind_qf only is_inside)
+
+pub written-outside : (bytes : ℕ → ℕ) (address size value at : ℕ)
+    → (at < address) ⊎ (address + size ≤ at)
+    → W.write bytes address size value at ≡ bytes at
+unfolding W.write
+written-outside _ _ _ _ _ is_outside = grind_qf only is_outside
+
+-- The bytes are a number's low ones.
+pub read-bytes : (size address word : ℕ) (bytes : ℕ → ℕ)
+    → ((i : ℕ) → i < size → bytes (address + i) ≡ byte_of word i)
+    → W.read bytes address size ≡ word % 256 ^ size
+unfolding W.read byte_of
+read-bytes zero _ word _ _ = omega
+read-bytes (suc size) address word bytes each =
+    let first : bytes address ≡ word % 256 = ap bytes {x = address} {y = address + 0} omega ∙ each 0 omega in
+    let later = read-bytes size (suc address) (word / 256) bytes λ i is_inside.
+      ap bytes {x = suc address + i} {y = address + suc i} omega ∙ each (suc i) (omega only is_inside) in
+    rw (first, later, low_bytes-suc size word) omega
+
+pub read-written : (bytes : ℕ → ℕ) (address size value : ℕ)
+    → W.read (W.write bytes address size value) address size ≡ value % 256 ^ size
+read-written bytes address size value =
+    read-bytes size address value (W.write bytes address size value) λ i is_inside.
+      written-inside bytes address size value i is_inside
+
+same_digits : (a b a_high b_high : ℕ)
+    → a % 256 + 256 * a_high ≡ b % 256 + 256 * b_high
+    → (a % 256 ≡ b % 256) × (a_high ≡ b_high)
+same_digits _ _ _ _ same = omega only same
+
+-- Numbers with the same low bytes.
+pub bytes_of_low_part : (count a b : ℕ)
+    → a % 256 ^ count ≡ b % 256 ^ count
+    → (i : ℕ) → i < count
+    → byte_of a i ≡ byte_of b i
+unfolding byte_of
+bytes_of_low_part zero _ _ _ _ is_inside = absurd (omega only is_inside)
+bytes_of_low_part (suc count) a b same zero _ =
+    (same_digits a b _ _ (sym (low_bytes-suc count a) ∙ same ∙ low_bytes-suc count b)).0
+bytes_of_low_part (suc count) a b same (suc i) is_inside =
+    bytes_of_low_part count (a / 256) (b / 256)
+      (same_digits a b _ _ (sym (low_bytes-suc count a) ∙ same ∙ low_bytes-suc count b)).1 i
+      (omega only is_inside)
+
+-- A word's bytes are its number's low ones.
+pub wrap_bytes : (w : WordSize) (x i : ℕ) → i < word_bytes w → byte_of (W.wrap w x) i ≡ byte_of x i
+unfolding W.wrap W.modulus
+wrap_bytes word32 x i is_inside = bytes_of_low_part 4 (W.wrap word32 x) x omega i is_inside
+wrap_bytes word64 x i is_inside = bytes_of_low_part 8 (W.wrap word64 x) x omega i is_inside
+
+-- The bytes of a number's high part are the number's later bytes.
+pub byte_of-div : (n k j : ℕ) → byte_of (n / 256 ^ k) j ≡ byte_of n (k + j)
+unfolding byte_of
+byte_of-div n zero j =
+    ap (λ m. byte_of m j) {x = n / 1} {y = n} omega ∙ ap (byte_of n) {x = j} {y = 0 + j} omega
+byte_of-div n (suc k) j =
+    let split : n / 256 ^ suc k ≡ n / 256 / 256 ^ k =
+      rw (pow-succ' 256 k) (sym (div-div-eq-div-mul n 256 (256 ^ k))) in
+    ap (λ m. byte_of m j) split ∙ byte_of-div (n / 256) k j
+    ∙ ap (byte_of n) {x = suc (k + j)} {y = suc k + j} omega
+
+pub low_part_of_bytes : (count a b : ℕ)
+    → ((i : ℕ) → i < count → byte_of a i ≡ byte_of b i)
+    → a % 256 ^ count ≡ b % 256 ^ count
+unfolding byte_of
+low_part_of_bytes zero _ _ _ = omega
+low_part_of_bytes (suc count) a b same =
+    let low : a % 256 ≡ b % 256 = same 0 omega in
+    let high = low_part_of_bytes count (a / 256) (b / 256) λ i is_inside.
+      same (suc i) (omega only is_inside) in
+    low_bytes-suc count a
+    ∙ ap (λ n. n + 256 * (a / 256 % 256 ^ count)) low
+    ∙ ap (λ n. b % 256 + 256 * n) high
+    ∙ sym (low_bytes-suc count b)
+
+-- ## Values in bytes
+
+-- What the proof needs of the declarations' target: the Core Machine's memory order, and words
+-- for pointers.
+pub record FitsWord (declarations : Declarations) (w : WordSize) : Type 0 where
+  pub is_little : declarations.target.endianness ≡ little_endian
+  pub pointer_is_word : Target.word_bytes declarations.target ≡ word_bytes w
+
+pub int_modulus : (w : WordSize) (ty : IntTy)
+    → IsWordSized w ty
+    → 256 ^ (width ty / 8) ≡ 2 ^ width ty
+int_modulus _ u8 _ = refl
+int_modulus _ i8 _ = refl
+int_modulus _ u16 _ = refl
+int_modulus _ i16 _ = refl
+int_modulus _ u32 _ = refl
+int_modulus _ i32 _ = refl
+int_modulus _ u64 _ = refl
+int_modulus _ i64 _ = refl
+int_modulus word32 u128 never = absurd (grind_qf only never)
+int_modulus word32 i128 never = absurd (grind_qf only never)
+int_modulus word64 u128 never = absurd (grind_qf only never)
+int_modulus word64 i128 never = absurd (grind_qf only never)
+
+pub word_modulus : (w : WordSize) → 256 ^ word_bytes w ≡ W.modulus w
+unfolding W.modulus
+word_modulus word32 = refl
+word_modulus word64 = refl
+
+mod _ (declarations : Declarations) (w : WordSize) (fit : FitsWord declarations w)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  abbrev Stands : Encoding
+  Stands = Encodes Describes memory
+
+  pub number_is_little : (size n : ℕ) (origin : Provenance)
+      → number_bytes declarations.target.endianness size n origin ≡ digits n origin
+  number_is_little size n origin =
+      ap (λ order. number_bytes order size n origin) fit.is_little
+
+  mod _ (word : ℕ) (value : Value) (layout : Layout)
+      (has_layout : layout_of declarations (type_of value) ≡ some layout) where
+    pub holds_number : (nans n : ℕ) (origin : Provenance) (test : Bool)
+        → layout.encode nans value
+          ≡ only_if test (number_bytes declarations.target.endianness layout.size n origin)
+        → test ≡ true
+        → word % 256 ^ layout.size ≡ n % 256 ^ layout.size
+        → IsPublic Describes memory origin
+        → Holds declarations Stands value (byte_of word)
+    holds_number nans n origin _ encodes passes same is_public = record {
+      layout = layout;
+      nans = nans;
+      bytes = number_bytes declarations.target.endianness layout.size n origin;
+      has_layout = has_layout;
+      encodes =
+          encodes
+          ∙ ap (λ test. only_if test (number_bytes declarations.target.endianness layout.size n origin))
+              passes;
+      each = λ i is_inside.
+          subst⁻¹ (λ it. Stands it (byte_of word i))
+            (ap (λ (bytes : Bytes). bytes i) (number_is_little layout.size n origin)
+              ∙ digits-byte_of n origin i)
+            (bytes_of_low_part layout.size word n same i is_inside, is_public);
+    }
+
+  pub holds_of_represents : (word : ℕ) (value : Value)
+      → Represents w (IsPublic Describes memory) word value
+      → Holds declarations Stands value (byte_of word)
+  holds_of_represents word (bool b) same =
+      holds_number word (bool b) _ refl 0 (cond b 1 0) no_provenance true refl refl
+        (ap (λ n. n % 256 ^ 1) same) tt
+  holds_of_represents word (int ty n) (is_in_range, same, is_sized) =
+      let low : word % 256 ^ (width ty / 8) ≡ to_bits ty n % 256 ^ (width ty / 8) =
+        rw (int_modulus w ty is_sized, same, low_bits-to_word w ty n is_sized,
+            mod-eq_of_lt (to_bits-lt ty n))
+          refl in
+      holds_number word (int ty n) _ refl 0 (to_bits ty n) no_provenance
+        (eqb_IntTy ty ty && fits ty n) refl
+        (ap (λ it. it && fits ty n) (eqb_IntTy_refl ty) ∙ is_in_range) low tt
+  holds_of_represents word (ptr pointer) (is_word, same, is_public) =
+      let size = Target.word_bytes declarations.target in
+      let in_space : ltb pointer.address (256 ^ size) ≡ true =
+        rw (fit.pointer_is_word, word_modulus w) (grind_qf only (is_word, same)) in
+      holds_number word (ptr pointer) _ refl 0 pointer.address pointer.provenance
+        (leb 0 pointer.address && ltb pointer.address (256 ^ size)) refl
+        (rw in_space (grind_qf only tt)) (ap (λ it. it % 256 ^ size) same) is_public
+  holds_of_represents _ _ never = absurd never
+
+-- A represented word is a word, and its value's bytes fit one.
+pub represented_word : {w : WordSize} {Public : Provenance → Type 0} (word : ℕ) (value : Value)
+    → Represents w Public word value
+    → word < W.modulus w
+unfolding W.modulus
+represented_word {w = word32} _ (bool b) same = grind_qf only same
+represented_word {w = word64} _ (bool b) same = grind_qf only same
+represented_word {w} _ (int ty n) (_, same, _) = rw same (to_word-lt w n)
+represented_word _ (ptr _) (is_word, _, _) = is_word
+represented_word _ _ never = absurd never
+
+pub int_size : (w : WordSize) (ty : IntTy) → IsWordSized w ty → width ty / 8 ≤ word_bytes w
+int_size word32 ty sized = grind_qf only sized
+int_size word64 ty sized = grind_qf only sized
+
+pub represented_size : (declarations : Declarations) {w : WordSize} (fit : FitsWord declarations w)
+    {Public : Provenance → Type 0} (word : ℕ) (value : Value)
+    → Represents w Public word value
+    → type_size declarations (type_of value) ≤ word_bytes w
+represented_size _ {w = word32} _ _ (bool _) _ = omega
+represented_size _ {w = word64} _ _ (bool _) _ = omega
+represented_size _ {w} _ _ (int ty _) (_, _, sized) = int_size w ty sized
+represented_size declarations fit _ (ptr _) _ = omega only fit.pointer_is_word
+represented_size _ _ _ _ never = absurd never
+
+mod _ (declarations : Declarations) (fit_order : declarations.target.endianness ≡ little_endian)
+    (Describes : Provenance → Type 0) (memory : Memory) (value : Value) (actual : ℕ → ℕ)
+    (holds : Holds declarations (Encodes Describes memory) value actual) where
+  -- A number's bytes, as a value of its layout holds them.
+  pub held_number : (layout : Layout) (n : ℕ) (origin : Provenance) (test : Bool)
+      → layout_of declarations (type_of value) ≡ some layout
+      → ((nans : ℕ)
+          → layout.encode nans value
+            ≡ only_if test (number_bytes declarations.target.endianness layout.size n origin))
+      → (test ≡ true)
+        × ((i : ℕ) → i < layout.size → actual i ≡ byte_of n i)
+        × (0 < layout.size → IsPublic Describes memory origin)
+  held_number layout n origin test has_layout encodes =
+      let same_layout : layout ≡ holds.layout = some-injective _ _ (sym has_layout ∙ holds.has_layout) in
+      let encoded : layout.encode holds.nans value ≡ some holds.bytes =
+        ap (λ (it : Layout). it.encode holds.nans value) same_layout ∙ holds.encodes in
+      let found =
+        only_if_found test (number_bytes declarations.target.endianness layout.size n origin)
+          (sym (encodes holds.nans) ∙ encoded) in
+      let each : (i : ℕ) → i < layout.size
+          → (actual i ≡ byte_of n i) × IsPublic Describes memory origin =
+        λ i is_inside.
+          subst (λ it. Encodes Describes memory it (actual i))
+            (ap (λ (bytes : Bytes). bytes i) (sym found.1)
+              ∙ ap (λ order. number_bytes order layout.size n origin i) fit_order
+              ∙ digits-byte_of n origin i)
+            (holds.each i (subst (λ (it : Layout). i < it.size) same_layout is_inside)) in
+      (found.0, λ i is_inside. (each i is_inside).0, λ has_bytes. (each 0 has_bytes).1)
+
+pub int_scalar : (w : WordSize) (ty : IntTy)
+    → IsScalar (int_repr w ty)
+    → (int_repr w ty ≡ scalar_repr (an_int ty)) × IsWordSized w ty
+int_scalar word32 u128 never = absurd (cc only never)
+int_scalar word32 i128 never = absurd (cc only never)
+int_scalar word32 u64 never = absurd (cc only never)
+int_scalar word32 i64 never = absurd (cc only never)
+int_scalar word64 u128 never = absurd (cc only never)
+int_scalar word64 i128 never = absurd (cc only never)
+int_scalar word32 u8 _ = (refl, refl)
+int_scalar word32 u16 _ = (refl, refl)
+int_scalar word32 u32 _ = (refl, refl)
+int_scalar word32 i8 _ = (refl, refl)
+int_scalar word32 i16 _ = (refl, refl)
+int_scalar word32 i32 _ = (refl, refl)
+int_scalar word64 u8 _ = (refl, refl)
+int_scalar word64 u16 _ = (refl, refl)
+int_scalar word64 u32 _ = (refl, refl)
+int_scalar word64 u64 _ = (refl, refl)
+int_scalar word64 i8 _ = (refl, refl)
+int_scalar word64 i16 _ = (refl, refl)
+int_scalar word64 i32 _ = (refl, refl)
+int_scalar word64 i64 _ = (refl, refl)
+
+pub word_bytes_positive : (w : WordSize) → 0 < word_bytes w
+word_bytes_positive word32 = omega
+word_bytes_positive word64 = omega
+
+pub sized_modulus : (w : WordSize) (ty : IntTy) → IsWordSized w ty → 2 ^ width ty ≤ W.modulus w
+unfolding W.modulus
+sized_modulus w ty sized = two-pow-le-two-pow (width ty) (word_bits w) (grind_qf only sized)
+
+-- What a read of a scalar leaves in `r0`: its bytes, extended by their sign if it has one.
+abbrev pub read_word : WordSize → Scalar → (bits : ℕ) → ℕ
+read_word w kind bits =
+    cond (has_sign kind && ltb (scalar_bits kind) (word_bits w))
+      (W.extend w true (scalar_width kind) bits) bits
+
+pub int_bytes : (w : WordSize) (ty : IntTy)
+    → IsWordSized w ty → width_bytes (scalar_width (an_int ty)) ≡ width ty / 8
+int_bytes word32 u8 _ = refl
+int_bytes word32 u16 _ = refl
+int_bytes word32 u32 _ = refl
+int_bytes word32 i8 _ = refl
+int_bytes word32 i16 _ = refl
+int_bytes word32 i32 _ = refl
+int_bytes word64 u8 _ = refl
+int_bytes word64 u16 _ = refl
+int_bytes word64 u32 _ = refl
+int_bytes word64 u64 _ = refl
+int_bytes word64 i8 _ = refl
+int_bytes word64 i16 _ = refl
+int_bytes word64 i32 _ = refl
+int_bytes word64 i64 _ = refl
+int_bytes _ _ never = absurd (grind_qf only never)
+
+-- Reading an integer extends it as the Core Machine's `extend` does.
+pub read_word-int : (w : WordSize) (ty : IntTy) (bits : ℕ)
+    → IsWordSized w ty
+    → bits < 2 ^ width ty
+    → read_word w (an_int ty) bits ≡ W.extend w (is_signed ty) (int_width ty) bits
+unfolding W.extend W.wrap W.modulus W.width_bits
+read_word-int word32 u8 bits sized small = grind_qf
+read_word-int word32 u16 bits sized small = grind_qf
+read_word-int word32 u32 bits sized small = grind_qf
+read_word-int word32 i8 bits sized small = grind_qf
+read_word-int word32 i16 bits sized small = grind_qf
+read_word-int word32 i32 bits sized small = grind_qf
+read_word-int word64 u8 bits sized small = grind_qf
+read_word-int word64 u16 bits sized small = grind_qf
+read_word-int word64 u32 bits sized small = grind_qf
+read_word-int word64 u64 bits sized small = grind_qf
+read_word-int word64 i8 bits sized small = grind_qf
+read_word-int word64 i16 bits sized small = grind_qf
+read_word-int word64 i32 bits sized small = grind_qf
+read_word-int word64 i64 bits sized small = grind_qf
+read_word-int _ _ _ never _ = absurd (grind_qf only never)
+
+pub unsigned_read : (w : WordSize) (bits : ℕ)
+    → (read_word w (an_int (unsigned_word w)) bits ≡ bits)
+      × (width_bytes (scalar_width (an_int (unsigned_word w))) ≡ word_bytes w)
+unsigned_read word32 _ = (refl, refl)
+unsigned_read word64 _ = (refl, refl)
+
+-- The bytes of a value of this scalar type.
+abbrev pub Typed : Declarations → Ty → Value → Type 0
+Typed declarations own value =
+    is_some (bind (layout_of declarations (scalar own)) λ (layout : Layout). layout.encode 0 value)
+    ≡ true
+
+pub bool_own : (declarations : Declarations) (own : Ty) (b : Bool)
+    → Typed declarations own (bool b) → own ≡ Ty.bool
+bool_own _ Ty.bool _ _ = refl
+bool_own _ _ _ typed = absurd (grind_qf only typed)
+
+pub int_own : (declarations : Declarations) (own : Ty) (ty : IntTy) (n : ℤ)
+    → Typed declarations own (int ty n) → own ≡ Ty.int ty
+int_own _ (Ty.int other) ty _ typed =
+    ap Ty.int (sym (eq_of_eqb_IntTy ty other (grind_qf only typed)))
+int_own _ _ _ _ typed = absurd (grind_qf only typed)
+
+pub pointer_own : (declarations : Declarations) (own : Ty) (pointer : Pointer)
+    → Typed declarations own (ptr pointer) → (own ≡ raw_pointer) ⊎ (own ≡ non_null)
+pointer_own _ raw_pointer _ _ = inl refl
+pointer_own _ non_null _ _ = inr refl
+pointer_own _ _ _ typed = absurd (grind_qf only typed)
+
+abbrev pub IsScalarValue : Value → Type 0
+IsScalarValue (bool _) = Unit
+IsScalarValue (int _ _) = Unit
+IsScalarValue (ptr _) = Unit
+IsScalarValue _ = ⊥
+
+pub only_scalars : (w : WordSize) (declarations : Declarations) (own : Ty) (value : Value)
+    → IsScalar (repr_of_scalar w own)
+    → Typed declarations own value
+    → IsScalarValue value
+only_scalars _ _ Ty.bool (bool _) _ _ = tt
+only_scalars _ _ Ty.bool _ _ typed = absurd (grind_qf only typed)
+only_scalars _ _ (Ty.int _) (int _ _) _ _ = tt
+only_scalars _ _ (Ty.int _) _ _ typed = absurd (grind_qf only typed)
+only_scalars _ _ raw_pointer (ptr _) _ _ = tt
+only_scalars _ _ raw_pointer _ _ typed = absurd (grind_qf only typed)
+only_scalars _ _ non_null (ptr _) _ _ = tt
+only_scalars _ _ non_null _ _ typed = absurd (grind_qf only typed)
+only_scalars _ _ usize _ _ typed = absurd (grind_qf only typed)
+only_scalars _ _ isize _ _ typed = absurd (grind_qf only typed)
+only_scalars _ _ _ _ never _ = absurd (cc only never)
+
+mod _ (declarations : Declarations) (w : WordSize) (fit : FitsWord declarations w)
+    (Describes : Provenance → Type 0) (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ) where
+  abbrev ReadAs : Ty → Value → Type 0
+  ReadAs own value =
+      let kind = as_scalar (repr_of_scalar w own) in
+      Represents w (IsPublic Describes memory)
+        (read_word w kind (W.read bytes address (width_bytes (scalar_width kind))))
+        value
+
+  -- What reading a scalar from memory gives.
+  pub represents_of_holds : (own : Ty) (value : Value)
+      → IsScalar (repr_of_scalar w own)
+      → Typed declarations own value
+      → Holds declarations (Encodes Describes memory) value (λ i. bytes (address + i))
+      → ReadAs own value
+  represents_of_holds own (bool b) _ typed holds =
+      let held =
+        held_number declarations fit.is_little Describes memory (bool b) _ holds
+          (bool_layout declarations.target) (cond b 1 0) no_provenance true refl (λ _. refl) in
+      let read : W.read bytes address 1 ≡ cond b 1 0 % 256 ^ 1 =
+        read-bytes 1 address (cond b 1 0) bytes held.1 in
+      subst⁻¹ (λ it. ReadAs it (bool b)) (bool_own declarations own b typed)
+        (grind_qf only read)
+  represents_of_holds own (int ty n) is_scalar typed holds =
+      let is_own = int_own declarations own ty n typed in
+      let (is_int, is_sized) = int_scalar w ty (subst (λ it. IsScalar (repr_of_scalar w it)) is_own is_scalar) in
+      let held =
+        held_number declarations fit.is_little Describes memory (int ty n) _ holds
+          (int_layout declarations.target ty) (to_bits ty n) no_provenance
+          (eqb_IntTy ty ty && fits ty n) refl (λ _. refl) in
+      let is_in_range : fits ty n ≡ true = grind_qf only held.0 in
+      let read : W.read bytes address (width ty / 8) ≡ to_bits ty n =
+        read-bytes (width ty / 8) address (to_bits ty n) bytes held.1
+        ∙ ap (λ m. to_bits ty n % m) (int_modulus w ty is_sized)
+        ∙ mod-eq_of_lt (to_bits-lt ty n) in
+      let bits = W.read bytes address (width_bytes (scalar_width (an_int ty))) in
+      let bits_are : bits ≡ to_bits ty n = ap (W.read bytes address) (int_bytes w ty is_sized) ∙ read in
+      let small : bits < 2 ^ width ty = rw bits_are (to_bits-lt ty n) in
+      let word_is : read_word w (an_int ty) bits ≡ to_word w n =
+        read_word-int w ty bits is_sized small
+        ∙ extend-low_bits w ty n bits is_sized is_in_range
+            (omega only (small, sized_modulus w ty is_sized))
+            (rw bits_are (mod-eq_of_lt (to_bits-lt ty n))) in
+      subst⁻¹ (λ it. ReadAs it (int ty n)) is_own
+        (rw is_int (is_in_range, word_is, is_sized))
+  represents_of_holds own (ptr pointer) _ typed holds =
+      let size = Target.word_bytes declarations.target in
+      let held =
+        held_number declarations fit.is_little Describes memory (ptr pointer) _ holds
+          (pointer_layout declarations.target 0) pointer.address pointer.provenance
+          (leb 0 pointer.address && ltb pointer.address (256 ^ size)) refl (λ _. refl) in
+      let in_space : pointer.address < 256 ^ size = grind_qf only held.0 in
+      let read : W.read bytes address size ≡ pointer.address =
+        read-bytes size address pointer.address bytes held.1 ∙ mod-eq_of_lt in_space in
+      let (reads, width_is) = unsigned_read w (W.read bytes address (word_bytes w)) in
+      let bits_are : read_word w (an_int (unsigned_word w))
+          (W.read bytes address (width_bytes (scalar_width (an_int (unsigned_word w)))))
+          ≡ pointer.address =
+        rw width_is (reads ∙ rw (← fit.pointer_is_word) read) in
+      let is_word : pointer.address < W.modulus w =
+        rw (← word_modulus w, ← fit.pointer_is_word) in_space in
+      let is_public = held.2 (omega only (fit.pointer_is_word, word_bytes_positive w)) in
+      elim (pointer_own declarations own pointer typed) [
+        | inl is_raw ↦ subst⁻¹ (λ it. ReadAs it (ptr pointer)) is_raw
+            (rw bits_are (is_word, refl, is_public))
+        | inr is_non_null ↦ subst⁻¹ (λ it. ReadAs it (ptr pointer)) is_non_null
+            (rw bits_are (is_word, refl, is_public))
+      ]
+  represents_of_holds own value is_scalar typed _ =
+      absurd (only_scalars w declarations own value is_scalar typed)
+
+  abbrev SizeAs : Ty → Value → Type 0
+  SizeAs own value =
+      type_size declarations (type_of value)
+      ≡ width_bytes (scalar_width (as_scalar (repr_of_scalar w own)))
+
+  -- A word-sized value's bytes are what a load of its scalar moves.
+  pub scalar_size : (own : Ty) (value : Value)
+      → IsScalar (repr_of_scalar w own)
+      → Typed declarations own value
+      → SizeAs own value
+  scalar_size own (bool b) _ typed = subst⁻¹ (λ it. SizeAs it (bool b)) (bool_own declarations own b typed) refl
+  scalar_size own (int ty n) is_scalar typed =
+      let is_own = int_own declarations own ty n typed in
+      let (is_int, is_sized) =
+        int_scalar w ty (subst (λ it. IsScalar (repr_of_scalar w it)) is_own is_scalar) in
+      subst⁻¹ (λ it. SizeAs it (int ty n)) is_own (rw is_int (sym (int_bytes w ty is_sized)))
+  scalar_size own (ptr pointer) _ typed =
+      let same : type_size declarations (scalar raw_pointer)
+          ≡ width_bytes (scalar_width (an_int (unsigned_word w))) =
+        fit.pointer_is_word ∙ sym (unsigned_read w 0).1 in
+      elim (pointer_own declarations own pointer typed) [
+        | inl is_raw ↦ subst⁻¹ (λ it. SizeAs it (ptr pointer)) is_raw same
+        | inr is_non_null ↦ subst⁻¹ (λ it. SizeAs it (ptr pointer)) is_non_null same
+      ]
+  scalar_size own value is_scalar typed = absurd (only_scalars w declarations own value is_scalar typed)

@@ -56,6 +56,7 @@ fn check_known(attribute: Attribute<'_>) -> Outcome<()> {
             Error::MalformedAttribute,
         )),
         "ignore" | "should_panic" => Ok(()),
+        "interrupt" => written_interrupt(attribute).map(|_| ()),
         _ if attribute.changes_contracts() || declares_form(attribute) => Ok(()),
         _ => Err((
             attribute.name().span(),
@@ -128,7 +129,7 @@ pub(crate) fn check_on_module(attribute: Attribute<'_>) -> Outcome<()> {
 pub(crate) fn check_on_item(attribute: Attribute<'_>, kind: Kind, derives: bool) -> Outcome<()> {
     let fits = match attribute.name().as_str() {
         "derive" | "derive_where" | "keyed_by" | "repr" | "uses" => kind == Kind::Type,
-        "cold" | "inline" | "intrinsic" | "linear" | "system_call" | "unsafe" => {
+        "cold" | "inline" | "interrupt" | "intrinsic" | "linear" | "system_call" | "unsafe" => {
             kind == Kind::Function
         }
         "non_exhaustive" => kind == Kind::Type,
@@ -405,6 +406,98 @@ pub(crate) fn inline(attributes: Attributes<'_>) -> Outcome<Inline> {
 
 pub(crate) fn is_cold(attributes: Attributes<'_>) -> bool {
     find(attributes, "cold").is_some()
+}
+
+/// What `#[interrupt(line = N, registers = [(ADDRESS, SIZE)])]` says of its function. Without `registers`,
+/// the handler accesses none.
+#[derive(Drop)]
+pub(crate) struct Interrupt {
+    pub(crate) line: u32,
+    /// Each an address and a size in bytes.
+    pub(crate) registers: Vec<(u32, u32)>,
+}
+
+/// It comes with where the attribute is.
+pub(crate) fn interrupt(attributes: Attributes<'_>) -> Outcome<Option<(Interrupt, Span)>> {
+    match find_only(attributes, "interrupt")? {
+        Some(attribute) => Ok(Some((written_interrupt(attribute)?, attribute.name().span()))),
+        None => Ok(None),
+    }
+}
+
+fn written_interrupt(attribute: Attribute<'_>) -> Outcome<Interrupt> {
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+    let arguments = attribute.arguments();
+    if attribute.value().is_some() || !matches!(arguments.len(), 1 | 2) {
+        return Err(malformed);
+    }
+    let Some(line) = argument_named(arguments.element(0), "line") else {
+        return Err(malformed);
+    };
+    let line = written_line(line)?;
+    let registers = if arguments.len() == 2 {
+        match argument_named(arguments.element(1), "registers") {
+            Some(list) => written_registers(list)?,
+            None => return Err(malformed),
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(Interrupt { line, registers })
+}
+
+fn argument_named<'a>(argument: Expr<'a>, name: &str) -> Option<Expr<'a>> {
+    match argument.kind() {
+        ExprKind::Assign {
+            op: None,
+            place,
+            value,
+        } if is_word(place, name) => Some(value),
+        _ => None,
+    }
+}
+
+/// Armv8-M has at most 480 external interrupt lines, numbered from 0.
+const INTERRUPT_LINES: u64 = 480;
+
+fn written_line(value: Expr<'_>) -> Outcome<u32> {
+    match integer_in(value) {
+        Some(line) if line < INTERRUPT_LINES => u32::try_from(line).map_err(|_| (value.span(), Error::InterruptLine)),
+        _ => Err((value.span(), Error::InterruptLine)),
+    }
+}
+
+fn written_registers(list: Expr<'_>) -> Outcome<Vec<(u32, u32)>> {
+    let ExprKind::Array(elements) = list.kind() else {
+        return Err((list.span(), Error::InterruptRegisters));
+    };
+    let mut registers = Vec::new();
+    for index in 0..elements.len() {
+        let element = elements.element(index);
+        let Some(register) = written_register(element) else {
+            return Err((element.span(), Error::InterruptRegisters));
+        };
+        registers.push(register);
+    }
+    Ok(registers)
+}
+
+fn written_register(element: Expr<'_>) -> Option<(u32, u32)> {
+    let ExprKind::Tuple(fields) = element.kind() else {
+        return None;
+    };
+    if fields.len() != 2 {
+        return None;
+    }
+    let address = u32::try_from(integer_in(fields.element(0))?).ok()?;
+    let size = u32::try_from(integer_in(fields.element(1))?).ok()?;
+    (matches!(size, 1 | 2 | 4) && address.is_multiple_of(size) && is_device(address)).then_some((address, size))
+}
+
+/// Whether every Armv8-M chip has a device or nothing there, by the architecture's default memory map. Main
+/// memory isn't: a handler shares that through atomics.
+fn is_device(address: u32) -> bool {
+    matches!(address, 0x4000_0000..=0x5FFF_FFFF | 0xA000_0000..)
 }
 
 /// What a test has to do to pass.

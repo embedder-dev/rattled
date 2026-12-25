@@ -1,0 +1,277 @@
+-- A chip's program with interrupt handlers, from the same checks as one without, and a contract for
+-- each handler. `main`'s claim holds of every run of the core, whichever handlers start in it.
+mod Programs {κ μ (𝓁 ≥ κ ⊔ μ)} where
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌⊢◌
+from RattleBaremetal.Verified use chip_calls
+from RattleContracts.Main {𝓁} use
+    Executable, guarantee_for, in_executable, leaves_the_statics, main_call, program_for, runtime,
+    proof_always, is_granted
+from RattleContracts.Link {𝓁} use AlwaysProved, Loads, may_start
+from RattleContracts.Threads.Start {𝓁} use all_statics
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Program use Program
+from RattleDescriptions.Crate {𝓁} use Every
+from RattleDescriptions.Function {𝓁} use permissions_if
+from RattleDescriptions.Linking.Main use main_is_confined
+from RattleDescriptions.Program use MainContract
+from RattleDescriptions.Use {𝓁} use Basics, Host, Use, UseHolds
+from RattleBaremetal.Interrupts use is_masked
+from RattleGuarantees.Crates use CrateCode, link, with_id
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Handlers use Registers
+from RattleGuarantees.Verified use with_statics
+from RattleInterrupts.Core use Chip, Core, CoreSteps, StartsOnCore
+from RattleInterrupts.EveryCore use HandlesAll
+from RattleInterrupts.Preemptive use IsCorrectOnCore, ReturnsUnmasked, handler_calls
+from RattleInterrupts.Registers use once_enabled
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, Static
+from RattleLanguage.Target use thumbv8m_main
+from RattleOwnership.Model use nil
+from RattlePreemption.Masks use IsKept, KeepsUnmasked, MasksMayHang, is_no_access, is_no_report
+from RattleStatements.Proofs.Effects {𝓁} use same_limit
+from native.List use length
+from std.Logic use ∥∥₁_elim, ∥∥₁_map
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattlePreemption.Claims {𝓁} use claim_on_core
+from RattlePreemption.Functions {𝓁} use HandlerContract, handler_fold, serves_line
+from RattlePreemption.Handlers {𝓁, 𝓁} use IsHandlerOf, ServesBy, service, service_shares
+from RattlePreemption.Linked {𝓁} use HasNoStray, AlwaysServed, KeepsAt, keeps_on_core
+from RattlePreemption.Strays {𝓁} use no_strays, waits_when_reached
+from RattleReordering.Proofs.Trees ⊥ ⊥ use a_callee
+from RattleSep.Conclusion use Guarantee
+from RattleSep.Proofs.Claim use Implies
+from RattleTriples.Fold use Includes
+from native.Bool use eqb
+from RattleSpecs.Ambient {𝓁} use HasGlobals
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use itself
+from RattleSpecs.Spec {𝓁} use AreGranted
+from RattleStatements.Linking.Chip {𝓁} use chip_host, known_chip, thumbv8m_main_is_valid
+from RattleStatements.Linking.ChipClaim use chip_claim
+from RattleStatements.Linking.Closing {κ, μ, 𝓁} use
+    LinkedWhole, ProgramLinks, all_crates, exports, is_linked, linked_executable, linked_measure,
+    linked_proof, linked_whole
+from RattleStatements.Linking.Executable {κ, μ, 𝓁} use implies_claim, outside_of
+from RattleStatements.Linking.Launching {𝓁} use launch_of
+from RattleStatements.Linking.Main {κ, μ, 𝓁} use marks_cover, may_roam
+from RattleStatements.Linking.Programs {𝓁} use AreExported, KnownHost, LinkedCrate
+from RattleStatements.Mode {𝓁} use all_but_panics
+from RattleStatements.Use {𝓁} use calls_function
+from std.Bool use Bool, Bool-set, false, not, true, ◌||◌
+from std.List use List, [], append-nil, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each handler, by its line, with its contract. A handler makes system calls only if `main` claims
+-- nothing about them, or if it owns the right to, as a session has it.
+pub record Handled (main : MainContract {κ, μ}) (lock_limit : ℕ) (registers : Registers)
+    (id : FunctionId) : Type (𝓁 + 2) where
+  pub serves : HandlerContract main.wanted.may_panic lock_limit registers id
+  pub roams : not (main_is_confined main.clauses) || serves.contract.is_confined ≡ true
+
+abbrev pub AllHandled : MainContract {κ, μ} → ℕ → Registers → List (ℕ × FunctionId) → Type (𝓁 + 2)
+AllHandled _ _ _ [] = Unit {𝓁 + 2}
+AllHandled main limit registers (one ∷ rest) =
+    Handled main limit registers one.1 × AllHandled main limit registers rest
+
+abbrev pub uses_of :
+    (main : MainContract {κ, μ}) (lock_limit : ℕ) (registers : Registers)
+    (table : List (ℕ × FunctionId))
+    → AllHandled main lock_limit registers table
+    → List Use
+uses_of _ _ _ [] _ = []
+uses_of main limit registers (_ ∷ rest) each =
+    calls_function each.0.serves.contract ∷ uses_of main limit registers rest each.1
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (main : MainContract {κ, μ}) (lock_limit : ℕ)
+    (registers : Registers) (declares : (the_machine).outside.registers ≡ registers) (G : Basics)
+    (height : ℕ) where
+  may_make_calls : (own : Bool)
+      → not (main_is_confined main.clauses) || own ≡ true
+      → AreGranted (permissions_if (main_is_confined main.clauses))
+      → AreGranted (permissions_if own)
+  may_make_calls true _ _ = tt
+  may_make_calls false roams granted =
+      subst (λ b. AreGranted (permissions_if b)) {y = false} (grind_qf only roams) granted
+
+  serves_found : (table : List (ℕ × FunctionId)) (each : AllHandled main lock_limit registers table)
+      → Every (UseHolds G height) (uses_of main lock_limit registers table each)
+      → AreGranted (permissions_if (main_is_confined main.clauses))
+      → Includes (the_machine).fold (handler_fold main.wanted.may_panic lock_limit height)
+      → (line : ℕ) (id : FunctionId) → with_id table line ≡ some id
+      → ServesBy (suc lock_limit) id
+  serves_found [] _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+  serves_found (one ∷ rest) each hold granted room line id is =
+      (elim (eqb one.0 line)
+          as (λ b.
+            (elim b as (λ _. Option FunctionId) [ true ↦ some one.1 | false ↦ with_id rest line ])
+              ≡ some id
+            → ServesBy (suc lock_limit) id) [
+              | true ↦ λ found. subst (ServesBy (suc lock_limit)) (some-injective one.1 id found) (
+                  serves_line main.wanted.may_panic lock_limit registers G height each.0.serves
+                    declares hold.0
+                    (may_make_calls each.0.serves.contract.is_confined each.0.roams granted) room)
+              | false ↦ serves_found rest each.1 hold.1 granted room line id
+            ])
+        is
+
+may_hang : (may_panic : Bool) (registers : Registers)
+    → MasksMayHang (record (outside_of may_panic) { registers = registers })
+may_hang may_panic _ it masks = rw (is_no_access it.name masks, is_no_report it.name masks) grind_qf
+
+-- The claim that a program doesn't end says nothing of its handlers' registers.
+still_implies {κ' μ' ν} : (g : Guarantee {κ'}) (claim : Claim {μ', ν}) (registers : Registers)
+    → claim.total ≡ none
+    → Implies g claim
+    → Implies (record g { outside.registers = registers }) claim
+still_implies _ _ _ endless it = record {
+  always = it.always;
+  returns = it.returns;
+  exits = it.exits;
+  panics = it.panics;
+  terminates = λ _ claimed. absurd (none-ne-some _ (sym endless ∙ claimed));
+  joins = it.joins;
+}
+
+mod _ (chip : Chip) (limits : CompilationConfig) (code : List CrateCode) (crates : List LinkedCrate)
+    (main : MainContract {κ, μ}) (lock_limit : ℕ) where
+  abbrev host : Host
+  host = chip_host chip.model limits
+
+  abbrev known : KnownHost host
+  known = known_chip chip.model limits
+
+  abbrev linked : Program
+  linked = link thumbv8m_main limits (chip_calls chip.model) code
+
+  mod _ (links : ProgramLinks host known code crates main lock_limit)
+      (loads : Loads (with_statics [] linked)) (endless : main.wanted.is_total ≡ false)
+      (handler_limit : ℕ) (registers : Registers) (table : List (ℕ × FunctionId))
+      (each : AllHandled main handler_limit registers table)
+      (exported : AreExported (uses_of main handler_limit registers table each,
+        exports host known code crates main lock_limit))
+      (all : HandlesAll (once_enabled registers (chip_claim main tt)) chip (with_id table)) where
+    -- `main`'s claim, beside what the handlers do with their registers.
+    abbrev claimed : Claim {κ, κ ⊔ μ}
+    claimed = once_enabled registers (chip_claim main tt)
+
+    abbrev may : Builtin → Bool
+    may = all_but_panics main.wanted.may_panic
+
+    abbrev height : ℕ
+    height = (all_crates host known code crates main lock_limit links tt).height
+
+    abbrev e : Executable
+    e = linked_executable host known code crates main lock_limit links tt may registers
+
+    abbrev its_uses : List Use
+    its_uses = uses_of main handler_limit registers table each
+
+    whole :
+        LinkedWhole host known code crates main lock_limit links tt refl loads may registers
+          its_uses
+    whole =
+        linked_whole host known code crates main lock_limit links tt refl loads may
+          (marks_cover main.wanted, λ it. it) registers its_uses exported
+
+    abbrev always :
+        AlwaysProved e.platform (runtime e.globals ∷ e.crates) (main_call e) (guarantee_for e)
+    always =
+        proof_always e
+          (linked_proof host known code crates main lock_limit links tt refl loads whole)
+
+    served :
+        AlwaysServed e.platform
+          (runtime e.globals ∷ e.crates)
+          (main_call e)
+          (guarantee_for e)
+          (IsHandlerOf (with_id table))
+          always
+    served = record {
+      in_any_setting = λ ⦃R⦄ ⦃S⦄ linked marks.
+          let inside = in_executable e linked in
+          let it = whole.in_any_setting inside marks in
+          let G = it.basics in
+          let granted =
+            may_roam nil main.clauses main.wanted.may_panic {detaches = not main.wanted.is_total}
+              (is_granted e inside) in
+          let room : Includes (the_machine).fold
+              (handler_fold main.wanted.may_panic handler_limit height) =
+            subst
+              (λ (g : Guarantee {𝓁}).
+                Includes g.fold (handler_fold main.wanted.may_panic handler_limit height))
+              linked.claims
+              (same_limit may (guarantee_for e).fold
+                (handler_fold main.wanted.may_panic handler_limit height)) in
+          let each_line =
+            serves_found main handler_limit registers
+              (ap (λ (g : Guarantee {𝓁}). g.outside.registers) (sym linked.claims)) G height table
+              each it.others_hold granted room in
+          let level = suc handler_limit in
+          let instance globals = G.runtime.globals in
+          (service level (with_id table) each_line,
+            subst (λ (P : Assertion). P ⊢ (service level (with_id table) each_line).Shared)
+              (sym (leaves_the_statics e linked.claims it.proof inside))
+              (subst (λ (P : Assertion). all_statics ⦃G = it.proof.globals⦄ ⊢ P)
+                (sym (service_shares level (with_id table) each_line))
+                (subst
+                  (λ (globals : HasGlobals).
+                    all_statics ⦃G = it.proof.globals⦄ ⊢ all_statics ⦃G = globals⦄)
+                  it.same_globals itself)));
+    }
+
+    implies : Implies (guarantee_for e) (chip_claim main tt)
+    implies = still_implies _ (chip_claim main tt) registers (rw endless refl) (
+        implies_claim host thumbv8m_main_is_valid code (launch_of known.loading tt)
+          (linked_measure host known code crates main lock_limit links tt) main.id main.wanted
+          main.clauses)
+
+    abbrev strays :
+        HasNoStray (guarantee_for e) (program_for e) chip (handler_calls (with_id table))
+    strays =
+        no_strays (guarantee_for e) (chip_claim main tt) implies (program_for e) chip
+          (with_id table) all
+
+    runs : (first last : Core)
+        → StartsOnCore (program_for e) chip (handler_calls (with_id table)) (main_call e) first
+        → CoreSteps (program_for e) chip (handler_calls (with_id table)) first last
+        → ∥ (KeepsAt (guarantee_for e) last.state × strays.Reached last × IsKept last) ∥₁
+    runs =
+        keeps_on_core e.platform (runtime e.globals ∷ e.crates) (main_call e) (guarantee_for e)
+          (IsHandlerOf (with_id table)) whole.no_clash (refl, whole.may_be_silent) always served
+          (may_hang main.wanted.may_panic registers) chip (handler_calls (with_id table))
+          (a_callee (program_for e) refl (λ never. absurd (cc only never)) λ never. absurd never)
+          (λ line _ found. (line, found)) strays whole.loads
+
+    abbrev HoldsFor : Program → Type _
+    HoldsFor program =
+        IsCorrectOnCore program chip (handler_calls (with_id table)) main.id claimed
+        × ReturnsUnmasked program chip (handler_calls (with_id table)) main.id
+
+    on_core : HoldsFor (program_for e)
+    on_core =
+        (claim_on_core (guarantee_for e) (chip_claim main tt) (program_for e) chip
+            (handler_calls (with_id table)) main.id implies (rw endless refl)
+            (may_start whole.loads (main_call e))
+            λ first last starts steps. ∥∥₁_map (runs first last starts steps) λ (kept, reached, _).
+              (kept,
+                waits_when_reached (guarantee_for e) (chip_claim main tt) implies (program_for e)
+                  chip (with_id table) all last reached),
+          λ first core threads world frame rest value starts steps is active _.
+            ∥∥₁_elim (runs first core starts steps) (Bool-set (is_masked world.trace) false)
+              λ (_, _, kept).
+                (subst (KeepsUnmasked (length core.active)) is kept)
+                  (subst (λ frames. 0 < length frames) (sym active) omega))
+
+    pub handled_on_core :
+        IsCorrectOnCore linked chip (handler_calls (with_id table)) main.id claimed
+        × ReturnsUnmasked linked chip (handler_calls (with_id table)) main.id
+    handled_on_core =
+        subst HoldsFor
+          (is_linked host known code crates main lock_limit links tt may registers
+            ∙ ap (λ (items : List Static). record linked { statics = items })
+                (append-nil linked.statics))
+          on_core

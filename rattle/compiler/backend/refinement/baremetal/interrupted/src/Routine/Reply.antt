@@ -1,0 +1,293 @@
+-- MIR's side of a routine's act. While MIR's innermost context waits to make the call, the act is
+-- two steps of MIR's core: the request, and the reply that the act answers. The context
+-- synchronizes there, so it has a new picture of memory (`Afresh`), and the chip's exceptions match
+-- MIR's core again.
+
+use ChipThumb.Exceptions.{Exc}
+use ChipThumb.Nvic.{xmodel}
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked, masked_after
+from RattleBaremetal.Machine use has_any, of_machine, possible
+from RattleBaremetal.Platform use device_events, device_view, fits_word
+from RattleBaremetalH5.Convention use device_view-append, read-answer
+from RattleBaremetalHandlers.Awake use AwakeSteps, no_awake_steps, on_awake, then_core_step
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afresh use Afresh
+from RattleBaremetalHandlers.Sharing.Laws use
+    AllKnow, HasLearned, assigned_twice, on_call, on_mask, on_reply, on_restore
+from RattleBaremetalHandlers.Sharing.OnCore use HasReplied
+from RattleBaremetalHandlers.Sharing.Renewal use released
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use Known
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, program, vectors
+from RattleBaremetalInterrupted.Routine.Call use
+    Call, IsFit, IsPassed, MayAct, masks, name_of, open_call, operands_of, reads, request_of,
+    restores_to, result_of, row_of, writes
+from RattleBaremetalInterrupted.Scene use Contexts, Pictures
+from RattleBaremetalPreempted.Access use accessed
+from RattleBaremetalPreempted.Calls use bit-restores, mask-allows, read-allows
+from RattleBaremetalPreempted.Matches use Matches, answered-match
+from RattleBaremetalPreempted.Replies use
+    asked, exchange, mask-starts, masked-append, read-starts, restore-starts, write-starts
+from RattleDenotation.Operations use await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, replied, requested
+from RattleFunction.Agreement use Agree
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use ℤ
+from RattleInterrupts.Core use Core
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use fits
+from RattleMachine.Machine use trace_of
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at
+from RattleThumbMachine.State use Registers
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A reply that the row allows, in any world.
+replies-in : (target : Target) (me : ThreadId) (world : World) (rev : _) (call : Call) (result : ℤ)
+    → fits (signed_word target) result
+        && (row_of rev call).allows world.trace (exchange (request_of call) result)
+      ≡ true
+    → perform target me (await_reply (open_call rev call)) ([], result) world
+      ≡ done (result,
+          record world {
+            trace = world.trace ++ [ replied me (exchange (request_of call) result) ];
+          })
+replies-in target me world rev call result ok = rw ok refl
+
+mod _ (b : Build) (facts : Facts b) where
+  abbrev target : Target
+  target = (program b).declarations.target
+
+  stays : (call : Call) → (row_of b.rev call).exits ≡ false
+  stays masks = refl
+  stays (restores_to _ _) = refl
+  stays (reads _ _ _ _) = refl
+  stays (writes _ _ _ _ _ _) = refl
+
+  starts : (me : ThreadId) (world : World) (call : Call)
+      → IsFit call
+      → start_call target me
+          ((program b).system_calls (name_of call))
+          (name_of call)
+          (operands_of call)
+          (λ _. 0)
+          world
+        ≡ done (open_call b.rev call, asked world me (request_of call))
+  starts me world masks _ =
+      rw (facts.routines.row "mask_interrupts" (inl refl))
+        (mask-starts (of_machine (xmodel b.rev)) target me world λ _. 0)
+  starts me world (restores_to ty m) fit =
+      rw (facts.routines.row "restore_interrupts" (inr (inl refl)))
+        (restore-starts (of_machine (xmodel b.rev)) target me world ty m (λ _. 0) fit.0 fit.1)
+  starts me world (reads ty ty' A z) fit =
+      rw (facts.routines.row "device_read" (inr (inr (inl refl)))) (
+        read-starts (of_machine (xmodel b.rev)) target me world ty ty' A z (λ _. 0) fit.0 fit.1
+          fit.4)
+  starts me world (writes ty ty' ty'' A z V) fit =
+      rw (facts.routines.row "device_write" (inr (inr (inr refl)))) (
+        write-starts (of_machine (xmodel b.rev)) target me world ty ty' ty'' A z V (λ _. 0) fit.0
+          fit.1 fit.2 (rw fit.6 (grind_qf fit.7)))
+
+  -- ## What the act tells
+
+  mod _ (before : Cpu Registers) (masked masked' : Bool) (exc exc' : Exc)
+      (accesses : List DeviceEvent) (v : ℕ) (mask_is : before.registers.primask ≡ masked) where
+    allowed : (call : Call)
+        → IsFit call
+        → MayAct before call v accesses masked'
+        → exc' ≡ accessed exc accesses
+        → has_any (possible (xmodel b.rev) exc'.accesses) ≡ true
+        → (trace : List Event) → is_masked trace ≡ masked
+        → device_view trace ≡ exc.accesses
+        → fits i32 (result_of call v)
+            && (row_of b.rev call).allows trace (exchange (request_of call) (result_of call v))
+          ≡ true
+    allowed masks _ may _ _ trace is_mask _ = rw (may.1, mask_is) (mask-allows trace masked is_mask)
+    allowed (restores_to _ _) _ may _ _ trace _ _ = rw may.1 refl
+    allowed (reads _ _ A z) fit may exc_is any trace _ view =
+        read-allows (xmodel b.rev) trace exc.accesses A z v view (fits_word z v fit.4 may.0) (
+          subst (λ xs. has_any (possible (xmodel b.rev) xs) ≡ true)
+            (ap (λ (e : Exc). e.accesses) exc_is ∙ ap (λ xs. exc.accesses ++ xs) may.1) any)
+    allowed (writes _ _ _ _ _ _) _ may _ _ trace _ _ = rw may.1 refl
+
+    made : (call : Call)
+        → IsFit call
+        → MayAct before call v accesses masked'
+        → accesses ≡ device_events (exchange (request_of call) (result_of call v))
+    made masks _ may = may.0
+    made (restores_to _ _) _ may = may.0
+    made (reads _ _ A z) fit may = may.1 ∙ sym (read-answer A z v (fits_word z v fit.4 may.0))
+    made (writes _ _ _ _ _ _) _ may = may.0
+
+    remasked : (call : Call)
+        → IsFit call
+        → IsPassed before call
+        → MayAct before call v accesses masked'
+        → masked' ≡ masked_after masked (exchange (request_of call) (result_of call v))
+    remasked masks _ _ may = may.2
+    remasked (restores_to _ m) fit passed may = may.2 ∙ rw passed (bit-restores m fit.1)
+    remasked (reads _ _ _ _) _ _ may = may.2 ∙ mask_is
+    remasked (writes _ _ _ _ _ _) _ _ may = may.2 ∙ mask_is
+
+  -- ## The two steps
+
+  mod _ {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+      {trace : List Event}
+      (all : AllKnow
+        (program b)
+        b.chip
+        (vectors b)
+        b.setting
+        (Describes b)
+        core g contexts locals trace)
+      (is_own_local : locals (length core.active) ≡ some own)
+      (agrees : Agree (Describes b) own.memory own.bytes)
+      (shielded : IsShieldedAt (on_stack b.setting own.stack) own.memory own.sp) where
+    -- What the reply teaches depends on the routine.
+    learned :
+        (call : Call) {next : ℤ → Computation} {callers : List Caller}
+        (is_at : contexts (length core.active)
+          ≡ at_builtin (on_world (await_reply (open_call b.rev call))) next callers)
+        (result : ℤ) (went : HasReplied (program b) b.chip (vectors b) all.on is_at [] result)
+        → (known : Known) × HasLearned
+            (program b)
+            b.chip
+            (vectors b)
+            b.setting
+            (Describes b)
+            all is_own_local agrees shielded is_at [] result went known
+    learned masks is_at result went = (_,
+        on_mask (program b) b.chip (vectors b) b.setting (Describes b) all is_own_local agrees
+          shielded is_at [] result went refl refl)
+    learned (restores_to _ _) is_at result went = (_,
+        on_restore (program b) b.chip (vectors b) b.setting (Describes b) all is_own_local agrees
+          shielded is_at [] result went refl refl)
+    learned (reads _ _ _ _) is_at result went = (_,
+        on_reply (program b) b.chip (vectors b) b.setting (Describes b) all is_own_local agrees
+          shielded is_at [] result went refl refl)
+    learned (writes _ _ _ _ _ _) is_at result went = (_,
+        on_reply (program b) b.chip (vectors b) b.setting (Describes b) all is_own_local agrees
+          shielded is_at [] result went refl refl)
+
+  mod _ {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+      {trace : List Event}
+      (all : AllKnow
+        (program b)
+        b.chip
+        (vectors b)
+        b.setting
+        (Describes b)
+        core g contexts locals trace)
+      (is_own_local : locals (length core.active) ≡ some own)
+      (agrees : Agree (Describes b) own.memory own.bytes)
+      (shielded : IsShieldedAt (on_stack b.setting own.stack) own.memory own.sp) where
+    abbrev me : ThreadId
+    me = length core.active
+
+    -- MIR's core once the call is answered, and what its contexts know then.
+    pub record Acted (after_thread : Thread) (masked' : Bool) (exc' : Exc) : Type 0 where
+      pub known : Known
+      pub now :
+          Afresh target b.setting
+            (Describes b)
+            (record (released g me) { known = known })
+            me locals own
+      pub after : Core
+      pub steps : AwakeSteps (program b) b.chip (vectors b) core after
+      pub same_active : after.active ≡ core.active
+      pub trace' : List Event
+      pub all' :
+          AllKnow
+            (program b)
+            b.chip
+            (vectors b)
+            b.setting
+            (Describes b)
+            after
+            (record (released g me) { known = known })
+            (assigned contexts me after_thread)
+            (assigned locals me (some now.own))
+            trace'
+      pub matches : Matches masked' exc' after
+
+    pub acted :
+        (before : Cpu Registers) (masked masked' : Bool) (exc exc' : Exc)
+        (accesses : List DeviceEvent) (v : ℕ) (call : Call) (next : ℤ → Computation)
+        (callers : List Caller)
+        → contexts me ≡ at_builtin (system_call (name_of call) (operands_of call)) next callers
+        → Matches masked exc core
+        → before.registers.primask ≡ masked
+        → IsFit call
+        → IsPassed before call
+        → MayAct before call v accesses masked'
+        → exc' ≡ accessed exc accesses
+        → has_any (possible (xmodel b.rev) exc'.accesses) ≡ true
+        → Acted (resumed (next (result_of call v)) callers) masked' exc'
+    acted before masked masked' exc exc' accesses v call next callers is_at same mask_is fit passed
+          may exc_is any =
+        let result = result_of call v in
+        let request = request_of call in
+        let waiting : Thread =
+          at_builtin (on_world (await_reply (open_call b.rev call))) next callers in
+        let asks =
+          on_call (program b) b.chip (vectors b) b.setting (Describes b) all is_at (λ _. 0)
+            (open_call b.rev call) (starts me all.on.world call fit) (stays call) in
+        let asked_all = asks.2 in
+        let is_waiting : assigned contexts me waiting me ≡ waiting =
+          assigned_at contexts waiting refl in
+        let was : trace_of core.state ≡ trace = ap trace_of all.on.state ∙ all.on.same_trace in
+        let is_trace = asked_all.on.same_trace in
+        let is_mask : is_masked asked_all.on.world.trace ≡ masked =
+          ap is_masked is_trace
+          ∙ masked-append false trace [ requested me request ]
+          ∙ sym (same.same_mask ∙ ap is_masked was) in
+        let view : device_view asked_all.on.world.trace ≡ exc.accesses =
+          ap device_view is_trace
+          ∙ device_view-append trace [ requested me request ]
+          ∙ append-nil (device_view trace)
+          ∙ sym (same.same_accesses ∙ ap device_view was) in
+        let went = replies-in target me asked_all.on.world b.rev call result (
+          rw facts.on_target (
+            allowed before masked masked' exc exc' accesses v mask_is call fit may exc_is any
+              asked_all.on.world.trace is_mask view)) in
+        let got = learned asked_all is_own_local agrees shielded call is_waiting result went in
+        let it = got.1 in
+        let told : List Event =
+          (trace ++ [ requested me request ]) ++ [ replied me (exchange request result) ] in
+        record {
+          known = got.0;
+          now = it.now;
+          after = it.after;
+          steps =
+              then_core_step (then_core_step (no_awake_steps _) (on_awake all.on) asks.1)
+                (on_awake asked_all.on) it.step;
+          same_active = it.same_active;
+          trace' = told;
+          all' =
+              subst
+                (λ (threads : Contexts b).
+                  AllKnow (program b) b.chip (vectors b) b.setting (Describes b) it.after
+                    (record (released g me) { known = got.0 }) threads
+                    (assigned locals me (some it.now.own)) told)
+                (assigned_twice contexts me waiting (resumed (next result) callers)) it.goes_on;
+          matches =
+              answered-match b.chip facts.on_nvic masked masked' exc exc' core it.after trace
+                (exchange request result) accesses was
+                (ap trace_of it.goes_on.on.state ∙ it.goes_on.on.same_trace) it.same_active
+                it.now_pending same exc_is
+                (made before masked masked' exc exc' accesses v mask_is call fit may)
+                (remasked before masked masked' exc exc' accesses v mask_is call fit passed may);
+        }

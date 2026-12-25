@@ -1,0 +1,246 @@
+-- The listing that the core writes, and what it means once a plug-in has placed it: the core's
+-- counterpart of the assembler's `Draft` and `Appends` (`x86/assembler/specs/Assembler.antt`).
+--
+-- A listing names code by labels, functions and routines. The plug-in places each op at an address
+-- and expands it there (`IsPlaced`), so only the placement knows the addresses that the Core
+-- Machine's ops name. What the core's code does is a fact about every placement of its listing,
+-- for every plug-in.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.types use
+    listing-AluOp as AluOp, listing-Condition as Condition, listing-CountOp as CountOp,
+    listing-DivideOp as DivideOp, listing-Label as Lab, listing-Op as Op, listing-PairOp as PairOp,
+    listing-Register as Register, listing-Routine as Routine, listing-Service as Service,
+    listing-ShiftOp as ShiftOp, listing-Width as Width
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Call use CallRoutine, CallTo
+from RattleCoreRefinement.Codegen use FunctionAddress, StaticAddress
+from RattleCoreRefinement.Fragments use Fragment, Is, IsWith, JumpTo, Placement
+use RattleCoreMachine.Ops as Ops
+from Prim.Native.String use String
+from RattleFunction.Processor use overflow, panic, system_call
+use RattleFunction.Processor as Processor
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Quantifiers use All
+from native.List use get_elem?, length
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The ops
+
+abbrev pub Label : Type 0
+Label = ℕ
+
+abbrev pub register_of : Register → Ops.Register
+register_of Register.R0 = Ops.r0
+register_of Register.R1 = Ops.r1
+register_of Register.R2 = Ops.r2
+register_of Register.R3 = Ops.r3
+register_of Register.R4 = Ops.r4
+register_of Register.R5 = Ops.r5
+register_of Register.Fp = Ops.fp
+register_of Register.Sp = Ops.sp
+
+abbrev pub width_of : Width → Ops.Width
+width_of Width.Bits8 = Ops.bits8
+width_of Width.Bits16 = Ops.bits16
+width_of Width.Bits32 = Ops.bits32
+width_of Width.Bits64 = Ops.bits64
+
+abbrev pub alu_of : AluOp → Ops.AluOp
+alu_of AluOp.Add = Ops.add
+alu_of AluOp.Sub = Ops.sub
+alu_of AluOp.And = Ops.and
+alu_of AluOp.Or = Ops.or
+alu_of AluOp.Xor = Ops.xor
+alu_of AluOp.Mul = Ops.mul
+
+abbrev pub pair_of : PairOp → Ops.PairOp
+pair_of PairOp.AddPair = Ops.add_pair
+pair_of PairOp.SubPair = Ops.sub_pair
+
+abbrev pub shift_of : ShiftOp → Ops.ShiftOp
+shift_of ShiftOp.Shl = Ops.shl
+shift_of ShiftOp.Shr = Ops.shr
+shift_of ShiftOp.Sar = Ops.sar
+
+abbrev pub divide_of : DivideOp → Ops.DivideOp
+divide_of DivideOp.Udiv = Ops.udiv
+divide_of DivideOp.Sdiv = Ops.sdiv
+divide_of DivideOp.Urem = Ops.urem
+divide_of DivideOp.Srem = Ops.srem
+
+abbrev pub count_of : CountOp → Ops.CountOp
+count_of CountOp.Clz = Ops.clz
+count_of CountOp.Ctz = Ops.ctz
+count_of CountOp.Popcount = Ops.popcount
+
+abbrev pub condition_of : Condition → Ops.Condition
+condition_of Condition.Eq = Ops.eq
+condition_of Condition.Ne = Ops.ne
+condition_of Condition.Ult = Ops.ult
+condition_of Condition.Ule = Ops.ule
+condition_of Condition.Ugt = Ops.ugt
+condition_of Condition.Uge = Ops.uge
+condition_of Condition.Slt = Ops.slt
+condition_of Condition.Sle = Ops.sle
+condition_of Condition.Sgt = Ops.sgt
+condition_of Condition.Sge = Ops.sge
+
+abbrev pub routine_of : Routine → Processor.Routine
+routine_of Routine.Panic = panic
+routine_of Routine.Overflow = overflow
+
+-- The name of the system call that each of the linker's routines answers.
+abbrev pub service_name : Service → String
+service_name Service.Report = "report"
+service_name Service.DeviceRead = "device_read"
+service_name Service.DeviceWrite = "device_write"
+service_name Service.MaskInterrupts = "mask_interrupts"
+service_name Service.RestoreInterrupts = "restore_interrupts"
+
+-- The Core Machine's op, once the labels have addresses. An op that names a function, a static or a
+-- routine has none here, since only the image knows where those are.
+abbrev pub machine_op : (Label → ℕ) → Op → Option Ops.Op
+machine_op _ (Op.Mov d s) = some (Ops.mov (register_of d) (register_of s))
+machine_op _ (Op.Constant d n) = some (Ops.constant (register_of d) n)
+machine_op _ (Op.Address d b offset) = some (Ops.address (register_of d) (register_of b) offset)
+machine_op _ (Op.Load w d b offset) =
+    some (Ops.load (width_of w) (register_of d) (register_of b) offset)
+machine_op _ (Op.Store w b offset s) =
+    some (Ops.store (width_of w) (register_of b) offset (register_of s))
+machine_op _ (Op.Extend signed w d) = some (Ops.extend signed (width_of w) (register_of d))
+machine_op _ (Op.Alu op d s) = some (Ops.alu (alu_of op) (register_of d) (register_of s))
+machine_op _ (Op.AluImm op d n) = some (Ops.alu_imm (alu_of op) (register_of d) n)
+machine_op _ (Op.AluPair op dh dl sh sl) =
+    some (Ops.alu_pair (pair_of op) (register_of dh) (register_of dl) (register_of sh)
+      (register_of sl))
+machine_op _ (Op.MultiplyWide signed dh dl s) =
+    some (Ops.multiply_wide signed (register_of dh) (register_of dl) (register_of s))
+machine_op _ (Op.Shift op d s) = some (Ops.shift (shift_of op) (register_of d) (register_of s))
+machine_op _ (Op.ShiftImm op d n) = some (Ops.shift_imm (shift_of op) (register_of d) n)
+machine_op _ (Op.Divide op d s) = some (Ops.divide (divide_of op) (register_of d) (register_of s))
+machine_op _ (Op.Count op d) = some (Ops.count (count_of op) (register_of d))
+machine_op _ (Op.Set c d a b) =
+    some (Ops.set (condition_of c) (register_of d) (register_of a) (register_of b))
+machine_op _ (Op.Select c d s a b) =
+    some (Ops.select (condition_of c) (register_of d) (register_of s) (register_of a)
+      (register_of b))
+machine_op address_of (Op.Jump label) = some (Ops.jump (address_of label.index))
+machine_op address_of (Op.BranchIf c a b label) =
+    some (Ops.branch_if (condition_of c) (register_of a) (register_of b) (address_of label.index))
+machine_op _ (Op.JumpRegister r) = some (Ops.jump_register (register_of r))
+machine_op _ (Op.StaticAddress _ _) = none
+machine_op _ (Op.FunctionAddress _ _) = none
+machine_op _ (Op.Call _ _) = none
+machine_op _ (Op.CallRegister r) = some (Ops.call_register (register_of r))
+machine_op _ Op.Return = some Ops.return
+machine_op _ Op.Trap = some Ops.trap
+machine_op _ Op.Hint = some Ops.hint
+machine_op _ (Op.JumpTo _) = none
+machine_op _ (Op.CallService _) = none
+
+mod _ {p : Plugin} (concrete : Ty → Option Concrete) where
+  -- Goes to a routine of the image.
+  abbrev pub GoesTo : Processor.Routine → Fragment p
+  GoesTo routine at from to =
+      (address : ℕ) × (at.image.entry routine ≡ some address) × Is (Ops.jump address) at from to
+
+  -- Calls a function, as its entry for the result's type.
+  abbrev pub Calls : (callee : ℕ) → MirTy → Fragment p
+  Calls callee ty at from to =
+      (result : Concrete)
+      × (concrete (ty_of ty) ≡ some result)
+      × CallTo (record { id = callee; generic_args = [] }) result at from to
+
+  -- What one op of the listing is, where the plug-in put it.
+  abbrev pub op_code : Op → Fragment p
+  op_code (Op.StaticAddress d id) = StaticAddress (register_of d) id
+  op_code (Op.FunctionAddress d id) =
+      FunctionAddress (register_of d) (record { id = id; generic_args = [] })
+  op_code (Op.Call callee ty) = Calls callee ty
+  op_code (Op.JumpTo routine) = GoesTo (routine_of routine)
+  op_code (Op.CallService service) = CallRoutine (system_call (service_name service))
+  op_code op = IsWith λ at. elim (machine_op at.address_of op) [
+    | some it ↦ it
+    | none ↦ Ops.trap
+  ]
+
+-- ## The listing
+
+pub record Draft : Type 0 where
+  pub items : List Op
+  pub labels : List (Option ℕ)  -- the index of the op that each label is bound before
+
+abbrev pub draft : List Op → List (Option ℕ) → Draft
+draft items labels = record { items = items; labels = labels }
+
+abbrev pub empty : Draft
+empty = draft [] []
+
+abbrev pub IsMadeIn : List (Option ℕ) → Label → Type 0
+IsMadeIn labels label = label < length labels
+
+-- The label that an op names.
+abbrev pub aim_of : Op → Option Label
+aim_of (Op.Jump label) = some label.index
+aim_of (Op.BranchIf _ _ _ label) = some label.index
+aim_of _ = none
+
+abbrev pub IsAimedTo : List (Option ℕ) → Option Label → Type 0
+IsAimedTo labels (some label) = IsMadeIn labels label
+IsAimedTo _ none = Unit {0}
+
+-- Each label that an op names has been made.
+abbrev pub IsAimedAt : List (Option ℕ) → Op → Type 0
+IsAimedAt labels op = IsAimedTo labels (aim_of op)
+
+abbrev pub IsAimedIn : Draft → Op → Type 0
+IsAimedIn draft op = IsAimedAt draft.labels op
+
+abbrev pub AreAimed : Draft → Type 0
+AreAimed draft = All (IsAimedAt draft.labels) draft.items
+
+-- Where a plug-in put each op, and so each label.
+pub record IsPlaced {p : Plugin} (concrete : Ty → Option Concrete) (at : Placement p)
+    (address : ℕ → ℕ) (draft : Draft) : Type 0 where
+  pub each : (index : ℕ) (op : Op)
+      → get_elem? draft.items index ≡ some op
+      → op_code concrete op at (address index) (address (suc index))
+  pub labels : (label : Label) (index : ℕ)
+      → get_elem? draft.labels label ≡ some (some index)
+      → at.address_of label ≡ address index
+
+mod _ {p : Plugin} (concrete : Ty → Option Concrete) where
+  -- `new` is `old` followed by code that meets the fragment, wherever it is placed.
+  abbrev pub AppendsTo : (old new : Draft) → Fragment p → Type 0
+  AppendsTo old new fragment =
+      (at : Placement p) (address : ℕ → ℕ)
+      → IsPlaced concrete at address new
+      → IsPlaced concrete at address old
+        × fragment at (address (length old.items)) (address (length new.items))
+
+  -- The listing meets the fragment from its start to its end.
+  abbrev pub MeetsAt : Draft → Fragment p → Type 0
+  MeetsAt draft fragment =
+      (at : Placement p) (address : ℕ → ℕ)
+      → IsPlaced concrete at address draft
+      → fragment at (address 0) (address (length draft.items))
+
+-- ## For every plug-in
+
+-- A fragment for each plug-in, given how the calls' result types are read.
+abbrev pub Code : Type 1
+Code = (p : Plugin) → (Ty → Option Concrete) → Fragment p
+
+abbrev pub Appends : (old new : Draft) → Code → Type 1
+Appends old new code =
+    (p : Plugin) (concrete : Ty → Option Concrete) → AppendsTo concrete old new (code p concrete)
+
+abbrev pub Meets : Draft → Code → Type 1
+Meets draft code =
+    (p : Plugin) (concrete : Ty → Option Concrete) → MeetsAt concrete draft (code p concrete)

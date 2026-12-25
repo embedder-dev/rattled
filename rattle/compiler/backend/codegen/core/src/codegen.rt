@@ -1,0 +1,152 @@
+//! What the generator knows while it writes a function's listing.
+
+ghost { from Rattle.cm_backend.specs.Listing use width_of };
+ghost { from Rattle.cm_backend.specs.Meaning use word_of };
+ghost { from RattleCoreRefinement.Codegen use word_width as whole_width };
+
+use crate::frame::{Frame, Word};
+use crate::listing::{AluOp, Callee, Label, Listing, Op, Register, Unbound, Width};
+use crate::refusal::Refusal;
+use layout::Layouts;
+use mir::Function;
+
+/// The generator's state for one function.
+#[derive(Drop)]
+pub struct Codegen<'a> {
+    pub(crate) word: Word,
+    pub(crate) function: &'a Function<'a>,
+    pub(crate) layouts: &'a Layouts<'a>,
+    pub(crate) frame: Frame,
+    pub(crate) listing: Listing,
+    /// The most bytes below `fp` that the code so far uses.
+    pub(crate) greatest_depth: u64,
+    /// The most bytes below the frame that a call so far takes.
+    pub(crate) room: u64,
+    /// Whom the code so far calls.
+    pub(crate) calls: Vec<Callee>,
+}
+
+impl<'a> Codegen<'a> {
+    ghost { from Rattle.cm_backend.specs.Emits use Agrees, Emits, Uncounted, Writes };
+    ghost { from Rattle.cm_backend.specs.Frames use Housed, IsPlanOf };
+    ghost { from Rattle.cm_backend.specs.Function use Prologue };
+    ghost { from Rattle.cm_backend.specs.Labels use Closes, IsComplete, IsMade, IsOpen, Opens };
+    ghost { from Rattle.cm_backend.specs.Listing use IsAimedIn, empty, op_code };
+    ghost { from RattleCoreRefinement.Fragments use Binds, Nothing };
+    ghost { from RattleCoreRefinement.Frame use Plan, homes_depth, parameter_offset };
+    ghost { from Rattle.mir.types use item-Entry as E };
+    ghost { from native.List use length };
+    ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from std.List use [] };
+
+    pub fn new(
+        word: Word,
+        function: &'a Function<'a>,
+        layouts: &'a Layouts<'a>,
+    ) -> Result<Codegen<'a>, Refusal>
+        ensures agrees {
+            IfOk result λ it. (plan : Plan)
+              → IsPlanOf plan word function.now layouts.now
+              → Agrees plan it × (it.greatest_depth ≡ homes_depth plan)
+        }
+        ensures inputs {
+            IfOk result λ it.
+              (it.word ≡ word) × (it.function ≡ function) × (it.layouts ≡ layouts)
+        }
+        ensures listing { IfOk result λ it. (it.listing ≡ empty) × IsComplete it.listing }
+        ensures counts { IfOk result λ it. (it.room ≡ 0) × (it.calls ≡ []) }
+        ensures arguments {
+            IfOk result λ it. (plan : Plan)
+              → IsPlanOf plan word function.now layouts.now
+              → it.frame.arguments ≡ parameter_offset plan (length plan.f.parameters)
+        }
+        ensures starts { OnOk result (function.now.entry ≡ E.Start) }
+        ensures housed { IfOk result λ it. Housed it.frame }
+    {
+        let frame = Frame::new(word, function, layouts)?;
+        let greatest_depth = frame.below;
+        Ok(Codegen {
+            word,
+            function,
+            layouts,
+            frame,
+            listing: Listing::new(),
+            greatest_depth,
+            room: 0,
+            calls: Vec::new(),
+        })
+    }
+
+    /// Adds an op. A label that it names has been made.
+    pub fn op<level l>(&mut self, op: Op)
+    where
+        l >= 1,
+        logic l
+        requires { IsAimedIn self.old.listing op }
+        ensures emits { Emits self.old self.new (λ p plan. op_code plan.shapes.concrete op) }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.listing.emit(op);
+    }
+
+    pub fn new_label<level l>(&mut self) -> Unbound
+    where
+        l >= 1,
+        logic l
+        ensures writes { Writes self.old self.new (λ _ _. Nothing) }
+        ensures labels { Opens self.old.listing self.new.listing result.label.index }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.listing.new_label()
+    }
+
+    pub fn bind<level l>(&mut self, unbound: Unbound)
+    where
+        l >= 1,
+        logic l
+        requires { IsOpen self.old.listing unbound.label.index }
+        ensures writes { Writes self.old self.new (λ _ _. Binds unbound.label.index) }
+        ensures labels { Closes self.old.listing self.new.listing unbound.label.index }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.listing.bind(unbound);
+    }
+
+    /// A new label here, for jumps back to it.
+    pub fn label_here<level l>(&mut self) -> Label
+    where
+        l >= 1,
+        logic l
+        ensures emits { Emits self.old self.new (λ _ _. Binds result.index) }
+        ensures labels { IsMade self.new.listing result.index }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.listing.label_here()
+    }
+
+    /// Saves the caller's `fp`, and takes `depth` bytes below the new one.
+    pub fn prologue<level l>(&mut self, depth: u64)
+    where
+        l >= 1,
+        logic l
+        ensures emits { Emits self.old self.new (Prologue depth) }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let bytes = self.word.bytes();
+        let width = word_width(self.word);
+        self.op(Op::AluImm(AluOp::Sub, Register::Sp, bytes));
+        self.op(Op::Store(width, Register::Sp, 0, Register::Fp));
+        self.op(Op::Mov(Register::Fp, Register::Sp));
+        self.op(Op::AluImm(AluOp::Sub, Register::Sp, depth));
+    }
+}
+
+/// A whole word.
+pub(crate) fn word_width(word: Word) -> Width
+    ensures { width_of result ≡ whole_width (word_of word) }
+{
+    match word {
+        Word::W32 => Width::Bits32,
+        Word::W64 => Width::Bits64,
+    }
+}

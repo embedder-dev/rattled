@@ -1,0 +1,302 @@
+-- The start code's two ends, from where `main` has returned and from the panic routine, when an
+-- interrupt may come before any op (`RattleCoreMachine.Preempted`): a handler leaves the registers
+-- and the stack from `sp` up as they were. So each op's start is said by the program counter, `sp`
+-- and words from `sp` up, which no handler changes, and each op runs from every state that says it.
+-- `mask_interrupts` is Thumb, not ops, so each end stops at its entry (`Entering`) or goes on from
+-- its return.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleBaremetalRuntime.Boot use Fits, Room, WritesSlot, dropped, has-word, listed-at, pushed-top, raised, small
+from RattleBaremetalRuntime.Start use Placed, Settings, nth, op, ops, size
+from RattleBaremetalRuntime.Steps use listed-next, listed-op, machine, write-inside
+from RattleCoreMachine.Interrupted use rights_above
+from RattleCoreMachine.Machine use
+    Listing, Performs, counter_after, is_plain, memory_after, permits, program_counter, pushed, put,
+    readable_all, registers_after, view
+from RattleCoreMachine.Ops use Op, add, alu_imm, call, constant, jump, mov, r0, sp, sub, word_bytes
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreMachine.Preempted use Clobbers, Once, Stable, is_dead_from
+
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image
+from native.Bool use all_below_of_forall, leb
+from native.Nat use add-mul-mod_self_left, mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- An address from `sp` up is no handler's.
+pub live-above : (start top a : ℕ) → top ≤ a → is_dead_from start top a ≡ false
+live-above _ _ _ above = grind_qf only above
+
+mod _ (p : Plugin) (listing : Listing) (image : Image) (at : ℕ → ℕ) (s : Settings)
+    (readable writable : ℕ → Bool) (placed : Placed p listing image at s) (start : ℕ) where
+  abbrev pub sp_of : p.chip.Registers → ℕ
+  sp_of r = view p r sp
+
+  -- An op from here to `Post`, that reads nothing a handler may overwrite.
+  abbrev pub OpTo : (Cpu p.chip.Registers → Type 0) → Cpu p.chip.Registers → Type 0
+  OpTo Post c =
+      Once (machine p listing) start sp_of image
+        (rights_above start readable writable (view p c.registers sp)) Post c
+
+  -- At the `k`th op with `sp` at `top`.
+  abbrev pub AtOp : (k top : ℕ) → Cpu p.chip.Registers → Type 0
+  AtOp k top c = (program_counter p c ≡ at k) × (view p c.registers sp ≡ top)
+
+  -- At `mask_interrupts`' entry from `under`, with the link back to `at back` on the stack.
+  abbrev pub Entering : (back under : ℕ) → Cpu p.chip.Registers → Type 0
+  Entering back under c =
+      (program_counter p c ≡ s.mask)
+        × (view p c.registers sp ≡ under - 4 - word_bytes p.word)
+        × ((k : ℕ) → k < word_bytes p.word
+            → c.bytes (under - 4 - word_bytes p.word + k) ≡ p.link (at back) / 2 ^ (8 * k) % 256)
+
+  -- At the hook's entry, with the link back to the final loop on the stack.
+  abbrev pub Called : Cpu p.chip.Registers → Type 0
+  Called c =
+      (program_counter p c ≡ s.hook)
+        × (view p c.registers sp ≡ s.stack_top - word_bytes p.word)
+        × ((k : ℕ) → k < word_bytes p.word
+            → c.bytes (s.stack_top - word_bytes p.word + k) ≡ p.link (at 23) / 2 ^ (8 * k) % 256)
+
+  -- ## What no handler changes
+
+  pub same-pc : {c d : Cpu p.chip.Registers} → Clobbers (machine p listing) start sp_of c d
+      → program_counter p d ≡ program_counter p c
+  unfolding program_counter
+  same-pc cl = ap p.chip.program_counter cl.same_registers
+
+  pub same-view : {c d : Cpu p.chip.Registers} → Clobbers (machine p listing) start sp_of c d
+      → (r : RattleCoreMachine.Ops.Register) → view p d.registers r ≡ view p c.registers r
+  same-view cl r = ap (λ x. view p x r) cl.same_registers
+
+  pub at-op-stable : (k top : ℕ) → Stable (machine p listing) start sp_of (AtOp k top)
+  at-op-stable k top c d cl h = (same-pc cl ∙ h.0, same-view cl sp ∙ h.1)
+
+  pub entering-stable : (back under : ℕ) → Stable (machine p listing) start sp_of (Entering back under)
+  entering-stable back under c d cl h =
+      ( same-pc cl ∙ h.0
+      , same-view cl sp ∙ h.1
+      , λ k l. cl.same_bytes _ (live-above start _ _ (omega only (h.1))) ∙ h.2 k l )
+
+  pub called-stable : Stable (machine p listing) start sp_of Called
+  called-stable c d cl h =
+      ( same-pc cl ∙ h.0
+      , same-view cl sp ∙ h.1
+      , λ k l. cl.same_bytes _ (live-above start _ _ (omega only (h.1))) ∙ h.2 k l )
+
+  -- ## An op at a time
+
+  -- The `k`th op, at the program counter, steps to `Post`.
+  pub once-op :
+      {Post : Cpu p.chip.Registers → Type 0} (k : ℕ) → k < size → (o : Op) → op at s k ≡ some o
+      → (c : Cpu p.chip.Registers) → program_counter p c ≡ at k
+      → permits p (rights_above start readable writable (view p c.registers sp)) o (view p c.registers) ≡ true
+      → ((after : Cpu p.chip.Registers) → Performs p (at (k + 1)) o c after → Post after)
+      → OpTo Post c
+  once-op k small o is c here allowed go =
+      let listed = listed-at p listing image at s readable writable placed k small o is c here in
+      ( (o, at (k + 1), listed, allowed)
+      , λ after st.
+          let same_op : st.0 ≡ o = listed-op p listing image c st.2 listed in
+          let same_next : st.1 ≡ at (k + 1) =
+              listed-next p listing image c (subst (λ x. RattleCoreMachine.Machine.Listed p listing image c x st.1)
+                same_op st.2) listed in
+          go after
+            (subst (λ n. Performs p n o c after) same_next
+              (subst (λ x. Performs p st.1 x c after) same_op st.3)) )
+
+  -- `sub sp, 4` at the `k`th op.
+  pub reserve :
+      (k : ℕ) → k < size → op at s k ≡ some (alu_imm sub sp 4) → (under : ℕ) → Room p listing image at s readable writable placed under
+      → (c : Cpu p.chip.Registers) → AtOp k under c
+      → OpTo (AtOp (k + 1) (under - 4)) c
+  unfolding permits is_plain registers_after counter_after put W.wrap
+  reserve k small is under room c h =
+      let below : W.alu p.word sub (view p c.registers sp) 4 ≡ under - 4 =
+          rw (h.1) (dropped p listing image at s readable writable placed under (omega only (room.low)) room.in_word) in
+      once-op k small (alu_imm sub sp 4) is c h.0 (rw (below, room.whole) refl)
+        λ c1 e1. (e1.2, e1.0 sp ∙ below)
+
+  -- `call mask_interrupts` at the `k`th op, a word below `under`.
+  pub call-mask :
+      (k : ℕ) → k < size → op at s k ≡ some (call s.mask) → (under : ℕ)
+      → Room p listing image at s readable writable placed under
+      → (c : Cpu p.chip.Registers) → AtOp k (under - 4) c
+      → OpTo (Entering (k + 1) under) c
+  unfolding permits is_plain registers_after memory_after counter_after put readable_all pushed W.wrap
+  call-mask k small is under room c h =
+      let slot : W.wrap p.word (under - 4 + W.modulus p.word - word_bytes p.word)
+            ≡ under - 4 - word_bytes p.word =
+          let shifted :
+              under - 4 + W.modulus p.word - word_bytes p.word
+                ≡ under - 4 - word_bytes p.word + W.modulus p.word * 1 =
+              omega only (room.low) in
+          rw (shifted) (add-mul-mod_self_left _ _ 1 ∙ mod-eq_of_lt (omega only (room.in_word, room.low))) in
+      let has_word : leb (word_bytes p.word) (under - 4) ≡ true = grind_qf only (room.low) in
+      once-op k small (call s.mask) is c h.0
+        (rw (h.1, has_word) (all_below_of_forall (word_bytes p.word)
+           (λ j. writable (W.wrap p.word (under - 4 + W.modulus p.word - word_bytes p.word) + j))
+           λ j l. rw (slot) (room.writes _ (omega) (omega only (l, room.low)))))
+        λ c1 e1.
+      let written :
+          (a : ℕ) → c1.bytes a
+            ≡ W.write c.bytes (under - 4 - word_bytes p.word) (word_bytes p.word) (p.link (at (k + 1))) a =
+          λ a. e1.1 a ∙ rw (h.1, slot) refl in
+      ( e1.2
+      , e1.0 sp ∙ rw (h.1) slot
+      , λ j l.
+          written (under - 4 - word_bytes p.word + j)
+            ∙ write-inside c.bytes (under - 4 - word_bytes p.word) (word_bytes p.word) (p.link (at (k + 1))) j l )
+
+  -- `add sp, 4` at `at 21`, back at the stack's top.
+  pub drop-answer :
+      Fits p s → (c : Cpu p.chip.Registers) → AtOp 21 (s.stack_top - 4) c → 4 ≤ s.stack_top
+      → OpTo (AtOp 22 s.stack_top) c
+  unfolding op nth ops permits is_plain registers_after counter_after put
+  drop-answer fits c h four =
+      let back : s.stack_top - 4 + 4 ≡ s.stack_top = omega only (four) in
+      let up0 : W.alu p.word add (s.stack_top - 4) 4 ≡ s.stack_top =
+          subst (λ x. W.alu p.word add (s.stack_top - 4) 4 ≡ x) back
+            (raised p listing image at s readable writable placed (s.stack_top - 4)
+              (omega only (four, fits.in_word))) in
+      let up : W.alu p.word add (view p c.registers sp) 4 ≡ s.stack_top = rw (h.1) up0 in
+      once-op 21 omega (alu_imm add sp 4) refl c h.0 (rw (up, fits.aligned) refl)
+        λ c1 e1. (e1.2, e1.0 sp ∙ up)
+
+  -- `call hook` at `at 22`, from the stack's top.
+  pub call-hook :
+      Fits p s → WritesSlot p s writable → (c : Cpu p.chip.Registers) → AtOp 22 s.stack_top c
+      → OpTo Called c
+  unfolding op nth ops permits registers_after memory_after counter_after put readable_all
+  call-hook fits slot_is_writable c h =
+      let slot : pushed p (view p c.registers) ≡ s.stack_top - word_bytes p.word =
+          pushed-top p listing image at s readable writable placed fits c h.1 in
+      once-op 22 omega (call s.hook) refl c h.0
+        (rw (has-word p s fits (view p c.registers sp) h.1)
+          (all_below_of_forall (word_bytes p.word) (λ k. writable (pushed p (view p c.registers) + k))
+             λ k l. rw (slot) (slot_is_writable _ (omega) (omega only (l, fits.below_stack)))))
+        λ c1 e1.
+      let written :
+          (a : ℕ) → c1.bytes a
+            ≡ W.write c.bytes (s.stack_top - word_bytes p.word) (word_bytes p.word) (p.link (at 23)) a =
+          λ a. e1.1 a ∙ rw (slot) refl in
+      ( e1.2
+      , e1.0 sp ∙ slot
+      , λ k l.
+          written (s.stack_top - word_bytes p.word + k)
+            ∙ write-inside c.bytes (s.stack_top - word_bytes p.word) (word_bytes p.word) (p.link (at 23)) k l )
+
+  -- How the ends run: a step from every state where `Pre` holds to `Post`, and on, where a handler
+  -- changes neither. Over an instruction set, each op's expansion runs from every state that a
+  -- handler may leave, mid-way too. `sp` is `Shielded` wherever a handler may come.
+  abbrev pub Steps :
+      (Shielded : (top : ℕ) → Type 0)
+      → ((Cpu p.chip.Registers → Type 0) → Cpu p.chip.Registers → Type 0) → Type 1
+  Steps Shielded G =
+      (Pre Post Goal : Cpu p.chip.Registers → Type 0)
+      → Stable (machine p listing) start sp_of Pre
+      → Stable (machine p listing) start sp_of Post
+      → ((c : Cpu p.chip.Registers) → Pre c → Shielded (sp_of c.registers))
+      → ((c : Cpu p.chip.Registers) → Post c → Shielded (sp_of c.registers))
+      → ((c : Cpu p.chip.Registers) → Pre c → OpTo Post c)
+      → ((c : Cpu p.chip.Registers) → Post c → G Goal c)
+      → (c : Cpu p.chip.Registers) → Pre c → G Goal c
+
+  -- ## The ends
+
+  mod _ (Shielded : (top : ℕ) → Type 0)
+      (G : (Cpu p.chip.Registers → Type 0) → Cpu p.chip.Registers → Type 0) (once : Steps Shielded G)
+      where
+    -- Wherever the call of `mask_interrupts` from `under` has `sp`.
+    abbrev pub ShieldsCall : (under : ℕ) → Type 0
+    ShieldsCall under = (top : ℕ) → under - 4 - word_bytes p.word ≤ top → top ≤ under → Shielded top
+
+    by-op : {k top : ℕ} → Shielded top → (c : Cpu p.chip.Registers) → AtOp k top c
+        → Shielded (sp_of c.registers)
+    by-op shield c h = subst⁻¹ Shielded h.1 shield
+
+    by-entering : {k under : ℕ} → ShieldsCall under → (c : Cpu p.chip.Registers) → Entering k under c
+        → Shielded (sp_of c.registers)
+    by-entering shields c h = subst⁻¹ Shielded h.1 (shields _ omega omega)
+
+    -- Once `main` has returned, at `at 19` with `sp` at the stack's top: to `mask_interrupts`' entry.
+    pub to-mask :
+        {Goal : Cpu p.chip.Registers → Type 0} → Room p listing image at s readable writable placed s.stack_top
+        → ShieldsCall s.stack_top
+        → ((c : Cpu p.chip.Registers) → Entering 21 s.stack_top c → G Goal c)
+        → (c : Cpu p.chip.Registers) → AtOp 19 s.stack_top c → G Goal c
+    unfolding op nth ops
+    to-mask room shields go =
+        once _ _ _
+          (at-op-stable 19 s.stack_top) (at-op-stable 20 _) (by-op (shields _ omega omega)) (by-op (shields _ omega omega))
+          (reserve 19 omega refl s.stack_top room)
+          (once _ _ _
+            (at-op-stable 20 (s.stack_top - 4)) (entering-stable 21 _) (by-op (shields _ omega omega))
+            (by-entering shields) (call-mask 20 omega refl s.stack_top room) go)
+
+    -- Back from `mask_interrupts` at `at 21`, a word below the stack's top: to the hook.
+    pub mask-done :
+        {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → WritesSlot p s writable
+        → 4 ≤ s.stack_top → ((top : ℕ) → Shielded top)
+        → ((c : Cpu p.chip.Registers) → Called c → G Goal c)
+        → (c : Cpu p.chip.Registers) → AtOp 21 (s.stack_top - 4) c → G Goal c
+    mask-done fits slot_is_writable four shield go =
+        once _ _ _
+          (at-op-stable 21 (s.stack_top - 4)) (at-op-stable 22 _) (λ c _. shield _) (λ c _. shield _)
+          (λ c h. drop-answer fits c h four)
+          (once _ _ _
+            (at-op-stable 22 s.stack_top) called-stable (λ c _. shield _) (λ c _. shield _)
+            (call-hook fits slot_is_writable) go)
+
+    -- At the panic routine, `at 25`, with room below `sp`: to `mask_interrupts`' entry.
+    pub panics :
+        {Goal : Cpu p.chip.Registers → Type 0} (under : ℕ) → Room p listing image at s readable writable placed under
+        → ShieldsCall under
+        → ((c : Cpu p.chip.Registers) → Entering 27 under c → G Goal c)
+        → (c : Cpu p.chip.Registers) → AtOp 25 under c → G Goal c
+    unfolding op nth ops
+    panics under room shields go =
+        once _ _ _
+          (at-op-stable 25 under) (at-op-stable 26 _) (by-op (shields _ omega omega)) (by-op (shields _ omega omega))
+          (reserve 25 omega refl under room)
+          (once _ _ _
+            (at-op-stable 26 (under - 4)) (entering-stable 27 _) (by-op (shields _ omega omega))
+            (by-entering shields) (call-mask 26 omega refl under room) go)
+
+    abbrev pub AtPc : (k : ℕ) → Cpu p.chip.Registers → Type 0
+    AtPc k c = program_counter p c ≡ at k
+
+    abbrev pub Topped : (k : ℕ) → Cpu p.chip.Registers → Type 0
+    Topped k c = (program_counter p c ≡ at k) × (view p c.registers r0 ≡ s.stack_top)
+
+    topped-stable : Stable (machine p listing) start sp_of (Topped 28)
+    topped-stable c d cl h = (same-pc cl ∙ h.0, same-view cl r0 ∙ h.1)
+
+    -- Back from `mask_interrupts` in the panic routine, at `at 27`, wherever `sp` is: `sp` goes back to
+    -- the stack's top, and on to the hook.
+    pub panic-masked :
+        {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → WritesSlot p s writable
+        → ((top : ℕ) → Shielded top)
+        → ((c : Cpu p.chip.Registers) → Called c → G Goal c)
+        → (c : Cpu p.chip.Registers) → AtPc 27 c → G Goal c
+    unfolding op nth ops permits is_plain registers_after counter_after put
+    panic-masked fits slot_is_writable shield go =
+        let topped : W.wrap p.word s.stack_top ≡ s.stack_top = small p s fits s.stack_top (omega) in
+        let at22 = once (AtOp 22 s.stack_top) Called _
+              (at-op-stable 22 s.stack_top) called-stable (λ c _. shield _) (λ c _. shield _)
+              (call-hook fits slot_is_writable) go in
+        let at29 = once (AtOp 29 s.stack_top) (AtOp 22 s.stack_top) _
+              (at-op-stable 29 s.stack_top) (at-op-stable 22 _) (λ c _. shield _) (λ c _. shield _)
+              (λ c h. once-op 29 omega (jump (at 22)) refl c h.0 refl λ c1 e1. (e1.2, e1.0 sp ∙ h.1))
+              at22 in
+        let at28 = once (Topped 28) (AtOp 29 s.stack_top) _
+              topped-stable (at-op-stable 29 _) (λ c _. shield _) (λ c _. shield _)
+              (λ c h. once-op 28 omega (mov sp r0) refl c h.0 (rw (h.1, fits.aligned) refl)
+                 λ c1 e1. (e1.2, e1.0 sp ∙ h.1))
+              at29 in
+        once (AtPc 27) (Topped 28) _
+          (λ c d cl h. same-pc cl ∙ h) topped-stable (λ c _. shield _) (λ c _. shield _)
+          (λ c h. once-op 27 omega (constant r0 s.stack_top) refl c h refl λ c1 e1. (e1.2, e1.0 r0 ∙ topped))
+          at28

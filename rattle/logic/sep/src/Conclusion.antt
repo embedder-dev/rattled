@@ -8,6 +8,7 @@ from RattleDenotation.Operations use Invocation, await_reply, on_world
 from RattleDenotation.Platform use Event
 from RattleDenotation.Program use Program
 from RattleGuarantees.Guarantee use NeverReturns
+from RattleGuarantees.Handlers use Apart
 from RattleLanguage.Value use Value
 from RattleMachine.Fairness use IsFair, MayHang, NeverHalts, Run, mover
 from RattleMachine.Machine use
@@ -42,9 +43,20 @@ pub record Guarantee {κ} : Type (κ + 1) where
   -- Its proof starts `main` with no share. Nothing below depends on this.
   pub retires_main : Bool
 
+-- What the claim says of the log, which has no call that is free.
+abbrev pub AllowedIn {κ} : Guarantee {κ} → (kept : List Event) → Type κ
+AllowedIn g kept = g.Allowed (only_events (λ call. not (g.is_free call)) kept)
+
+-- The claim leaves out only accesses by handlers of the registers that they may access.
+abbrev pub IsAllowed {κ} : Guarantee {κ} → (trace : List Event) → Type κ
+IsAllowed g = Apart g.outside.registers (AllowedIn g)
+
+abbrev pub EndsAs {κ} : Guarantee {κ} → Ending → (trace : List Event) → Type κ
+EndsAs g how = Apart g.outside.registers λ kept. AllowedIn g kept × g.Final how (calls_of kept)
+
 abbrev pub IsPermitted {κ} : Guarantee {κ} → Outcome → (trace : List Event) → Type κ
-IsPermitted g (returned value) trace = g.Final (with_result value) (calls_of trace)
-IsPermitted g stopped trace = ExitsAs g.Final trace
+IsPermitted g (returned value) trace = EndsAs g (with_result value) trace
+IsPermitted g stopped trace = ExitsAs (EndsAs g) trace
 IsPermitted g (aborted kind) _ = Lift {0, κ} (MayAbort g.fold kind)
 IsPermitted g faulted _ = Lift {0, κ} ⊥
 
@@ -209,9 +221,7 @@ pub record Keeps {κ} (program : Program) (g : Guarantee {κ}) (initial : State)
   pub outcome : (how : Outcome) (calls : List Event)
       → Steps program initial (halted how calls)
       → ∥ IsPermitted g how calls ∥₁
-  pub trace : (state : State)
-      → Steps program initial state
-      → ∥ g.Allowed (only_events (λ call. not (g.is_free call)) (trace_of state)) ∥₁
+  pub trace : (state : State) → Steps program initial state → ∥ IsAllowed g (trace_of state) ∥₁
   pub within : (threads : List Thread) (w : World)
       → Steps program initial (running threads w)
       → AreWithin g.fold (λ _. true) threads w

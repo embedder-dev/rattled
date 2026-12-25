@@ -1,0 +1,180 @@
+-- A handler's contract serves every interrupt of its line. The thread that a handler runs in is one
+-- that has retired: it owes its farewell, so it may run only total code, and it may start no thread.
+mod Handlers {κ (𝓁 ≥ κ)} where
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, exists₁, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists, given
+from RattleAssertions.Shares use whole
+from RattleContracts.Thread {𝓁} use retired
+from RattleContracts.Threads.Joining {𝓁} use may_reach
+from RattleContracts.Threads.Start {𝓁} use all_statics, statics_twice, thread_begins_retired
+from RattleDenotation.Operations use Invocation
+from RattleGuarantees.Handlers use Registers
+from RattleInterrupts.Preemptive use handler_call, handler_calls
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Types use Concrete, scalar
+from RattleMemory.Memory use ThreadId
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Lifetime use ◌⊑◌
+from RattleOwnership.Needs use Home
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Declared
+from RattleOwnership.Tokens use entire
+from RattlePreemption.Resting {𝓁} use Service, serving
+from RattleSep.Adequate.Thread {𝓁} use Allowed
+from RattleSep.Operations.Ledger.Joining {𝓁} use farewell_at
+from RattleSep.Script {𝓁} use in_left, ◌▸◌
+from RattleSpecs.Accounts use Thread, new_thread
+from RattleSpecs.Ambient {𝓁} use HasGlobals
+from RattleSpecs.Contract {𝓁} use mean_on, on_home, the_logic
+from RattleSpecs.Forms.Picking {κ, 𝓁} use Caller, Contract, row_of
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, assoc', assuming, choosing₁, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each
+from RattleSpecs.Proofs.SepRule {𝓁} use no_shift, shifts
+from RattleSpecs.Proofs.SepScript {𝓁} use by, entailed, exact, from, have, ◌>>=◌, ◌>>◌
+from RattleSpecs.Thread {𝓁} use fthread
+from RattleTriples.Outside use HandlesAt, Outside
+from RattleTriples.Rule {𝓁} use meets_row, shift
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- The k-th nested handler's thread, in its own home. Its farewell is ghost name `name`.
+abbrev pub handler_thread : (level : ℕ) → Registers → ThreadId → Home → (name : ℕ) → Thread
+handler_thread level registers me home name =
+    record (retired (new_thread me home whole) (farewell_at level name)) {
+      alive.registers = registers;
+    }
+
+all_declared : (outside : Outside) (me : ThreadId) → 0 < me → HandlesAt outside me outside.registers
+all_declared outside me child = by_registers outside.registers refl
+  where
+    by_registers :
+        (registers : Registers) → outside.registers ≡ registers → HandlesAt outside me registers
+    by_registers [] _ = tt
+    by_registers (_ ∷ _) is = (child, is)
+
+abbrev pub IsHandlerOf : (handlers : ℕ → Option FunctionId) → Invocation → Type 0
+IsHandlerOf handlers i = (line : ℕ) × (handler_calls handlers line ≡ some i)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (level : ℕ) where
+  abbrev registers : Registers
+  registers = (the_machine).outside.registers
+
+  -- It asks for nothing but its thread, which has the statics, and its `post` is not used.
+  pub record ServesBy (handler : FunctionId) : Type (𝓁 + 1) where
+    pub contract : Contract
+    pub declared : Declared (record { id = handler; generic_args = [] }) (row_of contract)
+    pub signature :
+        ◌≡◌ {A = List Concrete × Concrete}
+          (contract.parameters, contract.result)
+          ([], scalar Ty.unit)
+    pub picked : ThreadId → Home → (name : ℕ) → contract.Ghost
+    pub fits : (me : ThreadId) (home : Home) (name : ℕ)
+        → 0 < me
+        → let g = picked me home name in
+          (contract.arguments g ≡ [])
+          × [] ⊑ contract.during g
+          × contract.Suits g (handler_thread level registers me home name)
+          × Allowed serving (contract.fold g)
+    pub pre : (me : ThreadId) (home : Home) (name : ℕ)
+        → 0 < me
+        → emp ⊢ mean_on home (contract.pre (picked me home name))
+
+  abbrev pub idle : ThreadId → Assertion
+  idle me =
+      exists λ (z : Home × ℕ). mean_on z.0 (fthread (handler_thread level registers me z.0 z.1))
+
+  mod _ {handler : FunctionId} (it : ServesBy handler) (me : ThreadId) (child : 0 < me) where
+    served :
+        idle me
+        ⊢ shift (
+            exists₁ λ (z : the_logic.Ghost (handler_call handler)).
+              given
+                (Allowed serving (the_logic.fold (handler_call handler) z))
+                (meets_row me (handler_call handler) z λ _. idle me))
+    unfolding alive
+    served = for_each λ at_home.
+        let (home, name) = at_home in
+        let c = it.contract in
+        let fits = it.fits me home name child in
+        let z : Caller c = record {
+          picked = it.picked me home name;
+          token = record { lifetime = []; portions = λ _. entire };
+          thread = handler_thread level registers me home name;
+          lasts = fits.1;
+          suits = fits.2;
+        } in
+        let typed =
+          subst (λ (p : List Concrete × Concrete). RattleSpecs.Contract.Typed {𝓁} p.0 [])
+            (sym it.signature) tt in
+        choosing₁ _ (row_of c, it.declared, z, λ i. (it.signature i).1, typed, home)
+          (choosing _ fits.3 (
+            alone
+            ⨾ mono itself (add_emp ⨾ mono (it.pre me home name child) itself)
+            ⨾ add_emp
+            ⨾ mono itself (assoc' _ _ _)
+            ⨾ assoc' _ _ _
+            ⨾ mono (choosing _ refl (choosing _ fits.0 itself)) (
+                for_all λ v. assuming _ _ _ (
+                  by do
+                    from [ "nothing", "post" ]
+                    typed_result ← obtain "post" itself
+                    have [ "post" ] [ "_", "thread", "_" ] itself
+                    exact [ "thread" ] (choosing _ at_home itself)))))
+        ⨾ no_shift
+
+  -- ---- All of a program's handlers
+
+  mod _ ⦃G : HasGlobals⦄ (handlers : ℕ → Option FunctionId)
+      (each : (line : ℕ) (handler : FunctionId)
+        → handlers line ≡ some handler
+        → ServesBy handler) where
+    by_line : (found : Option FunctionId) (i : Invocation) (me : ThreadId)
+        → ((handler : FunctionId) → found ≡ some handler → ServesBy handler)
+        → (elim found [ some handler ↦ some (handler_call handler) | none ↦ none ]) ≡ some i
+        → 0 < me
+        → idle me
+          ⊢ shift (
+              exists₁ λ (z : the_logic.Ghost i).
+                given (Allowed serving (the_logic.fold i z)) (meets_row me i z λ _. idle me))
+    by_line none i _ _ never _ = absurd (none-ne-some i never)
+    by_line (some handler) i me it is child =
+        subst
+          (λ i.
+            idle me
+            ⊢ shift (
+                exists₁ λ (z : the_logic.Ghost i).
+                  given (Allowed serving (the_logic.fold i z)) (meets_row me i z λ _. idle me)))
+          (some-injective _ _ is) (served (it handler refl) me child)
+
+    begins_handling : (me : ThreadId)
+        → 0 < me
+        → (thread : Assertion)
+        → thread
+            ∗ (exists λ (z : Home × ℕ).
+                mean_on z.0 (fthread (retired (new_thread me z.0 whole) (farewell_at level z.1))))
+          ⊢ thread ∗ idle me
+    begins_handling me child _ = mono itself (
+        for_each λ z.
+          may_reach ⦃S = on_home z.0⦄ (retired (new_thread me z.0 whole) (farewell_at level z.1))
+            registers (all_declared (the_machine).outside me child)
+          ⨾ choosing _ z itself)
+
+    pub service : Service (IsHandlerOf handlers)
+    service = record {
+      Shared = all_statics;
+      twice = statics_twice _;
+      Idle = idle;
+      begins = λ me child. shifts _ _ λ _ _.
+          in_left _
+            (in_left _ (thread_begins_retired me level ▸ entailed (begins_handling me child _)));
+      serves = λ i me (line, is) child. by_line (handlers line) i me (each line) is child;
+    }
+
+    pub service_shares : service.Shared ≡ all_statics
+    unfolding service
+    service_shares = refl

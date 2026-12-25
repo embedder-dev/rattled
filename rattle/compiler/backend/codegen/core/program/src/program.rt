@@ -1,0 +1,174 @@
+//! A whole program: each function compiled by the core's generator, and the stack check over the
+//! frames and calls that the generator reports.
+
+ghost { from Rattle.cm_backend.specs.Compiled use IsCompiled, pointed_in, pointees };
+ghost { from Rattle.cm_program.specs.Program use IsPlain, entry_for, link_of };
+ghost { from Rattle.cm_program.specs.Stack use Distinct, frames_of, ids, index_of, knows, rank_of };
+ghost { from RattleBaremetalStack.Frames use fits, need };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from native.List use get_elem? };
+ghost { from Rattle.layout.specs.Internal.Functions use answers_of };
+
+use crate::stack::{stack_bound, Bound, Entry, Misfit};
+use base::ItemId;
+use cm_backend::{compile, Callee, Compiled, Op, Refusal, Repr, Word};
+use layout::Layouts;
+use mir::{Entry as Start, Function, Ty};
+
+/// A function of the program, and the layouts of its types.
+#[derive(Clone, Copy)]
+pub struct Item<'a> {
+    pub id: ItemId,
+    pub function: &'a Function<'a>,
+    pub layouts: &'a Layouts<'a>,
+}
+
+/// The program's code: each function's listing, in the order of the items, what the stack check
+/// was given, and what it found.
+#[derive(Drop)]
+pub struct Program {
+    pub functions: Vec<Compiled>,
+    pub entries: Vec<Entry>,
+    pub bound: Bound,
+}
+
+/// Why the program has no code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The generator refused this function.
+    Function(ItemId, Refusal),
+    /// The stack check refused the program.
+    Stack(Misfit),
+}
+
+/// Compiles each function, and checks that `main`'s calls fit in `stack_size` bytes.
+pub fn compile_program<level l>(
+    word: Word,
+    items: &[Item<'_>],
+    main: ItemId,
+    stack_size: u64,
+) -> Result<Program, Failure>
+where
+    l >= 1,
+    logic l
+    ensures compiled {
+        IfOk result λ it.
+          (length it.functions ≡ length items.now)
+          × ((i : ℕ) (item : _) (code : _) → get_elem? items.now i ≡ Some item
+              → get_elem? it.functions i ≡ Some code
+              → IsCompiled code word item.function.now item.layouts.now
+                × (get_elem? it.entries i ≡ Some (entry_for (pointed_in it.functions) item.id code)))
+    }
+    ensures entries { IfOk result λ it. length it.entries ≡ length items.now }
+    ensures plain {
+        IfOk result λ _.
+          (i : ℕ) (item : _) → get_elem? items.now i ≡ Some item
+          → IsPlain word item.function.now item.layouts.now
+    }
+    ensures fits {
+        IfOk result λ it.
+          fits (frames_of (link_of word) it.entries) (rank_of it.entries it.bound.ranks)
+            (ids it.entries) main stack_size
+          ≡ true
+    }
+    ensures need {
+        IfOk result λ it.
+          it.bound.need
+          ≡ need (frames_of (link_of word) it.entries) (rank_of it.entries it.bound.ranks) main
+    }
+    ensures known {
+        IfOk result λ it.
+          (knows it.entries it.entries ≡ true) × Distinct it.entries
+          × ((i : ℕ) × (index_of it.entries main ≡ Some i))
+    }
+{
+    let mut functions = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let item = items[i];
+        if !is_plain(word, item.function, item.layouts) {
+            return Err(Failure::Function(item.id, Refusal::Unsupported));
+        }
+        let code = match compile(word, item.function, item.layouts) {
+            Ok(code) => code,
+            Err(refusal) => return Err(Failure::Function(item.id, refusal)),
+        };
+        functions.push(code);
+        i += 1;
+    }
+    let pointed = pointed_functions(&functions);
+    let mut entries = Vec::new();
+    let mut j = 0;
+    while j < items.len() {
+        entries.push(entry_of(items[j].id, &functions[j], &pointed));
+        j += 1;
+    }
+    let bound = match stack_bound(&entries, main.to_bits(), stack_size, 2 * word.bytes()) {
+        Ok(bound) => bound,
+        Err(misfit) => return Err(Failure::Stack(misfit)),
+    };
+    Ok(Program { functions, entries, bound })
+}
+
+/// Whether the function starts at the top, has no generic parameters, its terms have values, and it
+/// returns `()` or a value that has a home.
+fn is_plain(word: Word, function: &Function<'_>, layouts: &Layouts<'_>) -> bool
+    ensures { result ≡ true → IsPlain word function.now layouts.now }
+{
+    if !matches!(function.entry, Start::Start) {
+        return false;
+    }
+    if function.generics.parameter_count != 0 || !layouts.terms_have_values() {
+        return false;
+    }
+    if matches!(function.result, Ty::Unit) {
+        return true;
+    }
+    match Repr::of(word, function.result, layouts) {
+        Repr::Nothing => false,
+        _ => true,
+    }
+}
+
+/// The functions that the code makes pointers to, once for each pointer.
+fn pointed_functions(functions: &[Compiled]) -> Vec<u64>
+    ensures { result ≡ pointed_in functions.now }
+{
+    let mut pointed = Vec::new();
+    let mut i = 0;
+    while i < functions.len() {
+        let ops = functions[i].listing.ops();
+        let mut k = 0;
+        while k < ops.len() {
+            push_pointee(&ops[k], &mut pointed);
+            k += 1;
+        }
+        i += 1;
+    }
+    pointed
+}
+
+fn push_pointee(op: &Op, pointed: &mut Vec<u64>)
+    ensures { pointed.new ≡ pointed.old ++ pointees op.now }
+{
+    if let Op::FunctionAddress(_, id) = op {
+        pointed.push(id.to_bits());
+    }
+}
+
+/// What the stack check needs of a compiled function. A call through a pointer may go to any
+/// function in `pointed`.
+fn entry_of(id: ItemId, code: &Compiled, pointed: &[u64]) -> Entry
+    ensures { result ≡ entry_for pointed.now id code.now }
+{
+    let mut calls = Vec::new();
+    let mut k = 0;
+    while k < code.calls.len() {
+        match code.calls[k] {
+            Callee::Function(callee) => calls.push(callee.to_bits()),
+            Callee::Pointer => calls.extend_from_slice(pointed),
+        }
+        k += 1;
+    }
+    Entry { id: id.to_bits(), frame: code.frame_size, calls }
+}

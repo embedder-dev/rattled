@@ -1,0 +1,371 @@
+-- Following the simulation along a run of the chip. A run can go on forever, so this is an
+-- invariant of the run so far (`Run.Kept`), not a walk to the run's end. The run starts in the
+-- start code (`Booting`), runs the code beside the simulation (`Code`), enters routines
+-- (`InRoutine`), and once `main` has returned or panicked goes to the hook (`Ending`). The code is this
+-- module's; the other phases are given (`Phases`), from the routines' and the start code's proofs.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb, eqb-eq-true_iff, of_all_below
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalChip.CodeStep use as-plain, atomic-step, code-step, decode-positive
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalChip.Mirror use mirror-atomic
+from RattleBaremetalChip.Run use Kept, runs-keep
+from RattleBaremetalChip.Settle use
+    Bare, Beside, P, Settled, Stop, after_atomic, at_abort, at_atomic, at_finding, at_goal, at_instruction,
+    at_panic, at_routine, mir_faults, settle, settles, steps-then
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalClaim.Claim use IsExplained
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleFunction.Function use BothMoved
+from RattleFunction.Operations use
+    Finds, IsPanicking, IsRoutine, at_builtin, resumed, routine_result_on
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleLanguage.Value use Value
+from RattleFunction.Processor use
+    Cpu, Processor, Routine, Setting, overflow, panic, plain as with_plain, program_in
+from RattleFunction.Proofs.Compose use WholeSimulation
+from RattleFunction.Simulation use
+    IsAt, IsCall, IsReturn, Reaches, State, after_instruction, after_step
+from RattleGuarantees.Guarantee use main_call
+from RattleInstances.Declaring use plain
+use RattleInstances.Machine as Own
+use RattleInstances.Proofs.ToMir as ToMir
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer
+from RattleMachine.Machine use Starts, faulted, halted, running
+use RattleMachine.Machine as Mir
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World
+from RattleThumbMachine.Calm use any-allows, wider-step
+from RattleThumbMachine.Step use is_calm
+from RattleThumbMachine.State use Registers
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.Chip.{State as ChipState, Step as ChipStep, chip}
+use ChipThumb.View.{ran}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+mod _ (rev : Revision) (setting : Setting) (bare : Bare thumb setting) (layout : Layout setting) where
+  abbrev Q : Processor
+  Q = P thumb setting bare layout
+
+  -- What the program, its image and WS1's verdict give.
+  pub record Rules (program : Program) (main : FunctionId) (hook : ℕ) (first : Mir.State) : Type 0 where
+    pub plain_program : program_in setting ≡ plain program
+    pub starts : Starts program (main_call main) first
+    pub never_faults : (trace : List Event)
+        → Own.Steps (program_in setting) first (halted faulted trace) → ⊥
+    pub hook_off_code : in_range setting.image.code hook ≡ false
+    pub hook_off_entries : (r : Routine) → setting.image.entry r ≡ some hook → ⊥
+    pub no_overflow : setting.image.entry overflow ≡ none
+    -- MIR never asks for a pointer that the code would have to find.
+    pub no_finding : (thread : Thread) (world : World) (address : ℕ) (next : Pointer → Thread)
+        → Own.Steps (program_in setting) first (running [ thread ] world)
+        → Finds setting thread address next → ⊥
+
+  -- Whatever its rights, the instruction at the program counter is in the code.
+  pub may-in-code : (here : State Q) {readable writable : ℕ → Bool}
+      → Q.MayRun setting.image (with_plain readable writable) here.cpu
+      → in_range setting.image.code here.cpu.registers.pc ≡ true
+  may-in-code here may =
+      let ran_it = wider-step (any-allows is_calm) setting.image _ here.cpu may.0 may.1 in
+      let r = ran setting.image _ _ here.cpu may.0 ran_it in
+      let pc = here.cpu.registers.pc in
+      rw (let z : pc + 0 ≡ pc = omega in z) at
+        (of_all_below r.found.1 (λ i. in_range setting.image.code (pc + i)) r.in_code 0
+          (decode-positive _ pc r.found r.decodes))
+
+  mod _ (program : Program) (main : FunctionId) (hook : ℕ) (first : Mir.State)
+      (rules : Rules program main hook first)
+      (Entry : Type 0) (startOf : Entry → State Q) (DoneOf : Entry → State Q → Type 0)
+      (wholeOf : (entry : Entry) → WholeSimulation Q setting (startOf entry) (DoneOf entry)) where
+    -- Where a run of the code began, and the point of the simulation that it moves from.
+    abbrev pub Origin : Type 0
+    Origin = Entry × State Q
+
+    abbrev pub GoalFrom : Origin → State Q → Type 0
+    GoalFrom origin next =
+        DoneOf origin.0 next ⊎ (BothMoved Q setting origin.1 next × (wholeOf origin.0).Invariant next)
+
+    abbrev pub Explained : List DeviceEvent → ChipState rev → Type 0
+    Explained made s = ∥ IsExplained program main made (eqb s.cpu.registers.pc hook) ∥₁
+
+    -- MIR's run so far, beside a state of the simulation whose core is the chip's.
+    pub record Track (made : List DeviceEvent) (s : ChipState rev) (now : State Q) (world : World)
+        : Type 0 where
+      pub beside : Beside thumb setting bare layout now world
+      pub cpu : s.cpu ≡ now.cpu
+      pub mir : Own.Steps (program_in setting) first (running [ now.thread ] world)
+      pub view : device_view world.trace ≡ made
+
+    pub record Code (made : List DeviceEvent) (s : ChipState rev) : Type 0 where
+      pub origin : Origin
+      pub now : State Q
+      pub world : World
+      pub reaches : Reaches Q setting (GoalFrom origin) now
+      pub track : Track made s now world
+
+    abbrev pub IsCode : {Goal : State Q → Type 0} {here : State Q}
+        → Stop thumb setting bare layout Goal here → Type 0
+    IsCode (at_instruction _ _) = Unit
+    IsCode (at_routine _ _ _ _) = Unit
+    IsCode (at_atomic _ _ _ _) = Unit
+    IsCode _ = ⊥
+
+    -- Where MIR has settled: the code at an instruction or a routine's call, or `main` ended.
+    pub data Normal (made : List DeviceEvent) (s : ChipState rev) : Type 0 where
+      stopped : (origin : Origin) (here : State Q) (there : World) → Track made s here there
+          → (stop : Stop thumb setting bare layout (GoalFrom origin) here) → IsCode stop
+          → Normal made s
+      ended : (entry : Entry) (here : State Q) (there : World) → Track made s here there
+          → DoneOf entry here → Normal made s
+      panicked : (here : State Q) (there : World) → Track made s here there
+          → IsAt Q setting panic here → IsPanicking here.thread → Normal made s
+
+    -- MIR's run grows by what it settled by.
+    pub track-settled :
+        {Goal : State Q → Type 0} (made : List DeviceEvent) (s : ChipState rev) (now : State Q)
+        (world : World)
+        → Track made s now world
+        → (st : Settled thumb setting bare layout Goal now world)
+        → Track made s st.here st.there
+    track-settled made s now world track st = record {
+      beside = st.beside;
+      cpu = track.cpu ∙ sym st.same_cpu;
+      mir = steps-then track.mir st.runs;
+      view = ap device_view st.same_trace ∙ track.view;
+    }
+
+    from-stop : (made : List DeviceEvent) (s : ChipState rev) (origin : Origin) (here : State Q) (there : World)
+        → Track made s here there
+        → Stop thumb setting bare layout (GoalFrom origin) here
+        → (GoalFrom origin here → Normal made s)
+        → Normal made s
+    from-stop made s origin here there track (at_goal goal) at_goal' = at_goal' goal
+    from-stop made s origin here there track (at_instruction may next) _ =
+        stopped origin here there track (at_instruction may next) tt
+    from-stop made s origin here there track (at_routine is_at is_routine is_call next) _ =
+        stopped origin here there track (at_routine is_at is_routine is_call next) tt
+    from-stop made s origin here there track (at_panic is_at why) _ = panicked here there track is_at why
+    from-stop made s origin here there track (at_abort is_at _) _ =
+        absurd (grind_qf (rules.no_overflow, is_at))
+    from-stop made s origin here there track (at_finding finds _ _) _ =
+        absurd (rules.no_finding _ there _ _ track.mir finds)
+    from-stop made s origin here there track (at_atomic atomic_at performed may next) _ =
+        stopped origin here there track (at_atomic atomic_at performed may next) tt
+
+    -- MIR settles beside the chip. A goal that comes before any instruction is `main`'s end: the
+    -- next point of the whole simulation is after at least one instruction.
+    pub normalize : (made : List DeviceEvent) (s : ChipState rev) → Code made s → Normal made s
+    normalize made s code =
+        elim (settle thumb setting bare layout code.world code.reaches code.track.beside) as
+            (λ _. Normal made s) [
+          | mir_faults steps ↦ absurd (rules.never_faults _ (steps-then code.track.mir steps))
+          | settles st ↦
+              let track = track-settled made s code.now code.world code.track st in
+              from-stop made s code.origin st.here st.there track st.stop λ goal.
+                elim goal [
+                  | inl done ↦ ended code.origin.0 st.here st.there track done
+                  | inr (_, invariant) ↦
+                      elim (settle thumb setting bare layout st.there ((wholeOf code.origin.0).is_kept st.here invariant)
+                          track.beside) as (λ _. Normal made s) [
+                        | mir_faults steps ↦ absurd (rules.never_faults _ (steps-then track.mir steps))
+                        | settles again ↦
+                            let track' = track-settled made s st.here st.there track again in
+                            from-stop made s (code.origin.0, st.here) again.here again.there track' again.stop λ goal'.
+                              elim goal' [
+                                | inl done ↦ ended code.origin.0 again.here again.there track' done
+                                | inr (moved, _) ↦ absurd (omega (moved.1, again.same_instructions))
+                              ]
+                      ]
+                ]
+        ]
+
+    -- A point of MIR's run, short of the hook, explains the chip's state.
+    pub explain-at : (made : List DeviceEvent) (s : ChipState rev) (here : State Q) (there : World)
+        → Track made s here there → ¬ (s.cpu.registers.pc ≡ hook) → Explained made s
+    explain-at made s here there track away = ∣ record {
+      first = first;
+      last = running [ here.thread ] there;
+      starts = rules.starts;
+      steps = ToMir.steps
+        (subst (λ q. Own.Steps q first (running [ here.thread ] there)) rules.plain_program track.mir);
+      same_accesses = track.view;
+      has_ended = λ at. absurd (away ((eqb-eq-true_iff _ _).0 at));
+    } ∣₁
+
+    -- The code's instructions and the routines' entries are apart from the hook.
+    stop-away : (made : List DeviceEvent) (s : ChipState rev) (origin : Origin) (here : State Q) (there : World)
+        → Track made s here there
+        → (stop : Stop thumb setting bare layout (GoalFrom origin) here) → IsCode stop
+        → ¬ (s.cpu.registers.pc ≡ hook)
+    unfolding RattleThumbMachine.Step.program_counter
+    stop-away made s origin here there track (at_instruction may _) _ = λ at_hook.
+        let pc_is : here.cpu.registers.pc ≡ hook = sym (ap (λ (c : Cpu Registers). c.registers.pc) track.cpu) ∙ at_hook in
+        absurd (grind_qf (rules.hook_off_code, subst (λ x. in_range setting.image.code x ≡ true) pc_is
+          (may-in-code here may)))
+    stop-away made s origin here there track (at_routine {routine = routine} _ _ is_call _) _ = λ at_hook.
+        let pc_is : here.cpu.registers.pc ≡ hook = sym (ap (λ (c : Cpu Registers). c.registers.pc) track.cpu) ∙ at_hook in
+        rules.hook_off_entries routine (is_call.is_at ∙ ap some pc_is)
+    stop-away made s origin here there track (at_goal _) never = absurd never
+    stop-away made s origin here there track (at_panic _ _) never = absurd never
+    stop-away made s origin here there track (at_abort _ _) never = absurd never
+    stop-away made s origin here there track (at_finding _ _ _) never = absurd never
+    stop-away made s origin here there track (at_atomic {access} _ _ may _) _ = λ at_hook.
+        let pc_is : here.cpu.registers.pc ≡ hook = sym (ap (λ (c : Cpu Registers). c.registers.pc) track.cpu) ∙ at_hook in
+        absurd (grind_qf (rules.hook_off_code, subst (λ x. in_range setting.image.code x ≡ true) pc_is
+          (may-in-code here (may.0, sym (as-plain rev setting bare layout access here.cpu) ∙ may.1))))
+
+    -- The start code, the routines and the end, as the chip runs them.
+    pub record Phases (flash : ℕ → Option ℕ) : Type 1 where
+      pub Booting : List DeviceEvent → ChipState rev → Type 0
+      pub InRoutine : List DeviceEvent → ChipState rev → Type 0
+      pub Ending : List DeviceEvent → ChipState rev → Type 0
+      pub boot_reset : (s : ChipState rev) → (chip rev).Resets flash s → Booting [] s ⊎ Code [] s
+      pub boot_explained : {made : List DeviceEvent} {s : ChipState rev} → Booting made s → Explained made s
+      pub boot_step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+          (t : ChipState rev)
+          → Booting made s → ChipStep rev s accesses t
+          → Booting (made ++ accesses) t ⊎ Code (made ++ accesses) t
+      pub routine_enter :
+          {made : List DeviceEvent} {s : ChipState rev} {o : Builtin}
+          {next : BuiltinAnswer o → Computation} {callers : List Caller} {routine : Routine}
+          {arguments : List Value}
+          (origin : Origin) (here : State Q) (there : World)
+          → Track made s here there
+          → here.thread ≡ at_builtin o next callers
+          → IsRoutine o routine arguments
+          → IsCall Q setting routine arguments here
+          → ((answer : BuiltinAnswer o) (later : State Q)
+              → IsReturn Q setting routine arguments here (routine_result_on Q.target o answer) later
+              → Reaches Q setting (GoalFrom origin) (record (after_step Q setting here (resumed (next answer) callers) later.memory) {
+                  cpu = later.cpu; tables = later.tables; touched = [] }))
+          → InRoutine made s
+      pub routine_explained : {made : List DeviceEvent} {s : ChipState rev}
+          → RunsTo (chip rev) flash hook s made → InRoutine made s → Explained made s
+      pub routine_step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+          (t : ChipState rev)
+          → RunsTo (chip rev) flash hook s made → ¬ (s.cpu.registers.pc ≡ hook)
+          → InRoutine made s → ChipStep rev s accesses t
+          → InRoutine (made ++ accesses) t ⊎ Code (made ++ accesses) t
+      pub end_done : {made : List DeviceEvent} {s : ChipState rev} (entry : Entry) (here : State Q)
+          (there : World)
+          → Track made s here there → DoneOf entry here → Ending made s
+      pub end_panic : {made : List DeviceEvent} {s : ChipState rev} (here : State Q) (there : World)
+          → RunsTo (chip rev) flash hook s made
+          → Track made s here there → IsAt Q setting panic here → IsPanicking here.thread → Ending made s
+      pub end_explained : {made : List DeviceEvent} {s : ChipState rev} → Ending made s → Explained made s
+      pub end_step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+          (t : ChipState rev)
+          → Ending made s → ¬ (s.cpu.registers.pc ≡ hook) → ChipStep rev s accesses t
+          → Ending (made ++ accesses) t
+
+    mod _ (flash : ℕ → Option ℕ) (phases : Phases flash) where
+      abbrev pub Inv : List DeviceEvent → ChipState rev → Type 0
+      Inv made s = phases.Booting made s ⊎ (Code made s ⊎ (phases.InRoutine made s ⊎ phases.Ending made s))
+
+      pub explain-normal : (made : List DeviceEvent) (s : ChipState rev)
+          → RunsTo (chip rev) flash hook s made → Normal made s → Explained made s
+      explain-normal made s _ (stopped origin here there track stop is_code) =
+          explain-at made s here there track (stop-away made s origin here there track stop is_code)
+      explain-normal made s _ (ended entry here there track done) =
+          phases.end_explained (phases.end_done entry here there track done)
+      explain-normal made s run (panicked here there track is_at why) =
+          phases.end_explained (phases.end_panic here there run track is_at why)
+
+      pub explain-inv : (made : List DeviceEvent) (s : ChipState rev)
+          → RunsTo (chip rev) flash hook s made → Inv made s → Explained made s
+      explain-inv made s run (inl boot) = phases.boot_explained boot
+      explain-inv made s run (inr (inl code)) = explain-normal made s run (normalize made s code)
+      explain-inv made s run (inr (inr (inl routine))) = phases.routine_explained run routine
+      explain-inv made s run (inr (inr (inr ending))) = phases.end_explained ending
+
+      from-routine : (made : List DeviceEvent) (t : ChipState rev)
+          → phases.InRoutine made t ⊎ Code made t → Inv made t
+      from-routine made t (inl routine) = inr (inr (inl routine))
+      from-routine made t (inr code) = inr (inl code)
+
+      from-boot : (made : List DeviceEvent) (t : ChipState rev)
+          → phases.Booting made t ⊎ Code made t → Inv made t
+      from-boot made t (inl boot) = inl boot
+      from-boot made t (inr code) = inr (inl code)
+
+      pub step-normal : (made : List DeviceEvent) (s : ChipState rev) (accesses : List DeviceEvent)
+          (t : ChipState rev)
+          → RunsTo (chip rev) flash hook s made
+          → Normal made s → ¬ (s.cpu.registers.pc ≡ hook) → ChipStep rev s accesses t
+          → Inv (made ++ accesses) t
+      step-normal made s accesses t run (stopped origin here there track (at_instruction may next) _) away moved =
+          let went = code-step rev setting bare layout here there s accesses t track.beside track.cpu may moved in
+          let code : Code made t = record {
+            origin = origin;
+            now = after_instruction Q setting here t.cpu;
+            world = there;
+            reaches = next t.cpu went.1;
+            track = record { beside = went.2; cpu = refl; mir = track.mir; view = track.view };
+          } in
+          inr (inl (subst (λ m. Code m t)
+            (subst (λ a. made ≡ made ++ a) (sym went.0) (sym (append-nil made))) code))
+      step-normal made s accesses t run
+            (stopped origin here there track (at_atomic atomic_at {thread} {memory} performed may next) _) away moved =
+          let (after, stepped, mirrors, same_trace) =
+              (mirror-atomic setting here there track.beside.mirrors
+                (ap (λ (t : Target). t.endianness) bare.on_target ∙ bare.is_little) atomic_at).0
+                thread memory performed in
+          let (no_accesses, went, well_formed, beside) =
+              atomic-step rev setting bare layout here there after thread memory s accesses t
+                track.beside atomic_at performed mirrors track.cpu may moved in
+          let code : Code made t = record {
+            origin = origin;
+            now = after_atomic thumb setting bare layout here thread memory t.cpu;
+            world = after;
+            reaches = next t.cpu went well_formed;
+            track = record {
+              beside = beside;
+              cpu = refl;
+              mir = steps-then track.mir (Own.first_step stepped (Own.no_steps _));
+              view = ap device_view same_trace ∙ track.view;
+            };
+          } in
+          inr (inl (subst (λ m. Code m t)
+            (subst (λ a. made ≡ made ++ a) (sym no_accesses) (sym (append-nil made))) code))
+      step-normal made s accesses t run (stopped origin here there track (at_routine is_at is_routine is_call next) _) away moved =
+          from-routine (made ++ accesses) t
+            (phases.routine_step accesses t run away
+              (phases.routine_enter origin here there track is_at is_routine is_call next) moved)
+      step-normal made s accesses t run (stopped _ _ _ _ (at_goal _) never) _ _ = absurd never
+      step-normal made s accesses t run (stopped _ _ _ _ (at_panic _ _) never) _ _ = absurd never
+      step-normal made s accesses t run (stopped _ _ _ _ (at_abort _ _) never) _ _ = absurd never
+      step-normal made s accesses t run (stopped _ _ _ _ (at_finding _ _ _) never) _ _ = absurd never
+      step-normal made s accesses t run (ended entry here there track done) away moved =
+          inr (inr (inr (phases.end_step accesses t (phases.end_done entry here there track done) away moved)))
+      step-normal made s accesses t run (panicked here there track is_at why) away moved =
+          inr (inr (inr (phases.end_step accesses t (phases.end_panic here there run track is_at why) away moved)))
+
+      -- Every run of the chip from reset keeps the invariant.
+      pub follows : Kept (chip rev) flash hook Inv
+      follows = record {
+        at_reset = λ s resets. from-boot [] s (phases.boot_reset s resets);
+        at_step = λ made s accesses t run inv away moved.
+          elim inv [
+            | inl boot ↦ from-boot (made ++ accesses) t (phases.boot_step accesses t boot moved)
+            | inr (inl code) ↦ step-normal made s accesses t run (normalize made s code) away moved
+            | inr (inr (inl routine)) ↦
+                from-routine (made ++ accesses) t (phases.routine_step accesses t run away routine moved)
+            | inr (inr (inr ending)) ↦ inr (inr (inr (phases.end_step accesses t ending away moved)))
+          ];
+      }
+
+      -- So every state of every run of the chip, up to the hook, is explained by a run of MIR.
+      pub explained : (now : ChipState rev) (made : List DeviceEvent)
+          → RunsTo (chip rev) flash hook now made → Explained made now
+      explained now made run = explain-inv made now run (runs-keep (chip rev) flash hook follows now made run)

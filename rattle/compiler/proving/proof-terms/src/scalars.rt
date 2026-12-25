@@ -33,6 +33,11 @@ fn is_wide_word(scalar: Scalar, bits: u64) -> bool {
     }
 }
 
+/// Whether it is a negative `isize` on a 32-bit target, whose constants are written in 32 bits.
+fn is_narrow_word(scalar: Scalar, bits: u64) -> bool {
+    scalar == Scalar::Int(IntTy::Isize) && bits > i32::MAX as u64 && bits <= u32::MAX as u64
+}
+
 const HOST_FACTS: &str = "RattleDescriptions.Linking.HostFacts";
 
 impl<'a> Builder<'a> {
@@ -61,7 +66,9 @@ impl<'a> Builder<'a> {
                 self.note_lasting(entry);
                 self.state.machine = Some(Typed::fixed(target));
                 self.note_word_size(target);
-                if self.knows_wide_words() {
+                if self.knows_narrow_words() {
+                    self.note_narrow_words(Typed::fixed(target));
+                } else if self.knows_wide_words() {
                     self.note_wide_words(Typed::fixed(target));
                 }
                 return;
@@ -71,6 +78,11 @@ impl<'a> Builder<'a> {
 
     pub(crate) fn knows_wide_words(&self) -> bool {
         self.planned.has_wide_pointers() || self.plan.knows_word_size
+    }
+
+    /// The build's target has 32-bit pointers, and its constants were computed for it.
+    pub(crate) fn knows_narrow_words(&self) -> bool {
+        self.plan.knows_narrow_words
     }
 
     fn note_word_size(&mut self, target: Expr<'a>) {
@@ -101,6 +113,26 @@ impl<'a> Builder<'a> {
             x.library("Natural"),
             Typed::apply(x, x.library("address_space"), &[target]),
             Typed::fixed(x.call("natural_power", &[x.number(2), x.number(64)])),
+        );
+        let computes = x.call("address_space", &[self.with_known_size(target).path]);
+        self.add_fact(entry, "address_space", space, x.along(computes));
+    }
+
+    /// The function's theorem assumes that pointers have 32 bits, as the build's target has.
+    fn note_narrow_words(&mut self, target: Typed<'a>) {
+        let (x, entry) = (self.exprs, self.begin_entry("narrow_words"));
+        let size = self.equation(
+            x.library("PointerSize"),
+            target.field(x, "pointer_size"),
+            Typed::fixed(x.library("bits32")),
+        );
+        let is_narrow = self.narrow_pointers();
+        self.add_fact(entry, "pointer_size", size, is_narrow);
+
+        let space = self.equation(
+            x.library("Natural"),
+            Typed::apply(x, x.library("address_space"), &[target]),
+            Typed::fixed(x.call("natural_power", &[x.number(2), x.number(32)])),
         );
         let computes = x.call("address_space", &[self.with_known_size(target).path]);
         self.add_fact(entry, "address_space", space, x.along(computes));
@@ -246,7 +278,7 @@ impl<'a> Builder<'a> {
                 let limit = x.call("natural_power", &[x.number(2), x.number(width)]);
                 x.call("literal_below", &[term, limit])
             }
-            _ if is_wide_word(scalar, bits) => {
+            _ if is_wide_word(scalar, bits) && !self.knows_narrow_words() => {
                 self.tables.has_wide_words = true;
                 let target = x.field(x.the("declarations"), "target");
                 let lemma = if int.is_signed() {
@@ -275,9 +307,23 @@ impl<'a> Builder<'a> {
             self.check_bits(scalar, bits as u128)?;
         }
         let (x, scalar) = (self.exprs, self.as_scalar(head)?);
-        self.tables.has_wide_words |= is_wide_word(scalar, bits);
+        if self.knows_narrow_words() {
+            self.tables.has_narrow_words |= is_narrow_word(scalar, bits);
+        } else {
+            self.tables.has_wide_words |= is_wide_word(scalar, bits);
+        }
 
-        let arguments = [self.scalar_ty(scalar), x.add(Node::Number(bits))];
+        let number = x.add(Node::Number(bits));
+        if self.knows_narrow_words() && is_narrow_word(scalar, bits) {
+            return Ok((
+                x.call("narrow_literal", &[number]),
+                Value {
+                    model: x.call("narrow_model_of_bits", &[number]),
+                    typed: self.literal_term(scalar, bits),
+                },
+            ));
+        }
+        let arguments = [self.scalar_ty(scalar), number];
         Ok((
             x.call("literal", &arguments),
             Value {
@@ -318,6 +364,14 @@ impl<'a> Builder<'a> {
         if scalar != Scalar::Int(IntTy::Isize) || keys.iter().all(|key| *key <= i32::MAX as u64) {
             return self.sort(scalar);
         }
+        if self.knows_narrow_words() {
+            self.tables.has_narrow_words = true;
+            let x = self.exprs;
+            return Typed {
+                term: self.sort(Scalar::Int(IntTy::I32)).term,
+                path: x.on(x.call("narrow_sort", &[self.pointer_size()])),
+            };
+        }
 
         self.tables.has_wide_words = true;
         let x = self.exprs;
@@ -336,13 +390,23 @@ impl<'a> Builder<'a> {
         x.call("wide_pointers", &[givens, used])
     }
 
-    /// Shows that pointers have 64 bits, if a literal or a key needs that.
+    pub(crate) fn narrow_pointers(&self) -> Expr<'a> {
+        let (x, givens, mut used) = (self.exprs, self.own_givens(), self.exprs.refl());
+        if self.has_one_entry() {
+            let fact = [x.number(7), self.logic(HOST_FACTS, "Has32BitPointers", &[])];
+            used = self.is_used(("RattleDescriptions.Use", "of_the_host"), &fact);
+        }
+        x.call("narrow_pointers", &[givens, used])
+    }
+
+    /// Shows that pointers have 64 bits, or 32, if a literal or a key needs that.
     pub(crate) fn pointer_size(&self) -> Expr<'a> {
-        let x = self.exprs;
         if self.tables.has_wide_words {
             self.wide_pointers()
+        } else if self.tables.has_narrow_words {
+            self.narrow_pointers()
         } else {
-            x.unit()
+            self.exprs.unit()
         }
     }
 
@@ -353,6 +417,16 @@ impl<'a> Builder<'a> {
             Scalar::Bool => x.truth(bits == 1),
             Scalar::Char => number,
             Scalar::Int(int) if !int.is_signed() => number,
+            Scalar::Int(IntTy::Isize) if self.knows_narrow_words() && is_narrow_word(scalar, bits) => {
+                let decodes = x.call(
+                    "as_narrow",
+                    &[self.pointer_size(), x.call("narrow_model_of_bits", &[number])],
+                );
+                return self.after_equation(
+                    decodes,
+                    Typed::fixed(self.signed_term(IntTy::I32, bits)),
+                );
+            }
             Scalar::Int(IntTy::Isize) if bits > i32::MAX as u64 => {
                 let decodes = x.call(
                     "as_wide",

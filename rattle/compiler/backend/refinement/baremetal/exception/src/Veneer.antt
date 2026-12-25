@@ -1,0 +1,971 @@
+-- The veneer that an interrupt line's vector names (`link/baremetal/program/src/veneer.rt`), one
+-- instruction at a time. It saves r4 to r6 and lr below the exception's frame, calls the handler as
+-- the core's convention asks, and pops lr's value into the program counter, which is the
+-- exception's return.
+--
+-- `Stage` is what holds at each of its instructions. It speaks only of what an instruction finds in
+-- the registers, of the bytes from `sp` up to the end of the frame, and of the veneer's own code. So
+-- a nested interrupt before any of its instructions keeps it (`stage-kept`).
+
+use ChipBridge.H5.{h5}
+use ChipThumb.Chip.{Core, State, load, memory, store}
+use ChipThumb.Exceptions.{
+  Entry, XState, XStep, branch_of, callee_saved, enters, exc_return, frame_base, frame_ok, ipsr_of,
+  is_thread, nvic, pends, put_words, returns, runs, unstacked,
+}
+use ChipThumb.Memory.{readable_mem, writable_mem}
+use ChipThumb.Nvic.{NvicCore, nvic_load, nvic_store}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Memory use addresses-all
+from RattleArmv8m.Stack use exec-add-sp, sp-aligned
+from RattleArmv8m.Straight use exec-movt, exec-movw, general-ip, value-small
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use both_true, false≢true
+from RattleBaremetalException.Alike use Alike, held
+from RattleBaremetalException.Frame use
+    Stacked, base-below, pops-frame, put-outside, put-small, put-word, read-kept, read-written,
+    stacked-kept, write-outside, write-small
+from RattleBaremetalException.Steps use does, goes, raised, taken
+from RattleBaremetalH5.Code use lies-same
+from RattleBaremetalH5.Ways use exec-b
+from RattleBaremetalRoutines.Interrupts use exec-store-ip
+from RattleCoreMachine.Machine use count_bytes
+from RattleFunction.Processor use Cpu
+from RattleInterrupts.Core use Frame
+from RattleThumb.Encode use decode, encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable, lies_at, round_trip
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute, read, wrap, write
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bits use test_bit
+from native.Bool use all_below_of_forall, eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], tail-eq_of_cons-eq, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The code
+
+-- {r4, r5, r6, lr}, and {r4, r5, r6, pc}.
+abbrev pub saves : ℕ
+saves = 16496
+
+abbrev pub loads : ℕ
+loads = 32880
+
+-- The address that the handler returns to, with the Thumb bit.
+abbrev pub back : (at : ℕ) → ℕ
+back at = at + 25
+
+abbrev pub i0 : Inst
+i0 = T.push saves
+
+abbrev pub i1 : Inst
+i1 = T.dp_imm T.sub_op false T.sp T.sp 8
+
+abbrev pub i2 : (at : ℕ) → Inst
+i2 at = T.movw T.r12 (back at % 65536)
+
+abbrev pub i3 : (at : ℕ) → Inst
+i3 at = T.movt T.r12 (back at / 65536 % 65536)
+
+abbrev pub i4 : Inst
+i4 = T.store T.word T.r12 T.sp 0
+
+abbrev pub i5 : (offset : ℕ) → Inst
+i5 offset = T.b offset
+
+abbrev pub i6 : Inst
+i6 = T.dp_imm T.add_op false T.sp T.sp 4
+
+abbrev pub i7 : Inst
+i7 = T.pop loads
+
+-- The veneer at `at`, whose `b.w` holds `offset`: `veneer.rt`'s bytes, each instruction a word.
+pub record HasVeneer (bytes : ℕ → ℕ) (at offset : ℕ) : Type 0 where
+  pub l0 : lies_at bytes at (encode i0)
+  pub l1 : lies_at bytes (at + 4) (encode i1)
+  pub l2 : lies_at bytes (at + 8) (encode (i2 at))
+  pub l3 : lies_at bytes (at + 12) (encode (i3 at))
+  pub l4 : lies_at bytes (at + 16) (encode i4)
+  pub l5 : lies_at bytes (at + 20) (encode (i5 offset))
+  pub l6 : lies_at bytes (at + 24) (encode i6)
+  pub l7 : lies_at bytes (at + 28) (encode i7)
+
+-- ## Where it is
+
+pub data Place : Type 0 where
+  entered pushed lowered half_named linked stored called returned raised_sp : Place
+
+-- The instruction after each place, but for the handler's own code and the last one.
+abbrev pub after : Place → Place
+after entered = pushed
+after pushed = lowered
+after lowered = half_named
+after half_named = linked
+after linked = stored
+after stored = called
+after called = called
+after returned = raised_sp
+after raised_sp = raised_sp
+
+abbrev pub is_inside : Place → Bool
+is_inside called = false
+is_inside raised_sp = false
+is_inside _ = true
+
+-- The stack has room for the frame of an interrupt that preempts `before` and for the veneer's 24
+-- bytes, in SRAM, and the veneer's code is apart from them.
+pub record Fits (before : Registers) (at offset handler : ℕ) : Type 0 where
+  pub room : 60 ≤ value before T.sp
+  pub in_sram : (a : ℕ) → frame_base before ≤ a + 24 → a < frame_base before → writable_mem a ≡ true
+  pub apart : (at + 32 + 24 ≤ frame_base before) ⊎ (frame_base before + 32 ≤ at)
+  pub even : at % 2 ≡ 0
+  pub below : at + 32 ≤ 4294967296
+  pub near : offset < 16777216
+  pub reaches : E.branch_target (at + 20) offset 24 ≡ handler
+
+-- `ipsr` and `to_thread` are the preempted context's, which the frame and lr name.
+mod _ (before : Registers) (ipsr : ℕ) (to_thread : Bool) (at offset handler : ℕ) where
+  abbrev base : ℕ
+  base = frame_base before
+
+  -- What holds throughout, with the program counter at `pc` and `sp` at `stack`.
+  pub record Rest (c : Cpu Registers) (pc stack : ℕ) : Type 0 where
+    pub here : c.registers.pc ≡ pc
+    pub sp_is : value c.registers T.sp ≡ stack
+    pub high : (k : ℕ) → 7 ≤ k → k ≤ 11 → held c.registers.r k ≡ held before.r k
+    pub frame : Stacked before ipsr c.bytes
+    pub code : HasVeneer c.bytes at offset
+
+  -- The four words that the push saved, once it has.
+  pub record Saved (bytes : ℕ → ℕ) : Type 0 where
+    pub r4 : read bytes (base - 16) 4 ≡ held before.r 4
+    pub r5 : read bytes (base - 12) 4 ≡ held before.r 5
+    pub r6 : read bytes (base - 8) 4 ≡ held before.r 6
+    pub lr : read bytes (base - 4) 4 ≡ exc_return to_thread
+
+  pub record Unsaved (regs : Registers) : Type 0 where
+    pub r4 : held regs.r 4 ≡ held before.r 4
+    pub r5 : held regs.r 5 ≡ held before.r 5
+    pub r6 : held regs.r 6 ≡ held before.r 6
+    pub lr : held regs.r 14 ≡ exc_return to_thread
+
+  abbrev pub Stage : Place → Cpu Registers → Type 0
+  Stage entered c = Rest c at base × Unsaved c.registers
+  Stage pushed c = Rest c (at + 4) (base - 16) × Saved c.bytes
+  Stage lowered c = Rest c (at + 8) (base - 24) × Saved c.bytes
+  Stage half_named c =
+      Rest c (at + 12) (base - 24) × Saved c.bytes × (value c.registers T.r12 ≡ back at % 65536)
+  Stage linked c =
+      Rest c (at + 16) (base - 24) × Saved c.bytes × (value c.registers T.r12 ≡ back at)
+  Stage stored c =
+      Rest c (at + 20) (base - 24) × Saved c.bytes × (read c.bytes (base - 24) 4 ≡ back at)
+  Stage called c =
+      Rest c handler (base - 24) × Saved c.bytes × (read c.bytes (base - 24) 4 ≡ back at)
+  Stage returned c = Rest c (at + 24) (base - 20) × Saved c.bytes
+  Stage raised_sp c = Rest c (at + 28) (base - 16) × Saved c.bytes
+
+  -- ## What keeps a stage
+
+  mod _ (fits : Fits before at offset handler) where
+    base-facts : (24 ≤ base) × (base + 32 ≤ 4294967296) × (base % 8 ≡ 0)
+    base-facts =
+        let b = base-below before (omega fits.room) in
+        (omega (b, fits.room), omega (b, value-small before T.sp), b.2)
+
+    lies-kept : (f g : ℕ → ℕ) (a : ℕ) (xs : List ℕ)
+        → count_bytes xs ≤ 4
+        → ((x : ℕ) → a ≤ x → x < a + 4 → g x ≡ f x)
+        → lies_at f a xs
+        → lies_at g a xs
+    lies-kept f g a xs short same =
+        lies-same f g a xs λ j lt. same (a + j) omega (omega (lt, short))
+
+    pub code-kept : (f g : ℕ → ℕ)
+        → ((x : ℕ) → at ≤ x → x < at + 32 → g x ≡ f x)
+        → HasVeneer f at offset
+        → HasVeneer g at offset
+    unfolding encode RattleThumb.Encode.bytes_of RattleCoreMachine.Machine.count_bytes
+        RattleThumb.Encode.entry_of RattleThumb.Encode.push_pop_entry
+        RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry
+        RattleThumb.Encode.memory_entry RattleThumb.Encode.branch_entry
+    code-kept f g same it = record {
+      l0 = lies-kept f g at (encode i0) omega (λ x lo hi. same x omega omega) it.l0;
+      l1 = lies-kept f g (at + 4) (encode i1) omega (λ x lo hi. same x omega omega) it.l1;
+      l2 = lies-kept f g (at + 8) (encode (i2 at)) omega (λ x lo hi. same x omega omega) it.l2;
+      l3 = lies-kept f g (at + 12) (encode (i3 at)) omega (λ x lo hi. same x omega omega) it.l3;
+      l4 = lies-kept f g (at + 16) (encode i4) omega (λ x lo hi. same x omega omega) it.l4;
+      l5 = lies-kept f g (at + 20) (encode (i5 offset)) omega (λ x lo hi. same x omega omega) it.l5;
+      l6 = lies-kept f g (at + 24) (encode i6) omega (λ x lo hi. same x omega omega) it.l6;
+      l7 = lies-kept f g (at + 28) (encode i7) omega (λ x lo hi. same x omega omega) it.l7;
+    }
+
+    pub saved-kept :
+        (f g : ℕ → ℕ) → ((x : ℕ) → base ≤ x + 16 → x < base → g x ≡ f x) → Saved f → Saved g
+    saved-kept f g same it =
+        let facts = base-facts in
+        let word = λ (a : ℕ) (lo : base ≤ a + 16) (hi : a + 4 ≤ base).
+          read-kept f g a 4 (omega facts) λ x l h. same x (omega (l, lo)) (omega (h, hi)) in
+        record {
+          r4 = word (base - 16) (omega facts) (omega facts) ∙ it.r4;
+          r5 = word (base - 12) (omega facts) (omega facts) ∙ it.r5;
+          r6 = word (base - 8) (omega facts) (omega facts) ∙ it.r6;
+          lr = word (base - 4) (omega facts) (omega facts) ∙ it.lr;
+        }
+
+    -- The registers read the same, and the bytes from `sp` to the frame's end and the code are the
+    -- same.
+    pub record Undisturbed (c c' : Cpu Registers) : Type 0 where
+      pub alike : Alike c'.registers c.registers
+      pub same : (a : ℕ) → value c.registers T.sp ≤ a → a < base + 32 → c'.bytes a ≡ c.bytes a
+      pub same_code : (a : ℕ) → at ≤ a → a < at + 32 → c'.bytes a ≡ c.bytes a
+
+    rest-kept : (c c' : Cpu Registers) (pc stack : ℕ)
+        → stack ≤ base
+        → Undisturbed c c'
+        → Rest c pc stack
+        → Rest c' pc stack
+    unfolding value reg_number
+    rest-kept c c' pc stack under u it = record {
+      here = u.alike.same_pc ∙ it.here;
+      sp_is = u.alike.same 13 omega ∙ it.sp_is;
+      high = λ k lo hi. u.alike.same k omega ∙ it.high k lo hi;
+      frame =
+          stacked-kept before ipsr c.bytes c'.bytes (omega fits.room)
+            (λ a lo hi. u.same a (omega (it.sp_is, under, lo)) hi) it.frame;
+      code = code-kept c.bytes c'.bytes u.same_code it.code;
+    }
+
+    link-kept : (c c' : Cpu Registers) (x : ℕ)
+        → value c.registers T.sp ≡ base - 24
+        → Undisturbed c c'
+        → read c.bytes (base - 24) 4 ≡ x
+        → read c'.bytes (base - 24) 4 ≡ x
+    link-kept c c' x sp_is u it =
+        let facts = base-facts in
+        read-kept c.bytes c'.bytes (base - 24) 4 (omega facts)
+          (λ a lo hi. u.same a (omega (sp_is, lo)) (omega (facts, hi)))
+        ∙ it
+
+    saved : (c c' : Cpu Registers) {pc : ℕ} (stack : ℕ)
+        → stack + 16 ≤ base
+        → Undisturbed c c'
+        → Rest c pc stack
+        → Saved c.bytes
+        → Saved c'.bytes
+    saved c c' stack under u r it =
+        saved-kept c.bytes c'.bytes (λ x lo hi. u.same x (omega (r.sp_is, under, lo)) (omega hi)) it
+
+    pub stage-kept :
+        (place : Place) (c c' : Cpu Registers) → Undisturbed c c' → Stage place c → Stage place c'
+    unfolding value reg_number wrap E.inverted
+    stage-kept entered c c' u (r, un) = (rest-kept c c' _ _ omega u r,
+        record {
+          r4 = u.alike.same 4 omega ∙ un.r4;
+          r5 = u.alike.same 5 omega ∙ un.r5;
+          r6 = u.alike.same 6 omega ∙ un.r6;
+          lr = u.alike.same 14 omega ∙ un.lr;
+        })
+    stage-kept pushed c c' u (r, s) = (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s)
+    stage-kept lowered c c' u (r, s) = (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s)
+    stage-kept half_named c c' u (r, s, ip) =
+        (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s, u.alike.same 12 omega ∙ ip)
+    stage-kept linked c c' u (r, s, ip) =
+        (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s, u.alike.same 12 omega ∙ ip)
+    stage-kept stored c c' u (r, s, l) =
+        (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s, link-kept c c' _ r.sp_is u l)
+    stage-kept called c c' u (r, s, l) =
+        (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s, link-kept c c' _ r.sp_is u l)
+    stage-kept returned c c' u (r, s) = (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s)
+    stage-kept raised_sp c c' u (r, s) = (rest-kept c c' _ _ omega u r, saved c c' _ omega u r s)
+
+    -- `sp` is at the frame, or at most 24 bytes below it.
+    pub sp-near : (place : Place) (c : Cpu Registers)
+        → Stage place c
+        → (base ≤ value c.registers T.sp + 24) × (value c.registers T.sp ≤ base)
+    sp-near entered c (r, _) = (omega r.sp_is, omega r.sp_is)
+    sp-near pushed c (r, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near lowered c (r, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near half_named c (r, _, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near linked c (r, _, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near stored c (r, _, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near called c (r, _, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near returned c (r, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+    sp-near raised_sp c (r, _) = (omega (r.sp_is, base-facts), omega r.sp_is)
+
+-- ## What each instruction does
+
+held-assign : (regs : Registers) (x : T.Reg) (v k : ℕ)
+    → eqb k (reg_number x) ≡ false
+    → held (assign regs x v).r k ≡ held regs.r k
+unfolding assign
+held-assign regs x v k other = grind other
+
+sp-assign :
+    (regs : Registers) (v : ℕ) → v < 4294967296 → v % 4 ≡ 0 → value (assign regs T.sp v) T.sp ≡ v
+unfolding value assign reg_number
+sp-assign regs v small aligned = omega (small, aligned)
+
+ip-assign : (regs : Registers) (v : ℕ) → v < 4294967296 → value (assign regs T.r12 v) T.r12 ≡ v
+unfolding value assign reg_number
+ip-assign regs v small = omega small
+
+pushed-words : Registers → List ℕ
+pushed-words regs = [ regs.r 4, regs.r 5, regs.r 6, regs.r 14 ]
+
+pushed-numbers : List ℕ
+pushed-numbers = [ 4, 5, 6, 14 ]
+
+exec-push : (regs : Registers) (bytes : ℕ → ℕ)
+    → 16 ≤ value regs T.sp
+    → execute i0 4 regs bytes
+      ≡ some (record {
+        registers = assign (with_pc regs (regs.pc + 4)) T.sp (value regs T.sp - 16);
+        bytes = put_words bytes (value regs T.sp - 16) (pushed-words regs);
+        reads = [];
+        writes = E.words_from (value regs T.sp - 16) pushed-numbers;
+      })
+unfolding execute E.listed E.length_of E.store_all pushed-words pushed-numbers test_bit
+exec-push regs bytes room =
+    let lower : wrap (value regs T.sp + E.inverted 16 + 1) ≡ value regs T.sp - 16 =
+      unfold wrap E.inverted in omega (value-small regs T.sp, room) in
+    let aligned : eqb (value regs T.sp % 4) 0 ≡ true = rw (sp-aligned regs) refl in
+    rw (lower, aligned) refl
+
+exec-lower : (regs : Registers) (bytes : ℕ → ℕ)
+    → 8 ≤ value regs T.sp
+    → execute i1 4 regs bytes
+      ≡ E.only (assign (with_pc regs (regs.pc + 4)) T.sp (value regs T.sp - 8)) bytes
+unfolding execute E.expand_imm E.data_processing E.add_with_carry E.general E.general_or_sp
+    E.is_add_or_sub E.is_sp reg_number E.wrap E.bit E.inverted
+exec-lower regs bytes room = let small = value-small regs T.sp in grind (small, room)
+
+exec-raise : (regs : Registers) (bytes : ℕ → ℕ)
+    → value regs T.sp + 4 < 4294967296
+    → execute i6 4 regs bytes
+      ≡ E.only (assign (with_pc regs (regs.pc + 4)) T.sp (value regs T.sp + 4)) bytes
+unfolding E.wrap
+exec-raise regs bytes room =
+    let e : (value regs T.sp + 4) % 4294967296 ≡ value regs T.sp + 4 = omega room in
+    exec-add-sp regs bytes ∙ ap (λ x. E.only (assign (with_pc regs (regs.pc + 4)) T.sp x) bytes) e
+
+all-join : (p : ℕ → Bool) (xs ys : List ℕ)
+    → all p xs ≡ true
+    → all p ys ≡ true
+    → all p (std.List.◌++◌ xs ys) ≡ true
+unfolding all
+all-join p [] ys hx hy = hy
+all-join p (x ∷ xs) ys hx hy =
+    let parts = both_true (p x) (all p xs) hx in rw (parts.0, all-join p xs ys parts.1 hy) refl
+
+all-addresses : (p : ℕ → Bool) (a n : ℕ)
+    → a + n ≤ 4294967296
+    → ((x : ℕ) → a ≤ x → x < a + n → p x ≡ true)
+    → all p (E.addresses a n) ≡ true
+all-addresses p a n room each =
+    addresses-all p a n room
+      (all_below_of_forall n (λ i. p (a + i)) λ i lt. each (a + i) omega omega)
+
+all-words : (p : ℕ → Bool) (ks : List ℕ) (a : ℕ)
+    → a + 4 * count_bytes ks ≤ 4294967296
+    → ((x : ℕ) → a ≤ x → x < a + 4 * count_bytes ks → p x ≡ true)
+    → all p (E.words_from a ks) ≡ true
+unfolding E.words_from all count_bytes
+all-words p [] a room each = refl
+all-words p (k ∷ ks) a room each =
+    all-join p (E.addresses a 4) (E.words_from (a + 4) ks)
+      (all-addresses p a 4 omega λ x lo hi. each x lo omega)
+      (all-words p ks (a + 4) omega λ x lo hi. each x omega omega)
+
+ok2 : (at : ℕ) → encodable (i2 at) ≡ true
+unfolding encodable
+ok2 at = grind
+
+ok3 : (at : ℕ) → encodable (i3 at) ≡ true
+unfolding encodable
+ok3 at = grind
+
+ok5 : (offset : ℕ) → offset < 16777216 → encodable (i5 offset) ≡ true
+unfolding encodable
+ok5 offset near = grind near
+
+mod _ (before : Registers) (ipsr : ℕ) (to_thread : Bool) (at offset handler : ℕ)
+    (fits : Fits before at offset handler) where
+  abbrev b : ℕ
+  b = frame_base before
+
+  abbrev S : Place → Cpu Registers → Type 0
+  S = Stage before ipsr to_thread at offset handler
+
+  abbrev At : Cpu Registers → (pc stack : ℕ) → Type 0
+  At = Rest before ipsr to_thread at offset handler
+
+  -- One instruction of the veneer, from its stage to the next.
+  pub record Moves (next : Place) (c : Cpu Registers) : Type 0 where
+    pub inst : Inst
+    pub effect : Effect
+    pub decodes : decode c.bytes c.registers.pc ≡ some (inst, 4)
+    pub ran : execute inst 4 c.registers c.bytes ≡ some effect
+    pub reads : all readable_mem effect.reads ≡ true
+    pub writes : all writable_mem effect.writes ≡ true
+    pub then : S next (after_effect effect)
+    pub keeps : (a : ℕ) → (a + 24 < b) ⊎ (b ≤ a) → effect.bytes a ≡ c.bytes a
+    pub same_primask : effect.registers.primask ≡ c.registers.primask
+    pub small : ((a : ℕ) → c.bytes a < 256) → (a : ℕ) → effect.bytes a < 256
+
+  facts : (24 ≤ b) × (b + 32 ≤ 4294967296) × (b % 8 ≡ 0)
+  facts = base-facts before ipsr to_thread at offset handler fits
+
+  found : (c : Cpu Registers) (i : Inst) (pc : ℕ)
+      → c.registers.pc ≡ pc
+      → encodable i ≡ true
+      → (entry_of i).size ≡ 4
+      → lies_at c.bytes pc (encode i)
+      → decode c.bytes c.registers.pc ≡ some (i, 4)
+  found c i pc here ok size lies =
+      ap (decode c.bytes) here ∙ round_trip i ok c.bytes pc lies ∙ ap (λ n. some (i, n)) size
+
+  -- The registers r7 to r11, the frame and the code, after an instruction that writes nothing
+  -- there.
+  rest-next : (c c' : Cpu Registers) {pc stack : ℕ} (pc' stack' : ℕ)
+      → At c pc stack
+      → c'.registers.pc ≡ pc'
+      → value c'.registers T.sp ≡ stack'
+      → ((k : ℕ) → 7 ≤ k → k ≤ 11 → held c'.registers.r k ≡ held c.registers.r k)
+      → ((a : ℕ) → (a + 24 < b) ⊎ (b ≤ a) → c'.bytes a ≡ c.bytes a)
+      → At c' pc' stack'
+  rest-next c c' pc' stack' it here sp_is high same = record {
+    here = here;
+    sp_is = sp_is;
+    high = λ k lo hi. high k lo hi ∙ it.high k lo hi;
+    frame =
+        stacked-kept before ipsr c.bytes c'.bytes (omega fits.room) (λ a lo hi. same a (inr lo))
+          it.frame;
+    code =
+        code-kept before ipsr to_thread at offset handler fits c.bytes c'.bytes
+          (λ a lo hi. same a (elim fits.apart [
+            | inl under ↦ inl (omega (under, hi))
+            | inr over ↦ inr (omega (over, lo))
+          ]))
+          it.code;
+  }
+
+  quiet : (bytes : ℕ → ℕ) (a : ℕ) → (a + 24 < b) ⊎ (b ≤ a) → bytes a ≡ bytes a
+  quiet bytes a _ = refl
+
+  pushes : (c : Cpu Registers) → S entered c → Moves pushed c
+  unfolding with_pc assign pushed-words pushed-numbers count_bytes encodable entry_of
+      RattleThumb.Encode.push_pop_entry all wrap
+  pushes c (r, un) =
+      let R = c.registers in
+      let v = value R T.sp in
+      let ws = pushed-words R in
+      let low : v - 16 ≡ b - 16 = ap (λ x. x - 16) r.sp_is in
+      let R1 = assign (with_pc R (R.pc + 4)) T.sp (v - 16) in
+      let B1 = put_words c.bytes (v - 16) ws in
+      let c1 : Cpu Registers = record { registers = R1; bytes = B1 } in
+      let same : (a : ℕ) → (a + 24 < b) ⊎ (b ≤ a) → B1 a ≡ c.bytes a = λ a out.
+        put-outside ws c.bytes (v - 16) a (omega (low, facts))
+          (elim out [ inl l ↦ inl (omega (low, l)) | inr h ↦ inr (omega (low, h, facts)) ]) in
+      let word = λ (i : ℕ) (lt : i < 4). put-word i ws c.bytes (v - 16) lt (omega (low, facts)) in
+      record {
+        inst = i0;
+        effect = record {
+          registers = R1;
+          bytes = B1;
+          reads = [];
+          writes = E.words_from (v - 16) pushed-numbers;
+        };
+        decodes = found c i0 at r.here refl refl r.code.l0;
+        ran = exec-push R c.bytes (omega (r.sp_is, facts));
+        reads = refl;
+        writes =
+            all-words writable_mem pushed-numbers (v - 16) (omega (low, facts))
+              λ x lo hi. fits.in_sram x (omega (lo, low)) (omega (hi, low, facts));
+        then =
+            (rest-next c c1 (at + 4) (b - 16) r (ap (λ p. p + 4) r.here)
+                (sp-assign (with_pc R (R.pc + 4)) (v - 16) (omega (value-small R T.sp))
+                    (omega (sp-aligned R, r.sp_is, facts))
+                  ∙ low)
+                (λ k lo hi.
+                  held-assign (with_pc R (R.pc + 4)) T.sp (v - 16) k
+                    unfold reg_number in grind (lo, hi))
+                same,
+              record {
+                r4 = ap (λ x. read B1 x 4) (omega low) ∙ word 0 omega ∙ un.r4;
+                r5 = ap (λ x. read B1 x 4) (omega (low, facts)) ∙ word 1 omega ∙ un.r5;
+                r6 = ap (λ x. read B1 x 4) (omega (low, facts)) ∙ word 2 omega ∙ un.r6;
+                lr = ap (λ x. read B1 x 4) (omega (low, facts)) ∙ word 3 omega ∙ un.lr;
+              });
+        keeps = same;
+        same_primask = refl;
+        small = put-small ws c.bytes (v - 16);
+      }
+
+  -- An instruction that writes only a register and goes on to the next.
+  only-register : (next : Place) (c : Cpu Registers) (i : Inst) (pc : ℕ) (x : T.Reg) (v : ℕ)
+      → c.registers.pc ≡ pc
+      → encodable i ≡ true
+      → (entry_of i).size ≡ 4
+      → lies_at c.bytes pc (encode i)
+      → execute i 4 c.registers c.bytes
+        ≡ E.only (assign (with_pc c.registers (c.registers.pc + 4)) x v) c.bytes
+      → S next (record {
+        registers = assign (with_pc c.registers (c.registers.pc + 4)) x v;
+        bytes = c.bytes;
+      })
+      → Moves next c
+  unfolding E.only assign with_pc all
+  only-register next c i pc x v here ok size lies ran then = record {
+    inst = i;
+    effect = record {
+      registers = assign (with_pc c.registers (c.registers.pc + 4)) x v;
+      bytes = c.bytes;
+      reads = [];
+      writes = [];
+    };
+    decodes = found c i pc here ok size lies;
+    ran = ran;
+    reads = refl;
+    writes = refl;
+    then = then;
+    keeps = λ a _. refl;
+    same_primask = refl;
+    small = λ h. h;
+  }
+
+  -- What such an instruction leaves of r7 to r11, for `sp` and for ip.
+  sp-high : (c : Cpu Registers) (v k : ℕ)
+      → 7 ≤ k
+      → k ≤ 11
+      → held (assign (with_pc c.registers (c.registers.pc + 4)) T.sp v).r k ≡ held c.registers.r k
+  unfolding with_pc reg_number
+  sp-high c v k lo hi =
+      held-assign (with_pc c.registers (c.registers.pc + 4)) T.sp v k (grind (lo, hi))
+
+  ip-high : (c : Cpu Registers) (v k : ℕ)
+      → 7 ≤ k
+      → k ≤ 11
+      → held (assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v).r k ≡ held c.registers.r k
+  unfolding with_pc reg_number
+  ip-high c v k lo hi =
+      held-assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v k (grind (lo, hi))
+
+  ip-sp : (c : Cpu Registers) (v : ℕ)
+      → value (assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v) T.sp
+        ≡ value c.registers T.sp
+  unfolding value assign with_pc reg_number
+  ip-sp c v = refl
+
+  moved-sp : (c : Cpu Registers) {pc stack : ℕ} (pc' stack' : ℕ)
+      → At c pc stack
+      → c.registers.pc + 4 ≡ pc'
+      → stack' < 4294967296
+      → stack' % 4 ≡ 0
+      → At
+          (record {
+            registers = assign (with_pc c.registers (c.registers.pc + 4)) T.sp stack';
+            bytes = c.bytes;
+          })
+          pc' stack'
+  unfolding assign with_pc
+  moved-sp c pc' stack' r here small aligned =
+      rest-next c _ pc' stack' r here
+        (sp-assign (with_pc c.registers (c.registers.pc + 4)) stack' small aligned)
+        (sp-high c stack') (quiet c.bytes)
+
+  moved-ip : (c : Cpu Registers) {pc stack : ℕ} (pc' v : ℕ)
+      → At c pc stack
+      → c.registers.pc + 4 ≡ pc'
+      → At
+          (record {
+            registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v;
+            bytes = c.bytes;
+          })
+          pc' stack
+  unfolding assign with_pc
+  moved-ip c {pc} {stack} pc' v r here =
+      rest-next c _ pc' stack r here (ip-sp c v ∙ r.sp_is) (ip-high c v) (quiet c.bytes)
+
+  lowers : (c : Cpu Registers) → S pushed c → Moves lowered c
+  unfolding encodable RattleThumb.Encode.dp_code entry_of RattleThumb.Encode.dp_imm_entry
+  lowers c (r, s) =
+      let R = c.registers in
+      let to : value R T.sp - 8 ≡ b - 24 = omega (r.sp_is, facts) in
+      only-register lowered c i1 (at + 4) T.sp (b - 24) r.here refl refl r.code.l1
+        (exec-lower R c.bytes (omega (r.sp_is, facts))
+          ∙ ap (λ x. E.only (assign (with_pc R (R.pc + 4)) T.sp x) c.bytes) to)
+        (moved-sp c (at + 8) (b - 24) r (omega r.here) (omega facts) (omega facts), s)
+
+  names-low : (c : Cpu Registers) → S lowered c → Moves half_named c
+  unfolding entry_of RattleThumb.Encode.plain_entry
+  names-low c (r, s) =
+      let R = c.registers in
+      let n = back at % 65536 in
+      only-register half_named c (i2 at) (at + 8) T.r12 n r.here (ok2 at) refl r.code.l2
+        (exec-movw R c.bytes T.r12 n general-ip)
+        (moved-ip c (at + 12) n r (omega r.here), s, ip-assign (with_pc R (R.pc + 4)) n omega)
+
+  names-high : (c : Cpu Registers) → S half_named c → Moves linked c
+  unfolding entry_of RattleThumb.Encode.plain_entry
+  names-high c (r, s, ip) =
+      let R = c.registers in
+      let n = back at / 65536 % 65536 * 65536 + value R T.r12 % 65536 in
+      let is : n ≡ back at = omega (ip, fits.below) in
+      only-register linked c (i3 at) (at + 12) T.r12 n r.here (ok3 at) refl r.code.l3
+        (exec-movt R c.bytes T.r12 (back at / 65536 % 65536) general-ip)
+        (moved-ip c (at + 16) n r (omega r.here), s,
+          ip-assign (with_pc R (R.pc + 4)) n (omega (is, fits.below)) ∙ is)
+
+  stores : (c : Cpu Registers) → S linked c → Moves stored c
+  unfolding with_pc wrap value encodable entry_of RattleThumb.Encode.memory_entry all
+  stores c (r, s, ip) =
+      let R = c.registers in
+      let to : wrap (value R T.sp + 0) ≡ b - 24 = omega (r.sp_is, facts) in
+      let v = value R T.r12 in
+      let B1 = write c.bytes (b - 24) 4 v in
+      let c1 : Cpu Registers = record { registers = with_pc R (R.pc + 4); bytes = B1 } in
+      let outside : (a : ℕ) → (a + 24 < b) ⊎ (b ≤ a + 20) → B1 a ≡ c.bytes a = λ a out.
+        write-outside c.bytes (b - 24) 4 v a (omega facts)
+          (elim out [ inl l ↦ inl (omega l) | inr h ↦ inr (omega (h, facts)) ]) in
+      let same : (a : ℕ) → (a + 24 < b) ⊎ (b ≤ a) → B1 a ≡ c.bytes a =
+        λ a out. outside a (elim out [ inl l ↦ inl l | inr h ↦ inr (omega h) ]) in
+      record {
+        inst = i4;
+        effect = record {
+          registers = with_pc R (R.pc + 4);
+          bytes = B1;
+          reads = [];
+          writes = E.addresses (b - 24) 4;
+        };
+        decodes = found c i4 (at + 16) r.here refl refl r.code.l4;
+        ran =
+            exec-store-ip R c.bytes 0
+            ∙ ap
+                (λ x. some (record {
+                  registers = with_pc R (R.pc + 4);
+                  bytes = write c.bytes x 4 v;
+                  reads = [];
+                  writes = E.addresses x 4;
+                }))
+                to;
+        reads = refl;
+        writes =
+            all-addresses writable_mem (b - 24) 4 (omega facts)
+              λ x lo hi. fits.in_sram x (omega lo) (omega (hi, facts));
+        then = (rest-next c c1 (at + 20) (b - 24) r (omega r.here) r.sp_is (λ _ _ _. refl) same,
+            saved-kept before ipsr to_thread at offset handler fits c.bytes B1
+              (λ x lo hi. outside x (inr (omega lo))) s,
+            read-written c.bytes (b - 24) v (omega facts) ∙ omega (ip, fits.below));
+        keeps = same;
+        same_primask = refl;
+        small = write-small c.bytes (b - 24) 4 v;
+      }
+
+  calls : (c : Cpu Registers) → S stored c → Moves called c
+  unfolding E.only with_pc value entry_of RattleThumb.Encode.branch_entry all
+  calls c (r, s, l) =
+      let R = c.registers in
+      let to : E.branch_target R.pc offset 24 ≡ handler =
+        ap (λ p. E.branch_target p offset 24) r.here ∙ fits.reaches in
+      record {
+        inst = i5 offset;
+        effect = record { registers = with_pc R handler; bytes = c.bytes; reads = []; writes = [] };
+        decodes = found c (i5 offset) (at + 20) r.here (ok5 offset fits.near) refl r.code.l5;
+        ran = exec-b R c.bytes offset ∙ ap (λ p. E.only (with_pc R p) c.bytes) to;
+        reads = refl;
+        writes = refl;
+        then =
+            (rest-next c _ handler (b - 24) r refl r.sp_is (λ _ _ _. refl) (quiet c.bytes), s, l);
+        keeps = λ a _. refl;
+        same_primask = refl;
+        small = λ h. h;
+      }
+
+  raises-sp : (c : Cpu Registers) → S returned c → Moves raised_sp c
+  unfolding encodable RattleThumb.Encode.dp_code entry_of RattleThumb.Encode.dp_imm_entry
+  raises-sp c (r, s) =
+      let R = c.registers in
+      let to : value R T.sp + 4 ≡ b - 16 = omega (r.sp_is, facts) in
+      only-register raised_sp c i6 (at + 24) T.sp (b - 16) r.here refl refl r.code.l6
+        (exec-raise R c.bytes (omega (r.sp_is, facts))
+          ∙ ap (λ x. E.only (assign (with_pc R (R.pc + 4)) T.sp x) c.bytes) to)
+        (moved-sp c (at + 28) (b - 16) r (omega r.here) (omega facts) (omega facts), s)
+
+  -- ## On the chip
+
+  -- One step of the chip at the veneer's instruction: on to the next stage with no byte changed but
+  -- the 24 below the frame, or a line pends, or a more urgent handler starts.
+  pub data Follows {rev : Revision} (next : Place) (s t : XState rev) : Type 0 where
+    moves :
+        S next t.core.cpu
+        → ((a : ℕ) → (a + 24 < b) ⊎ (b ≤ a) → t.core.cpu.bytes a ≡ s.core.cpu.bytes a)
+        → (((a : ℕ) → s.core.cpu.bytes a < 256) → (a : ℕ) → t.core.cpu.bytes a < 256)
+        → t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask
+        → t.exc ≡ s.exc
+        → Follows next s t
+    waits : (line : ℕ)
+        → (h5 rev).raises s.core.dev line ≡ true
+        → t.core ≡ s.core
+        → t.exc ≡ record s.exc {
+          pending = λ other. cond (eqb other line) true (s.exc.pending other);
+        }
+        → Follows next s t
+    preempted : (line : ℕ) → Entry rev s line t → Follows next s t
+
+  follows : {rev : Revision} (next : Place) (s t : XState rev) (accesses : List DeviceEvent)
+      → Moves next s.core.cpu
+      → XStep rev s accesses t
+      → (accesses ≡ []) × Follows next s t
+  follows next s t accesses m st =
+      let g = goes s (m.inst, 4) m.effect m.decodes m.ran m.reads m.writes accesses t st in
+      (g.0,
+        elim (g.1) [
+          | does is exc ↦
+              moves (subst (S next) (sym is) m.then)
+                (λ a out. ap (λ c. c.bytes a) is ∙ m.keeps a out)
+                (λ small a. subst (λ c. c.bytes a < 256) (sym is) (m.small small a))
+                (ap (λ c. c.registers.primask) is ∙ m.same_primask) exc
+          | raised line raises core exc ↦ waits line raises core exc
+          | taken line en ↦ preempted line en
+        ])
+
+  pub veneer-moves : (place : Place)
+      → is_inside place ≡ true
+      → (c : Cpu Registers) → S place c
+      → Moves (after place) c
+  veneer-moves entered _ c at_it = pushes c at_it
+  veneer-moves pushed _ c at_it = lowers c at_it
+  veneer-moves lowered _ c at_it = names-low c at_it
+  veneer-moves half_named _ c at_it = names-high c at_it
+  veneer-moves linked _ c at_it = stores c at_it
+  veneer-moves stored _ c at_it = calls c at_it
+  veneer-moves called never c at_it = absurd (false≢true never)
+  veneer-moves returned _ c at_it = raises-sp c at_it
+  veneer-moves raised_sp never c at_it = absurd (false≢true never)
+
+  pub veneer-steps : {rev : Revision} (place : Place)
+      → is_inside place ≡ true
+      → (s t : XState rev) (accesses : List DeviceEvent) → S place s.core.cpu
+      → XStep rev s accesses t
+      → (accesses ≡ []) × Follows (after place) s t
+  veneer-steps place inside s t accesses at_it st =
+      follows (after place) s t accesses (veneer-moves place inside s.core.cpu at_it) st
+
+  -- ## The exception's return
+
+  popped-numbers : List ℕ
+  popped-numbers = [ 4, 5, 6, 15 ]
+
+  popped : (regs : Registers) (bytes : ℕ → ℕ) → Registers
+  popped regs bytes =
+      E.load_all (assign (with_pc regs (regs.pc + 4)) T.sp (value regs T.sp + 16)) bytes
+        (value regs T.sp) popped-numbers
+
+  popped-pc : (regs : Registers) (bytes : ℕ → ℕ)
+      → (popped regs bytes).pc ≡ read bytes (value regs T.sp + 4 + 4 + 4) 4
+  unfolding popped popped-numbers E.load_all
+  popped-pc regs bytes = refl
+
+  popped-primask : (regs : Registers) (bytes : ℕ → ℕ) → (popped regs bytes).primask ≡ regs.primask
+  unfolding popped popped-numbers E.load_all assign with_pc
+  popped-primask regs bytes = refl
+
+  popped-sp : (regs : Registers) (bytes : ℕ → ℕ)
+      → value regs T.sp + 16 < 4294967296
+      → value (popped regs bytes) T.sp ≡ value regs T.sp + 16
+  unfolding popped popped-numbers E.load_all assign with_pc value reg_number
+  popped-sp regs bytes room = grind (sp-aligned regs, room)
+
+  popped-kept : (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+      → 7 ≤ k
+      → k ≤ 11
+      → held (popped regs bytes).r k ≡ held regs.r k
+  unfolding popped popped-numbers E.load_all assign with_pc reg_number
+  popped-kept regs bytes k lo hi = grind (lo, hi)
+
+  popped-low : (regs : Registers) (bytes : ℕ → ℕ)
+      → (held (popped regs bytes).r 4 ≡ read bytes (value regs T.sp) 4 % 4294967296)
+        × (held (popped regs bytes).r 5 ≡ read bytes (value regs T.sp + 4) 4 % 4294967296)
+        × (held (popped regs bytes).r 6 ≡ read bytes (value regs T.sp + 4 + 4) 4 % 4294967296)
+  unfolding popped popped-numbers E.load_all assign with_pc reg_number
+  popped-low regs bytes = (refl, refl, refl)
+
+  branch-is : (regs : Registers) (bytes : ℕ → ℕ)
+      → branch_of i7 4 regs bytes
+        ≡ some (record {
+          registers = popped regs bytes;
+          target = (popped regs bytes).pc;
+          reads = E.words_from (value regs T.sp) popped-numbers;
+        })
+  unfolding popped popped-numbers E.listed E.length_of test_bit
+  branch-is regs bytes =
+      let aligned : eqb (value regs T.sp % 4) 0 ≡ true = rw (sp-aligned regs) refl in
+      rw aligned refl
+
+  -- As an ordinary `pop` it can't run: the address that it loads is even.
+  pop-stops : (regs : Registers) (bytes : ℕ → ℕ)
+      → eqb ((popped regs bytes).pc % 2) 1 ≡ false
+      → execute i7 4 regs bytes ≡ none
+  unfolding execute popped popped-numbers E.listed E.length_of E.interworks test_bit
+  pop-stops regs bytes even =
+      let aligned : eqb (value regs T.sp % 4) 0 ≡ true = rw (sp-aligned regs) refl in
+      rw (aligned, even) refl
+
+  held-small : (r : ℕ → ℕ) (k : ℕ) → held r k % 4294967296 ≡ held r k
+  held-small r k = grind
+
+  -- What one step does at the veneer's last instruction: the preempted code goes on with the
+  -- registers that it had, and no byte changes, or a line pends, or a more urgent handler starts.
+  pub data Ends {rev : Revision} (rest : List Frame) (s t : XState rev) : Type 0 where
+    gives_back :
+        Alike t.core.cpu.registers before
+        → t.core.cpu.bytes ≡ s.core.cpu.bytes
+        → t.exc ≡ record s.exc { active = rest }
+        → Ends rest s t
+    waits_there : (line : ℕ)
+        → (h5 rev).raises s.core.dev line ≡ true
+        → t.core ≡ s.core
+        → t.exc ≡ record s.exc {
+          pending = λ other. cond (eqb other line) true (s.exc.pending other);
+        }
+        → Ends rest s t
+    preempted_there : (line : ℕ) → Entry rev s line t → Ends rest s t
+
+  pub veneer-returns :
+      {rev : Revision} (s t : XState rev) (accesses : List DeviceEvent) (frame : Frame)
+      (rest : List Frame)
+      → S raised_sp s.core.cpu
+      → s.exc.active ≡ frame ∷ rest
+      → is_thread rest ≡ to_thread
+      → ipsr_of rest ≡ ipsr
+      → s.core.cpu.registers.primask ≡ before.primask
+      → before.pc < 4294967296
+      → XStep rev s accesses t
+      → (accesses ≡ []) × Ends rest s t
+  unfolding encodable entry_of RattleThumb.Encode.push_pop_entry
+  veneer-returns {rev} s t accesses frame rest (r, words) is_active same_thread same_ipsr same_mask
+        pc_small st =
+      go st
+    where
+      c : Cpu Registers
+      c = s.core.cpu
+
+      R : Registers
+      R = c.registers
+
+      P : Registers
+      P = popped R c.bytes
+
+      at_pop : decode c.bytes R.pc ≡ some (i7, 4)
+      at_pop = found c i7 (at + 28) r.here refl refl r.code.l7
+
+      target : P.pc ≡ exc_return to_thread
+      target = popped-pc R c.bytes ∙ ap (λ a. read c.bytes a 4) (omega (r.sp_is, facts)) ∙ words.lr
+
+      stopped : execute i7 4 R c.bytes ≡ none
+      stopped = pop-stops R c.bytes (rw target (odd to_thread))
+        where
+          odd : (z : Bool) → eqb (exc_return z % 2) 1 ≡ false
+          odd true = refl
+          odd false = refl
+
+      never : (g : Inst × ℕ) (e : Effect)
+          → decode c.bytes R.pc ≡ some g
+          → execute g.0 g.1 R c.bytes ≡ some e
+          → ⊥
+      never g e it ran = none-ne-some e (
+          sym stopped
+          ∙ ap (λ f. execute f.0 f.1 R c.bytes) (some-injective _ _ (sym at_pop ∙ it))
+          ∙ ran)
+
+      core-never : (d : (h5 rev).State) (made : List DeviceEvent) (u : State rev)
+          → Core rev (record { cpu = c; dev = d }) made u
+          → ⊥
+      core-never d made u (memory m _ _) = never m.fetch.found m.effect m.fetch.decodes m.runs
+      core-never d made u (load _ _ _ l _) = never l.fetch.found l.probe l.fetch.decodes l.probes
+      core-never d made u (store _ _ _ l _) = never l.fetch.found l.effect l.fetch.decodes l.runs
+
+      nvic-never : (d : (h5 rev).State) (made : List DeviceEvent) (u : State rev)
+          → NvicCore rev (record { cpu = c; dev = d }) made u
+          → ⊥
+      nvic-never d made u (nvic_load _ _ _ l _) =
+          never l.fetch.found l.probe l.fetch.decodes l.probes
+      nvic-never d made u (nvic_store _ _ _ l _) =
+          never l.fetch.found l.effect l.fetch.decodes l.runs
+
+      four : held P.r 4 ≡ held before.r 4
+      four =
+          (popped-low R c.bytes).0
+          ∙ ap (λ a. read c.bytes a 4 % 4294967296) (omega (r.sp_is, facts))
+          ∙ ap (λ x. x % 4294967296) words.r4
+          ∙ held-small before.r 4
+
+      five : held P.r 5 ≡ held before.r 5
+      five =
+          (popped-low R c.bytes).1
+          ∙ ap (λ a. read c.bytes a 4 % 4294967296) (omega (r.sp_is, facts))
+          ∙ ap (λ x. x % 4294967296) words.r5
+          ∙ held-small before.r 5
+
+      six : held P.r 6 ≡ held before.r 6
+      six =
+          (popped-low R c.bytes).2
+          ∙ ap (λ a. read c.bytes a 4 % 4294967296) (omega (r.sp_is, facts))
+          ∙ ap (λ x. x % 4294967296) words.r6
+          ∙ held-small before.r 6
+
+      kept : (k : ℕ) → callee_saved k ≡ true → held P.r k ≡ held before.r k
+      kept k is = pick (eqb k 4) refl (eqb k 5) refl (eqb k 6) refl
+        where
+          pick : (x : Bool)
+              → eqb k 4 ≡ x
+              → (y : Bool) → eqb k 5 ≡ y
+              → (z : Bool) → eqb k 6 ≡ z
+              → held P.r k ≡ held before.r k
+          pick true e y _ z _ =
+              subst (λ j. held P.r j ≡ held before.r j) (sym ((eqb-eq-true_iff k 4).0 e)) four
+          pick false _ true e z _ =
+              subst (λ j. held P.r j ≡ held before.r j) (sym ((eqb-eq-true_iff k 5).0 e)) five
+          pick false _ false _ true e =
+              subst (λ j. held P.r j ≡ held before.r j) (sym ((eqb-eq-true_iff k 6).0 e)) six
+          pick false e4 false e5 false e6 =
+              let lo : 7 ≤ k = grind only (is, e4, e5, e6) in
+              let hi : k ≤ 11 = grind only is in popped-kept R c.bytes k lo hi ∙ r.high k lo hi
+
+      go : XStep rev s accesses t → (accesses ≡ []) × Ends rest s t
+      go (runs it _) = absurd (core-never it.settled accesses t.core it.core)
+      go (nvic it _) = absurd (nvic-never it.settled accesses t.core it.core)
+      go (pends line raises core exc empty) = (empty, waits_there line raises core exc)
+      go (enters line en empty) = (empty, preempted_there line en)
+      go (returns frame' rest' re empty) =
+          let same_rest : rest' ≡ rest = tail-eq_of_cons-eq (sym re.active ∙ is_active) in
+          let is : (i7, 4) ≡ re.fetch.found = some-injective _ _ (sym at_pop ∙ re.fetch.decodes) in
+          let br : P ≡ re.branch.registers =
+            ap (λ x. x.registers)
+              (some-injective _ _ (
+                sym (branch-is R c.bytes)
+                ∙ ap (λ f. branch_of f.0 f.1 R c.bytes) is
+                ∙ re.branches)) in
+          let ok : frame_ok P c.bytes ipsr ≡ true =
+            subst (λ q. frame_ok q c.bytes ipsr ≡ true) (sym br)
+              (subst (λ n. frame_ok re.branch.registers c.bytes n ≡ true)
+                (ap ipsr_of same_rest ∙ same_ipsr) re.sound) in
+          let sp_is : value P T.sp ≡ b =
+            popped-sp R c.bytes (omega (r.sp_is, facts)) ∙ omega (r.sp_is, facts) in
+          let back_to =
+            pops-frame before P ipsr c.bytes (omega fits.room) pc_small r.frame sp_is kept
+              (popped-primask R c.bytes ∙ same_mask) ok in
+          (empty,
+            gives_back
+              (subst (λ q. Alike q before)
+                (ap (λ q. unstacked q c.bytes) br ∙ sym (ap (λ x. x.registers) re.then)) back_to)
+              (ap (λ x. x.bytes) re.then)
+              (re.exc ∙ ap (λ l. record s.exc { active = l }) same_rest))

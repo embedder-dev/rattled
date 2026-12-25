@@ -1,0 +1,350 @@
+-- How the frame invariant survives code that writes memory: the core's counterpart of baseline's
+-- `lemmas/Changes.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Advances, DescribedIn, PublicIn, Shared, advances_reflexive, frame_base, word
+from RattleCoreRefinement.Frame use locals_depth
+from RattleCoreRefinement.Holding use holds_moves, still_holds, still_represents
+from RattleCoreRefinement.Homes use
+    frame_order, homes_are_apart, place_facts, place_size, scalar_size
+from RattleCoreRefinement.Invariant use
+    HasValue, IsFrame, IsOwn, IsScratch, Scope, arguments_top, home_address, stack_limit,
+    the_start
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsWellFormedOn, has_byte, is_private
+from RattleFunction.Proofs.Blocks use any_at, by_equality, by_test
+from RattleFunction.Proofs.Frame use
+    InFrame, byte_is_in_range, private_unless_owned, whose_block
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Value use BlockId, Value
+from RattleMemory.Memory use Block
+from native.Bool use ltb
+from native.List use length
+from native.Nat use le-max_left
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub read_same : (bytes new : ℕ → ℕ) (address size : ℕ)
+    → ((a : ℕ) → (address ≤ a) × (a < address + size) → new a ≡ bytes a)
+    → W.read new address size ≡ W.read bytes address size
+unfolding W.read
+read_same _ _ _ zero _ = refl
+read_same bytes new address (suc size) same =
+    rw (same address (omega only), read_same bytes new (suc address) size λ a inside.
+        same a (omega only inside))
+      refl
+
+pub in_part : (part : Range) (address : ℕ)
+    → in_range part address ≡ true
+    → (part.start ≤ address) × (address < end_of part)
+in_part _ _ inside = grind_qf only inside
+
+pub of_in_part : (part : Range) (address : ℕ)
+    → (part.start ≤ address) × (address < end_of part)
+    → in_range part address ≡ true
+of_in_part _ _ inside = grind_qf only inside
+
+pub arguments_in_stack : (this : Activation) → arguments_top this ≤ end_of this.host.setting.stack
+arguments_in_stack this = omega only this.is_entry.is_call.passes.has_result_place.is_above
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared}
+    {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  -- The parts of the stack, from the lowest up.
+  pub scope_order :
+      (this.host.setting.stack.start + this.spare ≤ stack_limit this)
+      × (stack_limit this ≤ scope.bottom)
+      × (scope.bottom + this.plan.greatest_depth ≤ frame_base this)
+      × (locals_depth this.plan ≤ scope.depth)
+      × (scope.depth ≤ this.plan.greatest_depth)
+      × (frame_base this + 2 * word this ≤ arguments_top this)
+  scope_order =
+      let order = frame_order scope.prepared in
+      omega only (order, frame.is_scope.has_depth, frame.is_scope.has_bottom,
+        le-max_left (locals_depth this.plan) this.plan.room)
+
+  -- The frame's bytes that none of its blocks has.
+  pub is_spill : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting shared.memory some_bytes
+      → (address : ℕ)
+      → (this.host.setting.stack.start ≤ address) × (address < arguments_top this)
+      → ((id : BlockId) (part : Block)
+          → scope.blocks id ≡ some part
+          → ¬ (in_range part.addresses address ≡ true))
+      → is_private this.host.setting shared.memory address ≡ true
+  is_spill well_formed address inside unowned =
+      private_unless_owned this.host.setting shared.memory _ address well_formed
+        (of_in_part this.host.setting.stack address
+          (omega only (inside, arguments_in_stack this)))
+        λ id part found has.
+          let in_part = byte_is_in_range part address has in
+          elim (whose_block frame.in_frame id part found) [
+            | inl is_slot ↦ unowned id part is_slot in_part
+            | inr is_old ↦
+                grind_qf only ((the_start this).stack_is_free id part is_old, in_part, inside)
+          ]
+
+  -- Code may write the function's own bytes and its scratch: MIR can't reach them.
+  pub is_unreachable : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting shared.memory some_bytes
+      → (address : ℕ) → IsOwn scope address ⊎ IsScratch scope address
+      → is_private this.host.setting shared.memory address ≡ true
+  is_unreachable well_formed address is_ours = elim is_ours [
+    | inl (inl in_homes) ↦ untaken (omega only (in_homes, scope_order))
+    | inl (inr (n, is_pinned)) ↦
+        let (is_taken, is_apart) = frame.is_scope.has_pinned address n is_pinned in
+        is_spill well_formed address (omega only (is_taken, scope_order))
+          λ id part is_block inside. cc only (inside, is_apart id part is_block)
+    | inr is_scratch ↦ untaken (omega only (is_scratch, scope_order))
+  ]
+    where
+      untaken :
+          ((this.host.setting.stack.start ≤ address) × (address < arguments_top this))
+            × ((address + scope.depth < frame_base this)
+                ⊎ (frame_base this ≤ address + locals_depth this.plan))
+            × ((address < scope.bottom) ⊎ (frame_base this ≤ address + this.plan.greatest_depth))
+          → is_private this.host.setting shared.memory address ≡ true
+      untaken is_apart = is_spill well_formed address is_apart.0 λ id part is_block inside.
+          omega only (is_apart, frame.is_scope.has_blocks id part is_block,
+            in_part part.addresses address inside, scope_order)
+
+  pub in_frame_after_private : (new : ℕ → ℕ)
+      → ((address : ℕ)
+          → (new address ≡ bytes address)
+            ⊎ ((is_private this.host.setting shared.memory address ≡ true)
+                × (address < arguments_top this)))
+      → InFrame (the_start this) (DescribedIn this) scope.blocks shared.memory new
+  in_frame_after_private new changes = record {
+    agree = λ id it address is_at has_it. elim (changes address) [
+      | inl same ↦
+          subst⁻¹ (Encodes (DescribedIn this) shared.memory (it.contents address))
+            same (frame.in_frame.agree id it address is_at has_it)
+      | inr (is_hidden, _) ↦
+          absurd
+            (grind_qf only (is_hidden, any_at (has_byte address) shared.memory id it is_at has_it))
+    ];
+    grows = frame.in_frame.grows;
+    blocks = frame.in_frame.blocks;
+    are_new = frame.in_frame.are_new;
+    keeps_callers = λ address is_above is_theirs. elim (changes address) [
+      | inl same ↦ same ∙ frame.in_frame.keeps_callers address is_above is_theirs
+      | inr (_, is_below) ↦ absurd (omega only (is_above, is_below))
+    ];
+  }
+
+  -- The code writes some of the function's own bytes, or its scratch.
+  pub in_frame_after : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting shared.memory some_bytes
+      → (new : ℕ → ℕ)
+      → ((address : ℕ)
+          → (new address ≡ bytes address)
+            ⊎ ((IsOwn scope address ⊎ IsScratch scope address) × (address < arguments_top this)))
+      → InFrame (the_start this) (DescribedIn this) scope.blocks shared.memory new
+  in_frame_after well_formed new changes = in_frame_after_private new λ address.
+      elim (changes address) [
+        | inl same ↦ inl same
+        | inr (is_ours, is_below) ↦ inr (is_unreachable well_formed address is_ours, is_below)
+      ]
+
+  pub own_is_not_scratch : (address : ℕ) → IsOwn scope address → ¬ (IsScratch scope address)
+  own_is_not_scratch _ (inl in_homes) is_scratch = omega only (in_homes, is_scratch, scope_order)
+  own_is_not_scratch address (inr (n, is_pinned)) is_scratch =
+      omega only ((frame.is_scope.has_pinned address n is_pinned).0, is_scratch, scope_order)
+
+  -- A byte of an existing local's place is the function's own.
+  pub local_is_own : (local : Local) (address : ℕ)
+      → local < length (local_types this.plan.f)
+      → in_range (range (home_address this local) (place_size this local)) address ≡ true
+      → IsOwn scope address × (address < arguments_top this)
+  local_is_own local address exists inside =
+      let at = in_part (range (home_address this local) (place_size this local)) address inside in
+      elim (place_facts scope.prepared local exists) [
+        | inl home ↦ (inl (omega only (at, home, scope_order)), omega only (at, home, scope_order))
+        | inr home ↦ (inl (omega only (at, home, scope_order)), omega only (at, home))
+      ]
+
+  -- Nor is it among the bytes that the frame keeps apart from the locals.
+  pub header_is_apart : (local : Local) (address : ℕ)
+      → local < length (local_types this.plan.f)
+      → (frame_base this ≤ address) × (address < frame_base this + 2 * word this)
+      → ¬ (in_range (range (home_address this local) (place_size this local)) address ≡ true)
+  header_is_apart local address exists is_header inside =
+      let at = in_part (range (home_address this local) (place_size this local)) address inside in
+      elim (place_facts scope.prepared local exists) [
+        | inl home ↦ omega only (at, home, is_header)
+        | inr home ↦ omega only (at, home, is_header)
+      ]
+
+  pub pinned_is_apart : (local : Local) (address n : ℕ)
+      → local < length (local_types this.plan.f)
+      → scope.pinned address ≡ some n
+      → ¬ (in_range (range (home_address this local) (place_size this local)) address ≡ true)
+  pinned_is_apart local address n exists is_pinned inside =
+      let at = in_part (range (home_address this local) (place_size this local)) address inside in
+      let taken = (frame.is_scope.has_pinned address n is_pinned).0 in
+      elim (place_facts scope.prepared local exists) [
+        | inl home ↦ omega only (at, home, taken, scope_order,
+            le-max_left (locals_depth this.plan) this.plan.room)
+        | inr home ↦ omega only (at, home, taken, scope_order)
+      ]
+
+  mod _ (after : Shared) (new : ℕ → ℕ) (advances : Advances this shared after) where
+    pub still_has_value : (local : Local) (value : Value)
+        → locals local ≡ some value
+        → ((address : ℕ)
+            → in_range (range (home_address this local) (place_size this local)) address ≡ true
+            → new address ≡ bytes address)
+        → HasValue scope after new local value
+    still_has_value local value is_set same =
+        let old = frame.has_values local value is_set in
+        record {
+          can_hold = old.can_hold;
+          fits = old.fits;
+          holds = holds_moves _ (still_holds {this = this} advances old.holds) λ i is_inside.
+              same _ (of_in_part (range (home_address this local) (place_size this local)) _
+                (omega only (is_inside, old.fits)));
+          is_extended = λ is_scalar.
+              subst⁻¹ (λ it. Represents this.plan.word (PublicIn this after) it value)
+                (read_same bytes new (home_address this local) (word this) λ address is_inside.
+                  same address (of_in_part (range (home_address this local) (place_size this local))
+                    address (omega only (is_inside, scalar_size this local is_scalar))))
+                (still_represents {this = this} advances _ value (old.is_extended is_scalar));
+        }
+
+    -- All of the frame but the locals' values.
+    pub with_values : (others : Locals)
+        → InFrame (the_start this) (DescribedIn this) scope.blocks after.memory new
+        → ((address : ℕ)
+            → IsOwn scope address
+            → ((local : Local)
+                → local < length (local_types this.plan.f)
+                → ¬ (in_range (range (home_address this local) (place_size this local)) address ≡ true))
+            → address < arguments_top this
+            → new address ≡ bytes address)
+        → ((local : Local) (value : Value)
+            → others local ≡ some value
+            → HasValue scope after new local value)
+        → IsFrame scope others after new
+    with_values _ in_frame same has_values = record {
+      is_scope = frame.is_scope;
+      in_frame = in_frame;
+      has_link =
+          same_header (frame_base this + word this) (omega only scope_order) ∙ frame.has_link;
+      saves_fp = same_header (frame_base this) (omega only scope_order) ∙ frame.saves_fp;
+      has_pinned = λ address n is_pinned.
+          same address (inr (n, is_pinned))
+            (λ local exists. pinned_is_apart local address n exists is_pinned)
+            (omega only ((frame.is_scope.has_pinned address n is_pinned).0, scope_order))
+          ∙ frame.has_pinned address n is_pinned;
+      has_values = has_values;
+    }
+      where
+        same_header : (start : ℕ)
+            → (frame_base this ≤ start) × (start + word this ≤ frame_base this + 2 * word this)
+            → W.read new start (word this) ≡ W.read bytes start (word this)
+        same_header start is_header = read_same bytes new start (word this) λ address is_inside.
+            same address (inl (omega only (is_inside, is_header, scope_order)))
+              (λ local exists.
+                header_is_apart local address exists (omega only (is_inside, is_header)))
+              (omega only (is_inside, is_header, scope_order))
+
+  -- Two existing locals' places share no byte.
+  pub places_are_apart : (a b : Local) (address : ℕ)
+      → ¬ (a ≡ b)
+      → a < length (local_types this.plan.f)
+      → b < length (local_types this.plan.f)
+      → in_range (range (home_address this a) (place_size this a)) address ≡ true
+      → ¬ (in_range (range (home_address this b) (place_size this b)) address ≡ true)
+  places_are_apart a b address differ a_exists b_exists in_a in_b =
+      let at_a = in_part (range (home_address this a) (place_size this a)) address in_a in
+      let at_b = in_part (range (home_address this b) (place_size this b)) address in_b in
+      by_test (ltb a b)
+        (λ is_less.
+          omega only (at_a, at_b,
+            homes_are_apart scope.prepared a b (grind_qf only is_less) b_exists))
+        λ is_not.
+          omega only (at_a, at_b,
+            homes_are_apart scope.prepared b a (grind_qf only (is_not, differ)) a_exists)
+
+  -- Code that writes only scratch keeps the frame.
+  pub with_scratch : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting shared.memory some_bytes
+      → (new : ℕ → ℕ)
+      → ((address : ℕ)
+          → (new address ≡ bytes address)
+            ⊎ (IsScratch scope address × (address < arguments_top this)))
+      → IsFrame scope locals shared new
+  with_scratch well_formed new changes =
+      with_values shared new (advances_reflexive {this = this}) locals
+        (in_frame_after well_formed new λ address. elim (changes address) [
+          | inl same ↦ inl same
+          | inr (is_scratch, is_below) ↦ inr (inr is_scratch, is_below)
+        ])
+        (λ address is_own _ _. same_own address is_own)
+        λ local value is_set.
+          still_has_value shared new (advances_reflexive {this = this}) local value is_set
+            λ address inside.
+              same_own address
+                (local_is_own local address (frame.has_values local value is_set).can_hold.exists
+                  inside).0
+    where
+      same_own : (address : ℕ) → IsOwn scope address → new address ≡ bytes address
+      same_own address is_own = elim (changes address) [
+        | inl same ↦ same
+        | inr (is_scratch, _) ↦ absurd (own_is_not_scratch address is_own is_scratch)
+      ]
+
+  -- Code that writes scratch and one local's place gives that local a value.
+  pub with_written : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting shared.memory some_bytes
+      → (target : Local)
+      → target < length (local_types this.plan.f)
+      → (others : Locals) (new : ℕ → ℕ)
+      → ((address : ℕ)
+          → (new address ≡ bytes address)
+            ⊎ ((IsScratch scope address
+                ⊎ (in_range (range (home_address this target) (place_size this target)) address
+                    ≡ true))
+              × (address < arguments_top this)))
+      → ((local : Local) (value : Value)
+          → others local ≡ some value
+          → ¬ (local ≡ target)
+          → locals local ≡ some value)
+      → ((value : Value) → others target ≡ some value → HasValue scope shared new target value)
+      → IsFrame scope others shared new
+  with_written well_formed target exists others new changes kept written =
+      with_values shared new (advances_reflexive {this = this}) others
+        (in_frame_after well_formed new λ address. elim (changes address) [
+          | inl same ↦ inl same
+          | inr (inl is_scratch, is_below) ↦ inr (inr is_scratch, is_below)
+          | inr (inr in_target, is_below) ↦
+              inr (inl (local_is_own target address exists in_target).0, is_below)
+        ])
+        (λ address is_own apart _. elim (changes address) [
+          | inl same ↦ same
+          | inr (inl is_scratch, _) ↦ absurd (own_is_not_scratch address is_own is_scratch)
+          | inr (inr in_target, _) ↦ absurd (apart target exists in_target)
+        ])
+        λ local value is_set.
+          by_equality local target
+            (λ same.
+              subst⁻¹ (λ it. HasValue scope shared new it value) same
+                (written value (subst (λ it. others it ≡ some value) same is_set)))
+            λ differ.
+              let was_set = kept local value is_set differ in
+              let local_exists = (frame.has_values local value was_set).can_hold.exists in
+              still_has_value shared new (advances_reflexive {this = this}) local value was_set
+                λ address inside. elim (changes address) [
+                  | inl same ↦ same
+                  | inr (inl is_scratch, _) ↦
+                      absurd (own_is_not_scratch address
+                        (local_is_own local address local_exists inside).0 is_scratch)
+                  | inr (inr in_target, _) ↦
+                      absurd (places_are_apart local target address differ local_exists exists
+                        inside in_target)
+                ]

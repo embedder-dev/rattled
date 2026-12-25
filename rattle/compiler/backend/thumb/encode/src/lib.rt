@@ -1,0 +1,267 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Thumb-2 instructions that the Cortex-M plug-in emits, and their bytes. `specs/` names each
+//! instruction as `thumb/inst` writes it (`inst_of`), and `encode` gives the bytes that
+//! `thumb/inst`'s `encode` says, which its round trip proves the decoder reads back.
+
+#![total]
+
+mod formats;
+
+ghost { from Rattle.thumb_encode.specs use fits, reg_of, inst_of, dp_of, shift_of, cond_of, width_of };
+ghost { use RattleThumb.Format as F };
+ghost { use RattleThumb.Encode as E };
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reg {
+    R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, Sp, Lr, Pc,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum DpOp {
+    And, Orr, Eor, Add, Adc, Sbc, Sub,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ShiftKind {
+    Lsl, Lsr, Asr,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cond {
+    Eq, Ne, Cs, Cc, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Width {
+    Byte, Half, Word,
+}
+
+/// Each field holds what the encoding holds, as in `thumb/inst`: an immediate is its encoded form,
+/// and a branch holds its offset in halfwords, in two's complement.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Inst {
+    DpReg { op: DpOp, s: bool, d: Reg, n: Reg, m: Reg },
+    MovReg { d: Reg, m: Reg },
+    CmpReg { n: Reg, m: Reg },
+    ShiftImm { kind: ShiftKind, d: Reg, m: Reg, amount: u32 },
+    DpImm { op: DpOp, s: bool, d: Reg, n: Reg, imm12: u32 },
+    MovImm { d: Reg, imm12: u32 },
+    CmpImm { n: Reg, imm12: u32 },
+    Addw { d: Reg, n: Reg, imm12: u32 },
+    Subw { d: Reg, n: Reg, imm12: u32 },
+    Movw { d: Reg, imm16: u32 },
+    Movt { d: Reg, imm16: u32 },
+    ShiftReg { kind: ShiftKind, d: Reg, n: Reg, m: Reg },
+    Mul { d: Reg, n: Reg, m: Reg },
+    Mls { d: Reg, n: Reg, m: Reg, a: Reg },
+    Umull { lo: Reg, hi: Reg, n: Reg, m: Reg },
+    Smull { lo: Reg, hi: Reg, n: Reg, m: Reg },
+    Udiv { d: Reg, n: Reg, m: Reg },
+    Sdiv { d: Reg, n: Reg, m: Reg },
+    Clz { d: Reg, m: Reg },
+    Rbit { d: Reg, m: Reg },
+    Extend { signed: bool, width: Width, d: Reg, m: Reg },
+    Load { width: Width, t: Reg, n: Reg, offset: u32 },
+    Store { width: Width, t: Reg, n: Reg, offset: u32 },
+    LoadNeg { width: Width, t: Reg, n: Reg, offset: u32 },
+    StoreNeg { width: Width, t: Reg, n: Reg, offset: u32 },
+    B { offset: u32 },
+    Bl { offset: u32 },
+    BCond { cond: Cond, offset: u32 },
+    Bx { m: Reg },
+    Blx { m: Reg },
+    Udf { imm16: u32 },
+    Yield,
+    Wfi,
+    Nop,
+    Push { registers: u32 },
+    Pop { registers: u32 },
+}
+
+/// The register's number, which its fields hold.
+pub fn reg_number(r: Reg) -> u64
+    ensures { result ≡ E.reg_number (reg_of r) }
+    ensures small { result < 16 }
+{
+    match r {
+        Reg::R0 => 0, Reg::R1 => 1, Reg::R2 => 2, Reg::R3 => 3, Reg::R4 => 4, Reg::R5 => 5,
+        Reg::R6 => 6, Reg::R7 => 7, Reg::R8 => 8, Reg::R9 => 9, Reg::R10 => 10, Reg::R11 => 11,
+        Reg::R12 => 12, Reg::Sp => 13, Reg::Lr => 14, Reg::Pc => 15,
+    }
+}
+
+fn dp_code(op: DpOp) -> u64
+    ensures { result ≡ E.dp_code (dp_of op) }
+    ensures small { result < 16 }
+{
+    match op {
+        DpOp::And => 0, DpOp::Orr => 2, DpOp::Eor => 4, DpOp::Add => 8, DpOp::Adc => 10,
+        DpOp::Sbc => 11, DpOp::Sub => 13,
+    }
+}
+
+fn shift_code(kind: ShiftKind) -> u64
+    ensures { result ≡ E.shift_code (shift_of kind) }
+    ensures small { result < 3 }
+{
+    match kind {
+        ShiftKind::Lsl => 0, ShiftKind::Lsr => 1, ShiftKind::Asr => 2,
+    }
+}
+
+fn cond_code(c: Cond) -> u64
+    ensures { result ≡ E.cond_code (cond_of c) }
+    ensures small { result < 14 }
+{
+    match c {
+        Cond::Eq => 0, Cond::Ne => 1, Cond::Cs => 2, Cond::Cc => 3, Cond::Mi => 4, Cond::Pl => 5,
+        Cond::Vs => 6, Cond::Vc => 7, Cond::Hi => 8, Cond::Ls => 9, Cond::Ge => 10, Cond::Lt => 11,
+        Cond::Gt => 12, Cond::Le => 13,
+    }
+}
+
+fn width_code(w: Width) -> u64
+    ensures { result ≡ E.width_code (width_of w) }
+    ensures small { result < 3 }
+{
+    match w {
+        Width::Byte => 0, Width::Half => 1, Width::Word => 2,
+    }
+}
+
+fn bit(s: bool) -> u64
+    ensures { result ≡ E.bit s }
+    ensures small { result < 2 }
+{
+    if s { 1 } else { 0 }
+}
+
+fn flip(i: u64, s: u64) -> u64
+    ensures { result ≡ E.flip i s }
+    ensures small { result < 2 }
+{
+    if i == s { 1 } else { 0 }
+}
+
+/// The instruction as one number, its first halfword in the low 16 bits.
+fn word(inst: &Inst) -> u64
+    requires { fits inst.now ≡ true }
+    ensures { result ≡ F.pack (E.entry_of (inst_of inst.now)).format (E.values (inst_of inst.now)) }
+{
+    match *inst {
+        Inst::DpReg { op, s, d, n, m } =>
+            formats::dp_reg(reg_number(n), bit(s), dp_code(op), reg_number(m), 0, 0, reg_number(d), 0),
+        Inst::MovReg { d, m } => formats::dp_reg(15, 0, 2, reg_number(m), 0, 0, reg_number(d), 0),
+        Inst::CmpReg { n, m } => formats::dp_reg(reg_number(n), 1, 13, reg_number(m), 0, 0, 15, 0),
+        Inst::ShiftImm { kind, d, m, amount } => {
+            let a = amount as u64;
+            formats::dp_reg(15, 0, 2, reg_number(m), shift_code(kind), a % 4, reg_number(d), a / 4)
+        }
+        Inst::DpImm { op, s, d, n, imm12 } => {
+            let i = imm12 as u64;
+            formats::dp_imm(reg_number(n), bit(s), dp_code(op), i / 2048, i % 256, reg_number(d), i / 256 % 8)
+        }
+        Inst::MovImm { d, imm12 } => {
+            let i = imm12 as u64;
+            formats::dp_imm(15, 0, 2, i / 2048, i % 256, reg_number(d), i / 256 % 8)
+        }
+        Inst::CmpImm { n, imm12 } => {
+            let i = imm12 as u64;
+            formats::dp_imm(reg_number(n), 1, 13, i / 2048, i % 256, 15, i / 256 % 8)
+        }
+        Inst::Addw { d, n, imm12 } => {
+            let i = imm12 as u64;
+            formats::plain(reg_number(n), 0, i / 2048, i % 256, reg_number(d), i / 256 % 8)
+        }
+        Inst::Subw { d, n, imm12 } => {
+            let i = imm12 as u64;
+            formats::plain(reg_number(n), 10, i / 2048, i % 256, reg_number(d), i / 256 % 8)
+        }
+        Inst::Movw { d, imm16 } => {
+            let i = imm16 as u64;
+            formats::plain(i / 4096, 4, i / 2048 % 2, i % 256, reg_number(d), i / 256 % 8)
+        }
+        Inst::Movt { d, imm16 } => {
+            let i = imm16 as u64;
+            formats::plain(i / 4096, 12, i / 2048 % 2, i % 256, reg_number(d), i / 256 % 8)
+        }
+        Inst::ShiftReg { kind, d, n, m } =>
+            formats::register(reg_number(n), shift_code(kind) * 2, reg_number(m), 0, reg_number(d)),
+        Inst::Clz { d, m } => formats::register(reg_number(m), 11, reg_number(m), 8, reg_number(d)),
+        Inst::Rbit { d, m } => formats::register(reg_number(m), 9, reg_number(m), 10, reg_number(d)),
+        Inst::Extend { signed, width, d, m } => {
+            let s = if signed { 0 } else { 1 };
+            let h = if width_code(width) == 0 { 4 } else { 0 };
+            formats::register(15, s + h, reg_number(m), 8, reg_number(d))
+        }
+        Inst::Mul { d, n, m } => formats::multiply(reg_number(n), 0, reg_number(m), 0, reg_number(d), 15),
+        Inst::Mls { d, n, m, a } =>
+            formats::multiply(reg_number(n), 0, reg_number(m), 1, reg_number(d), reg_number(a)),
+        Inst::Umull { lo, hi, n, m } =>
+            formats::multiply(reg_number(n), 10, reg_number(m), 0, reg_number(hi), reg_number(lo)),
+        Inst::Smull { lo, hi, n, m } =>
+            formats::multiply(reg_number(n), 8, reg_number(m), 0, reg_number(hi), reg_number(lo)),
+        Inst::Udiv { d, n, m } => formats::multiply(reg_number(n), 11, reg_number(m), 15, reg_number(d), 15),
+        Inst::Sdiv { d, n, m } => formats::multiply(reg_number(n), 9, reg_number(m), 15, reg_number(d), 15),
+        Inst::Load { width, t, n, offset } =>
+            formats::memory(reg_number(n), 1, width_code(width), 1, offset as u64, reg_number(t)),
+        Inst::Store { width, t, n, offset } =>
+            formats::memory(reg_number(n), 0, width_code(width), 1, offset as u64, reg_number(t)),
+        Inst::LoadNeg { width, t, n, offset } =>
+            formats::memory(reg_number(n), 1, width_code(width), 0, 3072 + offset as u64, reg_number(t)),
+        Inst::StoreNeg { width, t, n, offset } =>
+            formats::memory(reg_number(n), 0, width_code(width), 0, 3072 + offset as u64, reg_number(t)),
+        Inst::B { offset } => {
+            let k = offset as u64;
+            let s = k / 8388608;
+            formats::branch(k / 2048 % 1024, s, k % 2048, flip(k / 2097152 % 2, s), 1, flip(k / 4194304 % 2, s), 0)
+        }
+        Inst::Bl { offset } => {
+            let k = offset as u64;
+            let s = k / 8388608;
+            formats::branch(k / 2048 % 1024, s, k % 2048, flip(k / 2097152 % 2, s), 1, flip(k / 4194304 % 2, s), 1)
+        }
+        Inst::BCond { cond, offset } => {
+            let k = offset as u64;
+            formats::branch(cond_code(cond) * 64 + k / 2048 % 64, k / 524288, k % 2048, k / 262144 % 2, 0, k / 131072 % 2, 0)
+        }
+        Inst::Udf { imm16 } => {
+            let i = imm16 as u64;
+            formats::branch(1008 + i / 4096, 1, i % 2048, i / 2048 % 2, 0, 1, 0)
+        }
+        Inst::Yield => formats::branch(943, 0, 1, 0, 0, 0, 0),
+        Inst::Wfi => formats::branch(943, 0, 3, 0, 0, 0, 0),
+        Inst::Nop => formats::branch(943, 0, 0, 0, 0, 0, 0),
+        Inst::Push { registers } => formats::push_pop(301, registers as u64),
+        Inst::Pop { registers } => formats::push_pop(189, registers as u64),
+        Inst::Bx { m } => formats::bx(reg_number(m), 0, 0),
+        Inst::Blx { m } => formats::bx(reg_number(m), 1, 0),
+    }
+}
+
+/// Whether the instruction is a narrow one, of two bytes.
+fn is_narrow(inst: &Inst) -> bool
+    ensures { (result ≡ true) ↔ ((E.entry_of (inst_of inst.now)).size ≡ 2) }
+{
+    match *inst {
+        Inst::Bx { .. } | Inst::Blx { .. } => true,
+        _ => false,
+    }
+}
+
+/// Appends the instruction's bytes, lowest first. An instruction that `thumb/inst` calls
+/// `encodable` fits (`fits-of-encodable`).
+pub fn encode(inst: &Inst, out: &mut Vec<u8>)
+    requires { fits inst.now ≡ true }
+    ensures { out.new ≡ out.old ++ E.encode (inst_of inst.now) }
+{
+    let n = word(inst);
+    out.push((n % 256) as u8);
+    out.push((n / 256 % 256) as u8);
+    if !is_narrow(inst) {
+        out.push((n / 65536 % 256) as u8);
+        out.push((n / 16777216 % 256) as u8);
+    }
+}

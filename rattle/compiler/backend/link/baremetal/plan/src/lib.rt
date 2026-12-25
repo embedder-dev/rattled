@@ -1,0 +1,145 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A `Plan` as a file. Nothing is claimed of it, since whoever reads one checks what it needs.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use base::{IdVec, ItemId};
+use cm_program_thumb::ops::StaticPlace;
+use link_baremetal::{Chip, Region};
+use link_baremetal_made::Statics;
+use link_baremetal_start::Settings;
+use link_baremetal_verified::Plan;
+
+type Pair<T> = (T, T);
+
+/// The chip's numbers, the settings' and the stack, then the functions, and the statics.
+type PlanFile = (
+    (((Pair<u32>, Pair<u32>), (u32, u32)), IdVec<(), u64>),
+    (
+        IdVec<(), ItemId>,
+        ((IdVec<(), (u64, u64)>, u32), (IdVec<(), u8>, IdVec<(), u8>)),
+    ),
+);
+
+/// What a `Plan` borrows.
+#[derive(Drop)]
+pub struct Owned {
+    functions: Vec<ItemId>,
+    chip: Chip,
+    settings: Settings,
+    statics: Statics,
+    stack: u32,
+}
+
+impl Owned {
+    pub fn plan(&self) -> Plan<'_> {
+        Plan {
+            functions: self.functions.as_slice(),
+            chip: self.chip,
+            settings: &self.settings,
+            statics: &self.statics,
+            stack: self.stack,
+        }
+    }
+}
+
+pub fn to_bytes(plan: &Plan<'_>) -> Vec<u8> {
+    let (chip, settings, statics) = (plan.chip, plan.settings, plan.statics);
+    let numbers = [
+        settings.stack_top,
+        settings.load,
+        settings.data_start,
+        settings.data_end,
+        settings.bss,
+        settings.bss_end,
+        settings.main,
+        settings.hook,
+        settings.mask,
+    ];
+    let mut places = Vec::new();
+    for place in statics.places.as_slice() {
+        places.push((place.id, place.address));
+    }
+    let regions = (
+        (chip.flash.start, chip.flash.size),
+        (chip.ram.start, chip.ram.size),
+    );
+    let bytes = (
+        IdVec::from_vec(statics.rodata.clone()),
+        IdVec::from_vec(statics.data.clone()),
+    );
+    let file: PlanFile = (
+        (
+            (regions, (chip.vectors, plan.stack)),
+            IdVec::from_vec(numbers.to_vec()),
+        ),
+        (
+            IdVec::from_vec(plan.functions.to_vec()),
+            ((IdVec::from_vec(places), statics.bss), bytes),
+        ),
+    );
+    encoding::to_bytes(&file)
+}
+
+pub fn from_bytes(bytes: &[u8]) -> Option<Owned> {
+    let Ok(file) = encoding::from_bytes::<PlanFile>(bytes) else {
+        return None;
+    };
+    let (((regions, (vectors, stack)), numbers), (functions, ((listed, bss), (rodata, data)))) =
+        file;
+    let ((flash, flash_size), (ram, ram_size)) = regions;
+    let &[
+        stack_top,
+        load,
+        data_start,
+        data_end,
+        bss_start,
+        bss_end,
+        main,
+        hook,
+        mask,
+    ] = numbers.as_slice()
+    else {
+        return None;
+    };
+    let mut places = Vec::new();
+    for &(id, address) in listed.as_slice() {
+        places.push(StaticPlace { id, address });
+    }
+    Some(Owned {
+        functions: functions.into_vec(),
+        chip: Chip {
+            flash: Region {
+                start: flash,
+                size: flash_size,
+            },
+            ram: Region {
+                start: ram,
+                size: ram_size,
+            },
+            vectors,
+        },
+        settings: Settings {
+            stack_top,
+            load,
+            data_start,
+            data_end,
+            bss: bss_start,
+            bss_end,
+            main,
+            hook,
+            mask,
+        },
+        statics: Statics {
+            places,
+            rodata: rodata.into_vec(),
+            data: data.into_vec(),
+            bss,
+        },
+        stack,
+    })
+}

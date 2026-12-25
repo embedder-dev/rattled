@@ -4,6 +4,7 @@
 """The antt sources that the compiler reads when it proves a crate."""
 
 load(":antt.bzl", "AnttLibraryInfo")
+load(":limits.bzl", "for_the_host")
 
 LogicInfo = provider(
     doc = "The logic's libraries.",
@@ -65,6 +66,7 @@ def _logic_impl(ctx):
 
 logic = rule(
     implementation = _logic_impl,
+    cfg = for_the_host,
     attrs = {
         "base": attr.label(doc = "A logic that this one adds to.", providers = [LogicInfo]),
         "libraries": attr.label_keyed_string_dict(doc = "Each library with its name, after those that it imports."),

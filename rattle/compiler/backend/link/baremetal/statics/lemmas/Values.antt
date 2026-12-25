@@ -1,0 +1,739 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is written for a constant encodes its value: baseline's `lemmas/Statics/Values.antt`, for ARMv8-M
+-- and a static that holds no address of a function or a table.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link_baremetal_statics.specs.Bytes use AreToStatics, final_byte
+from Rattle.link_baremetal_statics.specs.Lemmas.Scalars use
+    IsHeld, constant_is_held, pointer_is_held
+from Rattle.link_baremetal_statics.specs.Lemmas.Shapes use AreShapes
+from Rattle.link_baremetal_statics.specs.Lemmas.Writing use
+    IsBlank, SameAt, SameOutside, loads_alike, number_is_there, number_stays_inside,
+    reference_is_there, reference_stays_inside, same_at_both, same_at_once, zero_changes_nothing,
+    zero_is_there
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    AreZero, HasZeroTag, Holder, IsZero, WritesConstant, WritesEach, WritesFields, Written,
+    write_number, write_reference
+from Rattle.x64_refinement.specs.Lemmas.Operands use constant_cases
+from RattleCoreRefinement.Aggregates.Arrangement use
+    field_has_layout, fields_do_not_overlap, tag_is_clear, tag_is_inside
+from RattleCoreRefinement.Aggregates.Digits use HasDigits
+from RattleCoreRefinement.Aggregates.Encodings use
+    AllEncode, composite_of_aggregate, held_encodes, parts_encode, values_in, variant_in
+from RattleCoreRefinement.Aggregates.Leaves use EncodesAs, from_some
+from RattleCoreRefinement.Aggregates.Parts use Parts
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleCoreRefinement.Holding use size_of_layout
+from RattleCoreRefinement.Representing use byte_of
+from RattleCoreRefinement.Shapes use field_at, tag_bytes, tag_for
+from RattleCoreRefinement.Typing use own_layout, value_size
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use scalar_value
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, IsPublic, block_is, is_real
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range, end_of, overlap, range
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.Layout.Shapes use Field, encode_fields
+from RattleLanguage.Options use bind, is_some, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, function_constant, next_constant,
+    no_constants, raw_pointer, repeat_constant, static_constant, table_constant
+from RattleLanguage.Target use Target, little_endian, thumbv8m_main
+from RattleLanguage.Types use Concrete, Environment
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, Values, aggregate, next_value, no_values, ptr, to_values
+from RattleMachine.Statics use
+    Placement as StaticPlacement, position_of, value_of_constant, values_of_constants
+from RattleMemory.Memory use Memory, pointer_into
+from RattleTables.Proofs.Lists use value_in
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+encodes_alike :
+    (target : Target) (is_little : target.endianness ≡ little_endian)
+    (Describes : Provenance → Type 0) (memory : Memory) (layout : Layout) (value : Value)
+    (old new : ℕ → ℕ)
+    → EncodesAs target is_little Describes memory layout value old
+    → ((i : ℕ) → i < layout.size → new i ≡ old i)
+    → EncodesAs target is_little Describes memory layout value new
+encodes_alike _ _ Describes memory _ _ _ _ before same nans has_digits =
+    let (bytes, encodes, each) = before nans λ i inside. has_digits i inside ∙ same i inside in
+    (bytes, encodes,
+      λ i inside. subst⁻¹ (Encodes Describes memory (bytes i)) (same i inside) (each i inside))
+
+not_in_both : (a b : Range) (i : ℕ)
+    → overlap a b ≡ false
+    → (a.start ≤ i) × (i < end_of a)
+    → (i < b.start) ⊎ (end_of b ≤ i)
+not_in_both a b i apart inside =
+    by_test (ltb i b.start) (λ holds. inl (grind_qf only holds))
+      λ fails. inr (grind_qf only (apart, inside, fails))
+
+not_in_either : (a b : Range) (i : ℕ)
+    → overlap a b ≡ false
+    → (b.start ≤ i) × (i < end_of b)
+    → (i < a.start) ⊎ (end_of a ≤ i)
+not_in_either a b i apart inside =
+    by_test (ltb i a.start) (λ holds. inl (grind_qf only holds))
+      λ fails. inr (grind_qf only (apart, inside, fails))
+
+mod _ (shapes : Shapes) (holder : Holder) where
+  -- Whatever was written before is still written.
+  abbrev KeepsStatics : (before after : Written) → Type 0
+  KeepsStatics before after = AreToStatics after.references → AreToStatics before.references
+
+  number_keeps : (offset size : ℕ) (number : Option ℕ) (before : Written)
+      → KeepsStatics before (write_number offset size number before)
+  number_keeps _ _ (some _) _ are = are
+  number_keeps _ _ none _ are = are
+
+  each_keeps : (Writes : (offset : ℕ) (before after : Written) → Type 0)
+      → ((offset : ℕ) (before after : Written)
+          → Writes offset before after
+          → KeepsStatics before after)
+      → (count : ℕ) (offsets : ℕ → Option ℕ) (offset : ℕ) (before after : Written)
+      → WritesEach Writes count offsets offset before after
+      → KeepsStatics before after
+  each_keeps _ _ zero _ _ _ _ same are = subst⁻¹ (λ it. AreToStatics it.references) same are
+  each_keeps Writes keeps (suc count) offsets offset before after (inner, middle, _, first, rest)
+        are =
+      keeps (offset + inner) before middle first
+        (each_keeps Writes keeps count (λ index. offsets (suc index)) offset middle after rest are)
+
+  tagged_keeps : (offset size : ℕ) (number : Option ℕ) (untagged after : Written)
+      → write_number offset size number untagged ≡ after
+      → KeepsStatics untagged after
+  tagged_keeps offset size number untagged _ is_after are =
+      number_keeps offset size number untagged
+        (subst⁻¹ (λ it. AreToStatics it.references) is_after are)
+
+  mutual
+    pub constant_keeps : (it : Constant) (offset : ℕ) (before after : Written)
+        → WritesConstant shapes holder it offset before after
+        → KeepsStatics before after
+    constant_keeps (Constant.scalar_constant _ _) _ _ _ (inl (_, same)) are =
+        subst⁻¹ (λ it. AreToStatics it.references) same are
+    constant_keeps (Constant.scalar_constant _ bits) offset before after (inr (shape, _, is_after))
+          are =
+        tagged_keeps offset (shapes.size shape) (some bits) before after is_after are
+    constant_keeps (aggregate_constant _ variant fields) offset before after
+          (shape, untagged, _, wrote, is_after) are =
+        constants_keep fields (shapes.offset shape variant) offset before untagged wrote (
+          tagged_keeps (offset + (shapes.tag shape).start) (shapes.tag shape).size
+            (shapes.tag_of_variant shape variant) untagged after is_after are)
+    constant_keeps (repeat_constant _ _ _) _ _ _ (inl (_, same)) are =
+        subst⁻¹ (λ it. AreToStatics it.references) same are
+    constant_keeps (repeat_constant _ count element) offset before after
+          (inr (shape, untagged, _, wrote, is_after)) are =
+        each_keeps (WritesConstant shapes holder element) (constant_keeps element) count
+          (shapes.offset shape 0) offset before untagged wrote
+          (tagged_keeps (offset + (shapes.tag shape).start) (shapes.tag shape).size
+            (shapes.tag_of_variant shape 0) untagged after is_after are)
+    constant_keeps (static_constant _ _) _ _ _ is_after are =
+        (subst⁻¹ (λ it. AreToStatics it.references) is_after are).1
+    constant_keeps (function_constant _ []) _ _ _ is_after are =
+        (subst⁻¹ (λ it. AreToStatics it.references) is_after are).1
+    constant_keeps (function_constant _ (_ ∷ _)) _ _ _ (_, _, is_after) are =
+        (subst⁻¹ (λ it. AreToStatics it.references) is_after are).1
+    constant_keeps (table_constant _) _ _ _ (_, _, is_after) are =
+        (subst⁻¹ (λ it. AreToStatics it.references) is_after are).1
+
+    pub constants_keep :
+        (fields : Constants) (offsets : ℕ → Option ℕ) (offset : ℕ) (before after : Written)
+        → WritesFields shapes holder fields offsets offset before after
+        → KeepsStatics before after
+    constants_keep no_constants _ _ _ _ same are =
+        subst⁻¹ (λ it. AreToStatics it.references) same are
+    constants_keep (next_constant first rest) offsets offset before after
+          (inner, middle, _, wrote_first, wrote_rest) are =
+        constant_keeps first (offset + inner) before middle wrote_first
+          (constants_keep rest (λ index. offsets (suc index)) offset middle after wrote_rest are)
+
+mod _ (address : Symbol → ℕ) (program : Program)
+    (placement : StaticPlacement program.declarations.target) (item : Static) (shapes : Shapes)
+    (holder : Holder) (environment : Environment) (Describes : Provenance → Type 0) where
+  abbrev pub static_context : Context
+  static_context = record { declarations = program.declarations; environment = environment }
+
+  -- `is_there` says that MIR puts each static where the references point.
+  mod _ (is_for_thumb : program.declarations.target ≡ thumbv8m_main)
+      (HasShape : ShapeId → Concrete → Type 0) (sound : AreShapes shapes static_context HasShape)
+      (is_there : (id : StaticId) → placement.of_static id ≡ address (Symbol.Static id))
+      (memory : Memory)
+      (are_real : (id : StaticId) (position : BlockId)
+        → position_of id program.statics ≡ some position
+        → block_is is_real memory position ≡ true) where
+    abbrev is_little : program.declarations.target.endianness ≡ little_endian
+    is_little = ap (λ (target : Target). target.endianness) is_for_thumb
+
+    abbrev pub WritesValue : Value → (offset : ℕ) (before after : Written) → Type 0
+    WritesValue value offset before after =
+        (ty : Concrete) (layout : Layout) (nans : ℕ) (bytes : Bytes)
+        → layout_of program.declarations ty ≡ some layout
+        → layout.encode nans value ≡ some bytes
+        → IsBlank address before offset layout.size
+        → SameOutside address before after offset layout.size
+          × EncodesAs program.declarations.target is_little Describes memory layout value
+              λ i. final_byte address after (offset + i)
+
+    writes_leaf : (value : Value) (offset size : ℕ) (before after : Written)
+        → value_size program.declarations value ≡ size
+        → SameOutside address before after offset size
+        → (IsBlank address before offset size
+            → IsHeld program.declarations is_for_thumb Describes memory
+                (λ i. final_byte address after (offset + i))
+                value)
+        → WritesValue value offset before after
+    writes_leaf value offset size before after has_size same held ty layout nans bytes has_layout
+          encodes blank =
+        let (own, has_own, same_size, same_encoding, _) =
+          own_layout program.declarations ty layout nans value bytes has_layout encodes in
+        let is_size : layout.size ≡ size =
+          sym same_size
+          ∙ sym (size_of_layout program.declarations (type_of value) own has_own)
+          ∙ has_size in
+        (subst⁻¹ (SameOutside address before after offset) is_size same,
+          held_encodes program.declarations is_little Describes memory ty layout value
+            (λ i. final_byte address after (offset + i)) has_layout (λ _. omega only is_size)
+            (held (subst (IsBlank address before offset) is_size blank) own nans bytes has_own
+              (same_encoding nans ∙ encodes))
+            nans bytes encodes)
+
+    writes_pointer :
+        (pointer : Pointer) (target : Symbol) (addend offset : ℕ) (before after : Written)
+        → write_reference offset target addend before ≡ after
+        → pointer.address ≡ address target + addend
+        → IsPublic Describes memory pointer.provenance
+        → WritesValue (ptr pointer) offset before after
+    writes_pointer pointer target addend offset before after is_after is_address is_public =
+        let written = write_reference offset target addend before in
+        let has_size : value_size program.declarations (ptr pointer) ≡ 4 =
+          size_of_layout program.declarations (type_of (ptr pointer))
+            (pointer_layout thumbv8m_main 0)
+            (ap (λ target. scalar_layout target raw_pointer) is_for_thumb) in
+        subst (WritesValue (ptr pointer) offset before) is_after (
+          writes_leaf (ptr pointer) offset 4 before written has_size
+            (reference_stays_inside address offset target addend before)
+            λ _.
+              pointer_is_held program.declarations is_for_thumb Describes memory
+                (λ i. final_byte address written (offset + i)) pointer is_public
+                λ i inside.
+                  ap (λ n. byte_of n i) is_address
+                  ∙ reference_is_there address offset target addend before i
+                      (omega only (inside, has_size)))
+
+    size_by_shape : (ty : Ty) (shape : ShapeId) (value : Value)
+        → shapes.shape ty ≡ some shape
+        → has_type static_context value ty ≡ true
+        → value_size program.declarations value ≡ shapes.size shape
+    size_by_shape ty shape value has_shape is_typed =
+        let (own, is_own, describes) = sound.shape ty shape has_shape in
+        let (layout, has_layout, has_size, _) = sound.layout shape own describes in
+        let is_layout : type_layout static_context ty ≡ some layout =
+          ap (λ found. bind found (layout_of program.declarations)) is_own ∙ has_layout in
+        let (bytes, encodes) = value_in (layout.encode 0 value) (
+          ap (λ (found : Option Layout). is_some (bind found λ it. it.encode 0 value))
+            (sym is_layout)
+          ∙ is_typed) in
+        let (other, has_other, same_size, _, _) =
+          own_layout program.declarations own layout 0 value bytes has_layout encodes in
+        size_of_layout program.declarations (type_of value) other has_other ∙ same_size ∙ has_size
+
+    writes_scalar : (ty : Ty) (bits offset : ℕ) (before after : Written) (value : Value)
+        → WritesConstant shapes holder (Constant.scalar_constant ty bits) offset before after
+        → scalar_value static_context ty bits ≡ some value
+        → WritesValue value offset before after
+    writes_scalar ty bits offset before after value (inl (is_zero, same)) found =
+        let size = value_size program.declarations value in
+        subst (WritesValue value offset before) same (
+          writes_leaf value offset size before before refl (λ i _. same_at_once address before i)
+            λ blank.
+              constant_is_held program.declarations is_for_thumb Describes memory
+                (λ i. final_byte address before (offset + i)) bits environment ty value found
+                (subst⁻¹ (λ n. HasDigits size n λ i. final_byte address before (offset + i)) is_zero
+                  (zero_is_there address offset size before blank)))
+    writes_scalar ty bits offset before after value (inr (shape, has_shape, same)) found =
+        let size = shapes.size shape in
+        let written = write_number offset size (some bits) before in
+        let has_size =
+          size_by_shape ty shape value has_shape
+            (constant_cases static_context ty bits value found).0 in
+        subst (WritesValue value offset before) same (
+          writes_leaf value offset size before written has_size
+            (number_stays_inside address offset size (some bits) before)
+            λ blank.
+              constant_is_held program.declarations is_for_thumb Describes memory
+                (λ i. final_byte address written (offset + i)) bits environment ty value found
+                λ i inside.
+                  number_is_there address offset size bits before blank i
+                    (subst (λ n. i < n) has_size inside))
+
+    record AreFields (fields : List Field) (offsets : ℕ → Option ℕ) : Type 0 where
+      has_type_at : (index : ℕ) (field : Field)
+          → get_elem? fields index ≡ some field
+          → (ty : Concrete) × (layout_of program.declarations ty ≡ some field.layout)
+      has_offset : (index inner : ℕ) (field : Field)
+          → get_elem? fields index ≡ some field
+          → offsets index ≡ some inner
+          → inner ≡ field.offset
+      are_apart : (j k : ℕ) (a b : Field)
+          → j < k
+          → get_elem? fields j ≡ some a
+          → get_elem? fields k ≡ some b
+          → overlap (range a.offset a.layout.size) (range b.offset b.layout.size) ≡ false
+
+    abbrev WritesValues :
+        Values → (offsets : ℕ → Option ℕ) (offset : ℕ) (before after : Written) → Type 0
+    WritesValues values offsets offset before after =
+        (fields : List Field) (nans : ℕ) (bytes : Bytes)
+        → encode_fields nans fields values ≡ some bytes
+        → AreFields fields offsets
+        → ((index : ℕ) (field : Field)
+            → get_elem? fields index ≡ some field
+            → IsBlank address before (offset + field.offset) field.layout.size)
+        → ((i : ℕ)
+            → ((index : ℕ) (field : Field)
+                → get_elem? fields index ≡ some field
+                → (i < offset + field.offset) ⊎ (offset + field.offset + field.layout.size ≤ i))
+            → SameAt address before after i)
+          × ((actual : ℕ → ℕ)
+              → ((index i : ℕ) (field : Field)
+                  → get_elem? fields index ≡ some field
+                  → i < field.layout.size
+                  → actual (field.offset + i)
+                    ≡ final_byte address after (offset + field.offset + i))
+              → AllEncode Describes memory actual actual fields values)
+
+    writes_none : (offsets : ℕ → Option ℕ) (offset : ℕ) (it : Written)
+        → WritesValues no_values offsets offset it it
+    writes_none _ _ it [] _ _ _ _ _ = (λ i _. same_at_once address it i, λ _ _. tt)
+    writes_none _ _ _ (_ ∷ _) _ _ never _ _ = absurd (cc only never)
+
+    writes_next_in_place :
+        (value : Value) (values : Values) (offsets : ℕ → Option ℕ) (offset : ℕ)
+        (before middle after : Written)
+        → ((place : ℕ)
+            → ((inner : ℕ) → offsets 0 ≡ some inner → inner ≡ place)
+            → WritesValue value (offset + place) before middle)
+        → WritesValues values (λ index. offsets (suc index)) offset middle after
+        → WritesValues (next_value value values) offsets offset before after
+    writes_next_in_place _ _ _ _ _ _ _ _ _ [] _ _ never _ _ = absurd (cc only never)
+    writes_next_in_place value values offsets offset before middle after first rest (field ∷ fields)
+          nans bytes encodes listed blank =
+        let (own, is_first, later) =
+          bind_found (field.layout.encode (nans / 256 ^ field.offset) value) _ encodes in
+        let (others, are_rest, _) = bind_found (encode_fields nans fields values) _ later in
+        let (ty, has_layout) = listed.has_type_at 0 field refl in
+        let (stays_inside, is_encoded) =
+          first field.offset (λ inner. listed.has_offset 0 inner field refl) ty field.layout _ own
+            has_layout is_first (blank 0 field refl) in
+        let is_apart = λ (index : ℕ) (other : Field) (found : get_elem? fields index ≡ some other).
+          listed.are_apart 0 (suc index) field other (omega only) refl found in
+        let (keeps, all_encode) =
+          rest fields nans others are_rest
+            (record {
+              has_type_at = λ index. listed.has_type_at (suc index);
+              has_offset = λ index. listed.has_offset (suc index);
+              are_apart = λ j k a b order. listed.are_apart (suc j) (suc k) a b (omega only order);
+            })
+            λ index other found i inside.
+              same_at_both address (blank (suc index) other found i inside) (
+                stays_inside i (
+                  omega only (inside,
+                    not_in_either (range field.offset field.layout.size)
+                      (range other.offset other.layout.size) (i - offset)
+                      (is_apart index other found) (omega only inside)))) in
+        (λ i outside.
+            same_at_both address (stays_inside i (outside 0 field refl))
+              (keeps i λ index. outside (suc index)),
+          λ actual agrees.
+            (encodes_alike program.declarations.target is_little Describes memory field.layout value
+                _ (λ i. actual (field.offset + i)) is_encoded
+                λ i inside.
+                  agrees 0 i field refl inside
+                  ∙ loads_alike address (
+                      keeps (offset + field.offset + i) λ index other found. omega only (
+                        not_in_both (range field.offset field.layout.size)
+                          (range other.offset other.layout.size) (field.offset + i)
+                          (is_apart index other found) (omega only inside))),
+              all_encode actual λ index. agrees (suc index)))
+
+    writes_next :
+        (value : Value) (values : Values) (offsets : ℕ → Option ℕ) (offset inner : ℕ)
+        (before middle after : Written)
+        → offsets 0 ≡ some inner
+        → WritesValue value (offset + inner) before middle
+        → WritesValues values (λ index. offsets (suc index)) offset middle after
+        → WritesValues (next_value value values) offsets offset before after
+    writes_next value values offsets offset inner before middle after has_inner first =
+        writes_next_in_place value values offsets offset before middle after λ _ is_place.
+          subst (λ n. WritesValue value (offset + n) before middle) (is_place inner has_inner) first
+
+    writes_copies :
+        (Writes : (offset : ℕ) (before after : Written) → Type 0) (value : Value) (count : ℕ)
+        (offsets : ℕ → Option ℕ) (offset : ℕ) (before after : Written)
+        → ((at : ℕ) (old new : Written)
+            → Writes at old new
+            → AreToStatics new.references
+            → AreToStatics old.references)
+        → ((at : ℕ) (old new : Written)
+            → Writes at old new
+            → AreToStatics new.references
+            → WritesValue value at old new)
+        → WritesEach Writes count offsets offset before after
+        → AreToStatics after.references
+        → WritesValues (to_values (repeat count value)) offsets offset before after
+    writes_copies _ _ zero offsets offset before _ _ _ same _ =
+        subst (WritesValues no_values offsets offset before) same
+          (writes_none offsets offset before)
+    writes_copies Writes value (suc count) offsets offset before after keeps each
+          (inner, middle, has_inner, first, rest) are =
+        writes_next value _ offsets offset inner before middle after has_inner
+          (each (offset + inner) before middle first (
+            each_keeps shapes holder Writes keeps count (λ index. offsets (suc index)) offset middle
+              after rest are))
+          (writes_copies Writes value count (λ index. offsets (suc index)) offset middle after keeps
+            each rest are)
+
+    mod _ (own : Concrete) (layout : Layout) (value : Value) (shape : ShapeId)
+        (describes : HasShape shape own)
+        (has_layout : layout_of program.declarations own ≡ some layout)
+        (parts : Parts program.declarations own layout value) where
+      is_laid_out : is_some (layout_of program.declarations own) ≡ true
+      is_laid_out = ap is_some has_layout
+
+      field_is : (index : ℕ) (field : Field)
+          → get_elem? parts.fields index ≡ some field
+          → (ty : Concrete) × (field_at program.declarations own parts.variant index
+              ≡ some (field.offset, ty))
+            × (type_size program.declarations ty ≡ field.layout.size)
+            × (field.offset + field.layout.size ≤ layout.size)
+      field_is index field found =
+          let (ty, is_at, has_own) = parts.has_field index field found in
+          let has_size = size_of_layout program.declarations ty field.layout has_own in
+          (ty, is_at, has_size,
+            omega only (has_size, size_of_layout program.declarations own layout has_layout,
+              (field_has_layout program.declarations own ty parts.variant index field.offset
+                is_laid_out is_at).1))
+
+      are_fields : AreFields parts.fields (shapes.offset shape parts.variant)
+      are_fields = record {
+        has_type_at = λ index field found.
+            let (ty, _, has_own) = parts.has_field index field found in (ty, has_own);
+        has_offset = λ index inner field found has_inner.
+            ap
+              (λ (it : Option (ℕ × Concrete)). elim it as (λ _. ℕ) [
+                | some place ↦ place.0
+                | none ↦ 0
+              ])
+              (sym (sound.field shape own parts.variant index inner describes has_inner).1
+                ∙ (parts.has_field index field found).1);
+        are_apart = λ j k a b order is_a is_b.
+            let (first, first_at, first_size, _) = field_is j a is_a in
+            let (second, second_at, second_size, _) = field_is k b is_b in
+            (λ i. overlap (range a.offset (sym first_size i)) (range b.offset (sym second_size i)))
+            ∙ fields_do_not_overlap program.declarations own parts.variant j k (a.offset, first)
+                (b.offset, second) order first_at second_at;
+      }
+
+      writes_parts : (offset nans : ℕ) (bytes : Bytes) (before untagged : Written)
+          → encode_fields nans parts.fields parts.values ≡ some bytes
+          → WritesValues parts.values (shapes.offset shape parts.variant) offset before untagged
+          → IsBlank address before offset layout.size
+          → (number : Option ℕ) → tag_for program.declarations own parts.variant ≡ number
+          → let after =
+              write_number
+                (offset + (tag_bytes program.declarations own).start)
+                (tag_bytes program.declarations own).size
+                number untagged in
+            SameOutside address before after offset layout.size
+            × EncodesAs program.declarations.target is_little Describes memory layout value
+                λ i. final_byte address after (offset + i)
+      writes_parts offset nans bytes before untagged encodes wrote blank number is_number =
+          let place = tag_bytes program.declarations own in
+          let after = write_number (offset + place.start) place.size number untagged in
+          let is_inside : end_of place ≤ layout.size =
+            omega only (tag_is_inside program.declarations own is_laid_out,
+              size_of_layout program.declarations own layout has_layout) in
+          let (keeps, all_encode) =
+            wrote parts.fields nans bytes encodes are_fields λ index field found i inside.
+              blank i (omega only (inside, (field_is index field found).3)) in
+          let is_clear : (n index : ℕ) (field : Field)
+              → number ≡ some n
+              → get_elem? parts.fields index ≡ some field
+              → overlap (range field.offset field.layout.size) place ≡ false =
+            λ n index field is_tagged found.
+              let (ty, is_at, has_size, _) = field_is index field found in
+              ap (λ size. overlap (range field.offset size) place) (sym has_size)
+              ∙ tag_is_clear program.declarations own parts.variant index n (field.offset, ty)
+                  (is_number ∙ is_tagged) is_at in
+          (λ i outside.
+              same_at_both address
+                (keeps i λ index field found. omega only (outside, (field_is index field found).3))
+                (number_stays_inside address (offset + place.start) place.size number untagged i
+                  (omega only (outside, is_inside))),
+            parts_encode program.declarations is_little Describes memory own layout value _
+              (λ i. final_byte address after (offset + i)) has_layout parts
+              (all_encode (λ i. final_byte address after (offset + i))
+                λ index i field found inside.
+                  let same : offset + (field.offset + i) ≡ offset + field.offset + i =
+                    omega only inside in
+                  ap (final_byte address after) same
+                  ∙ loads_alike address (
+                      (elim number
+                          as (λ it.
+                            number ≡ it
+                            → SameAt address untagged
+                                (write_number (offset + place.start) place.size it untagged)
+                                (offset + field.offset + i)) [
+                                  | none ↦ λ _. same_at_once address untagged _
+                                  | some n ↦ λ is_tagged.
+                                      number_stays_inside address (offset + place.start) place.size
+                                        (some n) untagged _
+                                        (omega only (
+                                          not_in_both (range field.offset field.layout.size) place
+                                            (field.offset + i)
+                                            (is_clear n index field is_tagged found)
+                                            (omega only inside)))
+                                ])
+                        refl))
+              λ n has_tag i inside.
+                let is_tagged = sym is_number ∙ has_tag in
+                let same : offset + place.start + i ≡ offset + (place.start + i) =
+                  omega only inside in
+                number_is_there address (offset + place.start) place.size n untagged
+                  (λ j within. same_at_both address (blank j (omega only (within, is_inside))) (
+                    keeps j λ index field found. omega only (within,
+                      not_in_either (range field.offset field.layout.size) place (j - offset)
+                        (is_clear n index field is_tagged found) (omega only within))))
+                  i inside
+                ∙ λ k.
+                    final_byte address
+                      (write_number (offset + place.start) place.size (sym is_tagged k) untagged)
+                      (same k))
+
+    writes_aggregate :
+        (own : Concrete) (variant offset : ℕ) (values : Values) (shape : ShapeId)
+        (before untagged : Written)
+        → HasShape shape own
+        → WritesValues values (shapes.offset shape variant) offset before untagged
+        → WritesValue (aggregate own variant values) offset before (
+            write_number
+              (offset + (shapes.tag shape).start)
+              (shapes.tag shape).size
+              (shapes.tag_of_variant shape variant)
+              untagged)
+    writes_aggregate own variant offset values shape before untagged has_shape wrote ty layout nans
+          bytes has_layout encodes blank =
+        let value = aggregate own variant values in
+        let (parts, fields, are_encoded) =
+          (composite_of_aggregate program.declarations is_little ty layout nans own variant values
+              bytes has_layout encodes).encoded
+            nans value bytes encodes in
+        let describes = subst⁻¹ (HasShape shape) (ap type_of parts.is_value) has_shape in
+        let tags = sound.tags shape ty describes (omega only parts.is_counted) in
+        let number = shapes.tag_of_variant shape variant in
+        subst⁻¹
+          (λ (place : Range).
+            let after = write_number (offset + place.start) place.size number untagged in
+            SameOutside address before after offset layout.size
+            × EncodesAs program.declarations.target is_little Describes memory layout value
+                λ i. final_byte address after (offset + i))
+          tags.bytes
+          (writes_parts ty layout value shape describes has_layout parts offset nans fields before
+            untagged are_encoded
+            (subst⁻¹
+              (λ it.
+                WritesValues (values_in it) (shapes.offset shape (variant_in it)) offset before
+                  untagged)
+              parts.is_value wrote)
+            blank number
+            (sym (tags.number parts.variant (omega only (parts.is_counted, tags.count)))
+              ∙ ap (λ it. shapes.tag_of_variant shape (variant_in it)) parts.is_value))
+
+    shape_describes : (ty : Ty) (shape : ShapeId) (own : Concrete)
+        → shapes.shape ty ≡ some shape
+        → concrete static_context ty ≡ some own
+        → HasShape shape own
+    shape_describes ty shape _ has_shape is_own =
+        let (_, is_described, describes) = sound.shape ty shape has_shape in
+        from_some (HasShape shape) (sym is_described ∙ is_own) describes
+
+    -- Blank bytes already encode a value of zeros.
+    mod _ (it : Written) where
+      abbrev IsThere : Value → Type 0
+      IsThere value = (offset : ℕ) → WritesValue value offset it it
+
+      abbrev AreThere : Values → Type 0
+      AreThere values =
+          (offsets : ℕ → Option ℕ) (offset : ℕ) → WritesValues values offsets offset it it
+
+      next_is_there : (value : Value) (values : Values)
+          → IsThere value
+          → AreThere values
+          → AreThere (next_value value values)
+      next_is_there value values first rest offsets offset =
+          writes_next_in_place value values offsets offset it it it
+            (λ place _. first (offset + place)) (rest (λ index. offsets (suc index)) offset)
+
+      copies_are_there :
+          (value : Value) (count : ℕ) → IsThere value → AreThere (to_values (repeat count value))
+      copies_are_there _ zero _ offsets offset = writes_none offsets offset it
+      copies_are_there value (suc count) each offsets offset =
+          next_is_there value _ each (copies_are_there value count each) offsets offset
+
+      aggregate_is_there : (ty : Ty) (own : Concrete) (variant : ℕ) (values : Values)
+          → concrete static_context ty ≡ some own
+          → HasZeroTag shapes ty variant
+          → AreThere values
+          → IsThere (aggregate own variant values)
+      aggregate_is_there ty own variant values is_own (shape, has_shape, is_zero) fields offset at
+            layout nans bytes has_layout encodes blank =
+          let (_, tagged) =
+            writes_aggregate own variant offset values shape it it
+              (shape_describes ty shape own has_shape is_own) (fields _ offset) at layout nans bytes
+              has_layout encodes blank in
+          (λ i _. same_at_once address it i,
+            encodes_alike program.declarations.target is_little Describes memory layout
+              (aggregate own variant values) _ _ tagged
+              λ i inside. loads_alike address (
+                zero_changes_nothing address _ _ (shapes.tag_of_variant shape variant) it
+                  (offset + i) is_zero (blank (offset + i) (omega only inside))))
+
+      mutual
+        zero_is_written : (constant : Constant) (value : Value)
+            → IsZero shapes constant
+            → value_of_constant program placement item.id static_context constant ≡ some value
+            → IsThere value
+        zero_is_written (Constant.scalar_constant ty bits) value is_zero found =
+            λ offset. writes_scalar ty bits offset it it value (inl (is_zero, refl)) found
+        zero_is_written (aggregate_constant ty variant fields) _ (tag, are_zero) found =
+            let (own, is_own, more) = bind_found (concrete static_context ty) _ found in
+            let (values, are_values, is_value) =
+              bind_found (values_of_constants program placement item.id static_context fields) _
+                more in
+            from_some IsThere is_value (
+              aggregate_is_there ty own variant values is_own tag
+                (zeros_are_written fields values are_zero are_values))
+        zero_is_written (repeat_constant ty count element) _ (tag, is_zero) found =
+            let (own, is_own, more) = bind_found (concrete static_context ty) _ found in
+            let (each, is_each, is_value) =
+              bind_found (value_of_constant program placement item.id static_context element) _
+                more in
+            from_some IsThere is_value (
+              aggregate_is_there ty own 0 _ is_own tag
+                (copies_are_there each count (zero_is_written element each is_zero is_each)))
+        zero_is_written _ _ never _ = absurd never
+
+        zeros_are_written : (fields : Constants) (values : Values)
+            → AreZero shapes fields
+            → values_of_constants program placement item.id static_context fields ≡ some values
+            → AreThere values
+        zeros_are_written no_constants _ _ found =
+            from_some AreThere found λ offsets offset. writes_none offsets offset it
+        zeros_are_written (next_constant first rest) _ (is_zero, are_zero) found =
+            let (value, is_value, more) =
+              bind_found (value_of_constant program placement item.id static_context first) _
+                found in
+            let (others, are_others, are_values) =
+              bind_found (values_of_constants program placement item.id static_context rest) _
+                more in
+            from_some AreThere are_values (
+              next_is_there value others (zero_is_written first value is_zero is_value)
+                (zeros_are_written rest others are_zero are_others))
+
+    mutual
+      pub writes_value : (it : Constant) (offset : ℕ) (before after : Written) (value : Value)
+          → WritesConstant shapes holder it offset before after
+          → value_of_constant program placement item.id static_context it ≡ some value
+          → AreToStatics after.references
+          → WritesValue value offset before after
+      writes_value (Constant.scalar_constant ty bits) offset before after value wrote found _ =
+          writes_scalar ty bits offset before after value wrote found
+      writes_value (aggregate_constant ty variant fields) offset before after value
+            (shape, untagged, has_shape, wrote, is_after) found are_own =
+          let (own, is_own, more) = bind_found (concrete static_context ty) _ found in
+          let (values, are_values, is_value) =
+            bind_found (values_of_constants program placement item.id static_context fields) _
+              more in
+          from_some (λ it. WritesValue it offset before after) is_value
+            (subst (WritesValue (aggregate own variant values) offset before) is_after (
+              writes_aggregate own variant offset values shape before untagged
+                (shape_describes ty shape own has_shape is_own)
+                (writes_values fields (shapes.offset shape variant) offset before untagged values
+                  wrote are_values
+                  (tagged_keeps shapes holder (offset + (shapes.tag shape).start)
+                    (shapes.tag shape).size (shapes.tag_of_variant shape variant) untagged after
+                    is_after are_own))))
+      writes_value (repeat_constant ty count element) offset before _ value (inl (is_zero, same))
+            found _ =
+          subst (WritesValue value offset before) same
+            (zero_is_written before (repeat_constant ty count element) value is_zero found offset)
+      writes_value (repeat_constant ty count element) offset before after _
+            (inr (shape, untagged, has_shape, wrote, is_after)) found are_own =
+          let (own, is_own, more) = bind_found (concrete static_context ty) _ found in
+          let (each, is_each, is_value) =
+            bind_found (value_of_constant program placement item.id static_context element) _
+              more in
+          let values = to_values (repeat count each) in
+          from_some (λ it. WritesValue it offset before after) is_value
+            (subst (WritesValue (aggregate own 0 values) offset before) is_after (
+              writes_aggregate own 0 offset values shape before untagged
+                (shape_describes ty shape own has_shape is_own)
+                (writes_copies (WritesConstant shapes holder element) each count
+                  (shapes.offset shape 0) offset before untagged
+                  (constant_keeps shapes holder element)
+                  (λ at old new one are. writes_value element at old new each one is_each are) wrote
+                  (tagged_keeps shapes holder (offset + (shapes.tag shape).start)
+                    (shapes.tag shape).size (shapes.tag_of_variant shape 0) untagged after is_after
+                    are_own))))
+      writes_value (static_constant id addend) offset before after value wrote found _ =
+          let (position, is_position, is_value) =
+            bind_found (position_of id program.statics) _ found in
+          from_some (λ it. WritesValue it offset before after) is_value
+            (writes_pointer (pointer_into position (placement.of_static id + addend))
+              (Symbol.Static id) addend offset before after wrote
+              (ap (λ n. n + addend) (is_there id)) (are_real id position is_position))
+      writes_value (table_constant _) _ _ _ _ (_, _, wrote) _ are_own =
+          absurd (subst⁻¹ (λ it. AreToStatics it.references) wrote are_own).0
+      writes_value (function_constant _ (_ ∷ _)) _ _ _ _ (_, _, wrote) _ are_own =
+          absurd (subst⁻¹ (λ it. AreToStatics it.references) wrote are_own).0
+      writes_value (function_constant _ []) _ _ _ _ wrote _ are_own =
+          absurd (subst⁻¹ (λ it. AreToStatics it.references) wrote are_own).0
+
+      writes_values :
+          (fields : Constants) (offsets : ℕ → Option ℕ) (offset : ℕ) (before after : Written)
+          (values : Values)
+          → WritesFields shapes holder fields offsets offset before after
+          → values_of_constants program placement item.id static_context fields ≡ some values
+          → AreToStatics after.references
+          → WritesValues values offsets offset before after
+      writes_values no_constants offsets offset before after _ same found _ =
+          from_some (λ it. WritesValues it offsets offset before after) found
+            (subst (WritesValues no_values offsets offset before) same
+              (writes_none offsets offset before))
+      writes_values (next_constant first rest) offsets offset before after _
+            (inner, middle, has_inner, wrote_first, wrote_rest) found are_own =
+          let (value, is_value, more) =
+            bind_found (value_of_constant program placement item.id static_context first) _ found in
+          let (others, are_others, are_values) =
+            bind_found (values_of_constants program placement item.id static_context rest) _ more in
+          from_some (λ it. WritesValues it offsets offset before after) are_values
+            (writes_next value others offsets offset inner before middle after has_inner
+              (writes_value first (offset + inner) before middle value wrote_first is_value (
+                constants_keep shapes holder rest (λ index. offsets (suc index)) offset middle after
+                  wrote_rest are_own))
+              (writes_values rest (λ index. offsets (suc index)) offset middle after others
+                wrote_rest are_others are_own))

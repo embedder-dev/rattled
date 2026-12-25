@@ -1,0 +1,320 @@
+-- The innermost context accesses a block and changes it: memory as a whole still holds together,
+-- and so do the pictures of the contexts that it has preempted.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Picture use Misses, covers, touches, writes_to
+from RattleBaremetalHandlers.Sharing.Pictured use
+    Accessed, accessed_nothing, accessed_range, plain_at
+from RattleBaremetalHandlers.Sharing.Recorded use
+    after_access, core_recorded, now_missed, still_missed, with_history
+from RattleBaremetalHandlers.Sharing.Replaced use replaced_each, same_shape
+from RattleBaremetalHandlers.Sharing.Scene use Core, Global, Latest
+from RattleBaremetalHandlers.Sharing.Secrets use not_touched, of_context
+from RattleFunction.Agreement use Encodes, has_byte, is_real
+from RattleFunction.Processor use Setting
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Access, History, Location, Message, collide, record_access
+from RattleMemory.Memory use Block, Memory, ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use
+    assigned_at, assigned_off, covers_parts, eqb_same, is_false, never_both, not_both, share_a_byte
+from RattleThreads.Proofs.Sharing.Blocks use
+    KeepsReal, Replaces, SameShape, block_at, block_past, encodes_grows, shape_has
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) (g : Global) where
+  -- An access is in the history, and has yet to change memory.
+  pub record Noted (me : ThreadId) (block : BlockId) (inside : ℕ → Bool) (is_write : Bool)
+      (old : List Access) (history : History) (touched : List Access) : Type 0 where
+    pub held : ThreadId → List Access
+    pub has_held : held me ≡ touched
+    pub same_held : (other : ThreadId) → ¬ (other ≡ me) → held other ≡ g.held other
+    pub core :
+        Core target setting Describes
+          (record g { known = with_history g.known history; held = held })
+    pub misses : (other missed : ThreadId) (address : ℕ)
+        → Misses g.known.history other missed address
+        → Misses history other missed address
+    pub taken : (address : ℕ)
+        → is_write ≡ true
+        → inside address ≡ true
+        → (other : ThreadId) → ¬ (other ≡ me)
+        → Misses history other block address × (touches (held other) block address ≡ false)
+    pub wrote : (address : ℕ)
+        → is_write ≡ true
+        → inside address ≡ true
+        → writes_to (held me) block address ≡ true
+    pub cleared : (location : Location) (first : Message) (address : ℕ)
+        → get_elem? (history.messages location) 0 ≡ some first
+        → is_write ≡ true
+        → inside address ≡ true
+        → covers location block address ≡ false
+    pub accessed : Accessed me block inside is_write g.known.history old history touched
+
+  mod _ (core : Core target setting Describes g) (me : ThreadId) where
+    pub noted_nothing : (block : BlockId)
+        → Noted me block (λ _. false) false (g.held me) g.known.history (g.held me)
+    noted_nothing block = record {
+      held = g.held;
+      has_held = refl;
+      same_held = λ _ _. refl;
+      core = record {
+        layout = core.layout;
+        encodes = core.encodes;
+        has_bytes = core.has_bytes;
+        has_image = core.has_image;
+        keeps = core.keeps;
+        latest = core.latest;
+        held_writable = core.held_writable;
+        apart = core.apart;
+        unborn = core.unborn;
+      };
+      misses = λ _ _ _ it. it;
+      taken = λ _ never. absurd (false≢true never);
+      wrote = λ _ never. absurd (false≢true never);
+      cleared = λ _ _ _ _ never. absurd (false≢true never);
+      accessed = accessed_nothing me block g.known.history (g.held me);
+    }
+
+    pub noted_range : {history : History} (block : BlockId) (part : Range) (is_write : Bool)
+        → (g.stacks me ≡ none → ⊥)
+        → record_access me (plain_at block part is_write) g.known.history ≡ done history
+        → ((address : ℕ)
+            → is_write ≡ true
+            → in_range part address ≡ true
+            → (block_at g.memory block).writable ≡ true)
+        → Noted me block
+            (in_range part)
+            is_write
+            (g.held me)
+            (after_access me (plain_at block part is_write) g.known.history)
+            (plain_at block part is_write ∷ g.held me)
+    noted_range block part is_write some_stack went writable =
+        let new = plain_at block part is_write in
+        let covering : (address : ℕ)
+            → in_range part address ≡ true
+            → covers new.location block address ≡ true =
+          λ address is_in. ap₂ ◌&&◌ (eqb_same {a = block} refl) is_in in
+        record {
+          held = assigned g.held me (new ∷ g.held me);
+          has_held = assigned_at g.held (new ∷ g.held me) refl;
+          same_held = λ other. assigned_off g.held (new ∷ g.held me);
+          core = core_recorded target setting Describes g me new core went refl writable some_stack;
+          misses = λ other missed address. still_missed me new g.known.history missed address other;
+          taken = λ address writes is_in other differs.
+              (now_missed me new g.known.history block address other differs
+                  (is_false _
+                    λ sees. absurd (omega only (core.keeps.bounded (of_context other) _ sees)))
+                  writes (covering address is_in),
+                ap (λ list. touches list block address)
+                    (assigned_off g.held (new ∷ g.held me) differs)
+                  ∙ not_touched core.keeps went block address (covering address is_in) other differs
+                      writes);
+          wrote = λ address writes is_in.
+              ap (λ list. writes_to list block address) (assigned_at g.held (new ∷ g.held me) refl)
+              ∙ ap (λ test. test || writes_to (g.held me) block address)
+                  (ap₂ ◌&&◌ writes (covering address is_in));
+          cleared = λ location first address found writes is_in. is_false _ λ covered.
+              let place = covers_parts location block address covered in
+              let clash : is_write && collide location new.location ≡ true =
+                ap₂ ◌&&◌ writes
+                  (share_a_byte location new.location address place.0 place.1 is_in) in
+              not_both refl (
+                sym (
+                  ap (λ test. get_elem? (cond test [] (g.known.history.messages location)) 0) clash)
+                ∙ found);
+          accessed = accessed_range me block part is_write g.known.history _ (g.held me) went;
+        }
+
+-- ## Memory as a whole
+
+pub latest_changed : (history : History) (memory after : Memory)
+    → length memory ≤ length after
+    → Latest history memory
+    → ((location : Location) (first : Message) (address : ℕ)
+        → get_elem? (history.messages location) 0 ≡ some first
+        → location.block < length memory
+        → in_range location.addresses address ≡ true
+        → (block_at after location.block).contents address
+          ≡ (block_at memory location.block).contents address)
+    → Latest history after
+latest_changed _ _ _ grows latest same location first found =
+    let old = latest location first found in
+    record {
+      is_block = omega only (old.is_block, grows);
+      inside = λ offset less.
+          old.inside offset less ∙ sym (same location first _ found old.is_block (grind only less));
+      outside = old.outside;
+    }
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  mod _ {g : Global} (core : Core target setting Describes g) (me : ThreadId) {block : BlockId}
+      {new : Block} {after : Memory} (replaces : Replaces g.memory block new after) where
+    -- A block changes only where context `me` holds a write.
+    pub core_rewritten :
+        SameShape (block_at g.memory block) new
+        → ((address : ℕ)
+            → (new.contents address ≡ (block_at g.memory block).contents address)
+              ⊎ ((writes_to (g.held me) block address ≡ true)
+                  × ((location : Location) (first : Message)
+                      → get_elem? (g.known.history.messages location) 0 ≡ some first
+                      → covers location block address ≡ false)))
+        → Core target setting Describes (record g { memory = after })
+    core_rewritten same changed =
+        let each_shape : (other : BlockId)
+            → SameShape (block_at g.memory other) (block_at after other) =
+          replaced_each replaces (λ other. SameShape (block_at g.memory other)) same
+            λ other _. same_shape (block_at g.memory other) in
+        let each_byte : (other : BlockId) (address : ℕ)
+            → ((block_at after other).contents address ≡ (block_at g.memory other).contents address)
+              ⊎ ((writes_to (g.held me) other address ≡ true)
+                  × ((location : Location) (first : Message)
+                      → get_elem? (g.known.history.messages location) 0 ≡ some first
+                      → covers location other address ≡ false)) =
+          replaced_each replaces
+            (λ other (it : Block).
+              (address : ℕ)
+              → (it.contents address ≡ (block_at g.memory other).contents address)
+                ⊎ ((writes_to (g.held me) other address ≡ true)
+                    × ((location : Location) (first : Message)
+                        → get_elem? (g.known.history.messages location) 0 ≡ some first
+                        → covers location other address ≡ false)))
+            changed λ _ _ _. inl refl in
+        let means =
+          encodes_grows {Old = Describes} {New = Describes} g.memory after (λ _ it. it)
+            λ other real.
+              (λ i.
+                is_real
+                  (record (block_at after other) { addresses = (each_shape other).addresses i }))
+              ∙ real in
+        record {
+          layout = core.layout;
+          encodes = λ other address has. elim (each_byte other address) [
+            | inr (wrote, _) ↦ inl (me, wrote)
+            | inl kept ↦
+                elim (core.encodes other address
+                  (sym (shape_has (each_shape other) address) ∙ has)) [
+                    | inl dirty ↦ inl dirty
+                    | inr clean ↦ inr (
+                        subst (λ it. Encodes Describes after it (g.ram address)) (sym kept)
+                          (means _ _ clean))
+                  ]
+          ];
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          keeps = core.keeps;
+          latest =
+              latest_changed g.known.history g.memory after replaces.grows core.latest
+                λ location first address found _ is_in. elim (each_byte location.block address) [
+                  | inl kept ↦ kept
+                  | inr (_, uncovered) ↦ absurd (
+                      never_both (ap₂ ◌&&◌ (eqb_same {a = location.block} refl) is_in)
+                        (uncovered location first found))
+                ];
+          held_writable = λ id other address wrote.
+              (each_shape other).writable ∙ core.held_writable id other address wrote;
+          apart = core.apart;
+          unborn = core.unborn;
+        }
+
+    -- A new block, all of which the context has written.
+    pub core_born :
+        length g.memory ≤ block
+        → ((address : ℕ) → has_byte address new ≡ true → writes_to (g.held me) block address ≡ true)
+        → new.writable ≡ true
+        → Core target setting Describes (record g { memory = after })
+    core_born is_fresh all_written writable =
+        let unknown = block_past g.memory block is_fresh in
+        let keeps_real : KeepsReal g.memory after =
+          replaced_each replaces
+            (λ other it. is_real (block_at g.memory other) ≡ true → is_real it ≡ true)
+            (λ real. absurd (false≢true (sym (ap is_real unknown) ∙ real))) λ _ _ real. real in
+        let means =
+          encodes_grows {Old = Describes} {New = Describes} g.memory after (λ _ it. it)
+            keeps_real in
+        record {
+          layout = core.layout;
+          encodes =
+              replaced_each replaces
+                (λ other it.
+                  (address : ℕ)
+                  → has_byte address it ≡ true
+                  → ((id : ThreadId) × (writes_to (g.held id) other address ≡ true))
+                    ⊎ Encodes Describes after (it.contents address) (g.ram address))
+                (λ address has. inl (me, all_written address has))
+                λ other _ address has. elim (core.encodes other address has) [
+                  | inl dirty ↦ inl dirty
+                  | inr clean ↦ inr (means _ _ clean)
+                ];
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          keeps = core.keeps;
+          latest =
+              latest_changed g.known.history g.memory after replaces.grows core.latest
+                λ location _ address _ is_block _.
+                  replaced_each replaces
+                    (λ other it.
+                      other < length g.memory
+                      → it.contents address ≡ (block_at g.memory other).contents address)
+                    (λ less. absurd (omega only (less, is_fresh))) (λ _ _ _. refl) location.block
+                    is_block;
+          held_writable = λ id.
+              replaced_each replaces
+                (λ other it.
+                  (address : ℕ) → writes_to (g.held id) other address ≡ true → it.writable ≡ true)
+                (λ _ _. writable) λ other _ address. core.held_writable id other address;
+          apart = core.apart;
+          unborn = core.unborn;
+        }
+
+    pub core_freed :
+        new ≡ record (block_at g.memory block) { live = false }
+        → Core target setting Describes (record g { memory = after })
+    core_freed is_new =
+        let means =
+          encodes_grows {Old = Describes} {New = Describes} g.memory after (λ _ it. it)
+            (replaced_each replaces
+              (λ other it. is_real (block_at g.memory other) ≡ true → is_real it ≡ true)
+              (λ real. ap is_real is_new ∙ real) λ _ _ real. real) in
+        record {
+          layout = core.layout;
+          encodes =
+              replaced_each replaces
+                (λ other it.
+                  (address : ℕ)
+                  → has_byte address it ≡ true
+                  → ((id : ThreadId) × (writes_to (g.held id) other address ≡ true))
+                    ⊎ Encodes Describes after (it.contents address) (g.ram address))
+                (λ address has. absurd (grind_qf only (sym (ap (has_byte address) is_new) ∙ has)))
+                λ other _ address has. elim (core.encodes other address has) [
+                  | inl dirty ↦ inl dirty
+                  | inr clean ↦ inr (means _ _ clean)
+                ];
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          keeps = core.keeps;
+          latest =
+              latest_changed g.known.history g.memory after replaces.grows core.latest
+                λ location _ address _ _ _.
+                  replaced_each replaces
+                    (λ other it. it.contents address ≡ (block_at g.memory other).contents address)
+                    (ap (λ (it : Block). it.contents address) is_new) (λ _ _. refl) location.block;
+          held_writable = λ id.
+              replaced_each replaces
+                (λ other it.
+                  (address : ℕ) → writes_to (g.held id) other address ≡ true → it.writable ≡ true)
+                (λ address wrote.
+                  ap (λ (it : Block). it.writable) is_new
+                  ∙ core.held_writable id block address wrote)
+                λ other _ address. core.held_writable id other address;
+          apart = core.apart;
+          unborn = core.unborn;
+        }

@@ -1,0 +1,49 @@
+use crate::functions::{TEXT, function};
+use link_baremetal_debug::{ARMV8M, Row, Rule, rows};
+
+fn row(address: u32, base_register: u8, base_offset: u32, fp: Rule, link: Rule) -> Row {
+    Row { address, base_register, base_offset, fp, link }
+}
+
+#[test]
+fn the_base_moves_to_fp_in_the_prologue_and_back_in_each_return() {
+    let f = function("f", TEXT, 2, 3, 1);
+    let (sp, fp, saved, link) = (13, 7, Rule::At(-8), Rule::At(-4));
+    let body = row(0, fp, 8, saved, link);
+    let first_leave = TEXT + 22 + 8;
+    let second_leave = first_leave + 28 + 12;
+    let mut expected = vec![
+        row(TEXT, sp, 4, Rule::Same, link),
+        row(TEXT + 8, sp, 8, Rule::Same, link),
+        row(TEXT + 12, sp, 8, saved, link),
+        Row { address: TEXT + 14, ..body },
+    ];
+    for leave in [first_leave, second_leave] {
+        expected.extend([
+            row(leave + 2, sp, 8, saved, link),
+            row(leave + 6, sp, 8, Rule::Same, link),
+            row(leave + 14, sp, 4, Rule::Same, link),
+            row(leave + 22, sp, 0, Rule::Same, Rule::In(12)),
+            Row { address: leave + 28, ..body },
+        ]);
+    }
+    assert_eq!(rows(&f, &ARMV8M), expected);
+}
+
+#[test]
+fn nothing_returns_from_the_outermost_function() {
+    let mut f = function("reset", TEXT, 1, 0, 1);
+    f.outermost = true;
+    let rows = rows(&f, &ARMV8M);
+    assert!(rows.iter().all(|row| row.link == Rule::Undefined));
+    assert_eq!((rows[0].base_register, rows[0].base_offset), (13, 4));
+}
+
+#[test]
+fn a_leaf_without_a_frame_keeps_its_entry_rule() {
+    let mut f = function("leaf", TEXT, 1, 0, 1);
+    f.ops.drain(..4);
+    f.address = f.ops[0].start;
+    let rows = rows(&f, &ARMV8M);
+    assert_eq!(rows[0], row(f.address, 13, 4, Rule::Same, Rule::At(-4)));
+}

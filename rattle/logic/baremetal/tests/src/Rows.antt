@@ -1,0 +1,77 @@
+-- The made-up GPIO as rows of a platform's table: register accesses as system calls.
+
+from Prim.Native.String use String
+from RattleBaremetal.Platform use faults_in, read_footprint, read_row, write_footprint, write_row
+from RattleBaremetalTests.Gpio use model, odr
+from RattleDenotation.Platform use Event, Exchange, replied, requested
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use int
+from Prim.Native.Nat use ℕ
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev call : String → List ℕ → ℤ → Exchange
+call name arguments result = record {
+  request = record { name = name; arguments = arguments; sent = [] };
+  received = [];
+  result = result;
+}
+
+abbrev asks : String → List ℕ → Event
+asks name arguments = requested 0 (record { name = name; arguments = arguments; sent = [] })
+
+abbrev wrote : ℕ → Event
+wrote value = replied 0 (call "device_write" [ odr, 4, value ] (pos 0))
+
+abbrev read : ℤ → Exchange
+read result = call "device_read" [ odr, 4 ] result
+
+reads_what_was_written : (read_row model).allows [ wrote 5 ] (read (pos 5)) ≡ true
+reads_what_was_written = refl
+
+not_stale : (read_row model).allows [ wrote 5 ] (read (pos 0)) ≡ false
+not_stale = refl
+
+-- Other events of the trace, such as a request, are not the device's.
+requests_are_not_accesses
+    : (read_row model).allows [ requested 0 (read (pos 0)).request, wrote 5 ] (read (pos 5)) ≡ true
+requests_are_not_accesses = refl
+
+-- A write that the model refuses leaves the device free to answer anything.
+after_a_refused_write : (read_row model).allows [ wrote 65536 ] (read (negsuc 6)) ≡ true
+after_a_refused_write = refl
+
+any_write_has_a_reply : (write_row model).allows [] (call "device_write" [ odr, 4, 1 ] (pos 0)) ≡ true
+any_write_has_a_reply = refl
+
+owned : read_footprint [ int u32 (pos odr), int u32 (pos 4) ]
+    ≡ some (record { arguments = [ odr, 4 ]; sent = []; filled = [] })
+owned = refl
+
+-- Any address has a footprint, so a crate's signature is the same on every chip. An access that
+-- no model owns faults through the claim instead.
+unowned : (read_footprint [ int u32 (pos 0), int u32 (pos 4) ]
+      ≡ some (record { arguments = [ 0, 4 ]; sent = []; filled = [] }))
+    × (faults_in model [ asks "device_read" [ 0, 4 ] ] ≡ true)
+    × (faults_in model [ asks "device_write" [ 0, 4, 1 ] ] ≡ true)
+    × (faults_in model [ asks "device_read" [ odr, 4 ] ] ≡ false)
+unowned = (refl, refl, refl, refl)
+
+-- The model owns ODR as a word, so a half-word access faults, though it has a footprint.
+half_word : faults_in model [ asks "device_read" [ odr, 2 ] ] ≡ true
+half_word = refl
+
+wrong_size : read_footprint [ int u32 (pos odr), int u32 (pos 3) ] ≡ none
+wrong_size = refl
+
+-- A `u64` takes two registers, so no row takes one, whatever its number.
+two_registers : (read_footprint [ int u64 (pos odr), int u32 (pos 4) ] ≡ none)
+    × (read_footprint [ int u32 (pos odr), int u64 (pos 4) ] ≡ none)
+    × (write_footprint [ int u32 (pos odr), int u32 (pos 4), int u64 (pos 1) ] ≡ none)
+two_registers = (refl, refl, refl)
+
+too_wide : write_footprint [ int u32 (pos odr), int u32 (pos 1), int u32 (pos 256) ] ≡ none
+too_wide = refl

@@ -1,0 +1,87 @@
+-- What a pin driver promises, in the two halves of `Acting`. `Pin::set_high` writes one value to
+-- BSRR, which is its exact event; it promises `set_high` on ODR, which is its abstract one. A
+-- client then knows what a later read of ODR gives, without naming BSRR.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Machine use possible, run_from-snoc
+from RattleHalModel.Acting use
+    Acts, All, all-map, all-map-of, possible-acts, reads-all
+from RattleStm32h5Model.Gpio use
+    bsrr, bsrr-acts, machine, model, odr, odr-read-keeps, odr-shows, set_reset
+from native.Bits use digit_laws, test_bit
+from native.Bool use eqb, ltb
+from std.Bool use true, ◌&&◌, ◌||◌
+from std.List use List, ◌++◌, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use subst, sym, ◌≡◌
+
+-- The pin's mask in BSRR: its set bit.
+abbrev pub high_mask : (pin : ℕ) → ℕ
+high_mask pin = 2 ^ pin
+
+-- The exact event of `set_high`.
+abbrev pub set_high-event : (port pin : ℕ) → DeviceEvent
+set_high-event port pin = device_write (bsrr port) 4 (high_mask pin)
+
+-- Its abstract one.
+abbrev pub set_high : (pin now : ℕ) → ℕ
+set_high pin now = set_reset now (high_mask pin)
+
+pub set_high-acts : (port pin : ℕ) → Acts (machine port) (set_high-event port pin) (set_high pin)
+set_high-acts port pin = bsrr-acts port (high_mask pin)
+
+-- The pin is high, and ODR's other bits below 16 are as they were.
+pub set_high-digit : (pin now i : ℕ) → pin < 16
+    → test_bit (set_high pin now) i ≡ (eqb i pin || (ltb i 16 && test_bit now i))
+set_high-digit pin now i small = simp digit_laws grind_qf
+
+pub set_high-high : (pin now : ℕ) → pin < 16 → test_bit (set_high pin now) pin ≡ true
+set_high-high pin now small = simp digit_laws grind_qf
+
+pub set_high-keeps : (pin now i : ℕ) → pin < 16 → i < 16 → i ≢ pin
+    → test_bit (set_high pin now) i ≡ test_bit now i
+set_high-keeps pin now i small below other = simp digit_laws grind_qf
+
+-- For the client. After `set_high`, a read of ODR shows the pin high, from any trace before it.
+pub high_after_set : (port pin : ℕ) → pin < 16 → (seen : List DeviceEvent) (value : ℕ)
+    → (model port).allows (seen ++ [ set_high-event port pin ]) (device_read (odr port) 4 value)
+      ≡ true
+    → test_bit value pin ≡ true
+high_after_set port pin small seen value allowed =
+    let P : ℕ → Type 0 = λ v. test_bit v pin ≡ true in
+    let after : All P (possible (machine port) (seen ++ [ set_high-event port pin ])) =
+        subst (All P)
+          (sym (possible-acts (machine port) (set_high-event port pin) (set_high pin)
+            (set_high-acts port pin) seen))
+          (all-map P (set_high pin) (λ now. set_high-high pin now small)
+            (possible (machine port) seen)) in
+    reads-all (machine port) (odr port) 4 (λ now. now) (odr-shows port) P
+      (possible (machine port) (seen ++ [ set_high-event port pin ])) after value allowed
+
+-- And a pin that it read before keeps its level.
+pub others_kept : (port pin i before : ℕ) → pin < 16 → i < 16 → i ≢ pin
+    → (seen : List DeviceEvent) (value : ℕ)
+    → (model port).allows
+        ((seen ++ [ device_read (odr port) 4 before ]) ++ [ set_high-event port pin ])
+        (device_read (odr port) 4 value)
+      ≡ true
+    → test_bit value i ≡ test_bit before i
+others_kept port pin i before small below other seen value allowed =
+    let read : List DeviceEvent = seen ++ [ device_read (odr port) 4 before ] in
+    let P : ℕ → Type 0 = λ v. test_bit v i ≡ test_bit before i in
+    let shown : All (λ now. now ≡ before) (possible (machine port) read) =
+        subst (All (λ now. now ≡ before))
+          (sym (run_from-snoc (machine port) (machine port).reset seen
+            (device_read (odr port) 4 before)))
+          (odr-read-keeps port before (possible (machine port) seen)) in
+    let after : All P (possible (machine port) (read ++ [ set_high-event port pin ])) =
+        subst (All P)
+          (sym (possible-acts (machine port) (set_high-event port pin) (set_high pin)
+            (set_high-acts port pin) read))
+          (all-map-of (λ now. now ≡ before) P (set_high pin)
+            (λ now same. subst (λ b. test_bit (set_high pin now) i ≡ test_bit b i) same
+              (set_high-keeps pin now i small below other))
+            (possible (machine port) read) shown) in
+    reads-all (machine port) (odr port) 4 (λ now. now) (odr-shows port) P
+      (possible (machine port) (read ++ [ set_high-event port pin ])) after value allowed

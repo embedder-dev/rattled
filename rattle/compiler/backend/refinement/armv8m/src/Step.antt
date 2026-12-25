@@ -1,0 +1,108 @@
+-- One instruction of a thread on the core, in the shapes that `RattleFunction.Processor` asks for.
+-- The instruction comes from the image's code. Its reads and writes must be within the rights, and
+-- those of an atomic access are within the access: a plain `ldr` or `str` is enough for one, since
+-- the program has one thread and an interrupt comes between two instructions, never within one.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use all_below
+from RattleCoreMachine.Plugin use Chip
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use decode
+from RattleThumb.Inst use Inst, cpsid, cpsie, msr_primask
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.State use Registers
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none, some
+from std.Path use ◌≡◌
+
+-- The image's bytes as `decode` reads them; a missing byte reads as 0 and `fetch` refuses it.
+unfoldable pub code_bytes : Image → ℕ → ℕ
+code_bytes image a = get_or (image.bytes a) 0
+
+-- The instruction at the program counter, if all its bytes are code.
+unfoldable pub fetch : Image → (at : ℕ) → Option (Inst × ℕ)
+fetch image at = fetched (decode (code_bytes image) at)
+  where
+    fetched : Option (Inst × ℕ) → Option (Inst × ℕ)
+    fetched none = none
+    fetched (some found) =
+        cond (all_below found.1 (λ i. in_range image.code (at + i))) (some found) none
+
+unfoldable pub all : (ℕ → Bool) → List ℕ → Bool
+all p [] = true
+all p (a ∷ rest) = p a && all p rest
+
+unfoldable pub permits : Rights → Effect → Bool
+permits rights e = all (may_read rights) e.reads && all (may_write rights) e.writes
+
+unfoldable pub applied : Rights → Option Effect → Option (Cpu Registers)
+applied rights none = none
+applied rights (some e) =
+    cond (permits rights e) (some (record { registers = e.registers; bytes = e.bytes })) none
+
+-- Whether an instruction leaves PRIMASK as it is. Compiled code has no other: only the routines
+-- `mask_interrupts` and `restore_interrupts` have.
+unfoldable pub is_calm : Inst → Bool
+is_calm cpsid = false
+is_calm cpsie = false
+is_calm (msr_primask _) = false
+is_calm _ = true
+
+-- Whether an instruction leaves PRIMASK set where it is set, as all of the start code's do, and
+-- those of `mask_interrupts`, which it calls.
+unfoldable pub never_unmasks : Inst → Bool
+never_unmasks cpsie = false
+never_unmasks (msr_primask _) = false
+never_unmasks _ = true
+
+abbrev pub any_inst : Inst → Bool
+any_inst _ = true
+
+-- `may` says which instructions the code may have at all.
+unfoldable pub run_fetched :
+    (may : Inst → Bool) → Rights → Cpu Registers → Option (Inst × ℕ) → Option (Cpu Registers)
+run_fetched may rights now none = none
+run_fetched may rights now (some found) =
+    cond (may found.0)
+      (applied rights (execute found.0 found.1 now.registers now.bytes)) none
+
+-- What the instruction at the program counter does, if it can run under the rights.
+unfoldable pub step_of : (may : Inst → Bool) → Image → Rights → Cpu Registers → Option (Cpu Registers)
+step_of may image rights now = run_fetched may rights now (fetch image now.registers.pc)
+
+abbrev pub step : Image → Rights → Cpu Registers → Option (Cpu Registers)
+step = step_of any_inst
+
+unfoldable pub program_counter : Registers → ℕ
+program_counter regs = regs.pc
+
+abbrev pub MayRunOf : (may : Inst → Bool) → Image → Rights → Cpu Registers → Type 0
+MayRunOf may image rights now = (after : Cpu Registers) × (step_of may image rights now ≡ some after)
+
+abbrev pub StepOf : (may : Inst → Bool) → Image → Rights → (before after : Cpu Registers) → Type 0
+StepOf may image rights before after = step_of may image rights before ≡ some after
+
+abbrev pub MayRun : Image → Rights → Cpu Registers → Type 0
+MayRun = MayRunOf any_inst
+
+abbrev pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+Step = StepOf any_inst
+
+abbrev pub chip_of : (may : Inst → Bool) → Chip
+chip_of may = record {
+  Registers = Registers;
+  program_counter = program_counter;
+  MayRun = MayRunOf may;
+  Step = StepOf may;
+}
+
+-- The core, without a calling convention.
+abbrev pub chip : Chip
+chip = chip_of any_inst
+
+-- The core as compiled code and the start code use it, which the Core Machine's plug-in gives.
+abbrev pub code_chip : Chip
+code_chip = chip_of is_calm

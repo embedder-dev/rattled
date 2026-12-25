@@ -4,45 +4,38 @@
 -- What adequacy proves gives the plain statement of `logic/guarantees`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
-from Prim.Native.String use String
-from RattleDenotation.Operations use
-    Invocation, Request, RequestAnswer, abort, await_reply, on_world
-from RattleDenotation.Platform use
-    Buffer, Event, Exchange, OpenCall, SystemCall, SystemRequest, calls_in, replied, requested
+from RattleDenotation.Operations use Request, RequestAnswer, await_reply, on_world
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, calls_in, replied
 from RattleDenotation.Program use Program
 from RattleGuarantees.Calls use calls_of, count
 from RattleGuarantees.Guarantee use
     Assumptions, Claim, IsCorrect, MayEndAs, Settles, main_call, may_block
+from RattleGuarantees.Handlers use Registers, beside_handlers
 from RattleGuarantees.Limit use KeepsWithin
 from RattleGuarantees.Proofs.Termination use fair_with_more
 from RattleIntegers.Integer use pos, ℤ
-from RattleLanguage.MemoryOp use load
 from RattleLanguage.Syntax use FunctionId, u8, user_abort
 from RattleLanguage.Target use Target, signed_word
 from RattleLanguage.Value use Value, fits, int
 from RattleMachine.Fairness use Run
 from RattleMachine.Machine use
-    Outcome, Starts, State, Step, Steps, aborted, calls_platform, ending, faulted, first_step,
-    halted, halts, has_returned, no_steps, pauses, performs, returned, running, schedules, start,
+    Outcome, Starts, State, Step, aborted, faulted, has_returned, performs, returned, schedules,
     stopped, trace_of
-from RattleMachine.Statics use initial_memory
 from RattleMachine.Thread use Thread, at_node
-from RattleMachine.World use
-    RequestChoice, World, fill_buffers, perform, perform_plain, send_buffers, start_call
-from RattleMemory.Memory use Memory
-from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMachine.World use RequestChoice, World, fill_buffers, perform
+from RattleMemory.Result use Result, assume, done, ◌>>=◌
 from RattleSep.Conclusion use
-    GoesQuiet, Guarantee, Guarantees, IsPermitted as Permits, may_hang, sets_back
+    AllowedIn, GoesQuiet, Guarantee, Guarantees, IsAllowed, IsPermitted as Permits, may_hang,
+    sets_back
 from RattleSep.Outside use usual_outside
-from RattleTrees.Node use op, ret
+from RattleSep.Proofs.Handlers use keeps_all, kept_calls, nothing_apart
+from RattleTrees.Node use op
 from RattleTriples.Fold use may_deadlock
-from RattleTriples.Outside use Outside, exited, is_setback, only_events, with_result
-from native.Bool use eqb
-from native.List use set
+from RattleTriples.Outside use Outside, exited, is_setback, with_result
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Logic use inl, ∥∥₁_map
+from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- A cooperative run is fair and quiet.
@@ -148,112 +141,19 @@ no_setback {program} g test covers
     not_counted g test program.declarations.target me w after request choice answer covers e
 no_setback _ _ _ _ = λ _. refl
 
--- ---- The trace before a request that stops the program was a state's trace too.
-
-abbrev but_last : List Event → List Event
-but_last [] = []
-but_last (first ∷ rest) = elim rest [ [] ↦ [] | _ ∷ _ ↦ first ∷ but_last rest ]
-
-without_last : (last : Event) (trace : List Event) → trace ≡ but_last (trace ++ [ last ])
-without_last _ [] = refl
-without_last _ [ _ ] = refl
-without_last last (first ∷ second ∷ rest) = λ i. first ∷ without_last last (second ∷ rest) i
-
-mod _ {κ} (Holds : List Event → Type κ) where
-  abbrev StoppedWell : State → Type κ
-  StoppedWell (halted stopped trace) = Holds (but_last trace)
-  StoppedWell _ = Unit {κ}
-
-  adds_one :
-      (target : Target) (me : ℕ) (found : Option SystemCall) (name : String) (operands : List Value)
-      (junk : ℕ → ℕ) (w : World)
-      → Holds w.trace
-      → IfDone (start_call target me found name operands junk w) λ it. Holds (but_last it.1.trace)
-  adds_one target me found name operands junk w before =
-      let Q : OpenCall × World → Type κ = λ it. Holds (but_last it.1.trace) in
-      past (required found) _ Q λ row.
-        let loading = λ (it : Buffer). perform_plain target me (load it.start it.size 1) tt in
-        past (loading (row.header operands) w) _ Q λ header.
-          past (loading (row.list header.0 operands) header.1) _ Q λ loaded.
-            past (required (row.footprint header.0 loaded.0 operands)) _ Q λ it.
-              past (send_buffers target me junk it.sent loaded.1) _ Q λ sent.
-                past (require (row.accepts sent.0)) _ Q λ _.
-                  subst Holds
-                    (without_last
-                      (requested me
-                        (record { name = name; arguments = it.arguments; sent = sent.0 }))
-                      w.trace)
-                    before
-
-  abbrev HaltsWell : List Event → Option Outcome → Type κ
-  HaltsWell trace (some outcome) = StoppedWell (halted outcome trace)
-  HaltsWell _ none = Unit {κ}
-
-  ending_is_no_stop :
-      (trace : List Event) (me : ℕ) (thread : Thread) → HaltsWell trace (ending me thread)
-  ending_is_no_stop trace me (at_node (ret value) []) =
-      elim (eqb me 0) as (λ b. HaltsWell trace (cond b (some (returned value)) none)) [
-        | true ↦ tt
-        | false ↦ tt
-      ]
-  ending_is_no_stop _ _ (at_node (op (inl (abort _)) _) _) = tt
-  ending_is_no_stop _ _ _ = tt
-
-  starts_well : (main : Invocation) (memory : Result Memory) (first : State)
-      → start main memory ≡ some first
-      → StoppedWell first
-  starts_well _ (done _) first e = subst StoppedWell (some-injective _ first e) tt
-  starts_well _ undefined first e = subst StoppedWell (some-injective _ first e) tt
-  starts_well _ impossible first e = absurd (none-ne-some first e)
-
-  step_stops_well : {program : Program} {before after : State}
-      → Step program before after
-      → Holds (trace_of before)
-      → StoppedWell before
-      → StoppedWell after
-  step_stops_well (pauses _) _ earlier = earlier
-  step_stops_well (schedules _ w me _ _ _ (halts thread _ e)) _ _ =
-      subst (HaltsWell w.trace) e (ending_is_no_stop w.trace me thread)
-  step_stops_well {program}
-        (schedules threads w me _ _ _ (calls_platform name operands next callers junk call after e))
-        before _ =
-      let waiting =
-        running (set threads me (at_node (op (inl (on_world (await_reply call))) next) callers))
-          after in
-      elim call.row.exits as (λ b. StoppedWell (cond b (halted stopped after.trace) waiting)) [
-        | true ↦
-            subst (λ (r : Result (OpenCall × World)). IfDone r λ it. Holds (but_last it.1.trace)) e
-              (adds_one program.declarations.target me (program.system_calls name) name operands
-                junk w before)
-        | false ↦ tt
-      ]
-  step_stops_well _ _ _ = tt
-
-  stops_well : {program : Program} {before after : State}
-      → Steps program before after
-      → ((state : State) → Steps program before state → Holds (trace_of state))
-      → StoppedWell before
-      → StoppedWell after
-  stops_well (no_steps _) _ earlier = earlier
-  stops_well (first_step step rest) each earlier =
-      stops_well rest (λ state later. each state (first_step step later))
-        (step_stops_well step (each _ (no_steps _)) earlier)
-
 -- ---- The statement
 
-abbrev pub IsAllowed {κ} : Guarantee {κ} → (trace : List Event) → Type κ
-IsAllowed g trace = g.Allowed (only_events (λ call. not (g.is_free call)) trace)
-
+-- It reads the part of the trace that the claim doesn't leave out.
 pub record Implies {κ μ ν} (g : Guarantee {κ}) (claim : Claim {μ, ν}) : Type (κ ⊔ μ ⊔ ν) where
-  pub always : (trace : List Event) → IsAllowed g trace → claim.always (calls_in trace)
+  pub always : (trace : List Event) → AllowedIn g trace → claim.always (calls_in trace)
   pub returns : (value : Value) (trace : List Event)
-      → IsAllowed g trace
+      → AllowedIn g trace
       → g.Final (with_result value) (calls_of trace)
       → (status : ℕ) × status < 256
         × (int u8 (pos status) ≡ value)
         × claim.ensures status (calls_in trace)
   pub exits : (status : ℕ) (earlier : List Event)
-      → IsAllowed g earlier
+      → AllowedIn g earlier
       → g.Final (exited status) (calls_of earlier)
       → claim.ensures (status % 256) (calls_in earlier)
   pub panics : g.fold.may_abort ≡ true → claim.may_panic ≡ true
@@ -264,24 +164,30 @@ pub record Implies {κ μ ν} (g : Guarantee {κ}) (claim : Claim {μ, ν}) : Ty
 
 mod _ {κ μ ν} (g : Guarantee {κ}) (claim : Claim {μ, ν}) (program : Program)
     (implies : Implies g claim) where
-  abbrev WasAllowed : List Event → Type κ
-  WasAllowed trace = ∥ IsAllowed g trace ∥₁
+  abbrev registers : Registers
+  registers = g.outside.registers
 
-  ends_well : (outcome : Outcome) (trace : List Event)
-      → StoppedWell WasAllowed (halted outcome trace)
-      → WasAllowed trace
+  -- The claim with what the handlers do beside it.
+  abbrev pub whole : Claim {μ, ν}
+  whole = beside_handlers registers claim
+
+  pub always_whole : (trace : List Event) → IsAllowed g trace → whole.always (calls_in trace)
+  always_whole trace (kept, is_kept, allowed) =
+      (calls_in kept, kept_calls registers trace kept is_kept, implies.always kept allowed)
+
+  pub ends_well : (outcome : Outcome) (trace : List Event)
       → Permits g outcome trace
-      → ∥ MayEndAs claim outcome trace ∥₁
-  ends_well (returned value) trace _ was final =
-      ∥∥₁_map was λ allowed. implies.returns value trace allowed final
-  ends_well stopped _ well _ (earlier, last, status, is_trace, is_exit, final) =
-      ∥∥₁_map (subst WasAllowed (sym (without_last last earlier ∙ ap but_last is_trace)) well)
-        λ allowed.
-          (earlier, last, status, is_trace, is_exit, implies.exits status earlier allowed final)
-  ends_well (aborted user_abort) _ _ was may =
-      ∥∥₁_map was λ _. record { lower = implies.panics may.lower }
-  ends_well (aborted _) _ _ was _ = ∥∥₁_map was λ _. tt
-  ends_well faulted _ _ _ never = absurd never.lower
+      → MayEndAs whole outcome trace
+  ends_well (returned value) trace (kept, is_kept, (allowed, final)) =
+      let (status, small, is_value, ensured) = implies.returns value kept allowed final in
+      (status, small, is_value, (calls_in kept, kept_calls registers trace kept is_kept, ensured))
+  ends_well stopped _
+        (earlier, last, status, is_trace, is_exit, (kept, is_kept, (allowed, final))) =
+      (earlier, last, status, is_trace, is_exit, (calls_in kept,
+        kept_calls registers earlier kept is_kept, implies.exits status kept allowed final))
+  ends_well (aborted user_abort) _ may = record { lower = implies.panics may.lower }
+  ends_well (aborted _) _ _ = tt
+  ends_well faulted _ never = absurd never.lower
 
   is_quiet : (it : Assumptions)
       → claim.total ≡ some it
@@ -294,24 +200,18 @@ mod _ {κ μ ν} (g : Guarantee {κ}) (claim : Claim {μ, ν}) (program : Progra
           no_setback g it.finitely_many total.1.setbacks (run.step k)
             (settles (suc k) (omega only late) ∙ sym (settles k late))
 
-  pub keeps_claim : (main : FunctionId) ⦃within : KeepsWithin program (main_call main) claim.limit⦄
+  pub keeps_whole : (main : FunctionId) ⦃within : KeepsWithin program (main_call main) claim.limit⦄
       → (first : State) × Starts program (main_call main) first
       → Guarantees program (main_call main) g
-      → IsCorrect program main claim
-  keeps_claim main ⦃within⦄ starts keeps = record {
+      → IsCorrect program main whole
+  keeps_whole main ⦃within⦄ starts keeps = record {
     starts = starts;
     keeps_limit = within;
     always = λ trace (first, last, begins, steps, is_trace).
         ∥∥₁_map ((keeps first begins).trace last steps)
-          λ allowed. implies.always trace (subst (IsAllowed g) is_trace allowed);
+          λ allowed. always_whole trace (subst (IsAllowed g) is_trace allowed);
     ends_well = λ outcome trace (first, begins, steps).
-        let kept = keeps first begins in
-        ∥∥₁_elim (kept.outcome outcome trace steps) ∥∥₁_prop (
-          ends_well outcome trace
-            (stops_well WasAllowed steps kept.trace (
-              starts_well WasAllowed (main_call main) (initial_memory program begins.0) first
-                begins.1))
-            (kept.trace _ steps));
+        ∥∥₁_map ((keeps first begins).outcome outcome trace steps) (ends_well outcome trace);
     terminates = λ assumed claimed run begins meets endless.
         let total = implies.terminates assumed claimed in
         let kept = keeps (run.state 0) begins in
@@ -336,4 +236,74 @@ mod _ {κ μ ν} (g : Guarantee {κ}) (claim : Claim {μ, ν}) (program : Progra
                   thread))
             run fair)
           (is_quiet assumed claimed run since settles) id;
+  }
+
+-- A program that declares no registers for its handlers keeps the claim itself.
+mod _ {κ μ} (claim : Claim {κ, μ}) (registers : Registers) (none_declared : registers ≡ []) where
+  pub still_always :
+      (trace : List Event) → (beside_handlers registers claim).always trace → claim.always trace
+  still_always = nothing_apart registers none_declared
+
+  pub still_ends : (outcome : Outcome) (trace : List Event)
+      → MayEndAs (beside_handlers registers claim) outcome trace
+      → MayEndAs claim outcome trace
+  still_ends (returned _) trace (status, small, is_value, ensured) =
+      (status, small, is_value, nothing_apart registers none_declared (calls_in trace) ensured)
+  still_ends stopped _ (earlier, last, status, is_trace, is_exit, ensured) = (earlier, last, status,
+      is_trace, is_exit, nothing_apart registers none_declared (calls_in earlier) ensured)
+  still_ends (aborted user_abort) _ may = may
+  still_ends (aborted _) _ _ = tt
+  still_ends faulted _ never = never
+
+mod _ {κ μ ν} (g : Guarantee {κ}) (claim : Claim {μ, ν}) (program : Program)
+    (implies : Implies g claim) (none_declared : g.outside.registers ≡ []) where
+  pub keeps_claim : (main : FunctionId) ⦃within : KeepsWithin program (main_call main) claim.limit⦄
+      → (first : State) × Starts program (main_call main) first
+      → Guarantees program (main_call main) g
+      → IsCorrect program main claim
+  keeps_claim main ⦃within⦄ starts keeps =
+      let it = keeps_whole g claim program implies main ⦃within = within⦄ starts keeps in
+      let registers = g.outside.registers in
+      record {
+        starts = it.starts;
+        keeps_limit = it.keeps_limit;
+        always = λ trace run.
+            ∥∥₁_map (it.always trace run)
+              (still_always claim registers none_declared (calls_in trace));
+        ends_well = λ outcome trace run.
+            ∥∥₁_map (it.ends_well outcome trace run)
+              (still_ends claim registers none_declared outcome trace);
+        terminates = it.terminates;
+        threads_return = it.threads_return;
+      }
+
+-- And without a handler that starts, a program keeps the claim whatever its handlers may access.
+mod _ {κ μ} {claim : Claim {κ, μ}} (registers : Registers) where
+  pub as_whole :
+      (trace : List Event) → claim.always trace → (beside_handlers registers claim).always trace
+  as_whole trace it = (trace, keeps_all registers trace, it)
+
+  ends_as_whole : (outcome : Outcome) (trace : List Event)
+      → MayEndAs claim outcome trace
+      → MayEndAs (beside_handlers registers claim) outcome trace
+  ends_as_whole (returned _) trace (status, small, is_value, ensured) =
+      (status, small, is_value, (calls_in trace, keeps_all registers (calls_in trace), ensured))
+  ends_as_whole stopped _ (earlier, last, status, is_trace, is_exit, ensured) = (earlier, last,
+      status, is_trace, is_exit, (calls_in earlier, keeps_all registers (calls_in earlier),
+      ensured))
+  ends_as_whole (aborted user_abort) _ may = may
+  ends_as_whole (aborted _) _ _ = tt
+  ends_as_whole faulted _ never = never
+
+  pub correct_as_whole : {program : Program} {main : FunctionId}
+      → IsCorrect program main claim
+      → IsCorrect program main (beside_handlers registers claim)
+  correct_as_whole it = record {
+    starts = it.starts;
+    keeps_limit = it.keeps_limit;
+    always = λ trace run. ∥∥₁_map (it.always trace run) (as_whole (calls_in trace));
+    ends_well =
+        λ outcome trace run. ∥∥₁_map (it.ends_well outcome trace run) (ends_as_whole outcome trace);
+    terminates = it.terminates;
+    threads_return = it.threads_return;
   }

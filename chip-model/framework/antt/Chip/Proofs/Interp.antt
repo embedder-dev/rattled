@@ -1,0 +1,256 @@
+-- `InterpreterExact`: the oracle's answers reproduce every way a tree can end, and nothing else.
+-- Twin of lean/Chip/Proofs/Interp.lean.
+use Chip.Base.Lts.{Lts, Reachable}
+use Chip.Config.Profile.{Policy-admits, Profile, allows}
+use Chip.Exec.Interp.{Action, answerRun, lateRun, next, run, runAll, settle}
+use Chip.Machine.Device.{Yields}
+use Chip.Machine.Machine.{Config, Label, Pending, Pending-clear, State, Step, machine, silent}
+use Chip.Machine.Request.{Barrier, CoreReq, CoreTree, DevReq, DevTree}
+use Chip.Machine.Tree.{ask, ret, stuck}
+use Chip.Theory.Theorems.{InterpreterExact}
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb, leb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌≡◌
+
+choice_code : (b : Bool) → not (eqb (cond b 1 0) 0) ≡ b
+choice_code true = refl
+choice_code false = refl
+
+cond_some : {A : Type 0} {x : Option A} {y : A} (c : Bool)
+    → cond c x none ≡ some y
+    → (c ≡ true) × (x ≡ some y)
+cond_some true h = (refl, h)
+cond_some false h = absurd (none-ne-some _ h)
+
+run_of_yields : {C E α : Type 0} {p : Profile C} {t : DevTree C E α} {es : List E} {a : α}
+    → Yields p t es a
+    → (o : List ℕ) × (run p t o ≡ some (es, a))
+unfolding run
+run_of_yields Yields.ret = ([], refl)
+run_of_yields (Yields.any {n = n} le rest) =
+    let r = run_of_yields rest in (n ∷ r.0, rw ((leb-eq-true_iff _ _).1 le, r.1) refl)
+run_of_yields (Yields.choice {b = b} ok rest) =
+    let r = run_of_yields rest in (cond b 1 0 ∷ r.0, rw (choice_code b, ok, r.1) refl)
+run_of_yields (Yields.emit rest) = let r = run_of_yields rest in (r.0, rw r.1 refl)
+
+pair_eq :
+    {A B : Type 0} {a a' : A} {b b' : B} → ◌≡◌ {A = A × B} (a, b) (a', b') → (a ≡ a') × (b ≡ b')
+pair_eq h = (ap (λ r. r.0) h, ap (λ r. r.1) h)
+
+emit_inv : {E α : Type 0} {e : E} {es : List E} {a : α} (x : Option (List E × α))
+    → ◌≡◌ {A = Option (List E × α)}
+        (elim x [ none ↦ none | some r ↦ some (e ∷ r.0, r.1) ])
+        (some (es, a))
+    → (es' : List E) × (x ≡ some (es', a)) × ((e ∷ es') ≡ es)
+emit_inv none h = absurd (none-ne-some _ h)
+emit_inv (some r) h =
+    let q = pair_eq (some-injective _ _ h) in (r.0, ap (λ y. some (r.0, y)) q.1, q.0)
+
+yields_of_run :
+    {C E α : Type 0} {p : Profile C} (t : DevTree C E α) (o : List ℕ) {es : List E} {a : α}
+    → run p t o ≡ some (es, a)
+    → Yields p t es a
+unfolding run
+yields_of_run {E = E} {α = α} {p = p} (ret b) o h =
+    subst (λ (r : List E × α). Yields p (ret b) r.0 r.1) (some-injective _ _ h) Yields.ret
+yields_of_run (stuck w) o h = absurd (none-ne-some _ h)
+yields_of_run (ask (DevReq.any bound) k) [] h = absurd (none-ne-some _ h)
+yields_of_run (ask (DevReq.any bound) k) (n ∷ o) h =
+    let c = cond_some (leb n bound) h in
+    Yields.any ((leb-eq-true_iff _ _).0 c.0) (yields_of_run (k n) o c.1)
+yields_of_run (ask (DevReq.choice c) k) [] h = absurd (none-ne-some _ h)
+yields_of_run {p = p} (ask (DevReq.choice c) k) (n ∷ o) h =
+    let x = cond_some (Policy-admits (p c) (not (eqb n 0))) h in
+    Yields.choice x.0 (yields_of_run (k (not (eqb n 0))) o x.1)
+yields_of_run {p = p} (ask (DevReq.emit e) k) o {a = a} h =
+    let i = emit_inv (run p (k tt) o) h in
+    subst (λ es. Yields p (ask (DevReq.emit e) k) es a) i.2
+      (Yields.emit (yields_of_run (k tt) o i.1))
+
+next_of_step : {C E P R S : Type 0} {cfg : Config C E P R S} {s t : State C R S} {l : Label E P}
+    → Step cfg s l t
+    → (a : Action P) × (next cfg s a ≡ some (l, t))
+unfolding next answerRun lateRun settle
+next_of_step (Step.start idle) = (Action.start, rw idle refl)
+next_of_step (Step.commit done) = (Action.commit, rw done refl)
+next_of_step (Step.any {n = n} asks le) =
+    (Action.answer [ n ], rw (asks, (leb-eq-true_iff _ _).1 le) refl)
+next_of_step (Step.choice {b = b} asks ok) =
+    (Action.answer [ cond b 1 0 ], rw (asks, choice_code b, ok) refl)
+next_of_step (Step.load asks clear answer) =
+    let r = run_of_yields answer in (Action.answer r.0, rw (asks, clear, r.1) refl)
+next_of_step (Step.store asks clear answer) =
+    let r = run_of_yields answer in (Action.answer r.0, rw (asks, clear, r.1) refl)
+next_of_step (Step.storeLate asks device late) = (Action.storeLate, rw (asks, device, late) refl)
+next_of_step (Step.dmb asks) = (Action.answer [], rw asks refl)
+next_of_step (Step.dsb asks empty) = (Action.answer [], rw (asks, empty) refl)
+next_of_step (Step.land oldest answer) =
+    let r = run_of_yields answer in (Action.land r.0, rw (oldest, r.1) refl)
+next_of_step (Step.unfence oldest) = (Action.unfence, rw oldest refl)
+next_of_step (Step.platform step) = let r = run_of_yields step in (Action.platform r.0, rw r.1 refl)
+next_of_step (Step.input {x = x} step) =
+    let r = run_of_yields step in (Action.input x r.0, rw r.1 refl)
+
+and_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+and_true true true h = (refl, refl)
+and_true true false h = absurd (false≢true h)
+and_true false b h = absurd (false≢true h)
+
+settle_inv :
+    {E P S X : Type 0} {f : List E → X → Label E P × S} {y : Label E P × S}
+    (x : Option (List E × X))
+    → settle x f ≡ some y
+    → (r : List E × X) × (x ≡ some r) × (f r.0 r.1 ≡ y)
+unfolding settle
+settle_inv none h = absurd (none-ne-some _ h)
+settle_inv (some r) h = (r, refl, some-injective _ _ h)
+
+-- A step before a reachable state.
+Reachable-cons :
+    {L σ : Type 0} {M : Lts L σ} {s u t : σ} {l : L} → M s l u → Reachable M u t → Reachable M s t
+Reachable-cons st Reachable.start = Reachable.step Reachable.start st
+Reachable-cons st (Reachable.step before st') = Reachable.step (Reachable-cons st before) st'
+
+mod _ {C E P R S : Type 0} {cfg : Config C E P R S} {s t : State C R S} {l : Label E P} where
+  fin : {l0 : Label E P} {t0 : State C R S}
+      → ◌≡◌ {A = Label E P × State C R S} (l0, t0) (l, t)
+      → Step cfg s l0 t0
+      → Step cfg s l t
+  fin h st = subst (λ (r : Label E P × State C R S). Step cfg s r.0 r.1) h st
+
+  fin' : {l0 : Label E P} {t0 : State C R S}
+      → ◌≡◌ {A = Option (Label E P × State C R S)} (some (l0, t0)) (some (l, t))
+      → Step cfg s l0 t0
+      → Step cfg s l t
+  fin' h st = fin (some-injective _ _ h) st
+
+  start_go : (r : Option (CoreTree C R))
+      → s.run ≡ r
+      → next cfg s Action.start ≡ some (l, t)
+      → Step cfg s l t
+  unfolding next
+  start_go none e h = fin' (simp e at h) (Step.start e)
+  start_go (some u) e h = absurd (none-ne-some _ (simp e at h))
+
+  commit_go : (r : Option (CoreTree C R))
+      → s.run ≡ r
+      → next cfg s Action.commit ≡ some (l, t)
+      → Step cfg s l t
+  unfolding next
+  commit_go (some (ret r)) e h = fin' (simp e at h) (Step.commit e)
+  commit_go _ e h = absurd (none-ne-some _ (simp e at h))
+
+  sync_go : {k : Unit → CoreTree C R} (q : List Pending)
+      → s.run ≡ some (ask (CoreReq.barrier Barrier.sync) k)
+      → s.queue ≡ q
+      → ◌≡◌ {A = Option (Label E P × State C R S)}
+          (elim q [ [] ↦ some (silent, record s { run = some (k tt) }) | _ ∷ _ ↦ none ])
+          (some (l, t))
+      → Step cfg s l t
+  sync_go [] e eq h = fin' h (Step.dsb e eq)
+  sync_go (_ ∷ _) e eq h = absurd (none-ne-some _ h)
+
+  answer_tree : (u : CoreTree C R) (o : List ℕ)
+      → s.run ≡ some u
+      → answerRun cfg s u o ≡ some (l, t)
+      → Step cfg s l t
+  unfolding answerRun
+  answer_tree (ask (CoreReq.any bound) k) (n ∷ o) e h =
+      let c = cond_some (leb n bound) h in fin' c.1 (Step.any e ((leb-eq-true_iff _ _).0 c.0))
+  answer_tree (ask (CoreReq.choice c) k) (n ∷ o) e h =
+      let x = cond_some (Policy-admits (cfg.profile c) (not (eqb n 0))) h in
+      fin' x.1 (Step.choice e x.0)
+  answer_tree (ask (CoreReq.load a z) k) o e h =
+      let c = cond_some (Pending-clear cfg.platform.block s.queue a) h in
+      let r = settle_inv (run cfg.profile (cfg.platform.load s.dev a z) o) c.1 in
+      fin r.2 (Step.load e c.0 (yields_of_run _ o r.1))
+  answer_tree (ask (CoreReq.store a z v) k) o e h =
+      let c = cond_some (Pending-clear cfg.platform.block s.queue a) h in
+      let r = settle_inv (run cfg.profile (cfg.platform.store s.dev a z v) o) c.1 in
+      fin r.2 (Step.store e c.0 (yields_of_run _ o r.1))
+  answer_tree (ask (CoreReq.barrier Barrier.memory) k) o e h = fin' h (Step.dmb e)
+  answer_tree (ask (CoreReq.barrier Barrier.sync) k) o e h = sync_go s.queue e refl h
+  answer_tree _ _ e h = absurd (none-ne-some _ h)
+
+  answer_go : (r : Option (CoreTree C R)) (o : List ℕ)
+      → s.run ≡ r
+      → next cfg s (Action.answer o) ≡ some (l, t)
+      → Step cfg s l t
+  unfolding next
+  answer_go none o e h = absurd (none-ne-some _ (simp e at h))
+  answer_go (some u) o e h = answer_tree u o e (simp e at h)
+
+  late_tree : (u : CoreTree C R) → s.run ≡ some u → lateRun cfg s u ≡ some (l, t) → Step cfg s l t
+  unfolding lateRun
+  late_tree (ask (CoreReq.store a z v) k) e h =
+      let c = cond_some (cfg.platform.device a && allows cfg.profile cfg.lateWrite) h in
+      let b = and_true _ _ c.0 in fin' c.1 (Step.storeLate e b.0 b.1)
+  late_tree _ e h = absurd (none-ne-some _ h)
+
+  late_go : (r : Option (CoreTree C R))
+      → s.run ≡ r
+      → next cfg s Action.storeLate ≡ some (l, t)
+      → Step cfg s l t
+  unfolding next
+  late_go none e h = absurd (none-ne-some _ (simp e at h))
+  late_go (some u) e h = late_tree u e (simp e at h)
+
+  land_go : (q : List Pending) (o : List ℕ)
+      → s.queue ≡ q
+      → next cfg s (Action.land o) ≡ some (l, t)
+      → Step cfg s l t
+  unfolding next
+  land_go (Pending.write a z v ∷ rest) o eq h =
+      let r = settle_inv (run cfg.profile (cfg.platform.store s.dev a z v) o) (simp eq at h) in
+      fin r.2 (Step.land eq (yields_of_run _ o r.1))
+  land_go _ o eq h = absurd (none-ne-some _ (simp eq at h))
+
+  unfence_go :
+      (q : List Pending) → s.queue ≡ q → next cfg s Action.unfence ≡ some (l, t) → Step cfg s l t
+  unfolding next
+  unfence_go (Pending.fence ∷ rest) eq h = fin' (simp eq at h) (Step.unfence eq)
+  unfence_go _ eq h = absurd (none-ne-some _ (simp eq at h))
+
+  step_of_next : (a : Action P) → next cfg s a ≡ some (l, t) → Step cfg s l t
+  unfolding next
+  step_of_next Action.start h = start_go s.run refl h
+  step_of_next Action.commit h = commit_go s.run refl h
+  step_of_next (Action.answer o) h = answer_go s.run o refl h
+  step_of_next Action.storeLate h = late_go s.run refl h
+  step_of_next (Action.land o) h = land_go s.queue o refl h
+  step_of_next Action.unfence h = unfence_go s.queue refl h
+  step_of_next (Action.platform o) h =
+      let r = settle_inv (run cfg.profile (cfg.platform.step s.dev) o) h in
+      fin r.2 (Step.platform (yields_of_run _ o r.1))
+  step_of_next (Action.input x o) h =
+      let r = settle_inv (run cfg.profile (cfg.platform.input s.dev x) o) h in
+      fin r.2 (Step.input (yields_of_run _ o r.1))
+
+runAll_go :
+    {C E P R S : Type 0} {cfg : Config C E P R S} {s u : State C R S} {a : Action P}
+    {rest : List (Action P)} (x : Option (Label E P × State C R S))
+    → next cfg s a ≡ x
+    → ◌≡◌ {A = Option (State C R S)}
+        (elim x [ none ↦ none | some r ↦ runAll cfg r.1 rest ])
+        (some u)
+    → ((v : State C R S) → runAll cfg v rest ≡ some u → Reachable (machine cfg) v u)
+    → Reachable (machine cfg) s u
+runAll_go none e h ih = absurd (none-ne-some _ h)
+runAll_go {a = a} (some r) e h ih = Reachable-cons (step_of_next a e) (ih r.1 h)
+
+-- The state that a list of actions ends in is reachable.
+pub reachable_of_runAll :
+    {C E P R S : Type 0} {cfg : Config C E P R S} {t : State C R S} (s : State C R S)
+    (acts : List (Action P))
+    → runAll cfg s acts ≡ some t
+    → Reachable (machine cfg) s t
+unfolding runAll
+reachable_of_runAll {cfg = cfg} s [] h =
+    subst (λ u. Reachable (machine cfg) s u) (some-injective _ _ h) Reachable.start
+reachable_of_runAll s (a ∷ rest) h = runAll_go _ refl h λ v q. reachable_of_runAll v rest q
+
+pub interpreterExact : InterpreterExact
+interpreterExact C E P R S cfg s t l = (next_of_step, step_of_next)

@@ -1,0 +1,456 @@
+-- A request that a device faults is in a trace before its reply is, and a claim about completed
+-- calls doesn't see it there. But a device's rows always have a reply, so each request that a
+-- program makes of one is an access that some run of it completes. So a program none of whose
+-- completed accesses faults asks for none that does (`never_faults`).
+from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌^◌
+from Prim.Native.String use String, compare
+from RattleBaremetal.Device use DeviceEvent, DeviceModel, device_read, device_write
+from RattleBaremetal.Io use devices_of
+from RattleBaremetal.Machine use either_false
+from RattleBaremetal.Platform use
+    access_faults, accesses_fault, device_events, device_view, empty_footprint, faults_from,
+    faults_in, in_one_register, is_word_or_less, read_footprint, read_row, request_faults,
+    write_footprint, write_row
+from RattleBaremetal.Proofs.Traces use IsAsked, after_request, asked, if_done, is_request
+from RattleBaremetal.Verified use chip_calls
+from RattleDenotation.Operations use Invocation, await_reply, on_world
+from RattleDenotation.Platform use
+    Event, Exchange, Footprint, OpenCall, SystemCall, SystemRequest, calls_in, map_refused, replied,
+    requested, spawn_refused
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, is_device_access, signed_word
+from RattleLanguage.Value use Value, fits, int, to_bits
+from RattleMachine.Machine use
+    MayHaveTrace, State, Step, StepBy, Steps, calls_platform, first_step, halted, is_asleep,
+    no_steps, performs, running, schedules, spawn_fails, start, stopped, trace_of
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from native.Bool use ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- ---- Traces
+
+neither : {a b : Bool} → a ≡ false → b ≡ false → (a || b) ≡ false
+neither one two = rw (one, two) refl
+
+mod _ (model : DeviceModel) where
+  pub with_request :
+      (seen : List DeviceEvent) (trace : List Event) (me : ThreadId) (it : SystemRequest)
+      → faults_from model seen trace ≡ false
+      → request_faults model (seen ++ device_view trace) it ≡ false
+      → faults_from model seen (trace ++ [ requested me it ]) ≡ false
+  with_request seen [] me it _ fine =
+      neither (subst (λ s. request_faults model s it ≡ false) (append-nil seen) fine) refl
+  with_request seen (requested _ asked ∷ rest) me it clear fine =
+      let both =
+        either_false (request_faults model seen asked) (faults_from model seen rest) clear in
+      neither both.0 (with_request seen rest me it both.1 fine)
+  with_request seen (replied _ call ∷ rest) me it clear fine =
+      with_request (seen ++ device_events call) rest me it clear (
+        subst (λ s. request_faults model s it ≡ false)
+          (sym (append_assoc seen (device_events call) (device_view rest))) fine)
+  with_request seen (map_refused _ ∷ rest) me it clear fine =
+      with_request seen rest me it clear fine
+  with_request seen (spawn_refused _ ∷ rest) me it clear fine =
+      with_request seen rest me it clear fine
+
+  pub with_other : (seen : List DeviceEvent) (trace : List Event) (event : Event)
+      → is_request event ≡ false
+      → faults_from model seen trace ≡ false
+      → faults_from model seen (trace ++ [ event ]) ≡ false
+  with_other seen [] (requested _ _) other _ = absurd (false≢true (sym other))
+  with_other seen [] (replied _ _) _ _ = refl
+  with_other seen [] (map_refused _) _ _ = refl
+  with_other seen [] (spawn_refused _) _ _ = refl
+  with_other seen (requested _ asked ∷ rest) event other clear =
+      let both =
+        either_false (request_faults model seen asked) (faults_from model seen rest) clear in
+      neither both.0 (with_other seen rest event other both.1)
+  with_other seen (replied _ call ∷ rest) event other clear =
+      with_other (seen ++ device_events call) rest event other clear
+  with_other seen (map_refused _ ∷ rest) event other clear = with_other seen rest event other clear
+  with_other seen (spawn_refused _ ∷ rest) event other clear =
+      with_other seen rest event other clear
+
+  -- When a trace ends with an access and none of its accesses faults, that one doesn't.
+  last_access : (seen events : List DeviceEvent) (event : DeviceEvent)
+      → accesses_fault model seen (events ++ [ event ]) ≡ false
+      → access_faults model (seen ++ events) event ≡ false
+  last_access seen [] event clear =
+      subst (λ s. access_faults model s event ≡ false) (sym (append-nil seen))
+        (either_false (access_faults model seen event) false clear).0
+  last_access seen (first ∷ rest) event clear =
+      subst (λ s. access_faults model s event ≡ false) (append_assoc seen [ first ] rest)
+        (last_access (seen ++ [ first ]) rest event
+          (either_false (access_faults model seen first) _ clear).1)
+
+  pub of_calls_in : (seen : List DeviceEvent) (trace : List Event)
+      → faults_from model seen (calls_in trace) ≡ faults_from model seen trace
+  of_calls_in seen [] = refl
+  of_calls_in seen (requested _ it ∷ rest) =
+      ap (λ b. request_faults model seen it || b) (of_calls_in seen rest)
+  of_calls_in seen (replied _ call ∷ rest) = of_calls_in (seen ++ device_events call) rest
+  of_calls_in seen (map_refused _ ∷ rest) = of_calls_in seen rest
+  of_calls_in seen (spawn_refused _ ∷ rest) = of_calls_in seen rest
+
+pub view_of_calls_in : (trace : List Event) → device_view (calls_in trace) ≡ device_view trace
+view_of_calls_in [] = refl
+view_of_calls_in (requested _ _ ∷ rest) = view_of_calls_in rest
+view_of_calls_in (replied _ call ∷ rest) =
+    ap (λ (events : List DeviceEvent). device_events call ++ events) (view_of_calls_in rest)
+view_of_calls_in (map_refused _ ∷ rest) = view_of_calls_in rest
+view_of_calls_in (spawn_refused _ ∷ rest) = view_of_calls_in rest
+
+-- What `io` clauses speak of is what the devices see.
+pub view_of_calls : (trace : List Event) → device_view trace ≡ devices_of (calls_of trace)
+view_of_calls [] = refl
+view_of_calls (requested _ _ ∷ rest) = view_of_calls rest
+view_of_calls (replied _ call ∷ rest) =
+    ap (λ (events : List DeviceEvent). device_events call ++ events) (view_of_calls rest)
+view_of_calls (map_refused _ ∷ rest) = view_of_calls rest
+view_of_calls (spawn_refused _ ∷ rest) = view_of_calls rest
+
+-- What the devices have seen once a call has its reply.
+view_after : (trace : List Event) (me : ThreadId) (it : SystemRequest) (call : Exchange)
+    → device_view ((trace ++ [ requested me it ]) ++ [ replied me call ])
+      ≡ device_view trace ++ device_events call
+view_after [] me it call = append-nil (device_events call)
+view_after (requested _ _ ∷ rest) me it call = view_after rest me it call
+view_after (replied _ earlier ∷ rest) me it call =
+    ap (λ (events : List DeviceEvent). device_events earlier ++ events) (view_after rest me it call)
+    ∙ sym (append_assoc (device_events earlier) (device_view rest) (device_events call))
+view_after (map_refused _ ∷ rest) me it call = view_after rest me it call
+view_after (spawn_refused _ ∷ rest) me it call = view_after rest me it call
+
+-- ---- A call of a device
+
+same_by : (order : Ordering)
+    → elim order as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+    → order ≡ Ordering.eq
+same_by Ordering.eq _ = refl
+same_by Ordering.lt clash = absurd (false≢true clash)
+same_by Ordering.gt clash = absurd (false≢true clash)
+
+device_name : (name : String)
+    → is_device_access name ≡ true
+    → ("device_read" ≡ name) ⊎ ("device_write" ≡ name)
+device_name name = by_order (compare "device_read" name) refl
+  where
+    by_order : (order : Ordering)
+        → compare "device_read" name ≡ order
+        → elim order as (λ _. Bool) [
+          | Ordering.eq ↦ true
+          | _ ↦ elim (compare "device_write" name) as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ]
+        ]
+          ≡ true
+        → ("device_read" ≡ name) ⊎ ("device_write" ≡ name)
+    by_order Ordering.eq is _ = inl (path_by_compare "device_read" name is)
+    by_order Ordering.lt _ it = inr (path_by_compare "device_write" name (same_by _ it))
+    by_order Ordering.gt _ it = inr (path_by_compare "device_write" name (same_by _ it))
+
+-- What a device's footprint is: the numbers of one access, and no buffers.
+IsBare : (IsShape : List ℕ → Type 0) → Option Footprint → Type 0
+IsBare _ none = Unit {0}
+IsBare IsShape (some it) = IsShape it.arguments × (it.filled ≡ [])
+
+abbrev IsRead : List ℕ → Type 0
+IsRead arguments = (address size : ℕ) × (arguments ≡ [ address, size ])
+
+abbrev IsWrite : List ℕ → Type 0
+IsWrite arguments = (address size value : ℕ) × (arguments ≡ [ address, size, value ])
+
+bare_if : (IsShape : List ℕ → Type 0) (b : Bool) (arguments : List ℕ)
+    → IsShape arguments
+    → IsBare IsShape (cond b (empty_footprint arguments) none)
+unfolding IsBare
+bare_if _ true _ shape = (shape, refl)
+bare_if _ false _ _ = tt
+
+read_is_bare : (operands : List Value) → IsBare IsRead (read_footprint operands)
+unfolding IsBare
+read_is_bare [ int ty (pos address), int ty' (pos size) ] =
+    bare_if IsRead (in_one_register ty && in_one_register ty' && is_word_or_less size) _
+      (address, size, refl)
+read_is_bare _ = tt
+
+write_is_bare : (operands : List Value) → IsBare IsWrite (write_footprint operands)
+unfolding IsBare
+write_is_bare [ int ty (pos address), int ty' (pos size), int ty'' (pos value) ] =
+    bare_if IsWrite
+      (in_one_register ty
+        && in_one_register ty'
+        && in_one_register ty''
+        && is_word_or_less size
+        && ltb value (256 ^ size))
+      _ (address, size, value, refl)
+write_is_bare _ = tt
+
+bare_of : {IsShape : List ℕ → Type 0} {it : Option Footprint} {footprint : Footprint}
+    → IsBare IsShape it
+    → it ≡ some footprint
+    → IsShape footprint.arguments × (footprint.filled ≡ [])
+unfolding IsBare
+bare_of {it = none} _ is = absurd (none-ne-some _ is)
+bare_of {IsShape} {it = some _} bare is =
+    subst (λ (f : Footprint). IsShape f.arguments × (f.filled ≡ [])) (some-injective _ _ is) bare
+
+-- A device's row has no buffer to fill and lets the program go on. Its call is one access, which
+-- faults when its request does.
+record IsAccess (model : DeviceModel) (it : OpenCall) : Type 0 where
+  nothing : it.filled ≡ []
+  goes_on : it.row.exits ≡ false
+  event : ℤ → DeviceEvent
+  is_event : (result : ℤ)
+      → device_events (record { request = it.request; received = []; result = result })
+        ≡ [ event result ]
+  no_fault : (seen : List DeviceEvent) (result : ℤ)
+      → access_faults model seen (event result) ≡ false
+      → request_faults model seen it.request ≡ false
+
+device_access :
+    (model : DeviceModel) (me : ThreadId) (name : String) (operands : List Value)
+    (before after : World) (it : OpenCall)
+    → is_device_access name ≡ true
+    → IsAsked me (chip_calls model name) name operands before it after
+    → IsAccess model it
+device_access model me name operands before after it device asked = elim (device_name name device) [
+  | inl is ↦ reads is
+  | inr is ↦ writes is
+]
+  where
+    by_row : (IsShape : List ℕ → Type 0) (row : SystemCall)
+        → some row ≡ some it.row
+        → ((header list : Bytes) → IsBare IsShape (row.footprint header list operands))
+        → IsShape it.request.arguments × (it.filled ≡ [])
+    by_row IsShape row is bare =
+        let given =
+          bare_of
+            (subst
+              (λ (r : SystemCall). IsBare IsShape (r.footprint asked.header asked.list operands))
+              (some-injective _ _ is) (bare asked.header asked.list))
+            asked.has_it in
+        (subst IsShape (sym asked.arguments) given.0, asked.filled ∙ given.1)
+
+    reads : "device_read" ≡ name → IsAccess model it
+    reads is =
+        let found = subst (λ n. chip_calls model n ≡ some it.row) (sym is) asked.its_row in
+        let ((address, size, arguments), nothing) =
+          by_row IsRead (read_row model) found λ _ _. read_is_bare operands in
+        let named = asked.its_name ∙ sym is in
+        record {
+          nothing = nothing;
+          goes_on = subst (λ (r : SystemCall). r.exits ≡ false) (some-injective _ _ found) refl;
+          event = λ result. device_read address size (to_bits i32 result);
+          is_event = λ result. rw (named, arguments) refl;
+          no_fault = λ seen result clear. rw (named, arguments) (neither clear refl);
+        }
+
+    writes : "device_write" ≡ name → IsAccess model it
+    writes is =
+        let found = subst (λ n. chip_calls model n ≡ some it.row) (sym is) asked.its_row in
+        let ((address, size, value, arguments), nothing) =
+          by_row IsWrite (write_row model) found λ _ _. write_is_bare operands in
+        let named = asked.its_name ∙ sym is in
+        record {
+          nothing = nothing;
+          goes_on = subst (λ (r : SystemCall). r.exits ≡ false) (some-injective _ _ found) refl;
+          event = λ _. device_write address size value;
+          is_event = λ _. rw (named, arguments) refl;
+          no_fault = λ seen _ clear. rw (named, arguments) clear;
+        }
+
+fits_a_word : (target : Target) (size : PointerSize) (result : ℤ)
+    → fits i32 result ≡ true
+    → fits (signed_word (record target { pointer_size = size })) result ≡ true
+fits_a_word _ bits32 _ small = small
+fits_a_word _ bits64 (pos n) small = grind_qf only small
+fits_a_word _ bits64 (negsuc n) small = grind_qf only small
+
+both : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+both one two = rw (one, two) refl
+
+-- The reply that its row can always give.
+abbrev reply_to : OpenCall → List Event → Exchange
+reply_to it trace = record {
+  request = it.request;
+  received = [];
+  result = (it.row.can_answer trace it.request).0;
+}
+
+can_reply : (target : Target) (me : ThreadId) (it : OpenCall) (w : World)
+    → it.filled ≡ []
+    → perform target me (await_reply it) ([], (it.row.can_answer w.trace it.request).0) w
+      ≡ done ((it.row.can_answer w.trace it.request).0,
+          record w { trace = w.trace ++ [ replied me (reply_to it w.trace) ] })
+can_reply target me it w nothing =
+    let given = it.row.can_answer w.trace it.request in
+    rw nothing (rw (both (fits_a_word target target.pointer_size given.0 given.1) given.2) refl)
+
+-- ---- Steps
+
+-- Thread `me` waits for a reply after its request, and gets it in one step.
+pub record IsReplied (program : Program) (me : ThreadId) (before : List Event) (after last : State)
+    : Type 0 where
+  pub threads : List Thread
+  pub world : World
+  pub thread : Thread
+  pub request : SystemRequest
+  pub is_after : after ≡ running threads world
+  pub found : get_elem? threads me ≡ some thread
+  pub awake : is_asleep world me ≡ false
+  pub its_trace : world.trace ≡ before ++ [ requested me request ]
+  pub step : StepBy program threads world me thread last
+
+is_set : (threads : List Thread) (me : ℕ) (new : Thread) {it : Thread}
+    → get_elem? threads me ≡ some it
+    → get_elem? (set threads me new) me ≡ some new
+is_set [] _ _ found = absurd (none-ne-some _ found)
+is_set (first ∷ rest) zero new found = refl
+is_set (first ∷ rest) (suc me) new found = is_set rest me new found
+
+mod _ (model : DeviceModel) (program : Program)
+    (rows : (name : String) → program.system_calls name ≡ chip_calls model name) where
+  -- A step from a trace that asked for no access that faults leads to another one, when no
+  -- completed access of a run through it faults.
+  pub step_clear :
+      {threads : List Thread} {w : World} {me : ThreadId} {thread : Thread} {after : State}
+      → get_elem? threads me ≡ some thread
+      → is_asleep w me ≡ false
+      → StepBy program threads w me thread after
+      → ((last : State)
+          → IsReplied program me w.trace after last
+          → accesses_fault model [] (device_view (trace_of last)) ≡ false)
+      → faults_from model [] w.trace ≡ false
+      → faults_from model [] (trace_of after) ≡ false
+  step_clear {w = w} {me = me} _ _ (performs request _ _ choice answer after e) _ old =
+      if_done (λ it. faults_from model [] it.1.trace ≡ false) _
+        (after_request (λ trace. faults_from model [] trace ≡ false) program.declarations.target me
+          (λ trace event other _. with_other model [] trace event other) w old request choice)
+        e
+  step_clear {threads} {w} {me} found awake
+        (calls_platform name operands next callers junk call later e) said old =
+      let target = program.declarations.target in
+      let asked =
+        if_done (λ it. IsAsked me (chip_calls model name) name operands w it.0 it.1) _
+          (asked target me junk (chip_calls model name) name operands w)
+          (subst (λ calls. start_call target me calls name operands junk w ≡ done (call, later))
+            (rows name) e) in
+      let clear =
+        subst (λ t. faults_from model [] t ≡ false) (sym asked.trace)
+          (with_request model [] w.trace me call.request old
+            (fine asked (is_device_access name) refl)) in
+      elim call.row.exits
+        as (λ b.
+          faults_from model [] (
+            trace_of (cond b (halted stopped later.trace) (running (set threads me waiting) later)))
+          ≡ false) [ true ↦ clear | false ↦ clear ]
+    where
+      waiting : Thread
+      waiting = at_node (op (inl (on_world (await_reply call))) next) callers
+
+      answer : Exchange
+      answer = reply_to call later.trace
+
+      after_reply : World
+      after_reply = record later { trace = later.trace ++ [ replied me answer ] }
+
+      fine :
+          IsAsked me (chip_calls model name) name operands w call later
+          → (device : Bool) → is_device_access name ≡ device
+          → request_faults model (device_view w.trace) call.request ≡ false
+      fine asked false is = rw (asked.its_name, is) refl
+      fine asked true is =
+          let access = device_access model me name operands w later call is asked in
+          let last =
+            running (set (set threads me waiting) me (at_node (root (next answer.result)) callers))
+              after_reply in
+          access.no_fault (device_view w.trace) answer.result (
+            last_access model [] (device_view w.trace) (access.event answer.result) (
+              subst (λ events. accesses_fault model [] events ≡ false)
+                (ap (λ (t : List Event). device_view (t ++ [ replied me answer ])) asked.trace
+                  ∙ view_after w.trace me call.request answer
+                  ∙ ap (λ (events : List DeviceEvent). device_view w.trace ++ events)
+                      (access.is_event answer.result))
+                (said last (record {
+                  threads = set threads me waiting;
+                  world = later;
+                  thread = waiting;
+                  request = call.request;
+                  is_after = rw access.goes_on refl;
+                  found = is_set threads me waiting found;
+                  awake = rw asked.sleepers awake;
+                  its_trace = asked.trace;
+                  step =
+                      performs (await_reply call) next callers ([], answer.result) answer.result
+                        after_reply
+                        (can_reply program.declarations.target me call later access.nothing);
+                }))))
+  step_clear {w = w} _ _ (spawn_fails {stack_size} _ _ _) _ old =
+      with_other model [] w.trace (spawn_refused stack_size) refl old
+  step_clear _ _ _ _ old = old
+
+  pub first_clear : (main : Invocation) (memory : Result Memory) (first : State)
+      → start main memory ≡ some first
+      → faults_from model [] (trace_of first) ≡ false
+  first_clear _ (done _) first e =
+      subst (λ s. faults_from model [] (trace_of s) ≡ false) (some-injective _ first e) refl
+  first_clear _ undefined first e =
+      subst (λ s. faults_from model [] (trace_of s) ≡ false) (some-injective _ first e) refl
+  first_clear _ impossible first e = absurd (none-ne-some first e)
+
+  steps_clear : {before after : State}
+      → Steps program before after
+      → ((last : State)
+          → Steps program before last
+          → accesses_fault model [] (device_view (trace_of last)) ≡ false)
+      → faults_from model [] (trace_of before) ≡ false
+      → faults_from model [] (trace_of after) ≡ false
+  steps_clear (no_steps _) _ old = old
+  steps_clear (first_step step rest) said old =
+      steps_clear rest (λ last more. said last (first_step step more)) (by_step step said old)
+    where
+      by_step : {before after : State}
+          → Step program before after
+          → ((last : State)
+              → Steps program before last
+              → accesses_fault model [] (device_view (trace_of last)) ≡ false)
+          → faults_from model [] (trace_of before) ≡ false
+          → faults_from model [] (trace_of after) ≡ false
+      by_step (schedules threads w me thread {after} found awake step) said old =
+          step_clear found awake step
+            (λ last it. said last (
+              first_step (schedules threads w me thread found awake step) (
+                subst (λ s. Steps program s last) (sym it.is_after)
+                  (first_step (schedules it.threads it.world me it.thread it.found it.awake it.step)
+                    (no_steps last)))))
+            old
+      by_step _ _ old = old
+
+  -- So when no trace of a program has a completed access that faults, none asks for one either.
+  pub never_faults : (main : Invocation)
+      → ((trace : List Event)
+          → MayHaveTrace program main trace
+          → accesses_fault model [] (device_view trace) ≡ false)
+      → (trace : List Event) → MayHaveTrace program main trace
+      → faults_in model (calls_in trace) ≡ false
+  never_faults main said trace (first, last, starts, steps, is) =
+      of_calls_in model [] trace
+      ∙ subst (λ t. faults_from model [] t ≡ false) is
+          (steps_clear steps
+            (λ later more. said (trace_of later) (first, later, starts, more, refl))
+            (first_clear main (initial_memory program starts.0) first starts.1))

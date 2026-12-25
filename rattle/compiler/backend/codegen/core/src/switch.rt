@@ -1,0 +1,219 @@
+//! A switch: the keys' branches, then each arm's body, then the default's.
+
+ghost { from Rattle.cm_backend.specs.Emits use Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Labels use IsMade };
+ghost { from Rattle.cm_backend.specs.Meaning use scalar_from };
+ghost { from Rattle.cm_backend.specs.Switch use KeysLead };
+ghost { from RattleCoreRefinement.Statement use KeyBranches };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from Rattle.cm_backend.specs.Emits use Agrees, Writes };
+ghost { from Rattle.cm_backend.specs.Labels use is_among, open_labels };
+ghost {
+  from Rattle.cm_backend.specs.Statements use
+    CanJump, CountsStatement, StatementPiece, nesting_of
+};
+ghost { from Rattle.cm_backend.specs.Switch use CountsArms, arm_count, labels_down, labels_from };
+ghost { from RattleCoreRefinement.Fragments use Nothing };
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { from RattleCoreRefinement.Codegen use operand_repr };
+ghost { from RattleCoreRefinement.Frame use Plan, scalar_repr };
+ghost { from RattleCoreRefinement.Statement use ArmsCode, Dispatch };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { from native.List use length };
+ghost { from RattleCoreMachine.Plugin use Plugin };
+ghost { from std.List use List as Items, ◌++◌, ◌∷◌ };
+
+use crate::codegen::Codegen;
+use crate::frame::Scalar;
+use crate::listing::{Condition, Label, Op, Register, Unbound};
+use crate::statement::Nesting;
+use crate::refusal::Refusal;
+use mir::{Arm, Body, List, Operand};
+
+impl<'a> Codegen<'a> {
+    /// Goes to the label if `r0` is one of the keys.
+    fn key_branches<level l>(&mut self, kind: Scalar, keys: List<'_, u128>, label: Label) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { IsMade self.old.listing label.index }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. KeyBranches {p = p} (scalar_from kind) keys label.index))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        for key in keys {
+            if !kind.fits(key) {
+                return Err(Refusal::IllTyped);
+            }
+            let word = self.word.constant(kind, key)?;
+            self.op(Op::Constant(Register::R1, word));
+            self.op(Op::BranchIf(Condition::Eq, Register::R0, Register::R1, label));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Codegen<'a> {
+    /// The scalar that an operand holds.
+    fn operand_scalar<level l>(&self, source: Operand) -> Result<Scalar, Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures {
+            IfOk result λ kind. (plan : Plan) → Agrees plan self.now
+              → (p : Plugin) → operand_repr {p = p} plan (operand_of source) ≡ scalar_repr (scalar_from kind)
+        }
+    {
+        let repr = match source {
+            Operand::Copy(local) => self.home(local)?.1,
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => self.constant_repr(ty),
+        };
+        repr.expect_scalar()
+    }
+
+    /// A new label for each arm, one after another.
+    fn open_arms<level l>(&mut self, arms: List<'_, Arm<'_>>)
+    where
+        l >= 1,
+        logic l
+        ensures writes { Writes self.old self.new (λ _ _. Nothing) }
+        ensures labels {
+            (open_labels self.new.listing.labels
+              ≡ labels_down (length self.old.listing.labels) (length arms)
+                ++ open_labels self.old.listing.labels)
+            × (length self.new.listing.labels ≡ length self.old.listing.labels + length arms)
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        for _arm in arms {
+            self.new_label();
+        }
+    }
+
+    /// The branches of each arm's keys to its label, from the first; then a jump to the default.
+    fn dispatch<level l>(
+        &mut self,
+        kind: Scalar,
+        arms: List<'_, Arm<'_>>,
+        otherwise: &Body<'_>,
+        first: Label,
+        default: Label,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires made { IsMade self.old.listing default.index }
+        requires labels { first.index + length arms ≤ length self.old.listing.labels }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan.
+                  Dispatch {p = p} (scalar_from kind) (arms_with body_of arms otherwise.now)
+                    (labels_from first.index (arm_count (arms_with body_of arms otherwise.now)))
+                    default.index))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let mut next = first;
+        for arm in arms {
+            self.key_branches(kind, arm.keys, next)?;
+            next = next.after()?;
+        }
+        self.op(Op::Jump(default));
+        Ok(())
+    }
+
+    /// Each arm's label and body, and a jump to the end; then the default's label and body.
+    fn arm_bodies<level l>(
+        &mut self,
+        nesting: &Nesting,
+        arms: List<'_, Arm<'_>>,
+        otherwise: Body<'_>,
+        first: Label,
+        default: Unbound,
+        finished: Label,
+        fuel: u32,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires jumps { CanJump self.old.listing nesting.now }
+        requires made { IsMade self.old.listing finished.index }
+        requires opened {
+            (tail : Items ℕ)
+            × (open_labels self.old.listing.labels
+                ≡ labels_down first.index (length arms) ++ default.label.index ∷ tail)
+        }
+        ensures writes {
+            OnOk result (
+              Writes self.old self.new
+                (λ p plan.
+                  ArmsCode {p = p} plan (nesting_of nesting.now) default.label.index finished.index
+                    (arms_with body_of arms otherwise)
+                    (labels_from first.index (arm_count (arms_with body_of arms otherwise)))))
+        }
+        ensures labels {
+            OnOk result (
+              (tail : Items ℕ)
+              → open_labels self.old.listing.labels
+                ≡ labels_down first.index (length arms) ++ default.label.index ∷ tail
+              → (open_labels self.new.listing.labels ≡ tail)
+                × (length self.old.listing.labels ≤ length self.new.listing.labels))
+        }
+        ensures counts {
+            OnOk result (CountsArms self.old self.new (arms_with body_of arms otherwise))
+        }
+    {
+        let mut next = first;
+        for arm in arms {
+            self.bind(Unbound::at(next));
+            self.body(nesting, arm.body, fuel)?;
+            self.op(Op::Jump(finished));
+            next = next.after()?;
+        }
+        self.bind(default);
+        self.body(nesting, otherwise, fuel)
+    }
+
+    pub(crate) fn switch<level l>(
+        &mut self,
+        nesting: &Nesting,
+        source: Operand,
+        arms: List<'_, Arm<'_>>,
+        otherwise: Body<'_>,
+        fuel: u32,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (StatementPiece nesting.now
+                  (Written.switch (operand_of source) (arms_with body_of arms otherwise))))
+        }
+        ensures counts {
+            OnOk result (
+              CountsStatement self.old self.new
+                (Written.switch (operand_of source) (arms_with body_of arms otherwise)))
+        }
+    {
+        if fuel == 0 {
+            return Err(Refusal::Unsupported);
+        }
+        let finished = self.new_label();
+        let default = self.new_label();
+        let kind = self.operand_scalar(source)?;
+        self.load_scalar(Register::R0, source)?;
+        let first = self.listing.next_label();
+        self.open_arms(arms.clone());
+        self.dispatch(kind, arms.clone(), &otherwise, first, default.label())?;
+        self.arm_bodies(nesting, arms, otherwise, first, default, finished.label(), fuel - 1)?;
+        self.bind(finished);
+        Ok(())
+    }
+}

@@ -1,0 +1,52 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a claim says of a program whose interrupt handlers access a device. `main`'s clauses are
+-- about its own calls, and a handler may start between any two of them. So the program declares the
+-- registers that its handlers access, and a claim leaves out only those accesses.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleGuarantees.Guarantee use Claim
+from RattleLanguage.Target use is_device_access
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Each by its address and size.
+abbrev pub Registers : Type 0
+Registers = List (ℕ × ℕ)
+
+-- An access of one of these by a handler's thread. `main` is thread 0.
+abbrev pub IsHandled : Registers → (thread : ℕ) → SystemRequest → Type 0
+IsHandled registers thread call =
+    0 < thread
+    × (is_device_access call.name ≡ true)
+    × (place : ℕ) × (register : ℕ × ℕ) × (rest : List ℕ) × (get_elem? registers place
+        ≡ some register)
+    × (call.arguments ≡ register.0 ∷ register.1 ∷ rest)
+
+abbrev pub IsHandledEvent : Registers → Event → Type 0
+IsHandledEvent registers (requested thread call) = IsHandled registers thread call
+IsHandledEvent registers (replied thread call) = IsHandled registers thread call.request
+IsHandledEvent _ _ = ⊥
+
+-- What is left of a trace without some of the handlers' accesses.
+abbrev pub KeptOf : Registers → (trace kept : List Event) → Type 0
+KeptOf _ [] kept = kept ≡ []
+KeptOf registers (event ∷ trace) kept =
+    ((rest : List Event) × (kept ≡ event ∷ rest) × KeptOf registers trace rest)
+    ⊎ (IsHandledEvent registers event × KeptOf registers trace kept)
+
+abbrev pub Apart {κ} : Registers → (Holds : List Event → Type κ) (trace : List Event) → Type κ
+Apart registers Holds trace = (kept : List Event) × KeptOf registers trace kept × Holds kept
+
+-- `main`'s claim holds of what is left, which has everything that `main` did.
+abbrev pub beside_handlers {κ μ} : Registers → Claim {κ, μ} → Claim {κ, μ}
+beside_handlers registers claim = record claim {
+  always = Apart registers claim.always;
+  ensures = λ status. Apart registers (claim.ensures status);
+}

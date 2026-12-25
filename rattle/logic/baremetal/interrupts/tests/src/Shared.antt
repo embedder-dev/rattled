@@ -1,0 +1,251 @@
+-- A counter that `main` and a handler share, end to end on the core: whole MIR programs on
+-- `thumbv8m_main` whose `main` enables line 5, pends it through STIR, and is preempted by the
+-- handler, which adds one to the counter. Without critical sections the handler's read races with
+-- `main`'s write, and so does `main`'s read with the handler's write; with them, `main` reads 2.
+-- Last, two handlers at two priorities: the higher one preempts the lower as soon as it is pended.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Prim.Native.String use String
+from RattleBaremetal.Interrupts use with_interrupts
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use with_devices
+from RattleDenotation.Operations use call
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleInterrupts.Core use Chip, MayEndOnCore, Vectors
+from RattleInterrupts.Nvic use NvicConfig, ipr, iser, nvic_machine, stir
+from RattleInterruptsTests.OnCore use Action, by_running_on_core, ending_on_core, takes, turn
+from RattleLanguage.Syntax use
+    Body, Function, Operand, Rvalue, Static, add, binary, block, constant, copy, i32, intrinsic,
+    isize, load, non_null, return, scalar_constant, skip, static_pointer, store, strict,
+    system_call, unit, ◌⨾◌
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use int
+from RattleMachine.Machine use Outcome, faulted, returned
+from RattleMachineTests.Build use at, first_call, fn, program, word, ◌≔◌
+from RattleMachineTests.Run use first_memory
+from RattleMachineTests.Script use no_scripts
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev config : NvicConfig
+config = record { lines = 32; priority_bits = 4; nmi = 65536 }
+
+abbrev chip : Chip
+chip = record { model = of_machine (nvic_machine config); raises = λ _ _. false; nvic = config }
+
+-- Function 1 handles line 5.
+abbrev vectors : Vectors
+vectors line =
+    cond (eqb line 5) (some (call (record { id = 1; generic_args = [] }) [] (scalar unit))) none
+
+abbrev counter : Static
+counter = record {
+  id = 0;
+  terms = [];
+  type = isize;
+  initial = scalar_constant isize 0;
+  writable = true;
+}
+
+abbrev sys : (name : String) → List Operand → Rvalue
+sys name = intrinsic (system_call name)
+
+abbrev on_chip : List Function → Program
+on_chip functions = record (program thumbv8m_main [] functions) {
+  system_calls = with_interrupts (with_devices chip.model λ _. none);
+  statics = [ counter ];
+}
+
+-- Line 5 at priority 0, enabled, then pended by software.
+abbrev raise_five : (ignored : ℕ) → Body
+raise_five ignored =
+    ignored ≔ sys "device_write" [ word iser, word 4, word 32 ]
+    ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+    ⨾ skip
+
+-- `COUNTER += 1`
+abbrev handler : Function
+handler = fn [] unit [ non_null, isize ] λ p n.
+    p ≔ static_pointer 0
+    ⨾ n ≔ load (at p isize)
+    ⨾ n ≔ binary (add strict) isize (copy n) (constant isize 1)
+    ⨾ store (at p isize) (copy n)
+    ⨾ return (constant unit 0)
+    ⨾ skip
+
+-- `COUNTER = 1; raise; COUNTER`
+abbrev unguarded : Program
+unguarded =
+    on_chip
+      [ fn [] isize [ isize, non_null, isize ] λ ignored p seen.
+          p ≔ static_pointer 0
+          ⨾ store (at p isize) (constant isize 1)
+          ⨾ ignored ≔ sys "device_write" [ word iser, word 4, word 32 ]
+          ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+          ⨾ seen ≔ load (at p isize)
+          ⨾ return (copy seen)
+          ⨾ skip,
+        handler ]
+
+-- The same, with the write in a critical section, and the read in one or not.
+abbrev guarded : (read : Body) → Program
+guarded read =
+    on_chip
+      [ fn [] isize [ isize, isize, non_null, isize ] λ old ignored p seen.
+          p ≔ static_pointer 0
+          ⨾ old ≔ sys "mask_interrupts" []
+          ⨾ store (at p isize) (constant isize 1)
+          ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+          ⨾ ignored ≔ sys "device_write" [ word iser, word 4, word 32 ]
+          ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+          ⨾ block read
+          ⨾ return (copy seen)
+          ⨾ skip,
+        handler ]
+
+abbrev read_inside : Program
+read_inside = guarded (
+    0 ≔ sys "mask_interrupts" []
+    ⨾ 3 ≔ load (at 2 isize)
+    ⨾ 1 ≔ sys "restore_interrupts" [ copy 0 ]
+    ⨾ skip)
+
+abbrev read_outside : Program
+read_outside = guarded (3 ≔ load (at 2 isize) ⨾ skip)
+
+abbrev asking : (name : String) (arguments : List ℕ) → SystemRequest
+asking name arguments = record { name = name; arguments = arguments; sent = [] }
+
+-- One of `main`'s calls, with nothing in between.
+abbrev whole_call : SystemRequest → (result : ℕ) → List Event
+whole_call request result = [ requested 0 request,
+    replied 0 (record { request = request; received = []; result = pos result }) ]
+
+abbrev raised : List Event
+raised =
+    whole_call (asking "device_write" [ iser, 4, 32 ]) 1
+    ++ whole_call (asking "device_write" [ stir, 4, 5 ]) 1
+
+abbrev section : List Event
+section =
+    whole_call (asking "mask_interrupts" []) 0 ++ whole_call (asking "restore_interrupts" [ 0 ]) 1
+
+abbrev ending : Program → List Action → Option (Outcome × List Event)
+ending whole actions =
+    ending_on_core whole chip vectors (first_call whole []) actions
+      (first_memory whole (no_scripts whole))
+
+-- The handler starts as soon as `main` has pended its line.
+abbrev turns : ℕ → List Action
+turns zero = []
+turns (suc n) = turn 0 ∷ turns n
+
+abbrev preempted_after : (calls : ℕ) → List Action
+preempted_after calls = turns (calls + calls) ++ [ takes 5 ]
+
+-- The handler reads the counter that `main` wrote outside a critical section.
+unguarded_races : ending unguarded (preempted_after 2) ≡ some (faulted, raised)
+unguarded_races = refl
+
+-- With both of `main`'s accesses in critical sections, it reads the handler's 2.
+guarded_reads_two :
+    ending read_inside (preempted_after 4)
+    ≡ some (returned (int i32 (pos 2)), section ++ raised ++ section)
+guarded_reads_two = refl
+
+-- `main` reads the handler's write outside a critical section.
+reading_outside_races : ending read_outside (preempted_after 4) ≡ some (faulted, section ++ raised)
+reading_outside_races = refl
+
+-- The steps behind each.
+guarded_may_end :
+    MayEndOnCore read_inside chip vectors
+      (first_call read_inside [])
+      (returned (int i32 (pos 2)))
+      (section ++ raised ++ section)
+guarded_may_end = by_running_on_core read_inside chip vectors _ (preempted_after 4) _ refl
+
+-- ---- Nested priorities
+
+-- Lines 5 and 6 enabled, at priorities 0x40 and `six`, through the IPR word of lines 4 to 7.
+abbrev nested : (six : ℕ) → Program
+nested six = on_chip [
+  fn [] isize [ isize, isize, non_null, isize ] λ old ignored p seen.
+      p ≔ static_pointer 0
+      ⨾ old ≔ sys "mask_interrupts" []
+      ⨾ store (at p isize) (constant isize 1)
+      ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+      ⨾ ignored ≔ sys "device_write" [ word iser, word 4, word 96 ]
+      ⨾ ignored ≔ sys "device_write" [ word (ipr + 4), word 4, word (16384 + six * 65536) ]
+      ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+      ⨾ old ≔ sys "mask_interrupts" []
+      ⨾ seen ≔ load (at p isize)
+      ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+      ⨾ return (copy seen)
+      ⨾ skip,
+  -- Line 5: pends line 6, then adds one in a critical section.
+  fn [] unit [ isize, isize, non_null, isize ] λ old ignored p n.
+      ignored ≔ sys "device_write" [ word stir, word 4, word 6 ]
+      ⨾ p ≔ static_pointer 0
+      ⨾ old ≔ sys "mask_interrupts" []
+      ⨾ n ≔ load (at p isize)
+      ⨾ n ≔ binary (add strict) isize (copy n) (constant isize 1)
+      ⨾ store (at p isize) (copy n)
+      ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+      ⨾ return (constant unit 0)
+      ⨾ skip,
+  -- Line 6: sets the counter to 6.
+  fn [] unit [ non_null ] λ p.
+      p ≔ static_pointer 0
+      ⨾ store (at p isize) (constant isize 6)
+      ⨾ return (constant unit 0)
+      ⨾ skip,
+]
+
+abbrev both : Vectors
+both line =
+    cond (eqb line 5) (some (call (record { id = 1; generic_args = [] }) [] (scalar unit)))
+      (cond (eqb line 6) (some (call (record { id = 2; generic_args = [] }) [] (scalar unit))) none)
+
+abbrev nested_ending : (six : ℕ) → Option (Outcome × List Event)
+nested_ending six =
+    ending_on_core (nested six) chip both (first_call (nested six) [])
+      (turns 10 ++ [ takes 5 ] ++ turns 2 ++ [ takes 6 ])
+      (first_memory (nested six) (no_scripts (nested six)))
+
+-- Line 6 at 0x20 preempts line 5's handler as soon as it is pended, so its 6 comes first and line 5
+-- makes it 7.
+higher_preempts :
+    nested_ending 32
+    ≡ some (returned (int i32 (pos 7)),
+        section
+          ++ whole_call (asking "device_write" [ iser, 4, 96 ]) 1
+          ++ whole_call (asking "device_write" [ ipr + 4, 4, 2113536 ]) 1
+          ++ whole_call (asking "device_write" [ stir, 4, 5 ]) 1
+          ++ [ requested 1 (asking "device_write" [ stir, 4, 6 ]),
+              replied 1 (record {
+                request = asking "device_write" [ stir, 4, 6 ];
+                received = [];
+                result = pos 1;
+              }),
+              requested 1 (asking "mask_interrupts" []),
+              replied 1
+                (record { request = asking "mask_interrupts" []; received = []; result = pos 0 }),
+              requested 1 (asking "restore_interrupts" [ 0 ]),
+              replied 1 (record {
+                request = asking "restore_interrupts" [ 0 ];
+                received = [];
+                result = pos 1;
+              }) ]
+          ++ section)
+higher_preempts = refl
+
+-- At 0x40, the same as line 5's, line 6 can't preempt it: no such run.
+same_level_waits : nested_ending 64 ≡ none
+same_level_waits = refl

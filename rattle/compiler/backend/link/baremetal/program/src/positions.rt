@@ -1,0 +1,318 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where each op of the image came from, for debuggers. It builds the program a second time, with
+//! marks in its MIR (`marks`), and finds the image's ops in that build (`matching`). Nothing here can
+//! change the image or refuse the program: what doesn't work out only leaves a function with less.
+
+use crate::insisting::specialized;
+use crate::marks::{Mark, Marks, marked, shown};
+use crate::matching::matches;
+use crate::{FUEL, Known, known_from};
+use base::ItemId;
+use cm_backend::{Op, Register, Word, compile};
+use codegen::{Named, Unit};
+use layout::{Arch, ItemMap, Layouts};
+use limits::CompilationConfig;
+use link_baremetal_debug::{Inlined, Placed, Position};
+use link_baremetal_items::declared_items;
+use link_baremetal_lines::{Function as Lined, Lines, Place};
+use mir::PackedFunction;
+use std::collections::{HashMap, HashSet};
+
+/// The crates' files and functions.
+pub struct Sources<'l> {
+    /// The first is the one that the build names for all that has no position.
+    pub files: Vec<String>,
+    functions: Vec<Source<'l>>,
+    numbers: HashMap<ItemId, usize>,
+    /// By name, for the instances of generic functions, which have other ids.
+    named: HashMap<String, usize>,
+}
+
+struct Source<'l> {
+    name: String,
+    /// The number of its file in `Sources::files`.
+    file: u32,
+    lined: &'l Lined,
+}
+
+impl<'l> Sources<'l> {
+    pub fn new(file: &str, crates: &[Unit], lines: &'l [Lines]) -> Self {
+        let mut names = HashMap::new();
+        for unit in crates {
+            for named in unit.functions() {
+                names.insert(named.id(), String::from(named.name().as_str()));
+            }
+        }
+        let mut all = Sources {
+            files: vec![String::from(file)],
+            functions: Vec::new(),
+            numbers: HashMap::new(),
+            named: HashMap::new(),
+        };
+        let mut files: HashMap<String, u32> = HashMap::new();
+        files.insert(String::from(file), 0);
+        for krate in lines {
+            for lined in &krate.functions {
+                let Some(name) = names.get(&lined.id) else {
+                    continue;
+                };
+                let path = &krate.files[lined.file as usize];
+                let next = all.files.len() as u32;
+                let number = *files.entry(path.clone()).or_insert(next);
+                if number == next {
+                    all.files.push(path.clone());
+                }
+                all.numbers.insert(lined.id, all.functions.len());
+                all.named.insert(name.clone(), all.functions.len());
+                all.functions.push(Source { name: name.clone(), file: number, lined });
+            }
+        }
+        all
+    }
+
+    fn at(&self, function: usize, place: Place) -> Position {
+        Position { file: self.functions[function].file, line: place.line, column: place.column }
+    }
+
+    fn declared(&self, function: usize) -> Position {
+        self.at(function, self.functions[function].lined.place)
+    }
+
+    /// The function that has this id, or that this name's instance is of.
+    fn find(&self, id: ItemId, name: &str) -> Option<usize> {
+        self.numbers.get(&id).or_else(|| self.named.get(name)).copied()
+    }
+
+    /// The crates with marks, and what those are.
+    fn mark(&self, crates: &[Unit], insists: &dyn Fn(&Named<PackedFunction>) -> bool) -> (Vec<Unit>, Marks) {
+        let mut marks = Marks::default();
+        let mut result = Vec::new();
+        for unit in crates {
+            let mut functions = Vec::new();
+            for named in unit.functions() {
+                let packed = self
+                    .numbers
+                    .get(&named.id())
+                    .and_then(|number| {
+                        marked(named.item(), self.functions[*number].lined, *number, insists(named), &mut marks)
+                    })
+                    .unwrap_or_else(|| named.item().clone());
+                functions.push(Named::new(named.id(), named.name().clone(), packed));
+            }
+            result.push(Unit::new(functions, unit.declarations().to_vec()));
+        }
+        result.push(Unit::new(Vec::new(), marks.declarations()));
+        (result, marks)
+    }
+}
+
+/// The program with marks, specialized.
+pub struct Positions<'l> {
+    pub sources: Sources<'l>,
+    crates: Vec<Unit>,
+    versions: Vec<Named<PackedFunction>>,
+    /// The marks' types too.
+    items: Option<ItemMap>,
+    marks: Marks,
+}
+
+/// The program's functions once they are specialized, and its items.
+fn made(
+    crates: &[Unit],
+    roots: &[ItemId],
+    limits: CompilationConfig,
+    insists: &dyn Fn(&Named<PackedFunction>) -> bool,
+) -> Option<(Vec<Named<PackedFunction>>, ItemMap)> {
+    let versions = specialized(crates, roots, limits, FUEL, insists)?;
+    Some((versions, declared_items(crates, limits).ok()?))
+}
+
+/// The name of the function that an instance is of, or that of any other function.
+fn generic_name(name: &str) -> &str {
+    name.split("::<#").next().unwrap_or(name)
+}
+
+/// What is known of one function of the image.
+pub struct Traced {
+    pub position: Option<Position>,
+    pub inlined: Vec<Inlined>,
+}
+
+impl<'l> Positions<'l> {
+    /// `reached` are the functions of the image, which `known` knows.
+    pub fn new(
+        sources: Sources<'l>,
+        crates: &[Unit],
+        roots: &[ItemId],
+        limits: CompilationConfig,
+        known: &Known<'_>,
+        reached: &[ItemId],
+    ) -> Self {
+        let called: HashSet<&str> = reached.iter().filter_map(|id| known.get(id)).map(|it| generic_name(&it.0)).collect();
+        let insists = |it: &Named<PackedFunction>| !called.contains(it.name().as_str());
+        let (crates, marks) = sources.mark(crates, &insists);
+        // Without marks, there is nothing to find.
+        let made = if marks.is_empty() { None } else { made(&crates, roots, limits, &insists) };
+        match made {
+            Some((versions, items)) => Positions { sources, crates, versions, items: Some(items), marks },
+            None => Positions { sources, crates: Vec::new(), versions: Vec::new(), items: None, marks },
+        }
+    }
+
+    pub fn known(&self) -> Known<'_> {
+        known_from(&self.crates, &self.versions)
+    }
+
+    /// Gives each op of a function its position, and finds the functions inlined in it. `code` has the
+    /// same ops as `ops`, as the generator wrote them.
+    pub fn trace(&self, known: &Known<'_>, id: ItemId, code: &[Op], ops: &mut [Placed]) -> Traced {
+        let name = known.get(&id).map_or("", |it| it.0.as_str());
+        let root = self.sources.find(id, generic_name(name));
+        let position = root.map(|it| self.sources.declared(it));
+        let Some((_, packed)) = known.get(&id) else {
+            return Traced { position, inlined: Vec::new() };
+        };
+        let Some(marked) = self.compiled(packed) else {
+            return Traced { position, inlined: Vec::new() };
+        };
+
+        let mut frames = Frames::new(&self.sources, root);
+        // Each op without the marks', and how the code before it was marked last.
+        let (mut others, mut places) = (Vec::new(), Vec::new());
+        let (mut last, mut k) = (None, 0);
+        while k < marked.len() {
+            if let Some(mark) = self.mark_at(&marked[k..]) {
+                last = Some(frames.enter(mark));
+                k += 2;
+                continue;
+            }
+            others.push(marked[k]);
+            places.push(last);
+            k += 1;
+        }
+
+        // What comes before the first mark is the prologue, and then the first statement.
+        let start = root.and_then(|it| Some(self.sources.at(it, self.sources.functions[it].lined.starts.first()?.1)));
+        let mut current: Option<(usize, Position)> = None;
+        let mut in_prologue = true;
+        let mut owners = Vec::new();
+        for ((op, placed), other) in code.iter().zip(ops.iter_mut()).zip(matches(code, &others)) {
+            if let Some(place) = other.and_then(|it| places[it]) {
+                current = Some(place);
+            }
+            placed.position = match current {
+                Some((_, position)) => Some(position),
+                None if in_prologue => position,
+                None => start.or(position),
+            };
+            owners.push(current.map_or(0, |it| it.0));
+            in_prologue = in_prologue && !matches!(op, Op::Mov(Register::Fp, Register::Sp));
+        }
+        let paths: Vec<Vec<usize>> = owners.iter().map(|it| frames.path(*it)).collect();
+        Traced { position, inlined: frames.inlined(&paths, ops, 0) }
+    }
+
+    fn compiled(&self, packed: &PackedFunction) -> Option<Vec<Op>> {
+        let shown = shown(packed, &self.marks);
+        let function = shown.get();
+        let mut items = self.items.as_ref()?;
+        let layouts = Layouts::new_on(Arch::Thumbv8mMain, &function.generics, &mut items).ok()?;
+        let code = compile(Word::W32, &function, &layouts).ok()?;
+        Some(code.listing.ops().to_vec())
+    }
+
+    /// The mark that these ops start with. An assignment of an address is two ops.
+    fn mark_at(&self, ops: &[Op]) -> Option<Mark> {
+        match ops {
+            [Op::StaticAddress(_, id), Op::Store(..), ..] => self.marks.get(*id),
+            _ => None,
+        }
+    }
+}
+
+/// The functions inlined in one, each at one call. The first is the function itself.
+struct Frames<'s, 'l> {
+    sources: &'s Sources<'l>,
+    all: Vec<Frame>,
+    /// The one that the last mark was in.
+    top: usize,
+}
+
+struct Frame {
+    function: Option<usize>,
+    parent: Option<usize>,
+    /// Where in the parent it was called.
+    call: Option<Position>,
+    /// Its own last mark.
+    last: Option<Position>,
+}
+
+impl<'s, 'l> Frames<'s, 'l> {
+    fn new(sources: &'s Sources<'l>, root: Option<usize>) -> Self {
+        Frames { sources, all: vec![Frame { function: root, parent: None, call: None, last: None }], top: 0 }
+    }
+
+    /// The marks come in the order of the code. One of a function that the code is already in goes back
+    /// to it, and one of another starts an inlined call at the last mark before.
+    fn enter(&mut self, mark: Mark) -> (usize, Position) {
+        let mut next = Some(self.top);
+        while let Some(it) = next {
+            if self.all[it].function == Some(mark.function) {
+                break;
+            }
+            next = self.all[it].parent;
+        }
+        self.top = match next {
+            Some(it) => it,
+            None => {
+                let call = self.all[self.top].last;
+                self.all.push(Frame { function: Some(mark.function), parent: Some(self.top), call, last: None });
+                self.all.len() - 1
+            }
+        };
+        let position = self.sources.at(mark.function, mark.place);
+        self.all[self.top].last = Some(position);
+        (self.top, position)
+    }
+
+    /// The frames that this one is in, from the outermost inlined one on, and itself.
+    fn path(&self, frame: usize) -> Vec<usize> {
+        let (mut path, mut at) = (Vec::new(), frame);
+        while let Some(parent) = self.all[at].parent {
+            path.push(at);
+            at = parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// The inlined calls at this depth of the paths, each for a run of ops.
+    fn inlined(&self, paths: &[Vec<usize>], ops: &[Placed], depth: usize) -> Vec<Inlined> {
+        let mut found = Vec::new();
+        let mut from = 0;
+        while from < paths.len() {
+            let frame = paths[from].get(depth).copied();
+            let mut to = from + 1;
+            while to < paths.len() && paths[to].get(depth).copied() == frame {
+                to += 1;
+            }
+            if let Some(Frame { function: Some(function), call, .. }) = frame.map(|it| &self.all[it])
+                && ops[from].start < ops[to - 1].end
+            {
+                let position = self.sources.declared(*function);
+                found.push(Inlined {
+                    name: self.sources.functions[*function].name.clone(),
+                    position,
+                    call: call.unwrap_or(position),
+                    start: ops[from].start,
+                    end: ops[to - 1].end,
+                    inlined: self.inlined(&paths[from..to], &ops[from..to], depth + 1),
+                });
+            }
+            from = to;
+        }
+        found
+    }
+}

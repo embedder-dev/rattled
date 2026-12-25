@@ -21,9 +21,9 @@ TODO(crate-ids): give each crate an id apart from its name.
 
 load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
-load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
+load(":limits.bzl", "LIMIT_ATTRIBUTES", "builds_for_linux", "for_the_chip", "for_the_host", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
+load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "chip_theorem", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -40,6 +40,7 @@ CrateInfo = provider(
         "o3_objects": "Like objects, at O3.",
         "whole_program_object": "The File of one object at O3, for it and all the crates below it.",
         "test_list": "The File that lists its tests.",
+        "sources": "A depset of what it takes to read it again (`_sources`), and those of all the crates below it, which come first.",
     },
 )
 
@@ -84,6 +85,11 @@ def _run_source_step(ctx, step, extension, codegen_interfaces = [], other_output
         arguments.add(option, file)
     arguments.add(ctx.file.root)
     return _run_step(ctx, step, extension, arguments, ctx.files.srcs + interfaces + codegen_interfaces, other_outputs.values())
+
+def _sources(ctx):
+    """What it takes to read the crate again: its name, words, root, source Files and dependencies' names, and whether it needs their layouts."""
+    names = [crate_name(dep) for dep in ctx.attr.deps]
+    return (crate_name(ctx), tuple(crate_words(ctx) + limit_words(ctx)), ctx.file.root, tuple(ctx.files.srcs), tuple(names), ctx.attr.const_eval)
 
 def _for_constants(ctx):
     """The codegen interfaces that every step of the crate takes. Most crates need none, and wait for none."""
@@ -144,6 +150,7 @@ def _compile(ctx):
         o3_objects = _above(at_o3, [dep.o3_objects for dep in deps]),
         whole_program_object = _optimize(ctx, "program.rts", ["-O3", "--whole-program"], bodies, bodies_below),
         test_list = _run_source_step(ctx, "test-list", "test-list", below),
+        sources = depset([_sources(ctx)], transitive = [dep.sources for dep in deps], order = "postorder"),
     )
 
 def _runtime_options(ctx):
@@ -215,7 +222,9 @@ def _publish(ctx, linked):
 
 def _library_impl(ctx):
     crate = _compile(ctx)
-    beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
+
+    # Another target's crates have no objects yet, only their interfaces, MIR and proofs.
+    beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects] if builds_for_linux(ctx) else [crate.mir]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
     common = [crate, foreign_info(ctx), OutputGroupInfo(code = code)]
     if not ctx.attr.proved:
@@ -250,6 +259,87 @@ def _binary_impl(ctx):
         executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate))
     published = _publish(ctx, executable)
     return [crate, DefaultInfo(executable = published, files = depset([published] + listed)), OutputGroupInfo(_validation = checks)]
+
+def _run_lines(ctx, step, name, words, srcs, interfaces, codegen_interfaces, outputs):
+    arguments = ctx.actions.args().add(step).add_all(words)
+    arguments.add_all(interfaces, before_each = "--interface").add_all(codegen_interfaces, before_each = "--codegen-interface")
+    ctx.actions.run(
+        executable = ctx.executable._lines,
+        arguments = [arguments],
+        inputs = list(srcs) + interfaces + codegen_interfaces,
+        outputs = outputs,
+        env = MALLOC_TUNING,
+        mnemonic = "RattleLines",
+        progress_message = "Finding the lines of the crate %s for %%{label}" % name,
+    )
+
+def _lines(ctx, crate):
+    """Which line each statement of each crate's MIR came from, for debuggers.
+
+    `rattle_lines` is built from this tree, and the compiler may be an older one, whose interfaces it can't read. So it writes its own.
+    """
+    made, outputs = {}, []
+    for name, words, root, srcs, deps, const_eval in crate.sources.to_list():
+        interface, layouts, output = [ctx.actions.declare_file("%s.lines/%s.%s" % (ctx.label.name, name, it)) for it in ["rti", "rtc", "lines"]]
+        made[name] = (interface, layouts)
+        interfaces, below = [made[dep][0] for dep in deps], [made[dep][1] for dep in deps]
+        words = list(words) + [root.path]
+        _run_lines(ctx, "interface", name, ["--output", interface.path, "--codegen-output", layouts.path] + words, srcs, interfaces, below, [interface, layouts])
+        _run_lines(ctx, "mir", name, ["--output", output.path] + words, srcs, interfaces, below if const_eval else [], [output])
+        outputs.append(output)
+    return outputs
+
+def _is_on_the_h563(chip):
+    """Whether //compiler/backend/link/baremetal/image takes this chip map: its flash and RAM are in the STM32H563's."""
+    flash, flash_size, ram, ram_size, vectors = [int(it, 0) for it in chip.split(",")]
+    return (
+        flash == 0x08000000 and flash + flash_size <= 0x08200000 and
+        ram >= 0x20000000 and ram + ram_size + 4 <= 0x200A0000 and
+        0 < vectors and vectors <= 146
+    )
+
+def _baremetal_binary_impl(ctx):
+    """The verdict writes the MIR that it proved, and the Thumb backend builds the image from that."""
+    if not ctx.attr.proved:
+        fail("%s is built from its verdict's MIR, so it has to be proved" % ctx.label.name)
+    lines = _lines(ctx, _compile(ctx))
+    listed = [ctx.actions.declare_file(ctx.label.name + ".verdict.axioms")] if ctx.attr.axioms else []
+
+    # Beside the MIR, the verdict writes the interrupt handlers, by line.
+    handlers = ctx.actions.declare_file(ctx.label.name + ".verdict.handlers")
+    mir = _verdict(ctx, ["--mir"] + chip_theorem(ctx), [], listed + [handlers])
+    elf, hex, verdict = [ctx.actions.declare_file(ctx.label.name + it) for it in [".elf", ".hex", ".verdict.chip"]]
+
+    # The theorem is about code that runs from an STM32H563's flash. For any other, the unproved tool writes
+    # the HEX file too.
+    in_flash = ctx.attr.code == "flash"
+    has_theorem = in_flash and _is_on_the_h563(ctx.attr.chip)
+    if ctx.attr.chip_theorem and not has_theorem:
+        fail("%s: `chip_theorem` is about programs that run from an STM32H563's flash" % ctx.label.name)
+    planned = ctx.actions.declare_file(ctx.label.name + ".planned.hex") if has_theorem else hex
+    plan = ctx.actions.declare_file(ctx.label.name + ".plan")
+    ctx.actions.run(
+        executable = ctx.executable._baremetal,
+        arguments = [ctx.attr.chip, ctx.file.root.short_path, mir.path, handlers.path, elf.path, planned.path, plan.path, verdict.path] +
+                    ([] if in_flash else [ctx.attr.code]) + [it.path for it in lines],
+        inputs = [mir, handlers] + lines,
+        outputs = [elf, planned, plan, verdict],
+        mnemonic = "RattleBaremetal",
+        progress_message = "Building the image of %{label}",
+    )
+    if has_theorem:
+        # The ELF file is for debuggers. The HEX file is what the proved tool makes of the verdict's two files.
+        ctx.actions.run_shell(
+            command = '"$1" < "$2" 3< "$3" 4< "$4" > "$5" && cmp "$5" "$6"',
+            arguments = [it.path for it in [ctx.executable._image, mir, handlers, plan, hex, planned]],
+            inputs = [mir, handlers, plan, planned],
+            tools = [ctx.executable._image],
+            outputs = [hex],
+            mnemonic = "RattleBaremetalImage",
+            progress_message = "Writing the HEX file of %{label}",
+        )
+    checks = ctx.attr.with_tests[ProofInfo].checks
+    return [DefaultInfo(files = depset([elf, hex, verdict] + listed)), OutputGroupInfo(_validation = checks)]
 
 def _test_impl(ctx):
     files = [ctx.file._runner, ctx.executable.harness, ctx.executable.io_harness, ctx.attr.crate[CrateInfo].test_list]
@@ -345,6 +435,23 @@ _binary = rule(
     implementation = _binary_impl,
     attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
     executable = True,
+)
+
+_baremetal_binary = rule(
+    implementation = _baremetal_binary_impl,
+    cfg = for_the_chip,
+    attrs = _ATTRIBUTES | {
+        "chip": attr.string(doc = "The chip map: `flash,flash_size,ram,ram_size,vectors`, in bytes and words.", mandatory = True),
+        "code": attr.string(
+            doc = "Where the routines and functions run from: `flash`, or `sram`, where the start code copies them.",
+            default = "flash",
+            values = ["flash", "sram"],
+        ),
+        "chip_theorem": attr.string(doc = "The module of its proofs that takes its verdict to a chip."),
+        "_baremetal": attr.label(default = "//compiler/backend/link/baremetal/program/tool:rattle_baremetal", executable = True, cfg = for_the_host),
+        "_image": attr.label(default = "//bazel:baremetal_image", executable = True, cfg = for_the_host),
+        "_lines": attr.label(default = "//compiler/backend/link/baremetal/lines/tool:rattle_lines", executable = True, cfg = for_the_host),
+    },
 )
 _crate_test = rule(
     implementation = _test_impl,
@@ -503,6 +610,24 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
         _conditional_binary(name = name, axioms = axioms, crate = crate, fallback = fallback, image = image, profile = profile, **(common | level | config | proving))
     else:
         _hosted_binary(name = name, crate = crate, image = image, **(common | level | config))
+
+def rattle_baremetal_binary(name, chip, deps = [], axioms = [], test_deps = [], unproved_tests = [], **kwargs):
+    """A crate with a `main`, built for an Armv8-M Mainline chip with no OS from the MIR that its verdict proved.
+
+    It and its dependencies are built for `thumbv8m.main-none`, whatever `--//bazel:target` says.
+
+    `chip` is the chip map, as `flash,flash_size,ram,ram_size,vectors`. It writes NAME.elf and NAME.hex, and
+    NAME.verdict.chip, which starts with the stack bound that the build checked against the chip's RAM. For now
+    each function that `main` reaches has to be non-generic and use only scalars, and return one or `()`.
+    `code = "sram"` puts the routines and functions at the start of RAM, where the start code copies them.
+    `chip_theorem = "OnTheChip"` has the verdict check the program's own theorem about a chip, `on_the_chip` in
+    `proofs/OnTheChip.antt`, as //compiler/backend/refinement/baremetal/flashed says. It takes an STM32H563's
+    chip map and `code = "flash"`, the default.
+    """
+    _export_files(name)
+    attributes = _defaults(_root("src/main", kwargs), deps, True) | kwargs | {"axioms": axioms}
+    _add_dev(name, attributes)
+    _baremetal_binary(name = name, chip = chip, **_with_tests(name, test_deps, unproved_tests, attributes))
 
 def rattle_exports(name, crate, tags = [], **kwargs):
     """A C library with the functions that `crate` and the crates below it export.

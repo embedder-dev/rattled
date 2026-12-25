@@ -1,0 +1,107 @@
+//! A whole function: its prologue, its body, and a trap after it.
+
+ghost { from Rattle.cm_backend.specs.Compiled use HasResult, HasResults, IsCompiled };
+ghost { from Rattle.cm_backend.specs.Meaning use word_of };
+ghost { from RattleCoreMachine.Ops use word_bytes };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::codegen::Codegen;
+use crate::frame::{Repr, Word};
+use crate::listing::{Callee, Listing, Op};
+use crate::refusal::Refusal;
+use crate::statement::Nesting;
+use layout::Layouts;
+use mir::Function;
+
+/// How deeply a function's bodies may nest.
+const FUEL: u32 = 256;
+
+/// A function's listing, and what the bare-metal claim needs of it.
+#[derive(Drop)]
+pub struct Compiled {
+    pub listing: Listing,
+    /// The bytes below `fp` that the prologue takes.
+    pub depth: u64,
+    /// The most bytes below the stack pointer it was entered with that the function's own code
+    /// uses, with its arguments.
+    pub frame_size: u64,
+    /// Whom it calls.
+    pub calls: Vec<Callee>,
+}
+
+pub fn compile<level l>(
+    word: Word,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+) -> Result<Compiled, Refusal>
+where
+    l >= 1,
+    logic l
+    ensures compiled { IfOk result λ it. IsCompiled it word function.now layouts.now }
+{
+    let depth = {
+        let mut first = Codegen::new(word, function, layouts)?;
+        let nesting = Nesting { depth: first.greatest_depth, targets: Vec::new() };
+        first.body(&nesting, function.body.clone(), FUEL)?;
+        whole(word, first.greatest_depth)?
+    };
+    let mut code = Codegen::new(word, function, layouts)?;
+    let nesting = Nesting { depth: code.greatest_depth, targets: Vec::new() };
+    code.prologue(depth);
+    code.body(&nesting, function.body.clone(), FUEL)?;
+    code.op(Op::Trap);
+    if code.greatest_depth > depth {
+        return Err(Refusal::LargeFrame);
+    }
+    let Some(linked) = code.frame.arguments.checked_add(2 * word.bytes()) else {
+        return Err(Refusal::LargeFrame);
+    };
+    let Some(fixed) = linked.checked_add(depth) else {
+        return Err(Refusal::LargeFrame);
+    };
+    let Some(frame_size) = fixed.checked_add(code.room) else {
+        return Err(Refusal::LargeFrame);
+    };
+    if !has_results(word, code.listing.ops(), layouts) {
+        return Err(Refusal::LargeType);
+    }
+    Ok(Compiled { listing: code.listing, depth, frame_size, calls: code.calls })
+}
+
+/// Whether the result of each call in the listing has a home. `call` refuses one that hasn't, so
+/// this finds none, but it says so of the whole listing without a clause on all that emits code.
+fn has_results(word: Word, ops: &[Op], layouts: &Layouts<'_>) -> bool
+    ensures { result ≡ true → HasResults word layouts.now ops.now }
+{
+    let mut k = 0;
+    while k < ops.len() {
+        if !has_result(word, ops[k], layouts) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether the op isn't a call, or its result has a home.
+fn has_result(word: Word, op: Op, layouts: &Layouts<'_>) -> bool
+    ensures { result ≡ true → HasResult word layouts.now op }
+{
+    match op {
+        Op::Call(_, ty) => !Repr::of(word, ty, layouts).is_nothing(),
+        _ => true,
+    }
+}
+
+/// The depth, rounded up to whole words.
+fn whole(word: Word, depth: u64) -> Result<u64, Refusal>
+    ensures { IfOk result λ it. (depth ≤ it) × (it % word_bytes (word_of word) ≡ 0) }
+{
+    if depth > u32::MAX as u64 {
+        return Err(Refusal::LargeFrame);
+    }
+    match word {
+        Word::W32 => Ok((depth + 3) / 4 * 4),
+        Word::W64 => Ok((depth + 7) / 8 * 8),
+    }
+}

@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A table finds what the program has.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Index use declarations_of, functions_of
+from Rattle.codegen.specs.Lemmas.Closed.Lookups use
+    all_code_of, finds_declared, found_is_in, in_is_found
+from Rattle.codegen.specs.Lemmas.Lists use
+    distinct_with, from_mapped, lookup_of, in_back, in_either, in_front, in_mapped, no_more, not_some, regroup,
+    same_key, same_value, test_of
+from Rattle.codegen.specs.Program use as_impl, as_type, function_entry
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.layout.specs.Sources use Declares
+from Rattle.link_baremetal_items.specs.Lookup use Has, Lists, ListsMore, found, lookup
+from Rattle.link_baremetal_items.specs.Program use AreDeclared, declared, defined, written
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.std.specs.Collections.Hashed use Map
+from Rattle.std_lemmas.specs.Maps use get
+from RattleGuarantees.Crates use CrateCode, with_id
+from RattleLanguage.Limits use CompilationConfig
+from RattleLemmas.Options use or_else
+from RattleOwnership.References use RefValue as Bor
+from RattleTables.Table use IsIn
+from native.Bool use eqb, eqb as nat_eq
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none as None, some, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Filling a table
+
+mod _ {T : Type 0} where
+  pub lists_none :
+      (table : Map ℕ (Bor T)) → ((id : ℕ) → get nat_eq table id ≡ None) → Lists table []
+  lists_none _ is_empty = record {
+    are_distinct = tt;
+    has_each = λ _ never. absurd never;
+    are_listed = λ id (_, has). absurd (not_some (sym (ap found (is_empty id)) ∙ has));
+  }
+
+  pub lists_same : {table : Map ℕ (Bor T)} → ListsMore table [] table
+  lists_same {table} = record { after = λ before. subst⁻¹ (Lists table) (no_more before) }
+
+  pub lists_both : {a b c : Map ℕ (Bor T)} {first second : List (Named T)}
+      → ListsMore a first b
+      → ListsMore b second c
+      → ListsMore a (first ++ second) c
+  lists_both {c = c} {first} {second} sooner later = record {
+    after = λ before lists.
+        subst (Lists c) (regroup before first second) (later.after _ (sooner.after before lists));
+  }
+
+  pub lists_one : (old new : Map ℕ (Bor T)) (it : Named T) (item : Bor T)
+      → item.now ≡ it.item
+      → None ≡ get nat_eq old it.id
+      → ((id : ℕ) → get nat_eq new id ≡ cond (nat_eq it.id id) (Some item) (get nat_eq old id))
+      → ListsMore old [ it ] new
+  lists_one old new it _ is_item missing updates = record {
+    after = λ before lists.
+        let differs : (other : Named T) → IsIn other before → ¬ (other.id ≡ it.id) =
+          λ other is_in same.
+            not_some (ap found missing ∙ ap (lookup old) (sym same) ∙ lists.has_each other is_in) in
+        record {
+          are_distinct = distinct_with _ before it lists.are_distinct differs;
+          has_each = λ other is_in. elim (in_either other before [ it ] is_in) [
+            | inl early ↦ stays other.id (differs other early) ∙ lists.has_each other early
+            | inr (inl same) ↦ subst⁻¹ (Has new) same has_it
+            | inr (inr never) ↦ absurd never
+          ];
+          are_listed = λ id (own, has). elim (test_of (eqb it.id id)) [
+            | inl same ↦ (it, in_back it before [ it ] (inl refl), grind_qf only same)
+            | inr other ↦
+                let (listed, is_in, same) =
+                  lists.are_listed id (own, sym (stays id (grind_qf only other)) ∙ has) in
+                (listed, in_front listed before [ it ] is_in, same)
+          ];
+        };
+  }
+    where
+      has_it : Has new it
+      has_it =
+          let same : nat_eq it.id it.id ≡ true = grind_qf only in
+          ap found (rw same at (updates it.id)) ∙ ap some is_item
+
+      stays : (id : ℕ) → ¬ (id ≡ it.id) → lookup new id ≡ lookup old id
+      stays id differs =
+          let other : nat_eq it.id id ≡ false = grind_qf only differs in
+          ap found (rw other at (updates id))
+
+  pub listed_item : {table : Map ℕ (Bor T)} {items : List (Named T)} {item : T} (id : ℕ)
+      → Lists table items
+      → lookup table id ≡ some item
+      → (it : Named T) × IsIn it items × (it.id ≡ id) × (it.item ≡ item)
+  listed_item {table} {item = item} id lists has =
+      let (it, is_in, same) = lists.are_listed id (item, has) in
+      (it, is_in, same, same_value (sym (lists.has_each it is_in) ∙ ap (lookup table) same ∙ has))
+
+-- ## The linked program
+
+is_written : {table : Map ℕ (Bor Function)} (functions : List (Named Function))
+    → Lists table functions
+    → {item : Function} (id : ℕ)
+    → lookup table id ≡ some item
+    → written functions id ≡ some (function_of item)
+is_written functions lists {item} id has =
+    let (it, is_in, same_id, same_item) = listed_item id lists has in
+    let (f, is_first) =
+      in_is_found it.id (function_of it.item) (map function_entry functions)
+        (in_mapped function_entry it functions is_in) in
+    let (other, is_other, is_f) =
+      from_mapped function_entry functions (found_is_in it.id f _ is_first) in
+    let is_it : other ≡ it =
+      same_key (λ (one : Named Function). one.id) functions lists.are_distinct is_other is_in
+        (λ i. (sym is_f i).0) in
+    ap (written functions) (sym same_id)
+    ∙ is_first
+    ∙ ap some (
+        (λ i. (is_f i).1)
+        ∙ ap (λ (one : Named Function). function_of one.item) is_it
+        ∙ ap function_of same_item)
+
+is_unwritten : {table : Map ℕ (Bor Function)} (functions : List (Named Function))
+    → Lists table functions
+    → (id : ℕ)
+    → lookup table id ≡ none
+    → written functions id ≡ none
+is_unwritten {table} functions lists id missing = elim (lookup_of (written functions id)) [
+  | inr is_none ↦ is_none
+  | inl (f, is_there) ↦
+      let (it, is_in, is_f) = from_mapped function_entry functions (found_is_in id f _ is_there) in
+      let same : it.id ≡ id = λ i. (sym is_f i).0 in
+      absurd (not_some (sym (ap (lookup table) same ∙ missing) ∙ lists.has_each it is_in))
+]
+
+pub is_defined : {table new : Map ℕ (Bor Function)} (crates : List Crate)
+    (versions : List (Named Function))
+    → Lists table (functions_of crates)
+    → Lists new versions
+    → {item : Function} (id : ℕ)
+    → or_else (lookup new id) (lookup table id) ≡ some item
+    → defined crates versions id ≡ some (function_of item)
+is_defined {table} {new} crates versions lists lists_new {item} id has =
+    elim (lookup_of (lookup new id)) [
+      | inl (own, is_new) ↦
+          rw (is_written versions lists_new id is_new)
+            (ap some (ap function_of (same_value (rw is_new at has))))
+      | inr is_old ↦
+          rw (is_unwritten versions lists_new id is_old)
+            (ap (λ (code : CrateCode). with_id code.functions id) (all_code_of crates)
+              ∙ is_written (functions_of crates) lists id (rw is_old at has))
+    ]
+
+pub are_declared : {table : Map ℕ (Bor Declaration)} (limits : CompilationConfig)
+    (crates : List Crate)
+    → Lists table (declarations_of crates)
+    → AreDeclared (declared limits crates) (declarations_of crates)
+are_declared limits crates lists = record { each = λ it is_in. by_kind it is_in it.item refl }
+  where
+    by_kind : (it : Named Declaration)
+        → IsIn it (declarations_of crates)
+        → (item : Declaration) → it.item ≡ item
+        → Declares (declared limits crates) it.id item
+    by_kind it is_in (Kinds.«Type» _) same =
+        ap (λ (code : CrateCode). with_id code.types it.id) (all_code_of crates)
+        ∙ finds_declared as_type _ lists.are_distinct it is_in (ap as_type same)
+    by_kind it is_in (Kinds.Impl _) same =
+        ap (λ (code : CrateCode). with_id code.impls it.id) (all_code_of crates)
+        ∙ finds_declared as_impl _ lists.are_distinct it is_in (ap as_impl same)
+    by_kind _ _ _ _ = tt

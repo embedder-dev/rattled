@@ -1,0 +1,136 @@
+-- Lemmas about lists of bytes as ops land in them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.armv8m_emit.specs use lands
+from Rattle.cm_backend.specs.Compiled use Compiled
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.cm_program_thumb.specs use FunctionLands, Holds, OpLands, ProgramLandsBelow, static_at
+from Rattle.cm_program_thumb.types use ops-Routines as Routines, ops-StaticPlace as StaticPlace
+use RattleCoreMachine.Ops as O
+from native.List use drop, get_elem?, get_or, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub drop-after : {A : Type 0} (xs ys : List A) → drop (length xs) (xs ++ ys) ≡ ys
+unfolding drop length
+drop-after [] ys = refl
+drop-after (x ∷ xs) ys = drop-after xs ys
+
+-- An expansion that went to the end of `old`.
+pub lands-true :
+    (x : Option (List ℕ)) (old new : List ℕ) → lands x true old new
+      → (x ≡ some (drop (length old) new)) × (new ≡ old ++ drop (length old) new)
+lands-true none old new h = absurd (cc only h)
+lands-true (some bytes) old new h =
+    let same : new ≡ old ++ bytes = h.1 in
+    let dropped : drop (length old) new ≡ bytes = rw same (drop-after old bytes) in
+    (ap some (sym dropped), rw dropped same)
+
+pub append-assoc : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+unfolding ◌++◌
+append-assoc [] ys zs = refl
+append-assoc (x ∷ xs) ys zs = ap (λ rest. x ∷ rest) (append-assoc xs ys zs)
+
+pub get-append-left : {A : Type 0} (xs ys : List A) (n : ℕ) → n < length xs
+    → get_elem? (xs ++ ys) n ≡ get_elem? xs n
+unfolding get_elem? length ◌++◌
+get-append-left [] ys n below = absurd (omega only below)
+get-append-left (x ∷ xs) ys zero below = refl
+get-append-left (x ∷ xs) ys (suc n) below = get-append-left xs ys n (omega only below)
+
+pub get-append-right : {A : Type 0} (xs ys : List A) (j : ℕ)
+    → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
+unfolding get_elem? length ◌++◌
+get-append-right [] ys j = ap (λ n. get_elem? ys n) (let z : 0 + j ≡ j = omega in z)
+get-append-right (x ∷ xs) ys j =
+    let step : length (x ∷ xs) + j ≡ suc (length xs + j) = omega in
+    rw step (get-append-right xs ys j)
+
+pub op-lands-append : (bytes more : List ℕ) (base : ℕ) (row : List ℕ) (k : ℕ) (op : O.Op)
+    → OpLands bytes base row k op
+    → get_or row (suc k) 0 ≤ base + length bytes
+    → OpLands (bytes ++ more) base row k op
+op-lands-append bytes more base row k op it within = record {
+  expansion = it.expansion;
+  expands = it.expands;
+  ends = it.ends;
+  grows = it.grows;
+  even = it.even;
+  fits = it.fits;
+  above = it.above;
+  held = λ j below.
+      get-append-left bytes more (get_or row k 0 - base + j)
+        (omega only (it.ends, it.above, within, below))
+      ∙ it.held j below;
+}
+
+pub function-lands-append : (bytes more : List ℕ) (base : ℕ) (code : Compiled) (row : List ℕ)
+    (entries : List Entry) (starts : List ℕ) (statics : List StaticPlace)
+    (routines : Routines)
+    → FunctionLands bytes base code row entries starts statics routines
+    → FunctionLands (bytes ++ more) base code row entries starts statics routines
+function-lands-append bytes more base code row entries starts statics routines it k op found =
+    let (lands_here, within) = it k op found in
+    (op-lands-append bytes more base row k _ lands_here within,
+      omega only (within, length-append bytes more))
+
+pub below-or-at : (j i : ℕ) → j < i + 1 → (j < i) ⊎ (j ≡ i)
+below-or-at zero zero _ = inr refl
+below-or-at zero (suc i) _ = inl omega
+below-or-at (suc j) zero lt = absurd (omega only lt)
+below-or-at (suc j) (suc i) lt = elim (below-or-at j i (omega only lt)) [
+  | inl below ↦ inl (omega only below)
+  | inr at ↦ inr (ap suc at)
+]
+
+pub append-nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+unfolding ◌++◌
+append-nil [] = refl
+append-nil (x ∷ xs) = ap (λ rest. x ∷ rest) (append-nil xs)
+
+pub get-below : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+unfolding get_elem? length
+get-below [] i below = absurd (omega only below)
+get-below (y ∷ ys) zero below = (y, refl)
+get-below (y ∷ ys) (suc i) below = get-below ys i (omega only below)
+
+pub found-below : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
+unfolding get_elem? length
+found-below [] i x found = absurd (cc only found)
+found-below (y ∷ ys) zero x found = omega
+found-below (y ∷ ys) (suc i) x found = let rest = found-below ys i x found in omega
+
+pub get_or-found : {A : Type 0} (xs : List A) (i : ℕ) (x d : A) → get_elem? xs i ≡ some x → get_or xs i d ≡ x
+unfolding get_elem? get_or
+get_or-found [] i x d found = absurd (cc only found)
+get_or-found (y ∷ ys) zero x d found = cc only found
+get_or-found (y ∷ ys) (suc i) x d found = get_or-found ys i x d found
+
+drop-found : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x
+    → drop i xs ≡ x ∷ drop (suc i) xs
+unfolding get_elem? drop
+drop-found [] i x found = absurd (cc only found)
+drop-found (y ∷ ys) zero x found = cc only found
+drop-found (y ∷ ys) (suc i) x found = drop-found ys i x found
+
+pub drop-all : {A : Type 0} (xs : List A) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+unfolding length drop
+drop-all [] zero _ = refl
+drop-all [] (suc i) _ = refl
+drop-all (x ∷ xs) zero short = absurd (omega only short)
+drop-all (x ∷ xs) (suc i) short = drop-all xs i (omega only short)
+
+pub static_at-hit : (places : List StaticPlace) (i id : ℕ) (place : StaticPlace)
+    → get_elem? places i ≡ some place → place.id ≡ id
+    → static_at (drop i places) id ≡ place.address
+static_at-hit places i id place found hit =
+    rw (drop-found places i place found) (unfold static_at in grind)
+
+pub static_at-miss : (places : List StaticPlace) (i id : ℕ) (place : StaticPlace)
+    → get_elem? places i ≡ some place → ¬ (place.id ≡ id)
+    → static_at (drop i places) id ≡ static_at (drop (suc i) places) id
+static_at-miss places i id place found miss =
+    rw (drop-found places i place found) (unfold static_at in grind)

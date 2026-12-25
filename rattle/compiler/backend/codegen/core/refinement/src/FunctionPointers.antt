@@ -1,0 +1,88 @@
+-- A pointer to a function. MIR gives it any address but 0, and the code gives it the address of the
+-- function's code, which the image has as its way in through a pointer. The core's counterpart of
+-- baseline's `function_pointer_computes` in its `lemmas/Tables/Rvalues.antt`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleCoreMachine.Machine use counter_after, is_plain, memory_after, permits, registers_after
+from RattleCoreMachine.Ops use r0
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Activation, Aim, along, passed, the_context
+from RattleCoreRefinement.Continuations use Position, at, at_root
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Loads use finishing, pointer_fits, r0_is_scratch, space_is_modulus
+from RattleCoreRefinement.Operands use loaded, put-same, ready_loaded
+from RattleCoreRefinement.Running use forget_instruction, forget_step, run_is, take_step
+from RattleCoreRefinement.Statement use AssignCode
+from RattleDenotation.Denotation use finish_with, or_fault
+from RattleDenotation.Expressions use nonzero_addresses, pointer_to
+from RattleInstances.Thread use chooses
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionId, Local, local_types
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Provenance, Value, ptr, to_function
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use Choice, choose
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Nat use mod-eq_of_lt
+from std.List use []
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub function_pointer_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (id : FunctionId)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.function_pointer (Mir.function id []))
+          (at labels this)
+          from to
+      → Performs labels this aim here from to
+          (Mir.assign local (Mir.function_pointer (Mir.function id [])))
+  unfolding permits registers_after memory_after counter_after is_plain W.wrap
+  function_pointer_performs aim here from to local id code locals h s rest ready after =
+      let w = this.host.plugin.word in
+      let callee : Callee = record { id = id; generic_args = [] } in
+      let (address, has_entry, is_loaded) = code.first in
+      let (is_not_null, is_word, _) =
+        this.host.pointers_go callee (scalar Mir.raw_pointer) address
+          (has_entry (scalar Mir.raw_pointer)) in
+      let target = this.host.setting.program.declarations.target in
+      let points : ℕ → Provenance = λ origin. to_function origin callee in
+      let word = W.wrap w address in
+      let inside : address < address_space target = omega only (is_word, space_is_modulus this) in
+      let (fits, _) = pointer_fits this (record { address = address; provenance = points address }) inside in
+      let same_word : word ≡ address = mod-eq_of_lt is_word in
+      let arity = nonzero_addresses target in
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      let child : Choice arity → Computation =
+        λ choice. or_fault (some (pointer_to points choice.0)) >>= next in
+      let choice : Choice arity = (address - 1,
+        omega only (is_not_null, is_word, space_is_modulus this)) in
+      let is_chosen : address - 1 + 1 ≡ address = omega only is_not_null in
+      along (bind_assoc _ _ rest) (
+        along (node-bind _ next) (
+          at_root (choose arity child) (
+            take_step _ (chooses arity child this.site.callers choice) (
+              forget_step (
+                (along {this = this} {aim = aim} {h = passed h}
+                  (pure-bind _ next
+                    ∙ ap
+                        (λ origin.
+                          next (ptr (record { address = origin; provenance = points origin })))
+                        is_chosen)
+                  (record {
+                    from = run_is is_loaded refl refl (
+                        forget_instruction (
+                          (finishing labels this aim here local
+                            (ptr (record { address = address; provenance = points address })) locals
+                            (passed h) (loaded r0 word s) rest code.rest
+                            (ready_loaded r0 word r0_is_scratch ready)
+                            (λ _.
+                              let is_held : (loaded r0 word s).view r0 ≡ address =
+                                put-same s.view r0 word ∙ same_word in
+                              (omega only (is_held, fits), is_held, has_entry))
+                            after).from));
+                  })).from)))))

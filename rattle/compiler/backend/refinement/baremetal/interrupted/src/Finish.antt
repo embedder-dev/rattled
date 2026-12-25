@@ -1,0 +1,295 @@
+-- The handler's code has returned to its veneer, and MIR returns from the handler's call. The
+-- handler's picture of memory is taken anew, so it has the interrupt's frame as it really is, which
+-- is as the preempted context left it.
+
+use ChipThumb.Exceptions.{XState, frame_base, ipsr_of, is_thread}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetalException.Alike use alike-sp, alike-sym
+from RattleBaremetalException.Handler use comes-back
+from RattleBaremetalException.Veneer use returned, stage-kept
+from RattleBaremetalHandlers.Awake use on_awake
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afresh use Afresh
+from RattleBaremetalHandlers.Sharing.Laws use on_nothing, renews
+from RattleBaremetalHandlers.Sharing.Renewal use released
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasImage, Local, on_stack
+from RattleBaremetalInterrupted.Build use
+    Build, Describes, Facts, P, low, program, spare_of, vectors
+from RattleBaremetalInterrupted.Call use thinks_so
+from RattleBaremetalInterrupted.Code use Exited, Origin, inner
+from RattleBaremetalInterrupted.Further use goes_further
+from RattleBaremetalInterrupted.Placed use image_same, veneer_inside
+from RattleBaremetalInterrupted.Scene use Contexts, Goes, Pictures, Scene
+from RattleBaremetalInterrupted.Tower use
+    At, Handling, IsHandler, Veneered, handler_site, handler_stack
+from RattleBaremetalInterrupted.Veneer use bare_shield, frame_is, is_mine, sp_value
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use Agree, own_part
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use IsReturn, is_kept
+from RattleInterrupts.Core use Core, Frame
+from RattleLanguage.Value use BlockId
+from RattleMachine.Machine use trace_of
+from RattleMachine.Thread use Thread, ThreadStep, at_node, returns
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again, assigned_at, is_false
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.Bool use leb
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) {frame : Frame} {rest : List Frame} (it : Handling b frame rest)
+    {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+    {own : Local} (scene : Scene b s core g contexts locals)
+    (is_active : core.active ≡ frame ∷ rest) (is_own : locals (length core.active) ≡ some own)
+    (is_lower : locals (length rest) ≡ some it.lower)
+    (origin : Origin b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+    (handles : IsHandler b facts it origin)
+    (exited : Exited b facts
+      (handler_stack b it)
+      (spare_of b (frame ∷ rest))
+      origin
+      (contexts (length core.active))
+      own s.core.cpu.registers) where
+  abbrev me : ThreadId
+  me = length core.active
+
+  is_bare :
+      (block : BlockId) → own_part (on_stack b.setting (handler_stack b it)) own.memory block ≡ none
+  is_bare block =
+      ap (λ (it' : Local). own_part (on_stack b.setting (handler_stack b it)) it'.memory block)
+        exited.stands.same_local
+      ∙ exited.exits.is_return.memory.same_stack_blocks block
+      ∙ handles.is_bare block
+
+  abbrev base : ℕ
+  base = frame_base it.before
+
+  same_bytes : (address : ℕ) → own.bytes address ≡ exited.now.cpu.bytes address
+  same_bytes address = ap (λ (it' : Local). it'.bytes address) exited.stands.same_local
+
+  same_stack : own.stack ≡ handler_stack b it
+  same_stack = ap (λ (it' : Local). it'.stack) exited.stands.same_local
+
+  is_return :
+      IsReturn P
+        (inner b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+        (routine_of (handler_site b it))
+        [] origin.start exited.exits.result exited.now
+  is_return =
+      subst
+        (λ (site : CallSite).
+          IsReturn P (inner b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+            (routine_of site) site.arguments origin.start exited.exits.result exited.now)
+        handles.site_is exited.exits.is_return
+
+  -- With any memory that has what the handler was given.
+  back_with : (bytes : ℕ → ℕ)
+      → ((a : ℕ) → base ≤ a + 16 → a < base + 32 → bytes a ≡ origin.start.cpu.bytes a)
+      → ((a : ℕ)
+          → (b.veneers frame.line).at ≤ a
+          → a < (b.veneers frame.line).at + 32
+          → bytes a ≡ origin.start.cpu.bytes a)
+      → At b it returned (record { registers = s.core.cpu.registers; bytes = bytes })
+  back_with bytes same same_code =
+      stage-kept it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+        (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits returned _ _
+        (record {
+          alike = alike-sym exited.stands.alike;
+          same = λ _ _ _. refl;
+          same_code = λ _ _ _. refl;
+        })
+        (comes-back it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+          (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits
+          (on_stack b.setting (handler_stack b it)) _ (routine_of (handler_site b it))
+          exited.exits.result origin.start.cpu exited.now.cpu bytes handles.stage is_return.returns
+          same same_code)
+
+  sp_is : own.sp ≡ base - 20
+  sp_is =
+      let back = back_with origin.start.cpu.bytes (λ _ _ _. refl) λ _ _ _. refl in
+      ap (λ (it' : Local). it'.sp) exited.stands.same_local
+      ∙ sp_value exited.now.cpu.registers
+      ∙ alike-sp exited.stands.alike
+      ∙ back.0.sp_is
+
+  shielded : IsShieldedAt (on_stack b.setting own.stack) own.memory own.sp
+  shielded =
+      subst (λ stack. IsShieldedAt (on_stack b.setting stack) own.memory own.sp) (sym same_stack)
+        (bare_shield b facts it is_bare own.sp (omega only (sp_is, it.has_room))
+          (omega only (sp_is, it.has_room)))
+
+  agrees : Agree (Describes b) own.memory own.bytes
+  agrees =
+      subst (λ (it' : Local). Agree (Describes b) it'.memory it'.bytes)
+        (sym exited.stands.same_local) is_return.in_sync
+
+  -- ## The picture taken anew
+
+  abbrev new :
+      Afresh
+        (program b).declarations.target
+        b.setting
+        (Describes b)
+        (record (released g me) { known = g.known })
+        me locals own
+  new =
+      on_nothing (program b) b.chip (vectors b) b.setting (Describes b) scene.all is_own agrees
+        shielded
+
+  new_bare : (block : BlockId)
+      → own_part (on_stack b.setting (handler_stack b it)) new.own.memory block ≡ none
+  new_bare block =
+      subst
+        (λ stack.
+          own_part (on_stack b.setting stack) new.own.memory block
+          ≡ own_part (on_stack b.setting stack) own.memory block)
+        same_stack (new.becomes.same_stack_blocks block)
+      ∙ is_bare block
+
+  known : (address : ℕ) → own.sp ≤ address → new.own.bytes address ≡ g.ram address
+  known address above =
+      new.fresh.bytes address (is_false _ λ dead. grind only (dead, above, new.has_sp))
+
+  new_image : HasImage b.setting new.own.bytes
+  new_image = (new.shared.present me new.own (assigned_at locals (some new.own) refl)).has_image
+
+  start_sp : thumb_sp origin.start.cpu.registers ≡ base - 24
+  start_sp = sp_value origin.start.cpu.registers ∙ handles.stage.0.sp_is
+
+  kept : (a : ℕ)
+      → base ≤ a + 16
+      → a < base
+      → is_kept P
+          (inner b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+          (routine_of (handler_site b it))
+          [] origin.start.cpu a
+        ≡ true
+  kept a above inside = grind only (above, inside, start_sp, it.has_room)
+
+  new_stage : At b it returned (record { registers = s.core.cpu.registers; bytes = new.own.bytes })
+  new_stage =
+      back_with new.own.bytes
+        (λ a above under.
+          known a (omega only (sp_is, above, it.has_room))
+          ∙ by_test (leb base a)
+              (λ over.
+                let over : base ≤ a = grind only over in
+                sym (frame_is b facts it scene is_active is_own is_lower same_stack a over under)
+                ∙ sym (handles.knows_frame a over under))
+              λ inside.
+                let inside : a < base = grind only inside in
+                let low_is : low b ≤ a = omega only (above, it.has_room) in
+                sym (own_is a (omega only (sp_is, above, it.has_room)) low_is inside)
+                ∙ same_bytes a
+                ∙ is_return.memory.same_private_bytes a (kept a above inside)
+                    (handles.is_mine a low_is inside))
+        λ a above under.
+          let inside =
+            veneer_inside b facts (facts.has_lines frame.line it.handler it.is_handler) a above
+              under in
+          image_same b facts new_image a inside
+          ∙ sym (image_same b facts handles.has_image a inside)
+    where
+      own_is : (a : ℕ) → own.sp ≤ a → low b ≤ a → a < base → own.bytes a ≡ g.ram a
+      own_is a above low_is inside = sym (
+          (scene.all.shared.present me own is_own).same_private a
+            (is_mine b facts it scene is_active is_own is_lower same_stack is_bare a low_is inside)
+            (is_false _ λ dead. grind only (dead, above)))
+
+  -- ## MIR's side
+
+  is_at : contexts me ≡ at_node (ret exited.exits.result) [ pure ]
+  is_at =
+      exited.stands.same_thread
+      ∙ exited.exits.is_returning
+      ∙ ap (λ (site : CallSite). at_node (ret exited.exits.result) site.callers) handles.site_is
+
+  abbrev over : Thread
+  over = at_node (ret exited.exits.result) []
+
+  step : ThreadStep (program b) (contexts me) over
+  step =
+      subst (λ before. ThreadStep (program b) before over) (sym is_at)
+        (subst
+          (λ node.
+            ThreadStep (program b) (at_node (ret exited.exits.result) [ pure ]) (at_node node []))
+          (root-node (ret exited.exits.result)) (returns exited.exits.result pure []))
+
+  new_scene :
+      Scene b s core
+        (record (released g me) { known = g.known })
+        (assigned contexts me (contexts me))
+        (assigned locals me (some new.own))
+  new_scene =
+      subst
+        (λ contexts'.
+          Scene b s core (record (released g me) { known = g.known }) contexts'
+            (assigned locals me (some new.own)))
+        (fun_ext (assigned_again contexts me))
+        (record {
+          trace = scene.trace;
+          reached = scene.reached;
+          all =
+              renews (program b) b.chip (vectors b) b.setting (Describes b) scene.all is_own agrees
+                shielded;
+          same_bytes = scene.same_bytes;
+          matches = scene.matches;
+          placed = scene.placed;
+        })
+
+  veneered : (core' : Core)
+      → core'.active ≡ core.active
+      → Scene b s core'
+          (record (released g me) { known = g.known })
+          (assigned (assigned contexts me (contexts me)) me over)
+          (assigned locals me (some new.own))
+      → Veneered b it over new.own s.core.cpu.registers
+  veneered core' same_active scene' = record {
+    place = returned;
+    thread_at = (exited.exits.result, refl);
+    stage = new_stage;
+    unmasked =
+        scene'.matches.same_mask
+        ∙ ap (λ state. is_masked (trace_of state)) scene'.all.on.state
+        ∙ facts.unmasks core' scene'.all.on.threads scene'.all.on.world frame rest
+            exited.exits.result scene'.reached scene'.all.on.state (same_active ∙ is_active)
+            (scene'.all.on.finds (length core'.active) omega
+              ∙ ap some
+                  (assigned_at (assigned contexts me (contexts me)) over (ap length same_active)))
+            (on_awake scene'.all.on _ _ scene'.all.on.state);
+    same_stack = new.has_stack ∙ same_stack;
+    has_sp = new.has_sp ∙ sp_is ∙ sym new_stage.0.sp_is ∙ sym (sp_value s.core.cpu.registers);
+    nothing_touched = new.is_untouched;
+    is_bare = new_bare;
+    agrees = new.agrees;
+    knows_frame = λ a above under.
+        known a (omega only (sp_is, above))
+        ∙ sym (frame_is b facts it scene is_active is_own is_lower same_stack a above under);
+  }
+
+  pub finishes : Goes b core contexts locals own (Veneered b it) s
+  finishes =
+      goes_further {t = s} {Doing = λ _ _ _. Unit {0}} {Next = Veneered b it}
+        (record {
+          core' = core;
+          g' = _;
+          thread = contexts me;
+          own' = new.own;
+          same_active = refl;
+          same_stack = new.has_stack;
+          scene = new_scene;
+          doing = tt;
+        })
+        (thinks_so b {Doing = Veneered b it} over new_scene (assigned_at locals (some new.own) refl)
+          (subst (λ before. ThreadStep (program b) before over)
+            (sym (assigned_at contexts (contexts me) refl)) step)
+          veneered)

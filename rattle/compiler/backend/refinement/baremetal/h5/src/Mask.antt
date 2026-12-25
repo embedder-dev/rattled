@@ -1,0 +1,187 @@
+-- Only `cpsid`, `cpsie` and `msr` change PRIMASK: every other instruction leaves it as it was.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+use RattleThumb.Inst as T
+from RattleThumb.Inst use
+    Inst, addw, b, b_cond, bl, blx, bx, clz, cmp_imm, cmp_reg, cpsid, cpsie, dp_imm, dp_reg, extend,
+    load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop, pop,
+    push, rbit, sdiv, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull, wfi,
+    yield
+from RattleThumbMachine.Execute use
+    Effect, Expanded, execute, interworks, length_of, listed, load_all, only, words_from
+from RattleThumbMachine.State use Registers, assign, value, with_flags, with_pc
+from native.Bits use test_bit
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub sets_mask : Inst → Bool
+sets_mask cpsid = true
+sets_mask cpsie = true
+sets_mask (msr_primask _) = true
+sets_mask _ = false
+
+unfoldable pub Leaves : (mask : Bool) → Option Effect → Type 0
+Leaves mask none = Unit
+Leaves mask (some e) = e.registers.primask ≡ mask
+
+mod _ (mask : Bool) where
+  leaves-none : Leaves mask none
+  unfolding Leaves
+  leaves-none = tt
+
+  leaves-some : (e : Effect) → e.registers.primask ≡ mask → Leaves mask (some e)
+  unfolding Leaves
+  leaves-some e h = h
+
+  leaves-cond :
+      (c : Bool) (x y : Option Effect) → Leaves mask x → Leaves mask y → Leaves mask (cond c x y)
+  leaves-cond true x y hx hy = hx
+  leaves-cond false x y hx hy = hy
+
+  leaves-only :
+      (regs : Registers) (bytes : ℕ → ℕ) → regs.primask ≡ mask → Leaves mask (only regs bytes)
+  unfolding only
+  leaves-only regs bytes h = leaves-some _ h
+
+  leaves-guarded : (test : Bool) (regs : Registers) (bytes : ℕ → ℕ)
+      → regs.primask ≡ mask
+      → Leaves mask (cond test (only regs bytes) none)
+  leaves-guarded test regs bytes h = leaves-cond test _ _ (leaves-only regs bytes h) leaves-none
+
+  leaves-expanded : (x : Option Expanded) (k : Expanded → Option Effect)
+      → ((e : Expanded) → Leaves mask (k e))
+      → Leaves mask (
+          (elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            k)
+  leaves-expanded none k h = leaves-none
+  leaves-expanded (some e) k h = h e
+
+  leaves-interworks : (test : Bool) (regs : Registers) (bytes : ℕ → ℕ)
+      → regs.primask ≡ mask
+      → Leaves mask (
+          (elim (cond test (some regs) none) as (λ x. (ℕ → ℕ) → Option Effect) [
+            | none ↦ λ bytes'. none
+            | some r ↦ λ bytes'. only r bytes'
+          ])
+            bytes)
+  leaves-interworks true regs bytes h = leaves-only regs bytes h
+  leaves-interworks false regs bytes h = leaves-none
+
+  leaves-popped : (test : Bool) (regs : Registers) (bytes : ℕ → ℕ) (reads : List ℕ)
+      → regs.primask ≡ mask
+      → Leaves mask (
+          (elim (cond test (some regs) none) as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+            | none ↦ λ bytes' reads. none
+            | some r ↦ λ bytes' reads.
+                some (record { registers = r; bytes = bytes'; reads = reads; writes = [] })
+          ])
+            bytes reads)
+  leaves-popped true regs bytes reads h = leaves-some _ h
+  leaves-popped false regs bytes reads h = leaves-none
+
+pub assign-mask : (regs : Registers) (d : T.Reg) (v : ℕ) → (assign regs d v).primask ≡ regs.primask
+unfolding assign
+assign-mask regs d v = refl
+
+flags-mask :
+    (c : Bool) (regs : Registers) (f : _) → (cond c (with_flags regs f) regs).primask ≡ regs.primask
+unfolding with_flags
+flags-mask true regs f = refl
+flags-mask false regs f = refl
+
+load_all-mask : (bytes : ℕ → ℕ) (rs : List ℕ) (regs : Registers) (address : ℕ)
+    → (load_all regs bytes address rs).primask ≡ regs.primask
+unfolding load_all
+load_all-mask bytes [] regs address = refl
+load_all-mask bytes (k ∷ rs) regs address = load_all-mask bytes rs _ (address + 4)
+
+leaves-execute : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → sets_mask i ≡ false
+    → Leaves regs.primask (execute i size regs bytes)
+unfolding execute with_pc with_flags assign interworks
+leaves-execute (dp_reg op s d n m) size regs bytes h = leaves-guarded _ _ _ _ (flags-mask s _ _)
+leaves-execute (mov_reg d m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (cmp_reg n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (shift_imm kind d m amount) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (dp_imm op s d n imm12) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-expanded _ _ _ λ e. leaves-only _ _ _ (flags-mask s _ _))
+      (leaves-none _)
+leaves-execute (mov_imm d imm12) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-expanded _ _ _ λ e. leaves-only _ _ _ refl) (leaves-none _)
+leaves-execute (cmp_imm n imm12) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-expanded _ _ _ λ e. leaves-only _ _ _ refl) (leaves-none _)
+leaves-execute (addw d n imm12) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (subw d n imm12) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (movw d imm16) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (movt d imm16) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (shift_reg kind d n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (mul d n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (mls d n m a) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (umull lo hi n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (smull lo hi n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (udiv d n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (sdiv d n m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (clz d m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (rbit d m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (extend signed T.byte d m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (extend signed T.half d m) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute (extend signed T.word d m) size regs bytes h = leaves-none _
+leaves-execute (load w t n offset) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-some _ _ refl) (leaves-none _)
+leaves-execute (load_neg w t n offset) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-some _ _ refl) (leaves-none _)
+leaves-execute (store w t n offset) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-some _ _ refl) (leaves-none _)
+leaves-execute (store_neg w t n offset) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-some _ _ refl) (leaves-none _)
+leaves-execute (b offset) size regs bytes h = leaves-only _ _ _ refl
+leaves-execute (bl offset) size regs bytes h = leaves-only _ _ _ refl
+leaves-execute (b_cond c offset) size regs bytes h = leaves-only _ _ _ refl
+leaves-execute (bx m) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-interworks _ _ _ _ refl) (leaves-none _)
+leaves-execute (blx m) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-interworks _ _ _ _ refl) (leaves-none _)
+leaves-execute (udf imm16) size regs bytes h = leaves-none _
+leaves-execute yield size regs bytes h = leaves-only _ _ _ refl
+leaves-execute wfi size regs bytes h = leaves-only _ _ _ refl
+leaves-execute nop size regs bytes h = leaves-only _ _ _ refl
+leaves-execute (push mask) size regs bytes h =
+    leaves-cond _ _ _ _ (leaves-some _ _ refl) (leaves-none _)
+leaves-execute (pop mask) size regs bytes h =
+    let base = value regs T.sp in
+    let rs = listed 16 0 mask in
+    let popped =
+      load_all (assign (with_pc regs (regs.pc + size)) T.sp (base + 4 * length_of rs)) bytes base
+        rs in
+    let same = load_all-mask bytes rs _ base in
+    leaves-cond _
+      (leb 2 (length_of rs)
+        && not (test_bit mask 13)
+        && not (test_bit mask 14 && test_bit mask 15)
+        && eqb (base % 4) 0)
+      _ _
+      (leaves-cond _ (test_bit mask 15) _ _
+        (leaves-popped _ (eqb (popped.pc % 2) 1) (with_pc popped (popped.pc - 1)) bytes
+          (words_from base rs) same)
+        (leaves-some _
+          (record { registers = popped; bytes = bytes; reads = words_from base rs; writes = [] })
+          same))
+      (leaves-none _)
+leaves-execute (mrs_primask d) size regs bytes h = leaves-guarded _ _ _ _ refl
+leaves-execute cpsid size regs bytes h = absurd (true≢false h)
+leaves-execute cpsie size regs bytes h = absurd (true≢false h)
+leaves-execute (msr_primask n) size regs bytes h = absurd (true≢false h)
+
+pub execute-mask : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) (e : Effect)
+    → sets_mask i ≡ false
+    → execute i size regs bytes ≡ some e
+    → e.registers.primask ≡ regs.primask
+unfolding Leaves
+execute-mask i size regs bytes e h ran =
+    subst (Leaves regs.primask) ran (leaves-execute i size regs bytes h)

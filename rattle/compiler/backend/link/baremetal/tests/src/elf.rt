@@ -1,0 +1,86 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::programs::{image, number};
+use link_baremetal::write_elf;
+
+#[test]
+fn the_header_says_arm_executable() {
+    let file = write_elf(&image(10, 3, 5, 7));
+    assert_eq!(&file[..8], &[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+    assert_eq!(number(&file, 16, 2), 2);
+    assert_eq!(number(&file, 18, 2), 40);
+    assert_eq!(number(&file, 24, 4), 0x0800_0000 + 4 * 147 + 1);
+    assert_eq!(number(&file, 36, 4), 0x0500_0200);
+    assert_eq!(number(&file, 42, 2), 32);
+    assert_eq!(number(&file, 44, 2), 2);
+}
+
+/// Each `PT_LOAD` segment's file bytes, at its physical address.
+fn loads(file: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let table = number(file, 28, 4) as usize;
+    (0..number(file, 44, 2) as usize)
+        .map(|k| {
+            let header = &file[table + 32 * k..table + 32 * (k + 1)];
+            assert_eq!(number(header, 0, 4), 1);
+            let (offset, size) = (number(header, 4, 4) as usize, number(header, 16, 4) as usize);
+            (number(header, 12, 4) as u32, file[offset..offset + size].to_vec())
+        })
+        .collect()
+}
+
+#[test]
+fn flashing_writes_the_read_only_part_and_the_initial_data() {
+    let image = image(10, 3, 5, 7);
+    let file = write_elf(&image);
+    assert_eq!(
+        loads(&file),
+        vec![(image.flash, image.read_only()), (image.load, image.parts.data.clone())]
+    );
+}
+
+#[test]
+fn data_runs_from_ram() {
+    let image = image(10, 3, 5, 7);
+    let file = write_elf(&image);
+    let header = &file[52 + 32..52 + 64];
+    assert_eq!(number(header, 8, 4), 0x2000_0000);
+    assert_eq!(number(header, 24, 4), 6);
+}
+
+/// Each section's name, type, address, file offset and size.
+fn sections(file: &[u8]) -> Vec<(String, u64, u32, u64, u64)> {
+    let (table, count) = (number(file, 32, 4) as usize, number(file, 48, 2) as usize);
+    let header = |k: usize| &file[table + 40 * k..table + 40 * (k + 1)];
+    let names = header(number(file, 50, 2) as usize);
+    let names = &file[number(names, 16, 4) as usize..][..number(names, 20, 4) as usize];
+    (0..count)
+        .map(|k| {
+            let h = header(k);
+            let start = number(h, 0, 4) as usize;
+            let end = start + names[start..].iter().position(|&byte| byte == 0).unwrap();
+            let name = String::from_utf8(names[start..end].to_vec()).unwrap();
+            (name, number(h, 4, 4), number(h, 12, 4) as u32, number(h, 16, 4), number(h, 20, 4))
+        })
+        .collect()
+}
+
+#[test]
+fn sections_point_at_their_bytes() {
+    let image = image(10, 3, 5, 7);
+    let file = write_elf(&image);
+    let sections = sections(&file);
+    let names: Vec<&str> = sections.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["", ".vector_table", ".text", ".rodata", ".data", ".bss", ".shstrtab"]);
+    for (name, kind, address, offset, size) in &sections[1..6] {
+        let bytes = &file[*offset as usize..][..if *kind == 8 { 0 } else { *size as usize }];
+        match name.as_str() {
+            ".vector_table" => assert_eq!((*address, &bytes[4..]), (image.flash, &image.parts.vectors[..])),
+            ".text" => assert_eq!((*address, bytes), (image.text, &image.parts.text[..])),
+            ".rodata" => assert_eq!((*address, bytes), (image.rodata, &image.parts.rodata[..])),
+            ".data" => assert_eq!((*address, bytes), (image.data, &image.parts.data[..])),
+            _ => assert_eq!((*address, *size), (image.bss, 7u64)),
+        }
+    }
+    assert_eq!(number(&file, 32, 4) % 4, 0);
+}

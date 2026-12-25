@@ -1,0 +1,111 @@
+//! A `with_storage` block: stack memory below what the enclosing blocks have taken.
+
+ghost { from Rattle.cm_backend.specs.Emits use Agrees, Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Labels use IsMade };
+ghost { from Rattle.cm_backend.specs.Meaning use word_of };
+ghost {
+  from Rattle.cm_backend.specs.Statements use CanJump, CountsStatement, StatementPiece
+};
+ghost { from Rattle.mir.specs.Bodies use body_of };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { use RattleCoreMachine.Ops as Ops };
+ghost { use RattleCoreMachine.Words as W };
+ghost { from RattleCoreRefinement.Codegen use Using };
+ghost { from RattleCoreRefinement.Fragments use Is };
+ghost { from RattleCoreRefinement.Frame use Plan, deeper };
+ghost { from RattleCoreRefinement.Statement use storage_align };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from std.Option use some };
+
+use crate::codegen::Codegen;
+use crate::listing::{Op, Register};
+use crate::refusal::Refusal;
+use crate::statement::Nesting;
+use limits::MAX_OFFSET;
+use mir::{Body, Local, Ty};
+
+impl<'a> Codegen<'a> {
+    /// The size and align of a block's type.
+    fn storage(&self, ty: Ty) -> Result<(u64, u64), Refusal>
+        ensures {
+            IfOk result λ it. (plan : Plan) → Agrees plan self.now
+              → (shape : _)
+                × (plan.shapes.shape (ty_of ty) ≡ some shape)
+                × (plan.shapes.size shape ≡ it.0)
+                × (storage_align plan.shapes shape ≡ it.1)
+        }
+        ensures positive { IfOk result λ it. 0 < it.1 }
+    {
+        let Some(shape) = self.layouts.shape(ty) else {
+            return Err(Refusal::Unsupported);
+        };
+        let layout = self.layouts.layout(shape);
+        let align = if layout.align() == 0 { 1 } else { layout.align() };
+        Ok((layout.size(), align))
+    }
+
+    /// Takes the frame down to `depth`, and puts that address in `r0`.
+    fn address_below<level l>(&mut self, depth: u64)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. Using {p = p} plan depth (Is (Ops.address Ops.r0 Ops.fp (W.negate p.word depth))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        if self.greatest_depth < depth {
+            self.greatest_depth = depth;
+        }
+        let offset = self.word.negate(depth);
+        self.op(Op::Address(Register::R0, Register::Fp, offset));
+    }
+
+    /// Runs the body with the local pointing to fresh memory of the type's size and align.
+    pub(crate) fn with_storage<level l>(
+        &mut self,
+        nesting: &Nesting,
+        pointer: Local,
+        ty: Ty,
+        body: Body<'_>,
+        fuel: u32,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (StatementPiece nesting.now (Written.with_storage pointer (ty_of ty) (body_of body))))
+        }
+        ensures counts {
+            OnOk result (
+              CountsStatement self.old self.new
+                (Written.with_storage pointer (ty_of ty) (body_of body)))
+        }
+    {
+        if fuel == 0 {
+            return Err(Refusal::Unsupported);
+        }
+        let (size, align) = self.storage(ty)?;
+        if self.word.bytes() % align != 0 {
+            return Err(Refusal::Unsupported);
+        }
+        if nesting.depth > MAX_OFFSET as u64 || size > MAX_OFFSET as u64 || align > MAX_OFFSET as u64 {
+            return Err(Refusal::LargeFrame);
+        }
+        let depth = (nesting.depth + size + align - 1) / align * align;
+        let (_, repr) = self.home(pointer)?;
+        if matches!(repr, crate::frame::Repr::Nothing) {
+            return Err(Refusal::IllTyped);
+        }
+        self.address_below(depth);
+        self.store_scalar(pointer, Register::R0)?;
+        let mut inner = nesting.clone();
+        inner.depth = depth;
+        self.body(&inner, body, fuel - 1)
+    }
+}

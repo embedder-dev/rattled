@@ -1,0 +1,245 @@
+-- What the verdict on a program with handlers asks of its claim for a chip (`HandlesAll` and
+-- `RulesOutFaults`), on the STM32H5.
+--
+-- The NMI needs nothing of the claim on silicon revisions X and W, where no program can raise it
+-- (`ChipThumb.Nmi`). A program whose only accesses are of the NVIC's registers has no device fault,
+-- since they refuse nothing (`nvic_only`). `starts_line_5` puts these together for a program that
+-- enables line 5 and makes it pending, as `link/baremetal/program/example_interrupt` does.
+use ChipBridge.H5.{h5}
+use ChipBridge.Nmi.{Unfailing}
+use ChipThumb.Nmi.{never_nmi}
+use ChipThumb.Nvic.{h5_nvic, xmodel}
+from Prim.Native.Nat use Ordering, ℕ
+from Prim.Native.String use String, compare
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Io use Did, devices_of
+from RattleBaremetal.Machine use
+    any_refuses, any_refuses_write, both_true, false≢true, of_machine, possible
+from RattleBaremetal.Platform use access_faults, accesses_fault, device_events, device_view
+from RattleBaremetal.Proofs.Faults use view_of_calls
+from RattleBaremetal.Verified use RulesOutFaults
+from RattleBaremetalBuilt.Verdict use h5_chip
+from RattleDenotation.Platform use
+    Event, Exchange, map_refused, replied, requested, spawn_refused
+from RattleDescriptions.Io.Sessions use AlwaysInSessions, OfLastStep, OwnStep
+from RattleGuarantees.Calls use is_of_report
+from RattleGuarantees.Crates use with_id
+from RattleGuarantees.Guarantee use AfterEachCall, Claim
+from RattleInterrupts.EveryCore use HandlesAll
+from RattleInterrupts.Nvic use is_enabled, is_line, nvic_owns
+from RattleLanguage.Options use without
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use is_report
+from RattleStatements.Proofs.OwnCalls use holds_of_all
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use all_below, eqb, ltb-eq-true_iff, of_all_below
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- An access that the NVIC answers and the H5's peripherals don't own.
+abbrev pub is_nvic : Revision → DeviceEvent → Bool
+is_nvic rev (device_read address size _) =
+    nvic_owns address size && not ((h5 rev).owns address size)
+is_nvic rev (device_write address size _) =
+    nvic_owns address size && not ((h5 rev).owns address size)
+is_nvic _ _ = true
+
+abbrev pub all_nvic : Revision → List DeviceEvent → Bool
+all_nvic _ [] = true
+all_nvic rev (event ∷ rest) = is_nvic rev event && all_nvic rev rest
+
+not_true : (b : Bool) → not b ≡ true → b ≡ false
+not_true false _ = refl
+not_true true clash = sym clash
+
+refuses_none : (rev : Revision) (address size : ℕ) (states : List (xmodel rev).State)
+    → (h5 rev).owns address size ≡ false
+    → any_refuses (xmodel rev) states address size ≡ false
+refuses_none rev address size [] _ = refl
+refuses_none rev address size (state ∷ rest) apart =
+    rw (apart, refuses_none rev address size rest apart) refl
+
+refuses_no_write : (rev : Revision) (address size value : ℕ) (states : List (xmodel rev).State)
+    → (h5 rev).owns address size ≡ false
+    → any_refuses_write (xmodel rev) states address size value ≡ false
+refuses_no_write rev address size value [] _ = refl
+refuses_no_write rev address size value (state ∷ rest) apart =
+    rw (apart, refuses_no_write rev address size value rest apart) refl
+
+one_fine : (rev : Revision) (seen : List DeviceEvent) (event : DeviceEvent)
+    → is_nvic rev event ≡ true
+    → access_faults (of_machine (xmodel rev)) seen event ≡ false
+one_fine rev seen (device_read address size value) is =
+    let (nvic, others) = both_true (nvic_owns address size) (not ((h5 rev).owns address size)) is in
+    let apart = not_true ((h5 rev).owns address size) others in
+    rw (refuses_none rev address size (possible (xmodel rev) seen) apart, apart, nvic) refl
+one_fine rev seen (device_write address size value) is =
+    let (nvic, others) = both_true (nvic_owns address size) (not ((h5 rev).owns address size)) is in
+    let apart = not_true ((h5 rev).owns address size) others in
+    rw (refuses_none rev address size (possible (xmodel rev) seen) apart,
+        refuses_no_write rev address size value (possible (xmodel rev) seen) apart, apart, nvic)
+      refl
+one_fine _ _ device_tick _ = refl
+one_fine _ _ (device_input _) _ = refl
+one_fine _ _ (device_output _) _ = refl
+
+pub nvic_only : (rev : Revision) (seen events : List DeviceEvent)
+    → all_nvic rev events ≡ true
+    → accesses_fault (of_machine (xmodel rev)) seen events ≡ false
+nvic_only rev seen [] _ = refl
+nvic_only rev seen (event ∷ rest) is =
+    let (here, later) = both_true (is_nvic rev event) (all_nvic rev rest) is in
+    rw (one_fine rev seen event here, nvic_only rev (seen ++ [ event ]) rest later) refl
+
+-- ---- Line 5
+
+abbrev enable : DeviceEvent
+enable = device_write 3758153984 4 32
+
+abbrev pend : DeviceEvent
+pend = device_write 3758154240 4 32
+
+-- `StartsLine` of `example_interrupt`: line 5 is enabled in ISER0, and may be pending in ISPR0.
+abbrev pub StartsLine : List Exchange → Type 0
+StartsLine calls = Did calls [ enable ] ⊎ Did calls [ enable, pend ]
+
+-- What `HandlesAll.enabled` asks of line 5's table after these events.
+abbrev only_5 : List DeviceEvent → Bool
+only_5 events = all_below h5_nvic.lines λ line. not (is_enabled h5_nvic events line) || eqb 5 line
+
+never_enabled : (events : List DeviceEvent) (line : ℕ)
+    → is_line h5_nvic line ≡ false
+    → is_enabled h5_nvic events line ≡ false
+never_enabled [] line _ = refl
+never_enabled (device_write address size value ∷ rest) line beyond =
+    rw beyond (never_enabled rest line beyond)
+never_enabled (device_read _ _ _ ∷ rest) line beyond = never_enabled rest line beyond
+never_enabled (device_tick ∷ rest) line beyond = never_enabled rest line beyond
+never_enabled (device_input _ ∷ rest) line beyond = never_enabled rest line beyond
+never_enabled (device_output _ ∷ rest) line beyond = never_enabled rest line beyond
+
+implied : (p q : Bool) → (not p || q) ≡ true → p ≡ true → q ≡ true
+implied true _ holds _ = holds
+implied false _ _ clash = absurd (false≢true clash)
+
+has_row : (events : List DeviceEvent) (line : ℕ) (handler : FunctionId)
+    → only_5 events ≡ true
+    → is_enabled h5_nvic events line ≡ true
+    → ¬ (with_id [ (5, handler) ] line ≡ none)
+has_row events line handler all on absent = by_line (is_line h5_nvic line) refl
+  where
+    with_row : Bool → Option FunctionId
+    with_row is_5 = elim is_5 [ true ↦ some handler | false ↦ none ]
+
+    by_line : (real : Bool) → is_line h5_nvic line ≡ real → ⊥
+    by_line false beyond = false≢true (sym (never_enabled events line beyond) ∙ on)
+    by_line true real =
+        let here =
+          of_all_below h5_nvic.lines (λ it. not (is_enabled h5_nvic events it) || eqb 5 it) all line
+            ((ltb-eq-true_iff line h5_nvic.lines).0 real) in
+        none-ne-some handler
+          (subst (λ it. none ≡ with_row it) (implied _ (eqb 5 line) here on) (sym absent))
+
+-- What the program's `always io { Own StartsLine io.log }` becomes in its claim.
+abbrev pub KeepsStartsLine : List Event → Type 0
+KeepsStartsLine = AfterEachCall (AlwaysInSessions (OfLastStep (OwnStep StartsLine)))
+
+at_each_call : (events : List Event) → KeepsStartsLine events → AfterEachCall StartsLine events
+at_each_call _ (inl empty) = inl empty
+at_each_call _ (inr (log, steps, is)) =
+    subst (λ (it : List Exchange). ([] ≡ it) ⊎ StartsLine it) is (holds_of_all StartsLine log steps)
+
+-- ---- Reports
+
+is_equal : (order : Ordering)
+    → elim order as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+    → order ≡ Ordering.eq
+is_equal Ordering.eq _ = refl
+is_equal _ clash = absurd (false≢true clash)
+
+-- The devices see nothing of a panic's report.
+no_access : (it : Exchange) → is_report it.request.name ≡ true → device_events it ≡ []
+no_access it reports =
+    let name = it.request.name in
+    let named : "report" ≡ name =
+      path_by_compare "report" name (is_equal (compare "report" name) reports) in
+    subst
+      (λ (name : String). device_events (record it { request.name = name }) ≡ [])
+      named refl
+
+-- What a claim that may panic, or may not, sees of a trace (`apart_from_reports`).
+abbrev pub seen_by_claim : (may_panic : Bool) → List Event → List Event
+seen_by_claim may_panic events = cond may_panic (without is_of_report events) events
+
+same_view : (events : List Event) → device_view (without is_of_report events) ≡ device_view events
+same_view [] = refl
+same_view (requested thread it ∷ rest) = by_kind (is_report it.name) (same_view rest)
+  where
+    kept : List Event
+    kept = without is_of_report rest
+
+    by_kind : (reports : Bool)
+        → device_view kept ≡ device_view rest
+        → device_view (cond reports kept (requested thread it ∷ kept)) ≡ device_view rest
+    by_kind true later = later
+    by_kind false later = later
+same_view (replied thread it ∷ rest) = by_kind (is_report it.request.name) refl (same_view rest)
+  where
+    kept : List Event
+    kept = without is_of_report rest
+
+    by_kind : (reports : Bool)
+        → is_report it.request.name ≡ reports
+        → device_view kept ≡ device_view rest
+        → device_view (cond reports kept (replied thread it ∷ kept))
+          ≡ device_events it ++ device_view rest
+    by_kind true is later = rw (no_access it is) later
+    by_kind false _ later = ap (device_events it ++◌) later
+same_view (map_refused _ ∷ rest) = same_view rest
+same_view (spawn_refused _ ∷ rest) = same_view rest
+
+same_to_devices : (may_panic : Bool) (events : List Event)
+    → device_view (seen_by_claim may_panic events) ≡ device_view events
+same_to_devices true events = same_view events
+same_to_devices false _ = refl
+
+mod _ {κ μ} (rev : Revision) (good : Unfailing rev) (claim : Claim {κ, μ})
+    (says : (events : List Event)
+      → claim.always events
+      → KeepsStartsLine (seen_by_claim claim.may_panic events)) where
+  seen : (Fact : List DeviceEvent → Type 0)
+      → Fact []
+      → Fact [ enable ]
+      → Fact [ enable, pend ]
+      → (events : List Event) → claim.always events
+      → Fact (device_view events)
+  seen Fact none_yet enabled pended events always =
+      let its = seen_by_claim claim.may_panic events in
+      subst Fact (sym (view_of_calls its) ∙ same_to_devices claim.may_panic events) (
+        elim (at_each_call its (says events always)) [
+          | inl empty ↦ subst (λ calls. Fact (devices_of calls)) empty none_yet
+          | inr (inl did) ↦ subst Fact (sym did.1) enabled
+          | inr (inr did) ↦ subst Fact (sym did.1) pended
+        ])
+
+  pub no_faults_5 : RulesOutFaults (h5_chip rev).model claim
+  no_faults_5 =
+      seen (λ events. accesses_fault (h5_chip rev).model [] events ≡ false) refl
+        (nvic_only rev [] [ enable ] refl) (nvic_only rev [] [ enable, pend ] refl)
+
+  pub starts_line_5 :
+      (handler : FunctionId) → HandlesAll claim (h5_chip rev) (with_id [ (5, handler) ])
+  starts_line_5 handler = record {
+    nmi_apart = refl;
+    no_nmi = λ events _. never_nmi rev good (device_view events);
+    enabled = λ events line always.
+        seen
+          (λ view. is_enabled h5_nvic view line ≡ true → ¬ (with_id [ (5, handler) ] line ≡ none))
+          (has_row [] line handler refl) (has_row [ enable ] line handler refl)
+          (has_row [ enable, pend ] line handler refl) events always;
+  }

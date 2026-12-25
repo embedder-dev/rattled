@@ -1,0 +1,69 @@
+-- What the image gives of the chip's memory, wherever a context holds the image's bytes: the
+-- veneers' code and the vectors.
+
+use ChipThumb.Exceptions.{vector_address}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetalChip.CodeStep use image-byte
+from RattleBaremetalException.Frame use read-kept
+from RattleBaremetalException.Veneer use Fits, HasVeneer, code-kept
+from RattleBaremetalHandlers.Sharing.Scene use HasImage
+from RattleBaremetalInterrupted.Build use Build, Facts, LineCode
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId
+from RattleThumbMachine.Execute use read
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use code_bytes
+from std.Bool use true
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
+
+pub veneer_inside : (b : Build)
+    → Facts b
+    → {line : ℕ} {handler : FunctionId} → LineCode b line handler
+    → (address : ℕ) → (b.veneers line).at ≤ address
+    → address < (b.veneers line).at + 32
+    → is_some (b.setting.image.bytes address) ≡ true
+veneer_inside b _ {line} code address above below =
+    let same : (b.veneers line).at + (address - (b.veneers line).at) ≡ address = omega only above in
+    subst (λ y. is_some (b.setting.image.bytes y) ≡ true) same
+      (code.in_image (address - (b.veneers line).at) (omega only (above, below)))
+
+mod _ (b : Build) (facts : Facts b) {bytes : ℕ → ℕ} (has_image : HasImage b.setting bytes) where
+  pub image_same : (address : ℕ)
+      → is_some (b.setting.image.bytes address) ≡ true
+      → bytes address ≡ code_bytes b.setting.image address
+  unfolding code_bytes
+  image_same address inside = sym (
+      image-byte (b.setting.image.bytes address) (bytes address) inside
+        λ n is_byte. has_image address n is_byte)
+
+  pub image_is_small :
+      (address : ℕ) → is_some (b.setting.image.bytes address) ≡ true → address + 4 ≤ 4294967296
+  image_is_small address inside =
+      let readable = (facts.layout.image_in_flash address inside).0 in grind only readable
+
+  mod _ {line : ℕ} {handler : FunctionId} (code : LineCode b line handler) where
+    pub veneer_there : (before : Registers)
+        → Fits before (b.veneers line).at (b.veneers line).offset (b.veneers line).entry
+        → HasVeneer bytes (b.veneers line).at (b.veneers line).offset
+    veneer_there before fits =
+        code-kept before 0 true (b.veneers line).at (b.veneers line).offset (b.veneers line).entry
+          fits (code_bytes b.setting.image) bytes
+          (λ x above below. image_same x (veneer_inside b facts code x above below)) code.veneer
+
+    pub vector_there : read bytes (vector_address line) 4 ≡ (b.veneers line).at + 1
+    vector_there =
+        read-kept (code_bytes b.setting.image) bytes (vector_address line) 4
+          (image_is_small (vector_address line) (
+            subst (λ y. is_some (b.setting.image.bytes y) ≡ true) (omega only)
+              (code.vector_in_image 0 omega)))
+          (λ x above below. image_same x (inside x above below))
+        ∙ code.vector
+      where
+        inside : (x : ℕ)
+            → vector_address line ≤ x
+            → x < vector_address line + 4
+            → is_some (b.setting.image.bytes x) ≡ true
+        inside x above below =
+            let same : vector_address line + (x - vector_address line) ≡ x = omega only above in
+            subst (λ y. is_some (b.setting.image.bytes y) ≡ true) same
+              (code.vector_in_image (x - vector_address line) (omega only (above, below)))

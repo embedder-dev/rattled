@@ -1,0 +1,177 @@
+-- What holds of a function's frame between its statements: the core's counterpart of baseline's
+-- `lemmas/Invariant.antt`.
+--
+-- On bare metal it is smaller. Every local has a home at a fixed offset from `fp` (`Frame`), so
+-- there are no buffers, rooms or pools; no type is open, so there are no tables; and arguments come
+-- by value in the caller's frame, so there are no loans. The result goes to the caller's place
+-- when the function returns.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Ops use fp, sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, DescribedIn, HoldsIn, PublicIn, Shared, entry_core, frame_base, the_context, word
+from RattleCoreRefinement.Codegen use IsScalar
+from RattleCoreRefinement.Convention use
+    arguments_end, arguments_size, link_word, result_place, type_of, type_size
+from RattleCoreRefinement.Frame use
+    IsHoused, above, below, home, home_size, homes_depth, local_repr, local_ty, locals_depth,
+    parameter_offset
+from RattleCoreRefinement.Running use Core
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Function use routine_of
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Value use BlockId, Value
+from RattleMemory.Memory use Block
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ (this : Activation) where
+  -- The top of what the function may use: its arguments' end.
+  abbrev pub arguments_top : ℕ
+  arguments_top =
+      arguments_end this.host.plugin this.host.setting this.start.cpu this.site.arguments
+
+  -- The caller's place for the result.
+  abbrev pub result_part : Range
+  result_part =
+      result_place this.host.plugin this.host.setting this.start.cpu (routine_of this.site)
+        this.site.arguments
+
+  -- The function and its callees stay above this.
+  abbrev pub stack_limit : ℕ
+  stack_limit = arguments_top - this.need
+
+  abbrev pub the_start : Start this.host.setting
+  the_start = record {
+    top = arguments_top;
+    is_lent = in_range result_part;
+    memory = this.start.memory;
+    bytes = this.start.cpu.bytes;
+    stack_is_free = this.is_entry.is_call.stack_is_free;
+  }
+
+  abbrev pub home_address : Local → ℕ
+  home_address local = elim (home this.plan local) [
+    | above offset ↦ frame_base this + offset
+    | below offset ↦ frame_base this - offset
+  ]
+
+  -- Where a local's value is, with its padding.
+  abbrev pub local_place : Local → Range
+  local_place local =
+      range (home_address local) (home_size this.plan.word (local_repr this.plan local))
+
+  pub record CanHold (local : Local) (value : Value) : Type 0 where
+    pub exists : local < length (local_types this.plan.f)
+    pub is_typed : has_type (the_context this) value (local_ty this.plan local) ≡ true
+
+  -- What holds for the whole call, once the prologue has run.
+  pub record Prepared : Type 0 where
+    pub has_started : can_start (the_context this) this.plan.f ≡ true
+    pub has_result : concrete (the_context this) this.plan.f.result ≡ some this.site.result_type
+    pub has_reprs : (local : Local) → local < length (local_types this.plan.f) → IsHoused this.plan local
+    pub has_locals : locals_depth this.plan ≤ this.plan.greatest_depth
+    -- The parameters' homes are where the caller put the arguments.
+    pub has_arguments :
+        parameter_offset this.plan (length this.plan.f.parameters)
+        ≡ arguments_size this.plan.word this.host.setting.program.declarations this.site.arguments
+    -- The frame fits in what the function needs: below the saved `fp` there is room for the
+    -- deepest statement.
+    pub fits : stack_limit + this.plan.greatest_depth + word this ≤ (entry_core this).view sp
+
+-- What the enclosing statements have taken: the fixed part down to `depth`, and the stack down to
+-- `bottom`. They hold MIR's blocks there, and bytes of their own that mustn't change.
+pub record Scope (this : Activation) : Type 0 where
+  pub prepared : Prepared this
+  pub depth : ℕ
+  pub bottom : ℕ
+  pub blocks : Slots
+  pub pinned : (address : ℕ) → Option ℕ
+
+mod _ {this : Activation} (scope : Scope this) where
+  abbrev pub IsTaken : (start end : ℕ) → Type 0
+  IsTaken start end =
+      ((frame_base this ≤ start + scope.depth) × (end + homes_depth this.plan ≤ frame_base this))
+      ⊎ ((scope.bottom ≤ start) × (end + this.plan.greatest_depth ≤ frame_base this))
+
+  -- The enclosing statements hold nothing here.
+  pub record IsVacant (address : ℕ) : Type 0 where
+    pub no_pin : (n : ℕ) → ¬ (scope.pinned address ≡ some n)
+    pub no_block : (id : BlockId) (part : Block)
+        → scope.blocks id ≡ some part
+        → ¬ (in_range part.addresses address ≡ true)
+
+  pub record IsScope : Type 0 where
+    pub has_depth :
+        (homes_depth this.plan ≤ scope.depth) × (scope.depth ≤ this.plan.greatest_depth)
+    pub has_bottom :
+        (stack_limit this ≤ scope.bottom)
+        × (scope.bottom + this.plan.greatest_depth ≡ frame_base this)
+        × (scope.bottom % word this ≡ 0)
+    pub has_blocks : (id : BlockId) (part : Block)
+        → scope.blocks id ≡ some part
+        → IsTaken part.addresses.start (end_of part.addresses)
+    pub has_pinned : (address n : ℕ)
+        → scope.pinned address ≡ some n
+        → IsTaken address (address + 1)
+          × ((id : BlockId) (part : Block)
+              → scope.blocks id ≡ some part
+              → in_range part.addresses address ≡ false)
+
+  -- A statement may write here. So may a handler, below `sp`.
+  abbrev pub IsScratch : (address : ℕ) → Type 0
+  IsScratch address =
+      ((this.host.setting.stack.start ≤ address) × (address < scope.bottom))
+      ⊎ ((frame_base this ≤ address + this.plan.greatest_depth)
+          × (address + scope.depth < frame_base this))
+
+  -- The function keeps something here: its homes, `fp`, the link, its arguments, or a pin.
+  abbrev pub IsOwn : (address : ℕ) → Type 0
+  IsOwn address =
+      ((frame_base this ≤ address + locals_depth this.plan) × (address < arguments_top this))
+      ⊎ ((n : ℕ) × (scope.pinned address ≡ some n))
+
+  pub record HasValue (shared : Shared) (bytes : ℕ → ℕ) (local : Local) (value : Value)
+      : Type 0 where
+    pub can_hold : CanHold this local value
+    pub fits :
+        type_size this.host.setting.program.declarations (type_of value)
+        ≤ home_size this.plan.word (local_repr this.plan local)
+    pub holds : HoldsIn this shared value (λ i. bytes (home_address this local + i))
+    pub is_extended :
+        IsScalar (local_repr this.plan local)
+        → Represents this.plan.word (PublicIn this shared)
+            (W.read bytes (home_address this local) (word this))
+            value
+
+  pub record IsFrame (locals : Locals) (shared : Shared) (bytes : ℕ → ℕ) : Type 0 where
+    pub is_scope : IsScope
+    pub in_frame : InFrame (the_start this) (DescribedIn this) scope.blocks shared.memory bytes
+    pub has_link :
+        W.read bytes (frame_base this + word this) (word this)
+        ≡ link_word this.host.plugin this.host.setting this.start.cpu
+    pub saves_fp : W.read bytes (frame_base this) (word this) ≡ (entry_core this).view fp
+    pub has_pinned : (address n : ℕ) → scope.pinned address ≡ some n → bytes address ≡ n
+    pub has_values : (local : Local) (value : Value)
+        → locals local ≡ some value
+        → HasValue shared bytes local value
+
+abbrev pub without : Locals → Local → Locals
+without locals target local = cond (eqb local target) none (locals local)
+
+-- Between statements `sp` is the scope's bottom. It is lower while a call is set up.
+pub record Ready {this : Activation} (scope : Scope this) (at_sp : ℕ) (locals : Locals)
+    (shared : Shared) (s : Core) : Type 0 where
+  pub frame : IsFrame scope locals shared s.bytes
+  pub has_sp : (s.view sp ≡ at_sp) × (stack_limit this ≤ at_sp) × (at_sp ≤ scope.bottom)
+  pub has_fp : s.view fp ≡ frame_base this

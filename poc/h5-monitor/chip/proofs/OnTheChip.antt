@@ -1,0 +1,310 @@
+-- What the verdict leaves to the chip, on the STM32H5, for the claim that the compiler generates from
+-- `main`'s `always io { specs.Own specs.Good io.log }`: every trace that the claim allows has only
+-- accesses that `specs.ok` allows one after another (`good_view`). So none of them is a write to the
+-- NVIC, and no line is ever enabled (`no_line`), and the NMI is never raised on revisions X and W
+-- (`calm`). And no access that the claim allows faults on the H5 model (`rules_out_faults`), since
+-- the claim keeps to a protocol whose invariant the Lean model's proofs carry (`Faults`).
+from RattleGenerated.Prelude use ThisTarget
+mod OnTheChip {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.chip.contracts {𝓁} as contracts
+from ChipBridge.Nmi use Unfailing
+from ChipThumb.Nmi use never_nmi
+from ChipThumb.Nvic use h5_nvic, xmodel
+from ChipThumb.Protocol use Protocol, no_faults
+use ChipThumb.Protocol as Pr
+from Rattle.chip.crate.proofs.Faults use
+    Inv, inv_input, inv_prop, inv_start, inv_step, read_keeps, read_safe, write_keeps, write_safe
+from RattleBaremetal.Verified use IsVerifiedOnEveryChip, RulesOutFaults
+from RattleBaremetalFlashed.H5 use VerifiedOnTheH5, on_the_h5
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from Prim.Native.Nat use Ordering, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String, compare
+from Rattle.chip.specs use
+    Bus, Good, all_ok, at, at_reset, cond_split, may_read, may_write, ok, peripheral_end, timer, track, writes,
+    adc_ccr, adc_cr, adc_dr, adc_isr, adc_sqr1, ahb2enr, apb1lenr, apb2enr, dac_cr, dac_dhr12r2, dac_mcr,
+    flash_acr, gpioc_afrl, gpioc_idr, gpioc_moder, gpioc_pupdr, gpiod_afrh, gpiod_bsrr, gpiod_moder, idcode,
+    pll1cfgr, pll1divr, rcc_cfgr1, rcc_cr, tim8_arr, tim8_bdtr, tim8_ccer, tim8_ccmr1, tim8_ccr1, tim8_cr1,
+    tim8_egr, tim8_psc, tim8_sr, usart3_brr, usart3_cr1, usart3_isr, usart3_rdr, usart3_tdr
+use ChipBridge.H5.{h5}
+from Stm32h5Lean.Stm32h5.Config use Revision
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write, is_access
+from RattleBaremetal.Io use devices_of
+from RattleBaremetal.Machine use both_true, false≢true, of_machine
+from RattleBaremetal.Platform use device_events, device_view
+from RattleBaremetal.Proofs.Faults use view_of_calls
+from RattleDenotation.Platform use
+    Event, Exchange, map_refused, replied, requested, spawn_refused
+from RattleDescriptions.Io.Sessions use AlwaysInSessions, OfLastStep, OwnStep
+from RattleGuarantees.Calls use is_of_report
+from RattleGuarantees.Guarantee use AfterEachCall
+from RattleInterrupts.Nvic use enable_after, enabled_from, icer, is_enabled, is_line, iser, raises_of_machine
+from RattleLanguage.Options use without
+from RattleLanguage.Target use is_report
+from RattleStatements.Linking.ChipClaim use chip_claim
+from RattleStatements.Proofs.OwnCalls use holds_of_all
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- ---- What the claim says of a trace
+
+abbrev KeepsGood : List Event → Type 0
+KeepsGood = AfterEachCall (AlwaysInSessions (OfLastStep (OwnStep Good)))
+
+at_each_call : (events : List Event) → KeepsGood events → AfterEachCall Good events
+at_each_call _ (inl empty) = inl empty
+at_each_call _ (inr (log, steps, is)) =
+    subst (λ (it : List Exchange). ([] ≡ it) ⊎ Good it) is (holds_of_all Good log steps)
+
+is_equal : (order : Ordering)
+    → elim order as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+    → order ≡ Ordering.eq
+is_equal Ordering.eq _ = refl
+is_equal _ clash = absurd (false≢true clash)
+
+-- The devices see nothing of a panic's report.
+no_access : (it : Exchange) → is_report it.request.name ≡ true → device_events it ≡ []
+no_access it reports =
+    let name = it.request.name in
+    let named : "report" ≡ name =
+      path_by_compare "report" name (is_equal (compare "report" name) reports) in
+    subst
+      (λ (name : String). device_events (record it { request.name = name }) ≡ [])
+      named refl
+
+same_view : (events : List Event) → device_view (without is_of_report events) ≡ device_view events
+same_view [] = refl
+same_view (requested thread it ∷ rest) = by_kind (is_report it.name) (same_view rest)
+  where
+    kept : List Event
+    kept = without is_of_report rest
+
+    by_kind : (reports : Bool)
+        → device_view kept ≡ device_view rest
+        → device_view (cond reports kept (requested thread it ∷ kept)) ≡ device_view rest
+    by_kind true later = later
+    by_kind false later = later
+same_view (replied thread it ∷ rest) = by_kind (is_report it.request.name) refl (same_view rest)
+  where
+    kept : List Event
+    kept = without is_of_report rest
+
+    by_kind : (reports : Bool)
+        → is_report it.request.name ≡ reports
+        → device_view kept ≡ device_view rest
+        → device_view (cond reports kept (replied thread it ∷ kept))
+          ≡ device_events it ++ device_view rest
+    by_kind true is later = rw (no_access it is) later
+    by_kind false _ later = ap (device_events it ++◌) later
+same_view (map_refused _ ∷ rest) = same_view rest
+same_view (spawn_refused _ ∷ rest) = same_view rest
+
+abbrev seen_by : (may_panic : Bool) → List Event → List Event
+seen_by may_panic events = cond may_panic (without is_of_report events) events
+
+same_to_devices : (may_panic : Bool) (events : List Event)
+    → device_view (seen_by may_panic events) ≡ device_view events
+same_to_devices true events = same_view events
+same_to_devices false _ = refl
+
+-- Every access that the devices see was allowed by those before it.
+pub good_view : (events : List Event) → (chip_claim contracts.main-claim tt).always events → all_ok at_reset (device_view events) ≡ true
+good_view events always =
+    let its = seen_by (chip_claim contracts.main-claim tt).may_panic events in
+    subst (λ view. all_ok at_reset view ≡ true) (sym (view_of_calls its) ∙ same_to_devices (chip_claim contracts.main-claim tt).may_panic events) (
+      elim (at_each_call its always) [
+        | inl empty ↦ subst (λ calls. all_ok at_reset (devices_of calls) ≡ true) empty refl
+        | inr good ↦ good
+      ])
+
+-- ---- No line is enabled
+
+and_false : (x : Bool) → (x && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+-- A write below the peripherals' end is to no bank of the NVIC's.
+apart : (address base k : ℕ) → address < peripheral_end → 3758153984 ≤ base → eqb address (base + k) ≡ false
+apart address base k below above = by_eq (eqb address (base + k)) refl
+  where
+    by_eq : (b : Bool) → eqb address (base + k) ≡ b → b ≡ false
+    by_eq false _ = refl
+    by_eq true is = absurd (omega (below, above, (eqb-eq-true_iff address (base + k)).0 is))
+
+-- A write that `ok` allows leaves every line as it was.
+keeps_off : (bus : Bus) (event : DeviceEvent) (line : ℕ) → ok bus event ≡ true
+    → enable_after h5_nvic false event line ≡ false
+keeps_off bus (device_write address size value) line fine =
+    let (word, rest) = both_true (eqb size 4) _ fine in
+    let (low, _) = both_true (ltb address peripheral_end) _ rest in
+    let below = (ltb-eq-true_iff address peripheral_end).0 low in
+    rw (word, apart address iser (4 * (line / 32)) below omega,
+        apart address icer (4 * (line / 32)) below omega, and_false (is_line h5_nvic line)) refl
+keeps_off _ (device_read _ _ _) _ _ = refl
+keeps_off _ device_tick _ _ = refl
+keeps_off _ (device_input _) _ _ = refl
+keeps_off _ (device_output _) _ _ = refl
+
+stays_off : (bus : Bus) (events : List DeviceEvent) (line : ℕ) → all_ok bus events ≡ true
+    → enabled_from h5_nvic false events line ≡ false
+stays_off _ [] _ _ = refl
+stays_off bus (event ∷ rest) line fine =
+    let (here, later) = both_true (ok bus event) (all_ok (track bus event) rest) fine in
+    rw (keeps_off bus event line here) (stays_off (track bus event) rest line later)
+
+pub no_line : (events : List Event) → (chip_claim contracts.main-claim tt).always events
+    → (line : ℕ) → is_enabled h5_nvic (device_view events) line ≡ false
+no_line events always line = stays_off at_reset (device_view events) line (good_view events always)
+
+pub calm : (rev : _) → Unfailing rev → (events : List Event) → (chip_claim contracts.main-claim tt).always events
+    → raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false
+calm rev good events _ = never_nmi rev good (device_view events)
+
+-- ---- Every access is to a register of the H5's
+
+owned_if : (rev : Revision) (a x : ℕ) → (h5 rev).owns x 4 ≡ true → eqb a x ≡ true → (h5 rev).owns a 4 ≡ true
+owned_if rev a x owned is = subst (λ it. (h5 rev).owns it 4 ≡ true) (sym (at is)) owned
+
+reads_owned : (rev : Revision) (bus : Bus) (a : ℕ) → may_read bus a ≡ true → (h5 rev).owns a 4 ≡ true
+reads_owned rev bus a fine =
+  elim (cond_split (eqb a ahb2enr) fine) [ inl is ↦ owned_if rev a ahb2enr refl is | inr fine ↦
+  elim (cond_split (eqb a apb1lenr) fine) [ inl is ↦ owned_if rev a apb1lenr refl is | inr fine ↦
+  elim (cond_split (eqb a idcode) fine) [ inl is ↦ owned_if rev a idcode refl is | inr fine ↦
+  elim (cond_split (eqb a gpiod_afrh) fine) [ inl is ↦ owned_if rev a gpiod_afrh refl is | inr fine ↦
+  elim (cond_split (eqb a gpiod_moder) fine) [ inl is ↦ owned_if rev a gpiod_moder refl is | inr fine ↦
+  elim (cond_split (eqb a usart3_isr) fine) [ inl is ↦ owned_if rev a usart3_isr refl is | inr fine ↦
+  elim (cond_split (eqb a usart3_rdr) fine) [ inl is ↦ owned_if rev a usart3_rdr refl is | inr fine ↦
+  elim (cond_split (eqb a apb2enr) fine) [ inl is ↦ owned_if rev a apb2enr refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_moder) fine) [ inl is ↦ owned_if rev a gpioc_moder refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_pupdr) fine) [ inl is ↦ owned_if rev a gpioc_pupdr refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_idr) fine) [ inl is ↦ owned_if rev a gpioc_idr refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_afrl) fine) [ inl is ↦ owned_if rev a gpioc_afrl refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_sr) fine) [ inl is ↦ owned_if rev a tim8_sr refl is | inr fine ↦
+  elim (cond_split (eqb a adc_isr) fine) [ inl is ↦ owned_if rev a adc_isr refl is | inr fine ↦
+  elim (cond_split (eqb a adc_cr) fine) [ inl is ↦ owned_if rev a adc_cr refl is | inr fine ↦
+  elim (cond_split (eqb a adc_dr) fine) [ inl is ↦ owned_if rev a adc_dr refl is | inr fine ↦
+  elim (cond_split (eqb a flash_acr) fine) [ inl is ↦ owned_if rev a flash_acr refl is | inr fine ↦
+  elim (cond_split (eqb a rcc_cr) fine) [ inl is ↦ owned_if rev a rcc_cr refl is | inr fine ↦
+  elim (cond_split (eqb a rcc_cfgr1) fine) [ inl is ↦ owned_if rev a rcc_cfgr1 refl is | inr fine ↦
+    absurd (false≢true fine) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] 
+
+timer_owned : (rev : Revision) (a v : ℕ) → timer a v ≡ true → (h5 rev).owns a 4 ≡ true
+timer_owned rev a v fine =
+  elim (cond_split (eqb a tim8_psc) fine) [ inl is ↦ owned_if rev a tim8_psc refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_arr) fine) [ inl is ↦ owned_if rev a tim8_arr refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_ccr1) fine) [ inl is ↦ owned_if rev a tim8_ccr1 refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_ccmr1) fine) [ inl is ↦ owned_if rev a tim8_ccmr1 refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_egr) fine) [ inl is ↦ owned_if rev a tim8_egr refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_sr) fine) [ inl is ↦ owned_if rev a tim8_sr refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_cr1) fine) [ inl is ↦ owned_if rev a tim8_cr1 refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_bdtr) fine) [ inl is ↦ owned_if rev a tim8_bdtr refl is | inr fine ↦
+  elim (cond_split (eqb a tim8_ccer) fine) [ inl is ↦ owned_if rev a tim8_ccer refl is | inr fine ↦
+    absurd (false≢true fine) ] ] ] ] ] ] ] ] ] 
+
+writes_owned : (rev : Revision) (bus : Bus) (a v : ℕ) → may_write bus a v ≡ true → (h5 rev).owns a 4 ≡ true
+writes_owned rev bus a v fine =
+  elim (cond_split (eqb a ahb2enr) fine) [ inl is ↦ owned_if rev a ahb2enr refl is | inr fine ↦
+  elim (cond_split (eqb a apb1lenr) fine) [ inl is ↦ owned_if rev a apb1lenr refl is | inr fine ↦
+  elim (cond_split (eqb a gpiod_afrh) fine) [ inl is ↦ owned_if rev a gpiod_afrh refl is | inr fine ↦
+  elim (cond_split (eqb a gpiod_moder) fine) [ inl is ↦ owned_if rev a gpiod_moder refl is | inr fine ↦
+  elim (cond_split (eqb a usart3_brr) fine) [ inl is ↦ owned_if rev a usart3_brr refl is | inr fine ↦
+  elim (cond_split (eqb a usart3_cr1) fine) [ inl is ↦ owned_if rev a usart3_cr1 refl is | inr fine ↦
+  elim (cond_split (eqb a usart3_tdr) fine) [ inl is ↦ owned_if rev a usart3_tdr refl is | inr fine ↦
+  elim (cond_split (eqb a apb2enr) fine) [ inl is ↦ owned_if rev a apb2enr refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_moder) fine) [ inl is ↦ owned_if rev a gpioc_moder refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_pupdr) fine) [ inl is ↦ owned_if rev a gpioc_pupdr refl is | inr fine ↦
+  elim (cond_split (eqb a gpioc_afrl) fine) [ inl is ↦ owned_if rev a gpioc_afrl refl is | inr fine ↦
+  elim (cond_split (eqb a gpiod_bsrr) fine) [ inl is ↦ owned_if rev a gpiod_bsrr refl is | inr fine ↦
+  elim (cond_split (eqb a dac_mcr) fine) [ inl is ↦ owned_if rev a dac_mcr refl is | inr fine ↦
+  elim (cond_split (eqb a dac_dhr12r2) fine) [ inl is ↦ owned_if rev a dac_dhr12r2 refl is | inr fine ↦
+  elim (cond_split (eqb a dac_cr) fine) [ inl is ↦ owned_if rev a dac_cr refl is | inr fine ↦
+  elim (cond_split (eqb a adc_cr) fine) [ inl is ↦ owned_if rev a adc_cr refl is | inr fine ↦
+  elim (cond_split (eqb a adc_isr) fine) [ inl is ↦ owned_if rev a adc_isr refl is | inr fine ↦
+  elim (cond_split (eqb a adc_sqr1) fine) [ inl is ↦ owned_if rev a adc_sqr1 refl is | inr fine ↦
+  elim (cond_split (eqb a adc_ccr) fine) [ inl is ↦ owned_if rev a adc_ccr refl is | inr fine ↦
+  elim (cond_split (eqb a flash_acr) fine) [ inl is ↦ owned_if rev a flash_acr refl is | inr fine ↦
+  elim (cond_split (eqb a pll1cfgr) fine) [ inl is ↦ owned_if rev a pll1cfgr refl is | inr fine ↦
+  elim (cond_split (eqb a pll1divr) fine) [ inl is ↦ owned_if rev a pll1divr refl is | inr fine ↦
+  elim (cond_split (eqb a rcc_cr) fine) [ inl is ↦ owned_if rev a rcc_cr refl is | inr fine ↦
+  elim (cond_split (eqb a rcc_cfgr1) fine) [ inl is ↦ owned_if rev a rcc_cfgr1 refl is | inr fine ↦
+    timer_owned rev a v (both_true bus.tim8 (timer a v) fine).1 ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] 
+
+pub read_owned : (rev : Revision) (bus : Bus) (a z v : ℕ) → ok bus (device_read a z v) ≡ true
+    → (h5 rev).owns a z ≡ true
+read_owned rev bus a z v fine =
+  let (word, allowed) = both_true (eqb z 4) (may_read bus a) fine in
+  subst (λ size. (h5 rev).owns a size ≡ true) (sym (at word)) (reads_owned rev bus a allowed)
+
+pub write_owned : (rev : Revision) (bus : Bus) (a z v : ℕ) → ok bus (device_write a z v) ≡ true
+    → (h5 rev).owns a z ≡ true
+write_owned rev bus a z v fine =
+  let (word, rest) = both_true (eqb z 4) (writes bus a v) fine in
+  let (_, allowed) = both_true (ltb a peripheral_end) (may_write bus a v) rest in
+  subst (λ size. (h5 rev).owns a size ≡ true) (sym (at word)) (writes_owned rev bus a v allowed)
+
+pub accesses_only : (bus : Bus) (e : DeviceEvent) → ok bus e ≡ true → is_access e ≡ true
+accesses_only _ (device_read _ _ _) _ = refl
+accesses_only _ (device_write _ _ _) _ = refl
+accesses_only _ device_tick never = absurd (false≢true never)
+accesses_only _ (device_input _) never = absurd (false≢true never)
+accesses_only _ (device_output _) never = absurd (false≢true never)
+
+-- ---- No access faults
+
+-- The claim as a protocol with the H5: the Lean model's invariant on the record lifted (`Faults`)
+-- holds from power-on, and every access that `specs.ok` allows keeps it and can't get stuck.
+abbrev pub shell_protocol : (rev : Revision) → Protocol rev
+shell_protocol rev = record {
+  Bus = Bus;
+  start = at_reset;
+  ok = ok;
+  track = track;
+  Inv = Inv;
+  inv_prop = inv_prop;
+  inv_start = inv_start rev;
+  inv_step = inv_step rev;
+  inv_input = inv_input rev;
+  accesses_only = accesses_only;
+  read_owned = read_owned rev;
+  read_safe = read_safe rev;
+  read_keeps = read_keeps rev;
+  write_owned = write_owned rev;
+  write_safe = write_safe rev;
+  write_keeps = write_keeps rev;
+}
+
+all_ok-same : (rev : Revision) (bus : Bus) (events : List DeviceEvent)
+    → Pr.all_ok rev (shell_protocol rev) bus events ≡ all_ok bus events
+all_ok-same rev bus [] = refl
+all_ok-same rev bus (e ∷ rest) = ap (λ t. ok bus e && t) (all_ok-same rev (track bus e) rest)
+
+-- No access that the claim allows faults on the H5 model, on any revision: the theorem's third
+-- premise about the chip.
+pub rules_out_faults : (rev : Revision)
+    → RulesOutFaults (of_machine (xmodel rev)) (chip_claim contracts.main-claim tt)
+rules_out_faults rev events always =
+    no_faults rev (shell_protocol rev) (device_view events)
+      (all_ok-same rev at_reset (device_view events) ∙ good_view events always)
+
+-- ---- From the verdict to the chip
+
+-- On revisions X and W of the STM32H5, flashed with any image of these crates, the program does only what its
+-- MIR may do, and keeps its claim. `rattle verdict` checks `on_the_chip` for the MIR that it writes.
+abbrev pub Statement : CompilationConfig → List CrateCode → FunctionId → List (ℕ × FunctionId) → Type 0
+Statement limits crates main handlers =
+    VerifiedOnTheH5 limits crates main handlers Unfailing (chip_claim contracts.main-claim tt)
+
+pub on_the_chip : {limits : CompilationConfig} {crates : List CrateCode} {main : FunctionId}
+    → IsVerifiedOnEveryChip limits crates main (chip_claim contracts.main-claim)
+    → Statement limits crates main []
+on_the_chip = on_the_h5 (chip_claim contracts.main-claim tt) λ rev good. record {
+  enables_none = no_line;
+  calm = calm rev good;
+  rules_out_faults = rules_out_faults rev;
+}

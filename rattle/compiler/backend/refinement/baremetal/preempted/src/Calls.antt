@@ -1,0 +1,275 @@
+-- A routine's act on the chip is its call in MIR. While MIR's innermost context waits to make the
+-- call, and the chip's exceptions match MIR's core, the act that `Routines` allows is a request and
+-- a reply that MIR's platform allows, and they match afterwards. So whoever follows a routine takes
+-- MIR's two steps at the act, and none at any other of its instructions.
+
+use ChipThumb.Exceptions.{Exc}
+use ChipThumb.Nvic.{h5_nvic}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceEvent, device_read
+from RattleBaremetal.Interrupts use agrees, is_masked, mask_row, masked_after, restore_row
+from RattleBaremetal.Machine use DeviceMachine, allows, has_any, of_machine, possible, run_from-snoc
+from RattleBaremetal.Platform use
+    device_events, device_view, fits_word, in_one_register, is_word_or_less, read_row, write_row
+from RattleBaremetal.Verified use chip_calls
+from RattleBaremetalH5.Convention use device_view-append, read-answer
+from RattleBaremetalH5.Interrupts use restores
+from RattleBaremetalPreempted.Access use accessed
+from RattleBaremetalPreempted.Matches use Matches, replies-match
+from RattleBaremetalPreempted.Replies use
+    asked, calls-and-goes, exchange, mask-starts, mask_request, masked-append, read-starts,
+    read_request, replies, replies-with, restore-starts, restore_request, write-starts,
+    write_request
+from RattleBaremetalPreempted.Routines use MaskActs, ReadActs, RestoreActs, WriteActs
+use RattleCoreMachine.Words as W
+from RattleDenotation.Operations use await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, OpenCall, SystemCall, SystemRequest, requested
+from RattleDenotation.Program use Program
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use pos, ℤ
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Core use Core, CoreSteps, Vectors
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, i32
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Value use Value, fits, from_bits, int
+from RattleMachine.Machine use is_asleep, running, trace_of
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, start_call
+from RattleMemory.Result use done
+use RattleThumb.Inst as T
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.State use Registers, value
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- MIR's innermost context is about to call `name` with `operands`.
+pub record Calling (core : Core) (threads : List Thread) (world : World) (name : String)
+    (operands : List Value) (next : ℤ → Computation) (callers : List Caller) : Type 0 where
+  pub state : core.state ≡ running threads world
+  pub at :
+      get_elem? threads (length core.active)
+      ≡ some (at_builtin (system_call name operands) next callers)
+  pub awake : is_asleep world (length core.active) ≡ false
+
+bit-agrees :
+    (masked : Bool) → (fits i32 (pos (E.bit masked)) && agrees masked (pos (E.bit masked))) ≡ true
+unfolding E.bit
+bit-agrees true = refl
+bit-agrees false = refl
+
+-- `restore_interrupts` puts bit 0 of its argument in PRIMASK, which MIR says of 0 and 1.
+pub bit-restores : (m : ℕ) → leb m 1 ≡ true → eqb (m % 2) 1 ≡ not (eqb m 0)
+bit-restores zero h = refl
+bit-restores (suc zero) h = refl
+bit-restores (suc (suc m)) h = absurd (grind h)
+
+cond-same : (b : Bool) → cond b true true ≡ true
+cond-same true = refl
+cond-same false = refl
+
+-- ## What each row allows after a trace
+
+pub mask-allows : (trace : List Event) (masked : Bool)
+    → is_masked trace ≡ masked
+    → (fits i32 (pos (E.bit masked))
+        && mask_row.allows trace (exchange mask_request (pos (E.bit masked))))
+      ≡ true
+mask-allows trace masked is = rw is (bit-agrees masked)
+
+-- What the chip has done, and the read after it, is what the devices' model allows, as in every
+-- run (`Exceptions.xallowed`).
+pub read-allows :
+    (machine : DeviceMachine) (trace : List Event) (seen : List DeviceEvent) (A z v : ℕ)
+    → device_view trace ≡ seen
+    → v < 4294967296
+    → has_any (possible machine (seen ++ [ device_read A z v ])) ≡ true
+    → (fits i32 (from_bits i32 v)
+        && (read_row (of_machine machine)).allows trace
+            (exchange (read_request A z) (from_bits i32 v)))
+      ≡ true
+read-allows machine trace seen A z v is small any =
+    let allowed : allows machine seen (device_read A z v) ≡ true =
+      rw (← run_from-snoc machine machine.reset seen (device_read A z v)) any in
+    rw (is, fits-from_bits i32 v small, to_bits-from_bits i32 v small, allowed) (cond-same _)
+
+mod _ (program : Program) (chip : Mir.Chip) (vectors : Vectors) (machine : DeviceMachine)
+    (on_target : program.declarations.target ≡ thumbv8m_main) (on_nvic : chip.nvic ≡ h5_nvic)
+    {core : Core} {threads : List Thread} {world : World} {next : ℤ → Computation}
+    {callers : List Caller} {masked : Bool} {exc : Exc} where
+  -- MIR's core once the call has been answered.
+  abbrev pub after_call : OpenCall → (result : ℤ) → Core
+  after_call it result =
+      replies chip core threads world it.request result
+        (at_builtin (on_world (await_reply it)) next callers) (resumed (next result) callers)
+
+  -- MIR's two steps, and the match after them.
+  abbrev pub Answers : OpenCall → (result : ℤ) (masked' : Bool) → Exc → Type 0
+  Answers it result masked' exc' =
+      CoreSteps program chip vectors core (after_call it result)
+      × Matches masked' exc' (after_call it result)
+
+  answers :
+      {name : String} {operands : List Value} (row : SystemCall) (request : SystemRequest)
+      (result : ℤ) (accesses : List DeviceEvent) (masked' : Bool) (exc' : Exc)
+      → program.system_calls name ≡ chip_calls (of_machine machine) name
+      → row.exits ≡ false
+      → start_call program.declarations.target
+          (length core.active)
+          (chip_calls (of_machine machine) name)
+          name operands
+          (λ _. 0)
+          world
+        ≡ done (record { row = row; request = request; filled = [] },
+            asked world (length core.active) request)
+      → (fits i32 result
+          && row.allows (asked world (length core.active) request).trace (exchange request result))
+        ≡ true
+      → Calling core threads world name operands next callers
+      → Matches masked exc core
+      → exc' ≡ accessed exc accesses
+      → accesses ≡ device_events (exchange request result)
+      → masked' ≡ masked_after masked (exchange request result)
+      → Answers (record { row = row; request = request; filled = [] }) result masked' exc'
+  answers {name} {operands} row request result accesses masked' exc' calls stays starts allowed it
+        same exc_is made mask_is =
+      let me = length core.active in
+      let call : OpenCall = record { row = row; request = request; filled = [] } in
+      (calls-and-goes program chip vectors core threads world name operands next callers (λ _. 0)
+          call result it.state it.at it.awake stays (rw calls starts)
+          (replies-with (of_machine machine) program.declarations.target me world row request result
+            (rw on_target allowed)),
+        replies-match chip on_nvic masked masked' exc exc' core threads world request result _ _
+          accesses it.state same exc_is made mask_is)
+
+  -- What MIR's platform sees of the trace once the request is made.
+  asked-mask : (request : SystemRequest)
+      → core.state ≡ running threads world
+      → Matches masked exc core
+      → is_masked (asked world (length core.active) request).trace ≡ masked
+  asked-mask request is same =
+      masked-append false world.trace [ requested (length core.active) request ]
+      ∙ ap (λ s. is_masked (trace_of s)) (sym is)
+      ∙ sym same.same_mask
+
+  asked-view : (request : SystemRequest)
+      → core.state ≡ running threads world
+      → Matches masked exc core
+      → device_view (asked world (length core.active) request).trace ≡ exc.accesses
+  asked-view request is same =
+      device_view-append world.trace [ requested (length core.active) request ]
+      ∙ append-nil (device_view world.trace)
+      ∙ ap (λ s. device_view (trace_of s)) (sym is)
+      ∙ sym same.same_accesses
+
+  pub mask-answers :
+      (before : Cpu Registers) (v : ℕ) (accesses : List DeviceEvent) (masked' : Bool) (exc' : Exc)
+      → program.system_calls "mask_interrupts" ≡ chip_calls (of_machine machine) "mask_interrupts"
+      → Calling core threads world "mask_interrupts" [] next callers
+      → Matches masked exc core
+      → before.registers.primask ≡ masked
+      → MaskActs before v accesses masked'
+      → exc' ≡ accessed exc accesses
+      → Answers
+          (record { row = mask_row; request = mask_request; filled = [] })
+          (pos v)
+          masked' exc'
+  mask-answers before v accesses masked' exc' row it same mask_is may exc_is =
+      answers mask_row mask_request (pos v) accesses masked' exc' row refl
+        (mask-starts (of_machine machine) program.declarations.target (length core.active) world
+          λ _. 0)
+        (rw (may.1, mask_is)
+          (mask-allows (asked world (length core.active) mask_request).trace masked
+            (asked-mask mask_request it.state same)))
+        it same exc_is may.0 may.2
+
+  pub restore-answers :
+      (before : Cpu Registers) (ty : IntTy) (m v : ℕ) (accesses : List DeviceEvent) (masked' : Bool)
+      (exc' : Exc)
+      → program.system_calls "restore_interrupts"
+        ≡ chip_calls (of_machine machine) "restore_interrupts"
+      → Calling core threads world "restore_interrupts" [ int ty (pos m) ] next callers
+      → Matches masked exc core
+      → W.read before.bytes (value before.registers T.sp + 4) 4 ≡ m
+      → in_one_register ty ≡ true
+      → leb m 1 ≡ true
+      → RestoreActs (restores before) v accesses masked'
+      → exc' ≡ accessed exc accesses
+      → Answers
+          (record { row = restore_row; request = restore_request m; filled = [] })
+          (pos v)
+          masked' exc'
+  restore-answers before ty m v accesses masked' exc' row it same argument held bit may exc_is =
+      answers restore_row (restore_request m) (pos v) accesses masked' exc' row refl
+        (restore-starts (of_machine machine) program.declarations.target (length core.active) world
+          ty m (λ _. 0) held bit)
+        (rw may.1 refl) it same exc_is may.0 (may.2 ∙ rw argument (bit-restores m bit))
+
+  pub read-answers :
+      (before : Cpu Registers) (ty ty' : IntTy) (A z v : ℕ) (accesses : List DeviceEvent)
+      (masked' : Bool) (exc' : Exc)
+      → program.system_calls "device_read" ≡ chip_calls (of_machine machine) "device_read"
+      → Calling core threads world "device_read" [ int ty (pos A), int ty' (pos z) ] next callers
+      → Matches masked exc core
+      → before.registers.primask ≡ masked
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → is_word_or_less z ≡ true
+      -- The devices' model allows what the chip has done, as every run's (`Exceptions.xallowed`).
+      → has_any (possible machine exc'.accesses) ≡ true
+      → ReadActs before A z v accesses masked'
+      → exc' ≡ accessed exc accesses
+      → Answers
+          (record { row = read_row (of_machine machine); request = read_request A z; filled = [] })
+          (from_bits i32 v)
+          masked' exc'
+  read-answers before ty ty' A z v accesses masked' exc' row it same mask_is held held' word any
+        may exc_is =
+      let small : v < 4294967296 = fits_word z v word may.0 in
+      let known : has_any (possible machine (exc.accesses ++ [ device_read A z v ])) ≡ true =
+        subst (λ xs. has_any (possible machine xs) ≡ true)
+          (ap (λ e. e.accesses) exc_is ∙ ap (λ xs. exc.accesses ++ xs) may.1) any in
+      answers (read_row (of_machine machine)) (read_request A z) (from_bits i32 v) accesses masked'
+        exc' row refl
+        (read-starts (of_machine machine) program.declarations.target (length core.active) world ty
+          ty' A z (λ _. 0) held held' word)
+        (read-allows machine (asked world (length core.active) (read_request A z)).trace
+          exc.accesses A z v (asked-view (read_request A z) it.state same) small known)
+        it same exc_is (may.1 ∙ sym (read-answer A z v small)) (may.2 ∙ mask_is)
+
+  pub write-answers :
+      (before : Cpu Registers) (ty ty' ty'' : IntTy) (A z V v : ℕ) (accesses : List DeviceEvent)
+      (masked' : Bool) (exc' : Exc)
+      → program.system_calls "device_write" ≡ chip_calls (of_machine machine) "device_write"
+      → Calling core threads world "device_write"
+          [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+          next callers
+      → Matches masked exc core
+      → before.registers.primask ≡ masked
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → in_one_register ty'' ≡ true
+      → (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+      → WriteActs before A z V v accesses masked'
+      → exc' ≡ accessed exc accesses
+      → Answers
+          (record {
+            row = write_row (of_machine machine);
+            request = write_request A z V;
+            filled = [];
+          })
+          (pos v)
+          masked' exc'
+  write-answers before ty ty' ty'' A z V v accesses masked' exc' row it same mask_is held held'
+        held'' fits_it may exc_is =
+      answers (write_row (of_machine machine)) (write_request A z V) (pos v) accesses masked' exc'
+        row refl
+        (write-starts (of_machine machine) program.declarations.target (length core.active) world ty
+          ty' ty'' A z V (λ _. 0) held held' held'' fits_it)
+        (rw may.1 refl) it same exc_is may.0 (may.2 ∙ mask_is)

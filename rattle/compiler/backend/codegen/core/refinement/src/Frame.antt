@@ -1,0 +1,201 @@
+-- What the core knows of a function's types, and where it keeps the locals. The core's counterpart
+-- of baseline's `specs/Internal/Frame.antt`, for either word size.
+--
+-- Every local has a home in memory, as in baseline. On bare metal every function is specialized
+-- (D2), so no type is open: a type with no layout has no home, and the pass refuses its function.
+--
+-- The frame, from high addresses to low:
+--
+--     the result's place, lent by the caller
+--     the arguments, each padded to whole words       <- fp + 2 words + their offsets
+--     the link that the call pushed
+--     the caller's fp                                 <- fp
+--     the homes of the other locals, then temporaries <- below fp
+--
+-- So a parameter's home is where its caller put it, and nothing is copied in the prologue.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleCoreMachine.Ops use WordSize, word32, word64, word_bytes
+from RattleCoreRefinement.Convention use padded
+from RattleDenotation.Coroutine use Coroutine
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Syntax use
+    Function, IntTy, Local, Ty, i128, i32, i64, isize, local_types, non_null, raw_pointer, u128,
+    u32, u64, usize
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- An answer of `Layouts` for a type.
+abbrev pub ShapeId : Type 0
+ShapeId = ℕ
+
+pub data Kind : Type 0 where
+  scalar_kind : Ty → Kind
+  array_kind : (count : ℕ) → Kind
+  other_kind : Kind
+
+-- The answers of a `Layouts`, on the target.
+pub record Shapes : Type 0 where
+  pub shape : Ty → Option ShapeId
+  pub concrete : Ty → Option Concrete  -- the type, with nothing generic left
+  pub size : ShapeId → ℕ
+  pub align : ShapeId → ℕ
+  pub kind : ShapeId → Kind
+  pub offset : ShapeId → (variant index : ℕ) → Option ℕ
+  pub field : ShapeId → (variant index : ℕ) → Option ShapeId
+  pub element : ShapeId → Option ShapeId
+  pub variant_count : ShapeId → ℕ
+  pub tag : ShapeId → Range
+  pub tag_of_variant : ShapeId → (variant : ℕ) → Option ℕ
+  pub variant_of_tag : ShapeId → (tag : ℕ) → Option ℕ
+  pub untagged : ShapeId → Option ℕ
+
+pub data Scalar : Type 0 where
+  a_bool : Scalar
+  an_int : IntTy → Scalar
+
+pub data Repr : Type 0 where
+  unit_repr : Repr
+  -- A value that fits a word.
+  scalar_repr : Scalar → Repr
+  -- Two words, low first: `u64` and `i64` on 32-bit words, `u128` and `i128` on 64-bit ones.
+  long_repr : (signed : Bool) → Repr
+  fixed_repr : (size : ℕ) → ShapeId → Repr
+  -- A type that the pass can't be given: no layout, a float, or more than two words.
+  no_repr : Repr
+
+abbrev pub is_scalar : Repr → Bool
+is_scalar (scalar_repr _) = true
+is_scalar _ = false
+
+abbrev pub is_long : Repr → Bool
+is_long (long_repr _) = true
+is_long _ = false
+
+abbrev pub has_home : Repr → Bool
+has_home no_repr = false
+has_home _ = true
+
+abbrev pub largest_fixed : ℕ
+largest_fixed = 2 ^ 24
+
+-- The two-word integers on a word size.
+abbrev pub long_of : WordSize → IntTy → Option Bool
+long_of word32 u64 = some false
+long_of word32 i64 = some true
+long_of word64 u128 = some false
+long_of word64 i128 = some true
+long_of _ _ = none
+
+-- What an integer type needs on this word size.
+abbrev pub int_repr : WordSize → IntTy → Repr
+int_repr word32 u128 = no_repr
+int_repr word32 i128 = no_repr
+int_repr word32 u64 = long_repr false
+int_repr word32 i64 = long_repr true
+int_repr word64 u128 = long_repr false
+int_repr word64 i128 = long_repr true
+int_repr _ ty = scalar_repr (an_int ty)
+
+-- `usize` and the pointers are a word.
+abbrev pub unsigned_word : WordSize → IntTy
+unsigned_word word32 = u32
+unsigned_word word64 = u64
+
+abbrev pub signed_word : WordSize → IntTy
+signed_word word32 = i32
+signed_word word64 = i64
+
+abbrev pub repr_of_scalar : WordSize → Ty → Repr
+repr_of_scalar _ Ty.unit = unit_repr
+repr_of_scalar _ Ty.bool = scalar_repr a_bool
+repr_of_scalar w usize = scalar_repr (an_int (unsigned_word w))
+repr_of_scalar w raw_pointer = scalar_repr (an_int (unsigned_word w))
+repr_of_scalar w non_null = scalar_repr (an_int (unsigned_word w))
+repr_of_scalar w isize = scalar_repr (an_int (signed_word w))
+repr_of_scalar w (Ty.int ty) = int_repr w ty
+repr_of_scalar _ _ = no_repr
+
+abbrev pub repr_of : WordSize → Shapes → Ty → Repr
+repr_of w shapes ty = elim (shapes.shape ty) [
+  | none ↦ no_repr
+  | some shape ↦ elim (shapes.kind shape) [
+      | scalar_kind scalar ↦ repr_of_scalar w scalar
+      | _ ↦ cond (leb (shapes.size shape) largest_fixed) (fixed_repr (shapes.size shape) shape)
+          no_repr
+    ]
+]
+
+-- The bytes that a home takes.
+abbrev pub home_size : WordSize → Repr → ℕ
+home_size _ unit_repr = 0
+home_size w (fixed_repr size _) = padded w size
+home_size w (long_repr _) = 2 * word_bytes w
+home_size w _ = word_bytes w
+
+-- How far below `fp` a new allocation starts, if `depth` bytes are taken.
+abbrev pub deeper : (depth size align : ℕ) → ℕ
+deeper depth size align = (depth + size + align - 1) / align * align
+
+-- An address in the frame: above or below `fp`.
+pub data Home : Type 0 where
+  above : (offset : ℕ) → Home
+  below : (offset : ℕ) → Home
+
+-- What all of a function's code shares.
+pub record Plan : Type 0 where
+  pub word : WordSize
+  pub f : Function
+  pub coroutine : Option Coroutine  -- the one that `f` resumes
+  pub shapes : Shapes
+  pub room : ℕ  -- the bytes below the homes that the deepest statement needs
+  pub greatest_depth : ℕ
+
+mod _ (plan : Plan) where
+  abbrev pub local_ty : Local → Ty
+  local_ty local = elim (get_elem? (local_types plan.f) local) [ some ty ↦ ty | none ↦ Ty.unit ]
+
+  abbrev pub local_repr : Local → Repr
+  local_repr local = repr_of plan.word plan.shapes (local_ty local)
+
+  abbrev pub IsHoused : Local → Type 0
+  IsHoused local = ¬ (local_repr local ≡ no_repr)
+
+  abbrev pub is_parameter : Local → Bool
+  is_parameter local = ltb local (length plan.f.parameters)
+
+  -- The bytes of the parameters before this one, above the link.
+  unfoldable pub parameter_offset : (count : ℕ) → ℕ
+  parameter_offset zero = 0
+  parameter_offset (suc local) =
+      parameter_offset local + home_size plan.word (local_repr local)
+
+  -- The bytes below `fp` that the variables before this one end at. The first variable is the
+  -- first local after the parameters.
+  unfoldable pub depth_after : (count : ℕ) → ℕ
+  depth_after zero = 0
+  depth_after (suc local) =
+      depth_after local
+      + cond (is_parameter local) 0 (home_size plan.word (local_repr local))
+
+  abbrev pub locals_depth : ℕ
+  locals_depth = depth_after (length (local_types plan.f))
+
+  -- Temporaries come after this.
+  abbrev pub homes_depth : ℕ
+  homes_depth = max locals_depth plan.room
+
+  abbrev pub home : Local → Home
+  home local =
+      cond (is_parameter local)
+        (above (2 * word_bytes plan.word + parameter_offset local))
+        (below (depth_after (suc local)))
+
+  -- The caller's place for the result.
+  abbrev pub result_home : Home
+  result_home =
+      above (2 * word_bytes plan.word + parameter_offset (length plan.f.parameters))

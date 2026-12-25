@@ -1,0 +1,116 @@
+-- Whole programs on the freestanding target, run by the machine against the GPIO model's rows and
+-- the masking rows: what a driver's volatile accesses and critical sections do end to end.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBaremetal.Interrupts use with_interrupts
+from RattleBaremetal.Platform use faults_in, with_devices
+from RattleBaremetalTests.Gpio use model, odr
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    Function, Operand, Rvalue, copy, i32, intrinsic, isize, return, skip, system_call, ◌⨾◌
+from RattleLanguage.Target use thumbv8m_main, x86_64
+from RattleLanguage.Value use int
+from RattleMachine.Machine use MayEnd, Outcome, faulted, returned
+from RattleMachineTests.Build use first_call, fn, program, word, ◌≔◌
+from RattleMachineTests.Run use Schedule, by_running, ending_from, first_memory
+from RattleMachineTests.Script use no_scripts
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- As in the machine's own tests: a program that may end so, found by running it.
+pub record Scheduled (whole : Program) (outcome : Outcome) (trace : List Event) : Type 0 where
+  possible : MayEnd whole (first_call whole []) outcome trace
+
+scheduled : {whole : Program} {outcome : Outcome} {trace : List Event} (schedule : Schedule)
+    → ending_from whole (no_scripts whole) (first_call whole []) schedule
+        (first_memory whole (no_scripts whole))
+      ≡ some (outcome, trace)
+    → Scheduled whole outcome trace
+scheduled {whole} {outcome} {trace} schedule found = record {
+  possible =
+      by_running whole (no_scripts whole) (first_call whole []) schedule (outcome, trace) found;
+}
+
+abbrev asking : (name : String) (arguments : List ℕ) → SystemRequest
+asking name arguments = record { name = name; arguments = arguments; sent = [] }
+
+-- One of `main`'s calls, with nothing in between.
+abbrev whole_call : SystemRequest → (result : ℕ) → List Event
+whole_call request result =
+    [ requested 0 request,
+      replied 0 (record { request = request; received = []; result = pos result }) ]
+
+abbrev chip : (name : String) → Option SystemCall
+chip = with_interrupts (with_devices model (λ _. none))
+
+abbrev on_chip : List Function → Program
+on_chip functions = record (program thumbv8m_main [] functions) { system_calls = chip }
+
+abbrev sys : (name : String) → List Operand → Rvalue
+sys name = intrinsic (system_call name)
+
+-- Inside a critical section, sets the GPIO to `value` and reads it back.
+abbrev set_and_check : ℕ → Program
+set_and_check value = on_chip [
+  fn [] isize [ isize, isize, isize ] λ old ignored seen.
+    old ≔ sys "mask_interrupts" []
+    ⨾ ignored ≔ sys "device_write" [ word odr, word 4, word value ]
+    ⨾ seen ≔ sys "device_read" [ word odr, word 4 ]
+    ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+    ⨾ return (copy seen)
+    ⨾ skip ]
+
+-- The read can only give back what was written, and the mask's reply is PRIMASK out of reset.
+reads_back :
+    Scheduled (set_and_check 1) (returned (int i32 (pos 1)))
+      (whole_call (asking "mask_interrupts" []) 0
+        ++ whole_call (asking "device_write" [ odr, 4, 1 ]) 1
+        ++ whole_call (asking "device_read" [ odr, 4 ]) 1
+        ++ whole_call (asking "restore_interrupts" [ 0 ]) 1)
+reads_back = scheduled [] refl
+
+abbrev reads : (address : ℕ) → Program
+reads address = on_chip [
+  fn [] isize [ isize ] λ seen.
+    seen ≔ sys "device_read" [ word address, word 4 ]
+    ⨾ return (copy seen)
+    ⨾ skip ]
+
+-- Either revision's reset value may be read.
+either_reset :
+    Scheduled (reads odr) (returned (int i32 (pos 1)))
+      (whole_call (asking "device_read" [ odr, 4 ]) 1)
+either_reset = scheduled [] refl
+
+-- An address that no model owns runs, as every access of a word does, but its trace faults, which
+-- the claim rules out. A device access on Linux faults at once.
+unowned_faults :
+    Scheduled (reads 0) (returned (int i32 (pos 1))) (whole_call (asking "device_read" [ 0, 4 ]) 1)
+      × (faults_in model (whole_call (asking "device_read" [ 0, 4 ]) 1) ≡ true)
+unowned_faults = (scheduled [] refl, refl)
+
+abbrev on_linux : Program
+on_linux = program x86_64 [] [
+  fn [] isize [ isize ] λ seen.
+    seen ≔ sys "device_read" [ word odr, word 4 ]
+    ⨾ return (copy seen)
+    ⨾ skip ]
+
+linux_has_no_devices : Scheduled on_linux faulted []
+linux_has_no_devices = scheduled [] refl
+
+-- PRIMASK holds one bit, so restoring 2 faults.
+abbrev restores_two : Program
+restores_two = on_chip [
+  fn [] isize [ isize ] λ ignored.
+    ignored ≔ sys "restore_interrupts" [ word 2 ]
+    ⨾ return (copy ignored)
+    ⨾ skip ]
+
+not_a_mask_faults : Scheduled restores_two faulted []
+not_a_mask_faults = scheduled [] refl

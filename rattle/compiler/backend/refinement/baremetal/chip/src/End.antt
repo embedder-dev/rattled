@@ -1,0 +1,126 @@
+-- MIR's end, beside the chip's: `main` returns its value to the start, or the thread panics. Either
+-- way MIR halts with the trace it had, as `HasEnded` asks.
+
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalClaim.Claim use HasEnded, IsExplained, has_panicked, has_returned
+from RattleBaremetalH5.Leads use Leads, arrives, steps
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Syntax use FunctionId
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+use ChipThumb.Chip.{State as ChipState, Step as ChipStep, chip}
+from Stm32h5Lean.Stm32h5.Config use Revision
+from RattleDenotation.Operations use abort
+from RattleFunction.Operations use IsPanicking, at_builtin
+use RattleInstances.Machine as Own
+from RattleInstances.Thread use returns
+from RattleLanguage.Syntax use user_abort
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Starts, aborted, ending, halted, returned, running, trace_of
+use RattleMachine.Machine as Mir
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleTrees.Node use ret
+from RattleTrees.Tree use pure
+from RattleTrees.Proofs.Tree use root-node
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub mir-returns : {program : _} (world : World) (r : Value)
+    → world.sleepers ≡ []
+    → Own.Steps program (running [ at_node (ret r) [ pure ] ] world) (halted (returned r) world.trace)
+mir-returns {program} world r none =
+    Own.first_step
+      (Own.schedules [ at_node (ret r) [ pure ] ] world 0 _ refl (rw (none) refl)
+        (Own.moves (returns r pure [])))
+      (subst (λ n. Own.Steps program (running [ at_node n [] ] world) (halted (returned r) world.trace))
+        (sym (root-node (ret r)))
+        (Own.first_step
+          (Own.schedules [ at_node (ret r) [] ] world 0 _ refl (rw (none) refl)
+            (Own.halts _ (returned r) refl))
+          (Own.no_steps _)))
+
+pub panic-ends : (thread : Thread) → IsPanicking thread → ending 0 thread ≡ some (aborted user_abort)
+panic-ends (at_builtin (abort user_abort) _ _) _ = refl
+panic-ends _ never = absurd never
+
+pub mir-panics : {program : _} (world : World) (thread : Thread)
+    → world.sleepers ≡ [] → IsPanicking thread
+    → Own.Steps program (running [ thread ] world) (halted (aborted user_abort) world.trace)
+mir-panics world thread none why =
+    Own.first_step
+      (Own.schedules [ thread ] world 0 _ refl (rw (none) refl)
+        (Own.halts _ (aborted user_abort) (panic-ends thread why)))
+      (Own.no_steps _)
+
+pub returned-ended : (r : Value) (trace : _) → HasEnded (halted (returned r) trace)
+returned-ended r trace = has_returned r trace
+
+pub panicked-ended : (trace : _) → HasEnded (halted (aborted user_abort) trace)
+panicked-ended trace = has_panicked trace
+
+-- Following a run of the chip once MIR has ended: the core runs the start code to the hook and
+-- makes no access on the way.
+mod _ {rev : Revision} {Along Goal Along' Goal' : List DeviceEvent → ChipState rev → Type 0}
+    (f : (made : List DeviceEvent) (s : ChipState rev) → Along made s → Along' made s)
+    (g : (made : List DeviceEvent) (s : ChipState rev) → Goal made s → Goal' made s) where
+  pub leads-map : {made : List DeviceEvent} {s : ChipState rev}
+      → Leads (chip rev) Along Goal made s → Leads (chip rev) Along' Goal' made s
+  leads-map (arrives {made = made} {now = s} goal) = arrives (g made s goal)
+  leads-map (steps {made = made} {now = s} along go) =
+      steps (f made s along) λ accesses t st. leads-map (go accesses t st)
+
+mod _ (rev : Revision) (program : Program) (main : FunctionId) (hook : ℕ) (first : Mir.State)
+    (starts : Starts program (main_call main) first) where
+  abbrev pub Quietly : List DeviceEvent → List DeviceEvent → ChipState rev → Type 0
+  Quietly m now s = now ≡ m
+
+  abbrev pub ToHook : List DeviceEvent → List DeviceEvent → ChipState rev → Type 0
+  ToHook m now s = (now ≡ m) × (s.cpu.registers.pc ≡ hook)
+
+  -- MIR has ended with the accesses so far, and every run of the chip from here gets to the hook
+  -- with no more.
+  pub record Ending (made : List DeviceEvent) (s : ChipState rev) : Type 0 where
+    pub last : Mir.State
+    pub steps : Mir.Steps program first last
+    pub ended : HasEnded last
+    pub leads : Leads (chip rev) (Quietly (device_view (trace_of last)))
+        (ToHook (device_view (trace_of last))) made s
+
+  leads-now : {m made : List DeviceEvent} {s : ChipState rev}
+      → Leads (chip rev) (Quietly m) (ToHook m) made s → made ≡ m
+  leads-now (arrives goal) = goal.0
+  leads-now (steps along _) = along
+
+  leads-step : {m made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+      (t : ChipState rev)
+      → Leads (chip rev) (Quietly m) (ToHook m) made s → ¬ (s.cpu.registers.pc ≡ hook)
+      → ChipStep rev s accesses t
+      → Leads (chip rev) (Quietly m) (ToHook m) (made ++ accesses) t
+  leads-step accesses t (arrives goal) away st = absurd (away goal.1)
+  leads-step accesses t (steps _ go) away st = go accesses t st
+
+  pub end-explained : {made : List DeviceEvent} {s : ChipState rev} → Ending made s
+      → ∥ IsExplained program main made (eqb s.cpu.registers.pc hook) ∥₁
+  end-explained e = ∣ record {
+    first = first;
+    last = e.last;
+    starts = starts;
+    steps = e.steps;
+    same_accesses = sym (leads-now e.leads);
+    has_ended = λ _. e.ended;
+  } ∣₁
+
+  pub end-step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+      (t : ChipState rev)
+      → Ending made s → ¬ (s.cpu.registers.pc ≡ hook) → ChipStep rev s accesses t
+      → Ending (made ++ accesses) t
+  end-step accesses t e away st = record {
+    last = e.last;
+    steps = e.steps;
+    ended = e.ended;
+    leads = leads-step accesses t e.leads away st;
+  }

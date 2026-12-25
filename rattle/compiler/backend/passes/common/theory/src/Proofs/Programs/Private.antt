@@ -15,7 +15,8 @@ from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use index_in_bounds
 from RattleLanguage.Target use Target
 from RattleLanguage.Value use BlockId, Byte, Pointer
-from RattleMachine.History use Access, History, Location, collide, record_access, sees_conflicts
+from RattleMachine.History use
+    Access, History, Location, View, collide, record_access, sees_conflicts
 from RattleMachine.Machine use faulted, is_asleep, running
 from RattleMachine.Thread use Thread, at_node
 from RattleMachine.World use World, perform_plain
@@ -37,9 +38,10 @@ from RattleMirOptimizer.Proofs.Programs.Histories use
     target_impossible, with_floor
 from RattleMirOptimizer.Proofs.Programs.Leading use running_in
 from RattleMirOptimizer.Proofs.Programs.Quiet use
-    AddsReads, Gives, Grows, NeverFaults, OnlyReads, Quiet, element_of_set, expected_now,
-    free_wakes_nobody, gives_bind, more_reads, never_faults, no_reads, optional_reads, other_entry,
-    possible, quietly, safe_after, set_unchanged, still, unless_undefined
+    AddsReads, Alone, Gives, Grows, IsAsAsleep, IsSafeAlone, OnlyReads, Quiet, element_of_set,
+    expected_alone, free_wakes_nobody, gives_bind, more_reads, never_alone, no_reads, not_yet,
+    one_alone, optional_reads, other_entry, possible, quietly, safe_next, set_unchanged, still,
+    unless_undefined
 from RattleMirOptimizer.Proofs.Programs.Threads use
     Leads, arrived, faulting, freeing, learning, loading, reading, reloading, silently, storing,
     storing_nothing, with_block
@@ -63,13 +65,13 @@ AreHeld known target memory all =
     → (known.has id ≡ false) × Holds memory id contents.source × Holds target id contents.target
 
 -- The source's world, against the target's memory and one thread's secrets.
-pub record Guards (me : ℕ) (known : Known) (target : Memory) (all : Secrets) (w : World)
-    : Type 0 where
+pub record Guards (aside : View) (me : ℕ) (known : Known) (target : Memory) (all : Secrets)
+    (w : World) : Type 0 where
   pub same : SameButPrivate known target w.memory
   pub tidy : Tidy known w.history
   pub within : IsWithin all.known known
   pub held : AreHeld known target w.memory all
-  pub recalled : IsRecalled me known all.known.stored w.memory w.history
+  pub recalled : IsRecalled aside me known all.known.stored w.memory w.history
 
 pub may_know : (known : Known) {target : Memory} (memory : Memory) (all : Secrets)
     → IsWithin all.known known
@@ -129,7 +131,8 @@ one_write me place k empty =
     by_races true k' longer mirrors = record {
       longer = longer;
       keeps = λ e h agree. (skipping (length k.accesses) e, λ i. grind_qf only longer,
-          with_floor (agreed (mirrors e h agree)) 0 (omega only longer));
+          with_floor (agreed (mirrors e h agree)) 0 (omega only longer),
+          λ i early. grind_qf only early);
     }
 
 mod _ (target : Target) (me : ℕ) (w : World) (id address size align : ℕ) where
@@ -238,7 +241,7 @@ abbrev pub with_both : World → Memory → History → World
 with_both w memory history = record w { memory = memory; history = history }
 
 mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secrets → Thread → Type 1)
-    (me : ℕ) where
+    (me : ℕ) (aside : View) where
   pub record CaughtUp (known : Known) (target : Memory) (all : Secrets) (threads : List Thread)
       (w : World) (u : Usage) : Type 1 where
     pub thread : Thread
@@ -247,13 +250,13 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
     pub secrets : Secrets
     pub used : Usage
     pub holds : P secrets thread
-    pub guards : Guards me known target secrets (with_both w memory history)
+    pub guards : Guards aside me known target secrets (with_both w memory history)
     pub no_new : (id : BlockId) → all.own id ≡ none → secrets.own id ≡ none
     pub spares : (id : BlockId) (contents : ℕ → Byte)
         → all.own id ≡ none
         → Holds w.memory id contents
         → Holds memory id contents
-    pub spares_stores : Spares me w.memory w.history memory history
+    pub spares_stores : Spares aside me w.memory w.history memory history
     pub adds : AddsReads w.history history
     pub grows : Grows u used
     pub steps :
@@ -262,6 +265,10 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
           u
           (running (set threads me thread) (with_both w memory history))
           used
+    pub alone :
+        Alone program me
+          (running threads w)
+          (running (set threads me thread) (with_both w memory history))
 
   one_more :
       {known : Known} {target : Memory} {all now : Secrets} (threads : List Thread) (w : World)
@@ -275,7 +282,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
           → all.own id ≡ none
           → Holds w.memory id contents
           → Holds m id contents)
-      → Spares me w.memory w.history m k
+      → Spares aside me w.memory w.history m k
       → CaughtUp known target now
           (set threads me after)
           (with_both w m k)
@@ -311,6 +318,12 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
                     (usage_after config (some (me, before)) u)
                     (running it (with_both w later.memory later.history)) later.used)
                 (set-set threads me after later.thread) later.steps);
+        alone = one_alone threads w before found awake step refl (
+            subst
+              (λ it.
+                Alone program me (running (set threads me after) (with_both w m k))
+                  (running it (with_both w later.memory later.history)))
+              (set-set threads me after later.thread) later.alone);
       }
 
   mirrored : {A : Type 0} {Q : A → A → Type 0} {r r' : Result A} {b : A}
@@ -326,29 +339,29 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
   only_reads :
       (chip : Target) (known : Known) (target : Memory) (all : Secrets) (w : World) (o : MemoryOp)
       (choice : MemoryChoice o) (result : MemoryAnswer o × World)
-      → Guards me known target all w
+      → Guards aside me known target all w
       → perform_plain chip me o choice w ≡ done result
       → result.1 ≡ with_history w result.1.history
       → ((id : BlockId) (part : Range) → Misses id part o)
-      → IsRecalled me known all.known.stored w.memory result.1.history
-        × Spares me w.memory w.history w.memory result.1.history
+      → IsRecalled aside me known all.known.stored w.memory result.1.history
+        × Spares aside me w.memory w.history w.memory result.1.history
   only_reads chip known _ all w o choice result guards performed same misses =
       subst
         (λ m.
-          IsRecalled me known all.known.stored m result.1.history
-          × Spares me w.memory w.history m result.1.history)
+          IsRecalled aside me known all.known.stored m result.1.history
+          × Spares aside me w.memory w.history m result.1.history)
         (ap (λ (it : World). it.memory) same)
-        (own_step chip me w known known o choice result performed (λ _ p. p)
+        (own_step aside chip me w known known o choice result performed (λ _ p. p)
             (λ id part _. misses id part) guards.recalled,
-          request_spares chip me w (plain o) choice result performed)
+          request_spares aside chip me w (plain o) choice result performed)
 
   pub catches_up : {may_arrive : Bool} {all : Secrets} {thread : Thread}
       → Leads begins program P may_arrive all thread
       → (known : Known) (target : Memory) (threads : List Thread) (w : World) (u : Usage)
-      → Guards me known target all w
+      → Guards aside me known target all w
       → get_elem? threads me ≡ some thread
       → is_asleep w me ≡ false
-      → NeverFaults begins program (running threads w)
+      → IsSafeAlone begins program me (running threads w)
       → (may_arrive ≡ true) × CaughtUp known target all threads w u
   catches_up (arrived all thread holds) _ _ threads w u guards found _ _ = (refl,
       record {
@@ -367,10 +380,12 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
         steps =
             subst (λ it. Quiet program config (running threads w) u (running it w) u)
               (set_unchanged threads me thread found) (still _ u);
+        alone =
+            subst (λ it. Alone program me (running threads w) (running it w))
+              (set_unchanged threads me thread found) (not_yet _);
       })
-  catches_up (faulting callers) _ _ threads w _ _ found awake safe = absurd (
-      never_faults safe
-        (schedules threads w me _ found awake (halts (at_node fault callers) faulted refl)))
+  catches_up (faulting callers) _ _ threads w _ _ found awake safe =
+      absurd (never_alone safe found awake (halts (at_node fault callers) faulted refl))
   catches_up (learning {all} later) known target threads w u guards found awake safe =
       let (arrives, rest) =
         catches_up
@@ -400,6 +415,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
           adds = rest.adds;
           grows = rest.grows;
           steps = rest.steps;
+          alone = rest.alone;
         })
   catches_up (silently {before} {after} move later) known target threads w u guards found awake
         safe =
@@ -407,7 +423,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
         catches_up later known target (set threads me after) w
           (usage_after config (some (me, before)) u) guards
           (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake (moves move)) safe) in
+          (safe_next safe found awake (moves move) refl) in
       (arrives,
         one_more threads w u before after w.memory w.history found awake (moves move) refl
           (no_reads _) (λ _ p. p) (λ _ _ _ p. p) (λ _ _ _ _ p. p) rest)
@@ -419,10 +435,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
       let (result, performed, reads) =
         unless_undefined (λ (it : MemoryAnswer o × World). OnlyReads w it.1)
           (perform_plain chip me o choice w) gives
-          λ wrong.
-            never_faults safe (
-              schedules threads w me _ found awake
-                (violates (plain o) next callers choice wrong)) in
+          λ wrong. never_alone safe found awake (violates (plain o) next callers choice wrong) in
       let k = result.1.history in
       let after = running_in (next result.0) callers in
       let step : StepBy program threads w me before _ =
@@ -441,7 +454,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
               (optional_is_known guards.same chip me w o choice result refl optional
                 (operation_within all.known known guards.within (inl (on_memory o)) knows)
                 performed))
-            (λ _ p. p) (expected_now safe me (plain o) choice result performed))
+            (λ _ p. p) (expected_alone safe me (plain o) choice result performed))
           known target (set threads me after) (with_history w k)
           (usage_after config (some (me, before)) u)
           (record {
@@ -451,8 +464,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
             held = guards.held;
             recalled = recalled;
           })
-          (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake step) safe) in
+          (element_of_set threads me _ after found) awake (safe_next safe found awake step refl) in
       (arrives,
         one_more threads w u before after w.memory k found awake step refl reads.1 (λ _ p. p)
           (λ _ _ _ p. p) leaves rest)
@@ -465,10 +477,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
       let (result, performed, reads) =
         unless_undefined (λ (it : Bytes × World). OnlyReads w it.1)
           (perform_plain chip me o choice w) gives
-          λ wrong.
-            never_faults safe (
-              schedules threads w me _ found awake
-                (violates (plain o) next callers choice wrong)) in
+          λ wrong. never_alone safe found awake (violates (plain o) next callers choice wrong) in
       let k = result.1.history in
       let bytes = read_private contents.source address size in
       let is_read : result.0 ≡ bytes =
@@ -485,7 +494,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
         catches_up
           (later (
             subst (Expecting begins program.declarations program.statics o) is_read
-              (expected_now safe me (plain o) choice result performed)))
+              (expected_alone safe me (plain o) choice result performed)))
           known target (set threads me after) (with_history w k)
           (usage_after config (some (me, before)) u)
           (record {
@@ -495,8 +504,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
             held = guards.held;
             recalled = recalled;
           })
-          (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake step) safe) in
+          (element_of_set threads me _ after found) awake (safe_next safe found awake step refl) in
       (arrives,
         one_more threads w u before after w.memory k found awake step refl reads.1 (λ _ p. p)
           (λ _ _ _ p. p) leaves rest)
@@ -509,10 +517,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
       let (result, performed, reads) =
         unless_undefined (λ (it : Bytes × World). OnlyReads w it.1)
           (perform_plain chip me o choice w) gives
-          λ wrong.
-            never_faults safe (
-              schedules threads w me _ found awake
-                (violates (plain o) next callers choice wrong)) in
+          λ wrong. never_alone safe found awake (violates (plain o) next callers choice wrong) in
       let k = result.1.history in
       let bytes = read_private contents pointer.address size in
       let is_read : result.0 ≡ bytes =
@@ -529,7 +534,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
         catches_up
           (later (
             subst (Expecting begins program.declarations program.statics o) is_read
-              (expected_now safe me (plain o) choice result performed)))
+              (expected_alone safe me (plain o) choice result performed)))
           known target (set threads me after) (with_history w k)
           (usage_after config (some (me, before)) u)
           (record {
@@ -539,8 +544,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
             held = guards.held;
             recalled = recalled;
           })
-          (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake step) safe) in
+          (element_of_set threads me _ after found) awake (safe_next safe found awake step refl) in
       (arrives,
         one_more threads w u before after w.memory k found awake step refl reads.1 (λ _ p. p)
           (λ _ _ _ p. p) leaves rest)
@@ -552,9 +556,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
       let (result, performed, reads) =
         unless_undefined (λ (it : Unit {0} × World). OnlyReads w it.1)
           (perform_plain chip me o tt w) (stores_nothing chip me w pointer align bytes)
-          λ wrong.
-            never_faults safe
-              (schedules threads w me _ found awake (violates (plain o) next callers tt wrong)) in
+          λ wrong. never_alone safe found awake (violates (plain o) next callers tt wrong) in
       let k = result.1.history in
       let after = running_in (next tt) callers in
       let step : StepBy program threads w me before _ =
@@ -573,8 +575,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
             held = guards.held;
             recalled = recalled;
           })
-          (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake step) safe) in
+          (element_of_set threads me _ after found) awake (safe_next safe found awake step refl) in
       (arrives,
         one_more threads w u before after w.memory k found awake step refl reads.1 (λ _ p. p)
           (λ _ _ _ p. p) leaves rest)
@@ -589,9 +590,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
           (perform_plain chip me o tt w)
           (writes_alone chip me w id address size align bytes
             λ other p. guards.tidy.not_private other (ap known.has p ∙ unknown))
-          λ wrong.
-            never_faults safe
-              (schedules threads w me _ found awake (violates (plain o) next callers tt wrong)) in
+          λ wrong. never_alone safe found awake (violates (plain o) next callers tt wrong) in
       let m = result.1.memory in
       let k = result.1.history in
       let (alike, written, others) =
@@ -632,32 +631,29 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
                         ])
                   refl;
             recalled =
-                own_step chip me w known known o tt result performed (λ _ p. p)
+                own_step aside chip me w known known o tt result performed (λ _ p. p)
                   (λ other _ has is.
                     let same : id ≡ other = cc only is in
                     absurd (false≢true (sym unknown ∙ ap known.has same ∙ has)))
                   guards.recalled;
           })
-          (element_of_set threads me _ after found) awake
-          (safe_after (schedules threads w me before found awake step) safe) in
+          (element_of_set threads me _ after found) awake (safe_next safe found awake step refl) in
       (arrives,
         one_more {now = with_block all id changed} threads w u before after m k found awake step
           refl wrote.1
           (λ other p.
             sym (other_entry other id (some changed) (all.own other) (differs other p)) ∙ p)
           (λ other held p. others other held (differs other p))
-          (request_spares chip me w (plain o) tt result performed) rest)
+          (request_spares aside chip me w (plain o) tt result performed) rest)
   catches_up (freeing {all} pointer size next callers later) known target threads w u guards found
         awake safe =
       let o = free_stack pointer size in
       let chip = program.declarations.target in
       let before : Thread = at_node (op (inl (on_memory o)) next) callers in
       let (result, performed, still_asleep) =
-        unless_undefined (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
-          (perform_plain chip me o tt w) (free_wakes_nobody chip me w pointer size)
-          λ wrong.
-            never_faults safe
-              (schedules threads w me _ found awake (violates (plain o) next callers tt wrong)) in
+        unless_undefined (IsAsAsleep w) (perform_plain chip me o tt w)
+          (free_wakes_nobody chip me w pointer size)
+          λ wrong. never_alone safe found awake (violates (plain o) next callers tt wrong) in
       let twin = with_memory w target in
       let (other, alike) =
         mirrored
@@ -666,8 +662,7 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
             (hidden_request chip me twin target (same_self guards.same) guards.tidy (plain o) tt
               (inr refl)))
           (λ never.
-            subst (Gives λ (it : Unit {0} × World). it.1.sleepers ≡ twin.sleepers) never
-              (free_wakes_nobody chip me twin pointer size))
+            subst (Gives (IsAsAsleep twin)) never (free_wakes_nobody chip me twin pointer size))
           performed in
       let it = alike.0.1 in
       let after = running_in (next tt) callers in
@@ -681,12 +676,10 @@ mod _ {begins : Begins} (program : Program) (config : RuntimeConfig) (P : Secret
               within = λ id p. it.within id (guards.within id p);
               held = still_held all it alike.1.1.keeps guards.held;
               recalled =
-                  own_step chip me w known it.more o tt result performed it.within (λ _ _ _. tt)
-                    guards.recalled;
+                  own_step aside chip me w known it.more o tt result performed it.within
+                    (λ _ _ _. tt) guards.recalled;
             })
             (element_of_set threads me _ after found)
-            (ap (λ it. is_asleep (record w { sleepers = it }) me) still_asleep ∙ awake)
-            (safe_after
-              (schedules threads w me before found awake
-                (performs (plain o) next callers tt tt result.1 performed))
-              safe)).0)
+            (ap (λ it. is_asleep (record w { sleepers = it }) me) still_asleep.0 ∙ awake)
+            (safe_next safe found awake (performs (plain o) next callers tt tt result.1 performed)
+              still_asleep.1)).0)

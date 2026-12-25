@@ -1,0 +1,68 @@
+//! What an interrupt line's vector names: a veneer that enters the handler as the core's calls do, and
+//! returns from the exception after it.
+//!
+//! The core's calling convention isn't the AAPCS. A caller keeps room for the result, stores the
+//! return address at `[sp]` and branches; the callee pops that address and branches to it, and never
+//! reads `lr`. The core uses r4 and r5 as scratch registers, which the exception entry doesn't stack, and
+//! saves r7 itself. So the veneer saves r4, r5 and `lr` (with r6, to keep `sp` 8-aligned), makes the
+//! call that a caller would, and on the way back pops `pc`, which `EXC_RETURN` in the saved `lr` turns
+//! into the exception's return:
+//!
+//! ```text
+//! push.w {r4, r5, r6, lr}
+//! sub.w  sp, sp, #8          ; the return address, and the result's room
+//! movw   r12, #:lower16:back+1
+//! movt   r12, #:upper16:back+1
+//! str.w  r12, [sp]
+//! b.w    handler
+//! back:
+//! add.w  sp, sp, #4          ; the result's room
+//! pop.w  {r4, r5, r6, pc}
+//! ```
+
+ghost { from RattleArmv8m.Expand use far_offset };
+ghost { from RattleBaremetalBuilt.Lines use veneer_bytes };
+
+use thumb_encode::{encode, DpOp, Inst, Reg, Width};
+
+/// Each veneer's size in bytes.
+pub const SIZE: u64 = 32;
+
+/// The offset that the `b.w` of the veneer at `at` holds to get to the handler at `handler`, if it
+/// reaches: within 16 MiB either way.
+pub fn offset_to(at: u64, handler: u64) -> Option<u32>
+    requires { at < 4294967296 }
+    ensures {
+        elim result [
+          None ↦ Unit {0}
+        | Some offset ↦ (far_offset (at + 20) handler ≡ Some offset) × (offset < 16777216) ]
+    }
+{
+    if handler >= 4294967296 {
+        return None;
+    }
+    let distance = (handler + 4294967296 - (at + 24) % 4294967296) % 4294967296;
+    if distance % 2 == 0 && (distance < 16777216 || distance >= 4278190080) {
+        Some((distance % 33554432 / 2) as u32)
+    } else {
+        None
+    }
+}
+
+/// The veneer at `at`, whose `b.w` holds `offset`.
+pub fn veneer(at: u64, offset: u32) -> Vec<u8>
+    requires { (at < 4294967296) × (offset < 16777216) }
+    ensures { result ≡ veneer_bytes at offset }
+{
+    let back = at + 25;
+    let mut out = Vec::new();
+    encode(&Inst::Push { registers: 16496 }, &mut out);
+    encode(&Inst::DpImm { op: DpOp::Sub, s: false, d: Reg::Sp, n: Reg::Sp, imm12: 8 }, &mut out);
+    encode(&Inst::Movw { d: Reg::R12, imm16: (back % 65536) as u32 }, &mut out);
+    encode(&Inst::Movt { d: Reg::R12, imm16: (back / 65536 % 65536) as u32 }, &mut out);
+    encode(&Inst::Store { width: Width::Word, t: Reg::R12, n: Reg::Sp, offset: 0 }, &mut out);
+    encode(&Inst::B { offset }, &mut out);
+    encode(&Inst::DpImm { op: DpOp::Add, s: false, d: Reg::Sp, n: Reg::Sp, imm12: 4 }, &mut out);
+    encode(&Inst::Pop { registers: 32880 }, &mut out);
+    out
+}

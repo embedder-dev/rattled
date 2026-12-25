@@ -1,0 +1,371 @@
+-- The H5 keeps up with the shell's protocol: `specs.ok` and `specs.track` match the Lean model's
+-- mirror of them (Stm32h5.Shell), whose invariant the model's own proofs carry through every
+-- step, input and allowed access.
+from Prim.Native.Nat use bit_or, compare, suc, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+use Prim.Native.Nat.compare
+from ChipBridge.Drift use Among
+from ChipBridge.Nmi use Ensures
+from ChipBridge.Results use may_stick, results
+use ChipBridge.Bridge.{size_of}
+use ChipBridge.H5.{zeros}
+from ChipThumb.Protocol use
+    Total, input-ensured, load-ensured, load-free, step-ensured, store-ensured, store-free
+use Stm32h5.Platform.{of_size, platform, power_on, profile, to_word}
+from Rattle.chip.specs use
+    Bus, adc_cr, adc_dr, adc_isr, ahb2enr, apb1lenr, apb2enr, at_reset, calibrated, changes, dac_mcr,
+    flagged, flash_acr, gpioc_afrl, gpioc_moder, gpioc_pupdr, gpiod_afrh, gpiod_moder, may_read, may_write,
+    ok, pll1cfgr, pll1divr, rcc_cfgr1, rcc_cr, track, usart3_brr, usart3_cr1, usart3_isr, usart3_tdr,
+    writes
+from Rattle.chip.crate.proofs.Mirror use
+    may_write-with, may_write_with, track-with, track_with, wf_nat, with_field-nat
+from Rattle.chip.crate.proofs.NatBits use Nat-lor_native, mod2
+from RattleBaremetal.Device use device_read, device_write
+from RattleBaremetal.Machine use both_true
+from Stm32h5Lean.Base.Nat use Nat-ble, Nat-pow
+from Stm32h5Lean.Base.NatLaws use Nat-beq-nat_eq, Nat-ble-nat, Nat-ble-nat_eq, Nat-pow-nat_eq
+from Stm32h5Lean.Base.Prop use El, El-prop
+from Stm32h5Lean.Chip.Base.Word use Size-word-con
+from Stm32h5Lean.Init.Data.BitVec.BasicAux use BitVec-is_lt
+from Stm32h5Lean.Init.Data.Nat.Basic use Nat-blt
+from Stm32h5Lean.Init.Prelude use
+    BitVec, BitVec-of_nat-nat, BitVec-of_nat-nat_eq, BitVec-to_nat, Nat-ble-eq_true_of_le,
+    Option-none-con, Option-some-con
+use Stm32h5Lean.Init.Prelude as P
+from Stm32h5Lean.Stm32h5.Config use Revision, Revision-profile-nat
+from Stm32h5Lean.Stm32h5.Demo.Shell.Chip use input-inv, step_inv
+from Stm32h5Lean.Stm32h5.Demo.Shell.Inv use Stm32h5-Shell-Inv, Stm32h5-Shell-Invᵖ, inv-reset
+from Stm32h5Lean.Stm32h5.Demo.Shell.Protocol use Req-read-con, Req-write-con, Stm32h5-Shell-Bus
+use Stm32h5Lean.Stm32h5.Demo.Shell.Protocol as L
+from Stm32h5Lean.Stm32h5.Demo.Shell.Reads use read-inv
+from Stm32h5Lean.Stm32h5.Demo.Shell.Writes use write-inv
+from Stm32h5Lean.Stm32h5.Platform.Platform use State-load, State-store
+from Stm32h5Lean.Stm32h5.Platform.State use Event, Input, Stm32h5-State, reset-nat_eq
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.Compare use is_le
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The record, lifted to the Lean mirror's
+
+abbrev pub lift_option : Option ℕ → P.Option {0} ℕ
+lift_option none = Option-none-con
+lift_option (some x) = Option-some-con x
+
+abbrev pub lift : Bus → Stm32h5-Shell-Bus
+lift b = record {
+  gpiod = b.gpiod; usart = b.usart; rcc_ahb2 = lift_option b.ahb2; rcc_apb1 = lift_option b.apb1;
+  afrh = lift_option b.afrh; moder = lift_option b.moder; af8 = b.af8; af9 = b.af9; brr = b.brr; cr1 = b.cr1;
+  txe = b.txe; gpioc = b.gpioc; adc = b.adc; dac = b.dac; tim8 = b.tim8; rcc_apb2 = lift_option b.apb2;
+  afrl_c = lift_option b.afrl_c; moder_c = lift_option b.moder_c; pupdr_c = lift_option b.pupdr_c;
+  af_pc6 = b.af_pc6; dac_mode = b.dac_mode; acr4 = b.acr4; pll_cfg = b.pll_cfg; pll_div = b.pll_div;
+  cr = lift_option b.cr; cfgr1 = lift_option b.cfgr1; pll_on = b.pll_on; pll_rdy = b.pll_rdy;
+  phase = b.phase;
+}
+
+-- ---- Lean's operations, as std's and native ones
+
+-- Lean's case split on a Bool and std's `cond` pick the same branch.
+cases_eq : {A : Type 0} (c : Bool) (no yes : A) → P.Bool-cases_on {0} {motive = λ _. A} c no yes ≡ cond c yes no
+cases_eq true _ _ = refl
+cases_eq false _ _ = refl
+
+pub cases_same : {A : Type 0} → P.Bool-cases_on {0} {motive = λ _. A} ≡ (λ c no yes. cond c yes no)
+cases_same = λ i c no yes. cases_eq c no yes i
+
+-- Lean's `and`, `or` and `not` pick the same as std's, which are stuck in another shape.
+and_eq : (x y : Bool) → P.Bool-and x y ≡ (x && y)
+and_eq true _ = refl
+and_eq false _ = refl
+
+or_eq : (x y : Bool) → P.Bool-or x y ≡ (x || y)
+or_eq true _ = refl
+or_eq false _ = refl
+
+not_eq : (x : Bool) → P.Bool-not x ≡ not x
+not_eq true = refl
+not_eq false = refl
+
+pub and_same : P.Bool-and ≡ (λ x y. x && y)
+and_same = λ i x y. and_eq x y i
+
+pub or_same : P.Bool-or ≡ (λ x y. x || y)
+or_same = λ i x y. or_eq x y i
+
+pub not_same : P.Bool-not ≡ (λ x. not x)
+not_same = λ i x. not_eq x i
+
+-- Lean's `Nat.blt` steps both numbers down before it compares them; native `ltb` compares at once.
+ltb-suc : (v k : ℕ) → ltb v (suc k) ≡ leb v k
+ltb-suc v k = ap is_le (compare.suc-suc v k)
+
+ruleset same = (Nat-beq-nat_eq, Nat-ble-nat_eq, Nat-lor_native, and_same, or_same, not_same)
+
+-- ---- What the record allows, and how it changes
+
+pub may_read-same : (b : Bus) (a : ℕ) → L.may_read (lift b) a ≡ may_read b a
+may_read-same b a = rw (Nat-beq-nat_eq, cases_same {A = Bool}) refl
+
+changes_lift : (o : Option ℕ) (f : ℕ → ℕ) (v : ℕ) → L.changes (lift_option o) f v ≡ changes o f v
+changes_lift none f v = refl
+changes_lift (some w) f v = rw Nat-beq-nat_eq refl
+
+may_write-nat : (b : Bus) (a v : ℕ) → may_write_with wf_nat (lift b) a v ≡ may_write b a v
+may_write-nat b a v =
+    rw (same, cases_same {A = Bool},
+      changes_lift b.ahb2 (λ was. bit_or was 3084),
+      changes_lift b.apb1 (λ was. wf_nat was 18 1 1),
+      changes_lift b.afrh (λ was. wf_nat was 0 4 7),
+      changes_lift b.afrh (λ was. wf_nat was 4 4 7),
+      changes_lift b.moder (λ was. wf_nat was 16 2 2),
+      changes_lift b.moder (λ was. wf_nat was 18 2 2),
+      changes_lift b.moder (λ was. wf_nat was 28 2 1),
+      changes_lift b.apb2 (λ was. wf_nat was 13 1 1),
+      changes_lift b.moder_c (λ was. wf_nat was 26 2 0),
+      changes_lift b.moder_c (λ was. wf_nat was 12 2 2),
+      changes_lift b.pupdr_c (λ was. wf_nat was 26 2 2),
+      changes_lift b.afrl_c (λ was. wf_nat was 24 4 3),
+      changes_lift b.cr (λ was. wf_nat was 24 1 1),
+      changes_lift b.cfgr1 (λ was. wf_nat was 0 2 3),
+      ltb-suc v 65535, ltb-suc v 255, ltb-suc v 4095)
+    refl
+
+pub may_write-same : (b : Bus) (a v : ℕ) → L.may_write (lift b) a v ≡ may_write b a v
+may_write-same b a v =
+    may_write-with (lift b) a v ∙ (λ i. may_write_with (with_field-nat i) (lift b) a v) ∙ may_write-nat b a v
+
+
+pub writes-same : (b : Bus) (a v : ℕ) → L.writes (lift b) a v ≡ writes b a v
+writes-same b a v =
+    (λ i. P.Bool-and (Nat-blt a L.peripheral_end) (may_write-same b a v i))
+    ∙ rw (Nat-ble-nat_eq, and_same, ltb-suc a 1207959551) refl
+
+-- Lean's `calibrated` and `flagged` test with a match on a match, which picks as `cond` on `&&`.
+pick : (x y : Bool) (m n : ℕ)
+    → elim (elim x as (λ _. Bool) [ false ↦ false | true ↦ y ]) as (λ _. ℕ) [ false ↦ m | true ↦ n ]
+      ≡ cond (x && y) n m
+pick true true m n = refl
+pick true false m n = refl
+pick false y m n = refl
+
+calibrated-same : (p c : ℕ) → L.calibrated p c ≡ calibrated p c
+calibrated-same p c =
+    rw (Nat-beq-nat_eq, mod2 (c / 2147483648)) (pick (eqb p 3) (eqb (c / 2147483648 % 2) 0) p 4)
+
+flagged-same : (p i : ℕ) → L.flagged p i ≡ flagged p i
+flagged-same p i =
+    let inner : ℕ = elim (elim (eqb p 7) as (λ _. Bool) [ false ↦ false | true ↦ eqb (i / 4 % 2) 1 ])
+      as (λ _. ℕ) [ false ↦ p | true ↦ 8 ] in
+    rw (Nat-beq-nat_eq, mod2 i, mod2 (i / 4)) (
+      pick (eqb p 5) (eqb (i % 2) 1) inner 6
+      ∙ ap (λ t. cond (eqb p 5 && eqb (i % 2) 1) 6 t) (pick (eqb p 7) (eqb (i / 4 % 2) 1) p 8))
+
+-- Splits on whether `a` is the register `k`.
+by_addr : {P : Type 0} (a k : ℕ) → (a ≡ k → P) → (eqb a k ≡ false → P) → P
+by_addr {P} a k is isnt = go (eqb a k) refl
+  where
+    go : (c : Bool) → eqb a k ≡ c → P
+    go true e = is ((eqb-eq-true_iff a k).0 e)
+    go false e = isnt e
+
+-- After a read, the Lean mirror's record is the lifted one.
+pub track-read : (b : Bus) (a v : ℕ)
+    → L.track (lift b) (Req-read-con a v) ≡ lift (track b (device_read a 4 v))
+track-read b a v =
+    rw (Nat-beq-nat_eq, cases_same {A = Stm32h5-Shell-Bus}, cases_same {A = ℕ}, or_same, mod2 (v / 128),
+      ← calibrated-same b.phase v, ← flagged-same b.phase v) (
+      by_addr a ahb2enr (λ e. rw e refl) (λ h1.
+      by_addr a apb1lenr (λ e. rw e refl) (λ h2.
+      by_addr a gpiod_afrh (λ e. rw e refl) (λ h3.
+      by_addr a gpiod_moder (λ e. rw e refl) (λ h4.
+      by_addr a usart3_isr (λ e. rw e refl) (λ h5.
+      by_addr a apb2enr (λ e. rw e refl) (λ h6.
+      by_addr a gpioc_moder (λ e. rw e refl) (λ h7.
+      by_addr a gpioc_pupdr (λ e. rw e refl) (λ h8.
+      by_addr a gpioc_afrl (λ e. rw e refl) (λ h9.
+      by_addr a adc_cr (λ e. rw (e, Nat-beq-nat_eq, mod2 (v / 2147483648)) refl) (λ h10.
+      by_addr a adc_isr (λ e. rw (e, Nat-beq-nat_eq, mod2 v, mod2 (v / 4)) refl) (λ h11.
+      by_addr a adc_dr (λ e. rw e refl) (λ h12.
+      by_addr a flash_acr (λ e. rw (e, mod2 (v / 4)) refl) (λ h13.
+      by_addr a rcc_cr (λ e. rw (e, and_same, mod2 (v / 33554432)) refl) (λ h14.
+      by_addr a rcc_cfgr1 (λ e. rw e refl) (λ h15.
+      rw (h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15) refl))))))))))))))))
+
+track-write-nat : (b : Bus) (a v : ℕ)
+    → track_with wf_nat (lift b) (Req-write-con a v) ≡ lift (track b (device_write a 4 v))
+track-write-nat b a v =
+    rw (Nat-beq-nat_eq, cases_same {A = Stm32h5-Shell-Bus}, and_same, or_same,
+      changes_lift b.afrh (λ was. wf_nat was 0 4 7), changes_lift b.afrh (λ was. wf_nat was 4 4 7)) (
+      by_addr a ahb2enr (λ e. rw e refl) (λ h1.
+      by_addr a apb1lenr (λ e. rw e refl) (λ h2.
+      by_addr a gpiod_afrh (λ e. rw e refl) (λ h3.
+      by_addr a gpiod_moder (λ e. rw e refl) (λ h4.
+      by_addr a usart3_brr (λ e. rw e refl) (λ h5.
+      by_addr a usart3_cr1 (λ e. rw e refl) (λ h6.
+      by_addr a usart3_tdr (λ e. rw e refl) (λ h7.
+      by_addr a apb2enr (λ e. rw e refl) (λ h8.
+      by_addr a gpioc_moder (λ e. rw e refl) (λ h9.
+      by_addr a gpioc_pupdr (λ e. rw e refl) (λ h10.
+      by_addr a gpioc_afrl (λ e. rw e refl) (λ h11.
+      by_addr a dac_mcr (λ e. rw e refl) (λ h12.
+      by_addr a adc_cr (λ e. rw e refl) (λ h13.
+      by_addr a pll1cfgr (λ e. rw e refl) (λ h14.
+      by_addr a pll1divr (λ e. rw e refl) (λ h15.
+      by_addr a rcc_cr (λ e. rw e refl) (λ h16.
+      by_addr a rcc_cfgr1 (λ e. rw e refl) (λ h17.
+      rw (h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17) refl))))))))))))))))))
+
+-- After a write, too.
+pub track-write : (b : Bus) (a v : ℕ)
+    → L.track (lift b) (Req-write-con a v) ≡ lift (track b (device_write a 4 v))
+track-write b a v =
+    track-with (lift b) (Req-write-con a v) ∙ (λ i. track_with (with_field-nat i) (lift b) (Req-write-con a v))
+    ∙ track-write-nat b a v
+
+-- ---- The invariant, and why the H5 keeps it
+
+-- The Lean model's invariant, of the record lifted.
+abbrev pub Inv : Bus → Stm32h5-State → Type 0
+Inv b s = Stm32h5-Shell-Inv (lift b) s
+
+pub inv_prop : (b : Bus) (s : Stm32h5-State) → IsProp (Inv b s)
+inv_prop b s x y = ap (λ o. record { out = o }) (El-prop (Stm32h5-Shell-Invᵖ (lift b) s) x.out y.out)
+
+abbrev pub blank : ℕ → BitVec 8
+blank a = BitVec-of_nat-nat 8 (zeros a)
+
+pub inv_start : (rev : Revision) → Inv at_reset (power_on rev zeros zeros)
+inv_start rev =
+    subst (λ R. Stm32h5-Shell-Inv (lift at_reset) (R rev blank blank (λ _. false))) reset-nat_eq
+      (inv-reset rev blank blank (λ _. false))
+
+pub inv_step : (rev : Revision) (b : Bus) (s : Stm32h5-State) → Inv b s
+    → (r : List Event × Stm32h5-State) → Among r (results (profile rev) (platform.step s))
+    → Inv b r.1
+inv_step rev b s hi r h = record {
+  out = step-ensured rev s (Stm32h5-Shell-Invᵖ (lift b)) (step_inv (Revision-profile-nat rev) (lift b) s hi) r h;
+}
+
+pub inv_input : (rev : Revision) (b : Bus) (s : Stm32h5-State) (x : Input) → Inv b s
+    → (r : List Event × Stm32h5-State) → Among r (results (profile rev) (platform.input s x))
+    → Inv b r.1
+inv_input rev b s x hi r h = record {
+  out = input-ensured rev s x (Stm32h5-Shell-Invᵖ (lift b))
+    (input-inv (Revision-profile-nat rev) (lift b) s x hi) r h;
+}
+
+-- ---- Accesses
+
+-- What `specs.ok` allows is a word access that the Lean mirror allows too.
+read_ok : (b : Bus) (a z v : ℕ) → ok b (device_read a z v) ≡ true
+    → (z ≡ 4) × (L.allows (lift b) (Req-read-con a v) ≡ true)
+read_ok b a z v h =
+    let both = both_true (eqb z 4) (may_read b a) h in
+    ((eqb-eq-true_iff z 4).0 both.0, may_read-same b a ∙ both.1)
+
+write_ok : (b : Bus) (a z v : ℕ) → ok b (device_write a z v) ≡ true
+    → (z ≡ 4) × (L.allows (lift b) (Req-write-con a v) ≡ true)
+write_ok b a z v h =
+    let both = both_true (eqb z 4) (writes b a v) h in
+    ((eqb-eq-true_iff z 4).0 both.0, writes-same b a v ∙ both.1)
+
+-- A word that the H5 reads is below 2 ^ 32.
+below : (x : BitVec 32) → BitVec-to_nat x < 4294967296
+below x =
+    let lean : Nat-ble (suc (BitVec-to_nat x)) (Nat-pow 2 32) ≡ true =
+      Nat-ble-eq_true_of_le (suc (BitVec-to_nat x)) (Nat-pow 2 32) (record { out = (BitVec-is_lt 32 x).out }) in
+    let ble : Nat-ble-nat (suc (BitVec-to_nat x)) (Nat-pow 2 32) ≡ true =
+      subst (λ f. f (suc (BitVec-to_nat x)) (Nat-pow 2 32) ≡ true) Nat-ble-nat_eq lean in
+    let native : ltb (BitVec-to_nat x) 4294967296 ≡ true =
+      subst (λ g. Nat-ble-nat (suc (BitVec-to_nat x)) (g 2 32) ≡ true) Nat-pow-nat_eq ble in
+    (ltb-eq-true_iff (BitVec-to_nat x) 4294967296).0 native
+
+load-total : (rev : Revision) (b : Bus) (s : Stm32h5-State) (a v : ℕ)
+    → L.allows (lift b) (Req-read-con a v) ≡ true → Inv b s
+    → Total (Revision-profile-nat rev) (State-load s (to_word a) (of_size (size_of 4)))
+load-total rev b s a v hok hi =
+    subst (λ f. Total (Revision-profile-nat rev) (State-load s (f 32 a) Size-word-con)) BitVec-of_nat-nat_eq
+      (read-inv (Revision-profile-nat rev) (lift b) s a v hok hi).0
+
+pub read_safe : (rev : Revision) (b : Bus) (a z v : ℕ) (s : Stm32h5-State) → ok b (device_read a z v) ≡ true
+    → Inv b s → may_stick (profile rev) (platform.load s a (size_of z)) ≡ false
+read_safe rev b a z v s h hi =
+    let it = read_ok b a z v h in
+    subst (λ y. may_stick (profile rev) (platform.load s a (size_of y)) ≡ false) (sym it.0)
+      (load-free rev s a 4 (load-total rev b s a v it.1 hi))
+
+read_keeps4 : (rev : Revision) (b : Bus) (a v : ℕ) (s : Stm32h5-State)
+    → L.allows (lift b) (Req-read-con a v) ≡ true → Inv b s
+    → (r : List Event × (ℕ × Stm32h5-State))
+    → Among r (results (profile rev) (platform.load s a (size_of 4)))
+    → r.1.0 % 4294967296 ≡ v
+    → Inv (track b (device_read a 4 v)) r.1.1
+read_keeps4 rev b a v s hok hi r h hv =
+    let p = Revision-profile-nat rev in
+    let Q = λ (x : BitVec 32 × Stm32h5-State).
+      Stm32h5-Shell-Invᵖ (L.track (lift b) (Req-read-con a (BitVec-to_nat x.0))) x.1 in
+    let ens = subst (λ f. Ensures p (State-load s (f 32 a) Size-word-con) Q) BitVec-of_nat-nat_eq
+      (read-inv p (lift b) s a v hok hi).1 in
+    let got = load-ensured rev s a 4 Q ens r h in
+    let read : BitVec-to_nat got.0.0 ≡ v =
+      got.2 ∙ sym (mod-eq_of_lt (subst (λ n. n < 4294967296) got.2 (below got.0.0))) ∙ hv in
+    let at_v = subst (λ w. El (Stm32h5-Shell-Invᵖ (L.track (lift b) (Req-read-con a w)) got.0.1)) read got.1 in
+    let at_r = subst (λ t. El (Stm32h5-Shell-Invᵖ (L.track (lift b) (Req-read-con a v)) t)) got.3 at_v in
+    record { out = subst (λ lb. El (Stm32h5-Shell-Invᵖ lb r.1.1)) (track-read b a v) at_r }
+
+pub read_keeps : (rev : Revision) (b : Bus) (a z v : ℕ) (s : Stm32h5-State)
+    → ok b (device_read a z v) ≡ true → Inv b s
+    → (r : List Event × (ℕ × Stm32h5-State))
+    → Among r (results (profile rev) (platform.load s a (size_of z)))
+    → r.1.0 % 256 ^ z ≡ v
+    → Inv (track b (device_read a z v)) r.1.1
+read_keeps rev b a z v s h hi =
+    let it = read_ok b a z v h in
+    subst (λ y. (r : List Event × (ℕ × Stm32h5-State))
+        → Among r (results (profile rev) (platform.load s a (size_of y)))
+        → r.1.0 % 256 ^ y ≡ v → Inv (track b (device_read a y v)) r.1.1)
+      (sym it.0) (read_keeps4 rev b a v s it.1 hi)
+
+store-word : (rev : Revision) (b : Bus) (s : Stm32h5-State) (a v : ℕ)
+    → L.allows (lift b) (Req-write-con a v) ≡ true → Inv b s
+    → Total (Revision-profile-nat rev) (State-load s (to_word a) (of_size (size_of 4)))
+      × (Total (Revision-profile-nat rev) (State-store s (to_word a) (of_size (size_of 4)) (to_word v))
+        × Ensures (Revision-profile-nat rev) (State-store s (to_word a) (of_size (size_of 4)) (to_word v))
+            (Stm32h5-Shell-Invᵖ (L.track (lift b) (Req-write-con a v))))
+store-word rev b s a v hok hi =
+    let p = Revision-profile-nat rev in
+    subst (λ f. Total p (State-load s (f 32 a) Size-word-con)
+        × (Total p (State-store s (f 32 a) Size-word-con (f 32 v))
+          × Ensures p (State-store s (f 32 a) Size-word-con (f 32 v))
+              (Stm32h5-Shell-Invᵖ (L.track (lift b) (Req-write-con a v)))))
+      BitVec-of_nat-nat_eq (write-inv p (lift b) s a v hok hi)
+
+pub write_safe : (rev : Revision) (b : Bus) (a z v : ℕ) (s : Stm32h5-State) → ok b (device_write a z v) ≡ true
+    → Inv b s
+    → (may_stick (profile rev) (platform.load s a (size_of z)) ≡ false)
+      × (may_stick (profile rev) (platform.store s a (size_of z) v) ≡ false)
+write_safe rev b a z v s h hi =
+    let it = write_ok b a z v h in
+    let w = store-word rev b s a v it.1 hi in
+    subst (λ y. (may_stick (profile rev) (platform.load s a (size_of y)) ≡ false)
+        × (may_stick (profile rev) (platform.store s a (size_of y) v) ≡ false))
+      (sym it.0) (load-free rev s a 4 w.0, store-free rev s a 4 v w.1.0)
+
+pub write_keeps : (rev : Revision) (b : Bus) (a z v : ℕ) (s : Stm32h5-State)
+    → ok b (device_write a z v) ≡ true → Inv b s
+    → (r : List Event × Stm32h5-State)
+    → Among r (results (profile rev) (platform.store s a (size_of z) v))
+    → Inv (track b (device_write a z v)) r.1
+write_keeps rev b a z v s h hi =
+    let it = write_ok b a z v h in
+    let w = store-word rev b s a v it.1 hi in
+    subst (λ y. (r : List Event × Stm32h5-State)
+        → Among r (results (profile rev) (platform.store s a (size_of y) v))
+        → Inv (track b (device_write a y v)) r.1)
+      (sym it.0)
+      (λ r h. record {
+        out = subst (λ lb. El (Stm32h5-Shell-Invᵖ lb r.1)) (track-write b a v)
+          (store-ensured rev s a 4 v (Stm32h5-Shell-Invᵖ (L.track (lift b) (Req-write-con a v))) w.1.1 r h);
+      })

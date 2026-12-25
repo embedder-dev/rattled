@@ -1,0 +1,443 @@
+-- One step of the chip while the program is running.
+
+use ChipThumb.Chip.{State}
+use ChipThumb.Exceptions.{Entry, XState, XStep}
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalException.Veneer use
+    Place, called, entered, half_named, linked, lowered, pushed, raised_sp, returned, stored
+from RattleBaremetalHandlers.Awake use on_awake, then_core_step
+from RattleBaremetalHandlers.Sharing.Laws use on_pending
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local
+from RattleBaremetalInterrupted.Below use tower_kept
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, program, spare_of, vectors
+from RattleBaremetalInterrupted.Code use Origin, Running
+from RattleBaremetalInterrupted.Enter use enter
+from RattleBaremetalInterrupted.Further use goes_so
+from RattleBaremetalInterrupted.InVeneer use veneer_goes
+from RattleBaremetalInterrupted.Leave use left
+from RattleBaremetalInterrupted.Onward use Loose, runs_on
+from RattleBaremetalInterrupted.Parts use CodePart, IsPart, IsTracked, RoutinePart, StartPart
+from RattleBaremetalInterrupted.Scene use
+    Activity, After, Contexts, IsAllowed, Pictures, Rests, Scene, goes, intervened, leaves
+from RattleBaremetalInterrupted.Settle use is_part_of
+from RattleBaremetalInterrupted.Tower use
+    At, Began, Busy, Doing, Handling, Live, ThreadAt, Tower, Veneered, handler_stack, over
+from RattleBaremetalInterrupted.Veneer use veneer_rests, veneer_stays
+from RattleBaremetalPreempted.Access use Intervenes, raised, taken
+from RattleBaremetalPreempted.Matches use Matches, pends-match
+from RattleFunction.Processor use Cpu
+from RattleInterrupts.Core use Core, Frame, pended
+from RattleLanguage.Bytes use Range, in_range
+from RattleMachine.Machine use trace_of
+from RattleMachine.Thread use Thread
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off, never_both
+from RattleThumbMachine.State use Registers
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) (code : CodePart b facts) (routines : RoutinePart b facts)
+    (start : StartPart b facts) where
+  -- ## Whatever the context is doing
+
+  mod _ {depth : ℕ} {stack : Range} {spare : ℕ} (is_part : IsPart b stack)
+      (origin : Origin b facts stack spare) where
+    busy_rests : {thread : Thread} {own : Local} {registers : Registers}
+        → Busy b facts routines start depth stack spare origin thread own registers
+        → Rests b stack spare own registers
+    busy_rests (inl it) = (code.carries is_part origin).rests it
+    busy_rests (inr (inl it)) = (routines.carries is_part origin).rests it
+    busy_rests (inr (inr it)) = (start.carries depth is_part).rests it
+
+    busy_stays : {thread : Thread} {own : Local} {registers other : Registers}
+        → Alike other registers
+        → Busy b facts routines start depth stack spare origin thread own registers
+        → Busy b facts routines start depth stack spare origin thread own other
+    busy_stays alike (inl it) = inl ((code.carries is_part origin).stays alike it)
+    busy_stays alike (inr (inl it)) = inr (inl ((routines.carries is_part origin).stays alike it))
+    busy_stays alike (inr (inr it)) = inr (inr ((start.carries depth is_part).stays alike it))
+
+    mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+        {locals : Pictures b} {own : Local} (at_depth : length core.active ≡ depth)
+        (scene : Scene b s core g contexts locals)
+        (is_own : locals (length core.active) ≡ some own) where
+      busy_in_code :
+          Busy b facts routines start depth stack spare origin
+            (contexts (length core.active))
+            own s.core.cpu.registers
+          → in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+      busy_in_code (inl it) = (code.carries is_part origin).in_code scene is_own it
+      busy_in_code (inr (inl it)) = (routines.carries is_part origin).in_code scene is_own it
+      busy_in_code (inr (inr it)) = (start.carries depth is_part).in_code at_depth scene is_own it
+
+      abbrev Unsettled : Activity
+      Unsettled thread own registers =
+          Busy b facts routines start depth stack spare origin thread own registers
+          ⊎ Running b facts stack spare origin thread own registers
+
+      busy_steps : (accesses : List DeviceEvent) (t : XState b.rev)
+          → IsAllowed b t
+          → XStep b.rev s accesses t
+          → Busy b facts routines start depth stack spare origin
+              (contexts (length core.active))
+              own s.core.cpu.registers
+          → After b s core contexts locals own Unsettled start.Masked accesses t
+      busy_steps accesses t allowed step (inl it) =
+          elim ((code.carries is_part origin).steps scene is_own it accesses t allowed step) [
+            | intervened empty by ↦ intervened empty by
+            | goes went ↦ goes (goes_so {t = t} (λ _ _ _ it. inr it) went)
+            | leaves never ↦ absurd never
+          ]
+      busy_steps accesses t allowed step (inr (inl it)) =
+          elim ((routines.carries is_part origin).steps scene is_own it accesses t allowed step) [
+            | intervened empty by ↦ intervened empty by
+            | goes went ↦ goes (
+                goes_so {t = t} {Next = Unsettled}
+                  (λ _ _ _ it. elim it [
+                    | inl inside ↦ inl (inr (inl inside))
+                    | inr running ↦ inr running
+                  ])
+                  went)
+            | leaves never ↦ absurd never
+          ]
+      busy_steps accesses t allowed step (inr (inr it)) =
+          elim ((start.carries depth is_part).steps at_depth scene is_own it accesses t allowed
+            step) [
+              | intervened empty by ↦ intervened empty by
+              | goes went ↦ goes (goes_so {t = t} (λ _ _ _ it. inl (inr (inr it))) went)
+              | leaves masked ↦ leaves masked
+            ]
+
+  main_part : IsPart b b.setting.stack
+  main_part = record { same_start = refl; ends_inside = omega }
+
+  -- ## The innermost context
+
+  abbrev stack_of : (active : List Frame) → Began b facts active → Range
+  stack_of [] _ = b.setting.stack
+  stack_of (_ ∷ _) it = handler_stack b it
+
+  part_of : (active : List Frame) (began : Began b facts active) → IsPart b (stack_of active began)
+  part_of [] _ = main_part
+  part_of (_ ∷ _) it = is_part_of b facts code routines start it
+
+  doing_rests :
+      (active : List Frame) (began : Began b facts active) {thread : Thread} {own : Local}
+      {registers : Registers}
+      → Doing b facts routines start active began thread own registers
+      → Rests b (stack_of active began) (spare_of b active) own registers
+  doing_rests [] began doing = busy_rests main_part began.0 doing
+  doing_rests (_ ∷ _) it (inl here) = veneer_rests b facts it here
+  doing_rests (_ ∷ _) it (inr (origin, _, busy)) =
+      busy_rests (is_part_of b facts code routines start it) origin busy
+
+  doing_stays :
+      (active : List Frame) (began : Began b facts active) {thread : Thread} {own : Local}
+      {registers other : Registers}
+      → Alike other registers
+      → Doing b facts routines start active began thread own registers
+      → Doing b facts routines start active began thread own other
+  doing_stays [] began alike doing = busy_stays main_part began.0 alike doing
+  doing_stays (_ ∷ _) it alike (inl here) = inl (veneer_stays b facts it alike here)
+  doing_stays (_ ∷ _) it alike (inr (origin, is_handler, busy)) =
+      inr (origin, is_handler,
+        busy_stays (is_part_of b facts code routines start it) origin alike busy)
+
+  -- The chip is at code of the image, and not at the hook.
+  abbrev pub IsAway : ℕ → Type 0
+  IsAway pc = pc < 4294967296 × ¬ (pc ≡ b.hook)
+
+  code_is_away : (pc : ℕ) → in_range b.setting.image.code pc ≡ true → IsAway pc
+  code_is_away pc inside =
+      let there = facts.layout.code_window pc 0 inside omega in
+      let readable = (facts.layout.image_in_flash (pc + 0) there).0 in
+      (grind only readable,
+        λ at_hook.
+          never_both inside (ap (in_range b.setting.image.code) at_hook ∙ facts.hook_off_code))
+
+  veneer_is_away :
+      {frame : Frame} {rest : List Frame} (it : Handling b frame rest) {thread : Thread}
+      {own : Local} {registers : Registers}
+      → Veneered b it thread own registers
+      → IsAway registers.pc
+  veneer_is_away {frame} it here =
+      let inside = pc_inside here.place here.thread_at here.stage in
+      let code = facts.has_lines frame.line it.handler it.is_handler in
+      let off = facts.hook_off_veneers frame.line it.handler it.is_handler in
+      (omega only (inside, code.below),
+        λ at_hook. elim off [
+          | inl under ↦ absurd (omega only (under, inside, at_hook))
+          | inr past ↦ absurd (omega only (past, inside, at_hook))
+        ])
+    where
+      pc_inside : (place : Place) {thread : Thread} {cpu : Cpu Registers}
+          → ThreadAt b it place thread
+          → At b it place cpu
+          → ((b.veneers frame.line).at ≤ cpu.registers.pc)
+            × (cpu.registers.pc < (b.veneers frame.line).at + 32)
+      pc_inside entered _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside pushed _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside lowered _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside half_named _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside linked _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside stored _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside called never _ = absurd never
+      pc_inside returned _ stage = (omega only stage.0.here, omega only stage.0.here)
+      pc_inside raised_sp _ stage = (omega only stage.0.here, omega only stage.0.here)
+
+  mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local} (scene : Scene b s core g contexts locals)
+      (is_own : locals (length core.active) ≡ some own) where
+    doing_is_away : (active : List Frame) (began : Began b facts active)
+        → core.active ≡ active
+        → Doing b facts routines start active began
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → IsAway s.core.cpu.registers.pc
+    doing_is_away [] began is_active doing =
+        code_is_away _ (busy_in_code main_part began.0 (ap length is_active) scene is_own doing)
+    doing_is_away (_ ∷ _) it _ (inl here) = veneer_is_away it here
+    doing_is_away (_ ∷ _) it is_active (inr (origin, _, busy)) = code_is_away _ (
+        busy_in_code (is_part_of b facts code routines start it) origin (ap length is_active) scene
+          is_own busy)
+
+    -- ## A handler starts
+
+    enters_here :
+        {t : XState b.rev} (line : ℕ) (en : Entry b.rev s line t)
+        (began : Began b facts core.active)
+        → Doing b facts routines start core.active began
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → Tower b facts routines start contexts locals core.active began
+        → Live b facts routines start t
+    enters_here {t} line en began doing tower =
+        let me = length core.active in
+        let rests = doing_rests core.active began doing in
+        let small = (doing_is_away core.active began refl doing).0 in
+        let it = enter b facts scene is_own rests (part_of core.active began) small line en in
+        let thread_there : assigned contexts (suc me) it.thread me ≡ contexts me =
+          assigned_off contexts it.thread λ same. absurd (omega only same) in
+        record {
+          core = it.core';
+          g = it.g';
+          contexts = assigned contexts (suc me) it.thread;
+          locals = assigned (assigned locals me (some it.handling.lower)) (suc me) (some it.own');
+          scene = it.scene;
+          active = it.frame ∷ core.active;
+          is_active = it.is_active;
+          began = it.handling;
+          own = it.own';
+          is_own =
+              assigned_at (assigned locals me (some it.handling.lower)) (some it.own') {id = suc me}
+                refl;
+          doing = inl (
+              subst (λ thread. Veneered b it.handling thread it.own' t.core.cpu.registers)
+                (sym (assigned_at contexts it.thread refl)) it.veneered);
+          tower =
+              over it.handling own
+                (tower_kept b facts routines start core.active
+                  (λ id below.
+                    (assigned_off contexts it.thread λ same. absurd (omega only (same, below)),
+                      assigned_off (assigned locals me (some it.handling.lower)) (some it.own')
+                          (λ same. absurd (omega only (same, below)))
+                        ∙ assigned_off locals (some it.handling.lower)
+                            λ same. absurd (omega only (same, below))))
+                  tower)
+                (subst
+                  (λ thread.
+                    Doing b facts routines start core.active began thread own it.handling.before)
+                  (sym thread_there)
+                  (subst (Doing b facts routines start core.active began (contexts me) own)
+                    (sym it.is_before) doing))
+                it.suspended
+                (assigned_off (assigned locals me (some it.handling.lower)) (some it.own')
+                    (λ same. absurd (omega only same))
+                  ∙ assigned_at locals (some it.handling.lower) refl);
+        }
+
+    -- ## An interrupt comes
+
+    intervenes : {t : XState b.rev} (active : List Frame) (began : Began b facts active)
+        → IsTracked b s
+        → core.active ≡ active
+        → Doing b facts routines start active began
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → Tower b facts routines start contexts locals active began
+        → Intervenes s t
+        → Live b facts routines start t
+    intervenes active began _ is_active doing tower (taken line en) =
+        subst
+          (λ (active : List Frame).
+            (began : Began b facts active)
+            → Doing b facts routines start active began (contexts (length core.active)) own
+                s.core.cpu.registers
+            → Tower b facts routines start contexts locals active began
+            → Live b facts routines start _)
+          is_active (enters_here line en) began doing tower
+    intervenes {t} active began tracked is_active doing tower (raised line raises same_core exc) =
+        let same_view : s.exc.accesses ≡ device_view scene.trace =
+          scene.matches.same_accesses
+          ∙ ap (λ state. device_view (trace_of state)) scene.all.on.state
+          ∙ ap device_view scene.all.on.same_trace in
+        let is_raised : b.chip.raises (device_view scene.trace) line ≡ true =
+          subst (λ accesses. b.chip.raises accesses line ≡ true) same_view
+            (facts.raises s.exc.accesses s.core.dev line tracked raises) in
+        let went =
+          on_pending (program b) b.chip (vectors b) b.setting (Describes b) scene.all line
+            is_raised in
+        let same_registers : t.core.cpu.registers ≡ s.core.cpu.registers =
+          ap (λ (it : State b.rev). it.cpu.registers) same_core in
+        record {
+          core = pended core line;
+          g = g;
+          contexts = contexts;
+          locals = locals;
+          scene = record {
+            trace = scene.trace;
+            reached = then_core_step scene.reached (on_awake scene.all.on) went.0;
+            all = went.1;
+            same_bytes = scene.same_bytes ∙ sym (ap (λ (it : State b.rev). it.cpu.bytes) same_core);
+            matches =
+                subst (λ masked. Matches masked t.exc (pended core line))
+                  (sym (ap (λ (it : Registers). it.primask) same_registers))
+                  (subst (λ exc. Matches s.core.cpu.registers.primask exc (pended core line))
+                    (sym exc)
+                    (pends-match s.core.cpu.registers.primask s.exc core line scene.matches));
+            placed = scene.placed;
+          };
+          active = active;
+          is_active = is_active;
+          began = began;
+          own = own;
+          is_own =
+              subst (λ (active : List Frame). locals (length active) ≡ some own) is_active is_own;
+          doing =
+              subst
+                (λ id.
+                  Doing b facts routines start active began (contexts id) own t.core.cpu.registers)
+                (ap length is_active)
+                (subst
+                  (Doing b facts routines start active began (contexts (length core.active)) own)
+                  (sym same_registers) doing);
+          tower = tower;
+        }
+
+    -- ## The step
+
+    mod _ (accesses : List DeviceEvent) (t : XState b.rev) (tracked : IsTracked b s)
+        (allowed : IsAllowed b t) (step : XStep b.rev s accesses t) where
+      abbrev Then : Type 0
+      Then = Live b facts routines start t ⊎ start.Masked t
+
+      steps_from : (active : List Frame) (began : Began b facts active)
+          → core.active ≡ active
+          → Doing b facts routines start active began
+              (contexts (length core.active))
+              own s.core.cpu.registers
+          → Tower b facts routines start contexts locals active began
+          → Then
+      steps_from [] began is_active doing tower =
+          elim (busy_steps main_part began.0 (ap length is_active) scene is_own accesses t allowed
+            step doing) [
+              | intervened _ by ↦ inl (intervenes [] began tracked is_active doing tower by)
+              | goes went ↦ inl (runs_on b facts code routines start [] began is_active tower went)
+              | leaves masked ↦ inr masked
+            ]
+      steps_from (frame ∷ rest) it is_active (inr (origin, is_handler, busy)) tower =
+          elim (busy_steps (is_part_of b facts code routines start it) origin (ap length is_active)
+            scene is_own accesses t allowed step busy) [
+              | intervened _ by ↦ inl (
+                  intervenes (frame ∷ rest) it tracked is_active (inr (origin, is_handler, busy))
+                    tower by)
+              | goes went ↦ inl (
+                  runs_on b facts code routines start (frame ∷ rest) it is_active tower (
+                    goes_so {t = t} {Next = Loose b facts code routines start (frame ∷ rest) it}
+                      (λ _ _ _ next. elim next [
+                        | inl busy ↦ inl (inr (origin, is_handler, busy))
+                        | inr running ↦ inr (origin, is_handler, running)
+                      ])
+                      went))
+              | leaves masked ↦ inr masked
+            ]
+      steps_from (frame ∷ rest) it is_active (inl here)
+            (over {began = began} _ below tower doing suspended is_lower) =
+          elim (veneer_goes b facts it scene is_active is_own is_lower here accesses t step) [
+            | intervened _ by ↦ inl (
+                intervenes (frame ∷ rest) it tracked is_active (inl here)
+                  (over it below tower doing suspended is_lower) by)
+            | goes went ↦ inl (
+                runs_on b facts code routines start (frame ∷ rest) it is_active
+                  (over it below tower doing suspended is_lower)
+                  (goes_so {t = t} {Next = Loose b facts code routines start (frame ∷ rest) it}
+                    (λ _ _ _ next. elim next [
+                      | inl here ↦ inl (inl here)
+                      | inr begins ↦ inr begins
+                    ])
+                    went))
+            | leaves back ↦
+                let it' = left b facts it scene is_active is_own is_lower suspended here back in
+                let me = length core.active in
+                let me_is : me ≡ suc (length rest) = ap length is_active in
+                inl (record {
+                  core = it'.core';
+                  g = it'.g';
+                  contexts = contexts;
+                  locals = assigned (assigned locals me none) (length rest) (some below);
+                  scene = it'.scene;
+                  active = rest;
+                  is_active = it'.is_active;
+                  began = began;
+                  own = below;
+                  is_own =
+                      assigned_at (assigned locals me none) (some below) {id = length rest} refl;
+                  doing = doing_stays rest began back.alike doing;
+                  tower =
+                      tower_kept b facts routines start rest
+                        (λ id nested. (refl,
+                          assigned_off (assigned locals me none) (some below)
+                              (λ same. absurd (omega only (same, nested)))
+                            ∙ assigned_off locals none
+                                λ same. absurd (omega only (same, nested, me_is))))
+                        tower;
+                })
+          ]
+
+  -- The core is at the hook only once interrupts are masked.
+  mod _ {s : XState b.rev} (live : Live b facts routines start s) where
+    abbrev me_is : length live.core.active ≡ length live.active
+    me_is = ap length live.is_active
+
+    is_own : live.locals (length live.core.active) ≡ some live.own
+    is_own = subst (λ id. live.locals id ≡ some live.own) (sym me_is) live.is_own
+
+    doing :
+        Doing b facts routines start live.active live.began
+          (live.contexts (length live.core.active))
+          live.own s.core.cpu.registers
+    doing =
+        subst
+          (λ id.
+            Doing b facts routines start live.active live.began (live.contexts id) live.own
+              s.core.cpu.registers)
+          (sym me_is) live.doing
+
+    pub live_is_away : ¬ (s.core.cpu.registers.pc ≡ b.hook)
+    live_is_away = (doing_is_away live.scene is_own live.active live.began live.is_active doing).1
+
+    pub live_steps : (accesses : List DeviceEvent) (t : XState b.rev)
+        → IsTracked b s
+        → IsAllowed b t
+        → XStep b.rev s accesses t
+        → Live b facts routines start t ⊎ start.Masked t
+    live_steps accesses t tracked allowed step =
+        steps_from live.scene is_own accesses t tracked allowed step live.active live.began
+          live.is_active doing live.tower

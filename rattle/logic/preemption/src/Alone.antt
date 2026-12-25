@@ -1,0 +1,278 @@
+-- On a target with no threads, a program starts none and never waits for one. So the core's
+-- contexts are all the threads there are, and none is ever asleep. None has thread-local memory
+-- either, so one that has returned takes no step.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, await_reply, find_thread_local, on_memory,
+    on_world, spawn, system_call, wait
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    State, StepBy, calls_platform, cleans_up, exhausts, halted, halts, misuses_platform, moves,
+    performs, running, spawn_fails, spawns, stopped, violates
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use RequestChoice, Sleeper, World, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from RattlePreemption.Locals use HasNoCopies, MakesNone, call_leaves, request_leaves
+from RattleReordering.Proofs.Trees ⊥ ⊥ use AtNode, NeverAwaits, at_root, ends
+from RattleSep.Adequate.Seats {0} use get-set_other, get-set_same
+from RattleSep.Adequate.Sleepers use IsWithin, after_any, joins, tally
+from RattleSep.State.Threads {0} use call_keeps
+from RattleSep.Conclusion use own_setback
+from RattleTrees.Node use Node, choose, op, ret, ◌⊕◌
+from RattleTrees.Tree use pure, root
+from RattleTriples.Outside use Outside, is_setback
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- A thread that asks for no other
+
+abbrev AllCallers : List Caller → Type 0
+AllCallers [] = Unit {0}
+AllCallers (first ∷ rest) = ((value : Value) → NeverAwaits (first value)) × AllCallers rest
+
+abbrev Below : Node (Op ⊕ Call) Value Computation → Type 0
+Below (op _ next) = (answer : _) → NeverAwaits (next answer)
+Below (choose _ next) = (choice : _) → NeverAwaits (next choice)
+Below _ = Unit {0}
+
+abbrev pub AsksForNone : Node (Op ⊕ Call) Value Computation → Type 0
+AsksForNone (op (inl (on_world (wait _ _ _))) _) = ⊥
+AsksForNone (op (inl (spawn _ _)) _) = ⊥
+AsksForNone (op (inl (on_world (find_thread_local _ _ _))) _) = ⊥
+AsksForNone _ = Unit {0}
+
+abbrev pub IsAlone : Thread → Type 0
+IsAlone (at_node it callers) = Below it × AllCallers callers × AsksForNone it
+
+abbrev pub AllAlone : List Thread → Type 0
+AllAlone threads =
+    (t : ThreadId) (thread : Thread) → get_elem? threads t ≡ some thread → IsAlone thread
+
+resuming : {tree : Computation} (callers : List Caller)
+    → NeverAwaits tree
+    → AllCallers callers
+    → IsAlone (at_node (root tree) callers)
+resuming {tree} callers code others = of_node (root tree) (at_root code)
+  where
+    of_node : (it : Node (Op ⊕ Call) Value Computation)
+        → AtNode NeverAwaits it
+        → IsAlone (at_node it callers)
+    of_node (op (inl (on_world (wait _ _ _))) _) (never, _) = absurd never
+    of_node (op (inl (spawn _ _)) _) (never, _) = absurd never
+    of_node (op (inl (on_world (find_thread_local _ _ _))) _) (never, _) = absurd never
+    of_node (op _ _) (_, each) = (each, others, tt)
+    of_node _ each = (each, others, tt)
+
+pub new_is_alone : (i : Invocation) → IsAlone (new_thread i)
+new_is_alone i = (ends, tt, tt)
+
+pub returned_is_alone : (value : Value) → IsAlone (at_node (ret value) [])
+returned_is_alone _ = (tt, tt, tt)
+
+-- ---- Its steps
+
+-- What a step leaves, if no thread is started, none falls asleep and none has its own statics.
+abbrev pub StaysAlone : State → Type 0
+StaysAlone (running threads w) = AllAlone threads × (w.sleepers ≡ []) × HasNoCopies w.memory
+StaysAlone (halted _ _) = Unit {0}
+
+mod _ {program : Program} (alone : (i : Invocation) → NeverAwaits (enter program i)) where
+  moved : {before after : Thread} → ThreadStep program before after → IsAlone before → IsAlone after
+  moved (chooses _ _ callers choice) (each, all, _) = resuming callers (each choice) all
+  moved (reserves _ _ callers) (each, all, _) = resuming callers (each tt) all
+  moved (calls it next callers) (each, all, _) = resuming (next ∷ callers) (alone it) (each, all)
+  moved (returns v _ callers) (_, all, _) = resuming callers (all.0 v) all.1
+
+  nobody : (sleepers : List Sleeper) → tally (λ _. true) sleepers ≤ 0 → sleepers ≡ []
+  nobody [] _ = refl
+  nobody (_ ∷ _) few = absurd omega
+
+  asks_none : (me : ThreadId) (r : Request) (next : RequestAnswer r → Computation)
+      → AsksForNone (op (inl (on_world r)) next)
+      → joins (λ _. true) me r ≡ 0
+  asks_none _ (wait _ _ _) _ never = absurd never
+  asks_none _ _ _ _ = refl
+
+  makes_none : (me : ThreadId) (r : Request) (next : RequestAnswer r → Computation)
+      → AsksForNone (op (inl (on_world r)) next)
+      → MakesNone program.declarations.target me r
+  makes_none _ (find_thread_local _ _ _) _ never = absurd never
+  makes_none _ _ _ _ = tt
+
+  still_up :
+      {w : World} (me : ThreadId) (r : Request) (next : RequestAnswer r → Computation)
+      (choice : RequestChoice r) (answer : RequestAnswer r) (after : World)
+      → perform program.declarations.target me r choice w ≡ done (answer, after)
+      → AsksForNone (op (inl (on_world r)) next)
+      → w.sleepers ≡ []
+      → after.sleepers ≡ []
+  still_up {w} me r next choice answer after e asks awake =
+      let few : tally (λ _. true) w.sleepers ≡ 0 = ap (tally λ _. true) awake in
+      let no_more = asks_none me r next asks in
+      nobody after.sleepers (
+        subst (IsWithin (λ _. true) 0) e
+          (after_any (λ _. true) 0 program.declarations.target me w r choice omega))
+
+  mod _ {threads : List Thread} {w : World} {me : ThreadId} (all : AllAlone threads)
+      (awake : w.sleepers ≡ []) (common : HasNoCopies w.memory) where
+    with_one : (new : Thread) → me < length threads → IsAlone new → AllAlone (set threads me new)
+    with_one new inside is t thread found = elim (ℕ_discrete t me) [
+      | yes here ↦
+          let same =
+            get-set_same threads me new inside
+            ∙ ap (get_elem? (set threads me new)) (sym here)
+            ∙ found in
+          subst IsAlone (some-injective _ _ same) is
+      | no differ ↦ all t thread (get-set_other threads me t new differ ∙ found)
+    ]
+
+    pub stay_alone : {thread : Thread} {after : State}
+        → get_elem? threads me ≡ some thread
+        → StepBy program threads w me thread after
+        → StaysAlone after
+    stay_alone {thread} found step = by_step step (all me thread found)
+      where
+        inside : me < length threads
+        inside = index_in_bounds threads me thread found
+
+        by_step : {x : Thread} {after : State}
+            → StepBy program threads w me x after
+            → IsAlone x
+            → StaysAlone after
+        by_step (moves step) is = (with_one _ inside (moved step is), awake, common)
+        by_step (halts _ _ _) _ = tt
+        by_step (performs request next callers choice answer after e) (each, others, asks) =
+            (with_one _ inside (resuming callers (each answer) others),
+              still_up me request next choice answer after e asks awake,
+              request_leaves program.declarations.target me request choice w after answer e
+                (makes_none me request next asks) common)
+        by_step (violates _ _ _ _ _) _ = tt
+        by_step (calls_platform name operands next callers junk it after e) (each, others, _) =
+            elim it.row.exits
+              as (λ stops. StaysAlone (
+                cond stops (halted stopped after.trace) (
+                  running
+                    (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+                    after))) [
+                      | true ↦ tt
+                      | false ↦ (with_one _ inside (each, others, tt),
+                          sym
+                              (call_keeps program.declarations.target me w
+                                (program.system_calls name) name operands junk it after e).0
+                            ∙ awake,
+                          call_leaves program.declarations.target me (program.system_calls name)
+                            name operands junk w it after e common)
+                    ]
+        by_step (misuses_platform _ _ _ _ _ _) _ = tt
+        by_step (exhausts _ _) _ = tt
+        by_step (cleans_up value id o e) _ =
+            (with_one _ inside (λ _. ends value, tt, tt), awake, common)
+        by_step (spawns _ _ _) (_, _, never) = absurd never
+        by_step (spawn_fails _ _ _) (_, _, never) = absurd never
+
+-- ---- The same step, beside threads that take none
+
+abbrev pub HasCount : ℕ → State → Type 0
+HasCount count (running threads _) = length threads ≡ count
+HasCount _ (halted _ _) = Unit {0}
+
+abbrev pub beside : List Thread → State → State
+beside more (running threads w) = running (threads ++ more) w
+beside _ (halted outcome trace) = halted outcome trace
+
+set-append : (threads more : List Thread) (me : ℕ) (new : Thread)
+    → me < length threads
+    → set (threads ++ more) me new ≡ set threads me new ++ more
+set-append [] _ _ _ inside = absurd omega
+set-append (_ ∷ _) _ zero _ _ = refl
+set-append (first ∷ rest) more (suc me) new inside =
+    ap (λ all. first ∷ all) (set-append rest more me new omega)
+
+pub get-append : (threads more : List Thread) (t : ℕ)
+    → t < length threads
+    → get_elem? (threads ++ more) t ≡ get_elem? threads t
+get-append [] _ _ inside = absurd omega
+get-append (_ ∷ _) _ zero _ = refl
+get-append (_ ∷ rest) more (suc t) inside = get-append rest more t omega
+
+mod _ {program : Program} {threads : List Thread} {w : World} {me : ThreadId}
+    (inside : me < length threads) where
+  pub keeps_count : {thread : Thread} {after : State}
+      → StepBy program threads w me thread after
+      → IsAlone thread
+      → HasCount (length threads) after
+  keeps_count (moves _) _ = length-set threads me _
+  keeps_count (halts _ _ _) _ = tt
+  keeps_count (performs _ _ _ _ _ _ _) _ = length-set threads me _
+  keeps_count (violates _ _ _ _ _) _ = tt
+  keeps_count (calls_platform _ _ next callers _ it after _) _ =
+      elim it.row.exits
+        as (λ stops. HasCount (length threads) (
+          cond stops (halted stopped after.trace) (
+            running (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+              after))) [ true ↦ tt | false ↦ length-set threads me _ ]
+  keeps_count (misuses_platform _ _ _ _ _ _) _ = tt
+  keeps_count (exhausts _ _) _ = tt
+  keeps_count (cleans_up _ _ _ _) _ = length-set threads me _
+  keeps_count (spawns _ _ _) (_, _, never) = absurd never
+  keeps_count (spawn_fails _ _ _) (_, _, never) = absurd never
+
+  mod _ (outside : Outside) (more : List Thread) where
+    abbrev StepBeside : Thread → State → Bool → Type 0
+    StepBeside thread after backs =
+        (step : StepBy program (threads ++ more) w me thread after) × (own_setback outside step
+          ≡ backs)
+
+    setting : (thread new : Thread) (later : World) (backs : Bool)
+        → StepBeside thread (running (set (threads ++ more) me new) later) backs
+        → StepBeside thread (running (set threads me new ++ more) later) backs
+    setting thread new later backs =
+        subst (λ all. StepBeside thread (running all later) backs)
+          (set-append threads more me new inside)
+
+    pub step_beside :
+        {thread : Thread} {after : State} (step : StepBy program threads w me thread after)
+        → IsAlone thread
+        → StepBeside thread (beside more after) (own_setback outside step)
+    step_beside (moves {before} {after} step) _ = setting before after w false (moves step, refl)
+    step_beside (halts thread outcome e) _ = (halts thread outcome e, refl)
+    step_beside (performs request next callers choice answer after e) _ =
+        setting (at_node (op (inl (on_world request)) next) callers)
+          (at_node (root (next answer)) callers) after (is_setback outside request choice)
+          (performs request next callers choice answer after e, refl)
+    step_beside (violates request next callers choice e) _ =
+        (violates request next callers choice e, refl)
+    step_beside (calls_platform name operands next callers junk it after e) _ =
+        let waiting = at_node (op (inl (on_world (await_reply it))) next) callers in
+        let before = at_node (op (inl (system_call name operands)) next) callers in
+        subst (λ state. StepBeside before state false)
+          (elim it.row.exits
+            as (λ stops.
+              cond stops (halted stopped after.trace)
+                (running (set (threads ++ more) me waiting) after)
+              ≡ beside more (
+                  cond stops (halted stopped after.trace)
+                    (running (set threads me waiting) after))) [
+                      | true ↦ refl
+                      | false ↦
+                          ap (λ all. running all after) (set-append threads more me waiting inside)
+                    ])
+          (calls_platform name operands next callers junk it after e, refl)
+    step_beside (misuses_platform name operands next callers junk e) _ =
+        (misuses_platform name operands next callers junk e, refl)
+    step_beside (exhausts thread may) _ = (exhausts thread may, refl)
+    step_beside (cleans_up value id o e) _ =
+        setting (at_node (ret value) []) (at_node (op (inl (on_memory o)) λ _. pure value) []) w
+          false (cleans_up value id o e, refl)
+    step_beside (spawns _ _ _) (_, _, never) = absurd never
+    step_beside (spawn_fails _ _ _) (_, _, never) = absurd never

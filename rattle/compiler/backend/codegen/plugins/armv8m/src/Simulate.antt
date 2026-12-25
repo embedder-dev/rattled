@@ -1,0 +1,1843 @@
+-- That each op's expansion runs on the Thumb core to a state where the op has been performed.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, leb-eq-true_iff, all_below, eqb, ltb, ltb-eq-true_iff
+from RattleArmv8m.Expand use
+    with_offset, opposite, adjusts, alu_inst, constant_into, kind, distance, expand, far_offset,
+    is_sp, map_b, reg, same, then_one
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Plugin use keeps_trans, thumb
+from RattleArmv8m.Atomic use both, never, pc-view, simulates-atomic
+from RattleArmv8m.Memory use addresses-all, read-agrees, write-agrees
+from RattleArmv8m.Offsets use
+    exec-store, exec-store-ip, exec-store-neg, store-neg-size, store-size, stored, exec-ip-base,
+    exec-load, exec-load-ip, exec-load-neg, load-neg-size, load-size, loaded, read-below,
+    wrap-zero, Offset, addw-value, exec-add-ip, exec-addw, exec-subw, offset-shape, subw-value
+from RattleArmv8m.Stack use
+    Pushed, pushed-agrees, push-runs, exec-add-sp, exec-load-sp, read-small, return-ip,
+    return-keeps, return-view, sp-room
+from RattleCoreMachine.Isa use Isa, Runs, Simulates, arrives, steps
+from RattleCoreMachine.Machine use
+    Allowed, At, Performs, append, bytes_of, count_bytes, counter_after, is_plain, memory_after,
+    lands, permits, popped, program_counter, put, registers_after, view
+from RattleCoreMachine.Ops use
+    r0, r1, r2, r3, r4, r5, fp, load, store, width_bytes, address, add, call, call_register, sp,
+    return, branch_if, jump_register, trap, PairOp, alu_pair, multiply_wide, Condition, select,
+    set, alu_imm, AluOp, CountOp, DivideOp, Op, divide, sdiv, srem, udiv, urem, clz, count, ctz,
+    popcount, Register, ShiftOp, Width, shift, shift_imm, alu, bits16, bits32, bits64, bits8,
+    extend, constant, hint, jump, mov, same_register, wfi, word32
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+from RattleThumb.Encode use encode
+from RattleThumb.Encode use reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst, b, mov_reg, movt, movw, nop, yield
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, branch_target, execute, only
+from RattleThumb.Encode use entry_of
+from RattleThumbMachine.Run use after_effect, fetch-inst, runs-inst, usable
+from RattleThumbMachine.State use Flags, with_flags, Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all, code_chip, is_calm
+from RattleArmv8m.Straight use
+    Straight, ip-copy, ip-not-reg, view-ip, distinct-reg', dp-encodable, exec-dp, exec-mov-ip, high_op, low_op, other-value, pair-arith, pair-ok,
+    pair-view, reg-not-pc, with_carry-shape, exec-multiply, high-small, keeps-two, multiply-ok, multiply-parts, view-two, wrap-small, exec-mov-from, four-ok, bool-case, compared, exec-cmp, exec-mov-imm, holds-condition, holds-opposite, inst-leads, prefix-runs, skip-target, three-ok,
+    general-ip, pair-ip-runs, alu-ip-encodable, alu-ip-size, alu-wrapped, bytes-append, bytes-one, constant-ip-runs,
+    exec-alu-ip, ip-keeps, ip-then-view-aligned, ip-view, straight-leads, divide-nonzero, divide-small, exec-divide, exec-mls, rem-agrees, udiv-agrees, ctz-agrees, exec-clz, exec-rbit, leading-le, cond-shape, exec-and-ip, exec-shift-reg, shift-agrees, exec-shift-imm, shift-imm-encodable, shift-small, shift-zero, exec-extend, keeps-ip, view-ip-then, extend-same, extend-small, alu-encodable, alu-size, alu-small, constant-shape, count-append, exec-alu, neither-sp, not-aligned, encodable-high, encodable-low, exec-movt, exec-movw, expansion, general-reg,
+    ip-value, wrap-small, view-ip, keeps-ip, ip-jump-runs, jump-keeps, orr-usable, bx-usable, jump-view, reg-not-pc, holds-append, holds-lies, keeps-assign, not-sp, straight-runs, value-small, view-assign-aligned, when-shape
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective, some-ne-none
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the core allows
+
+-- Once `lands` holds: the op's own test, and a whole number of words for sp.
+pub lands-ok :
+    (d : Register) (x : ℕ) (ok : Bool) → lands thumb d x ok ≡ true → (ok ≡ true) × (is_sp d ≡ true → x % 4 ≡ 0)
+unfolding is_sp reg reg_number
+lands-ok r0 x ok h = (h, λ t. absurd (false≢true t))
+lands-ok r1 x ok h = (h, λ t. absurd (false≢true t))
+lands-ok r2 x ok h = (h, λ t. absurd (false≢true t))
+lands-ok r3 x ok h = (h, λ t. absurd (false≢true t))
+lands-ok r4 x ok h = (h, λ t. absurd (false≢true t))
+lands-ok r5 x ok h = (h, λ t. absurd (false≢true t))
+lands-ok fp x ok h = (h, λ t. absurd (false≢true t))
+lands-ok sp x ok h = (grind (h), λ t. grind (h))
+
+pub load-allowed :
+    (readable writable : ℕ → Bool) (before : Cpu Registers) (width : Width) (d base : Register) (offset : ℕ)
+    → Allowed thumb (plain readable writable) (load width d base offset) before
+    → (W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296)
+      × (all_below (width_bytes width) (λ i. readable (W.wrap word32 (value before.registers (reg base) + offset) + i)) ≡ true)
+unfolding permits view RattleCoreMachine.Machine.readable_all W.modulus
+load-allowed readable writable before width d base offset h =
+    let A = W.wrap word32 (value before.registers (reg base) + offset) in
+    let n = width_bytes width in
+    let parts = both (not (same_register d sp) && leb (A + n) 4294967296) (all_below n (λ i. readable (A + i))) h in
+    let first = both (not (same_register d sp)) (leb (A + n) 4294967296) parts.0 in
+    ((leb-eq-true_iff (A + n) 4294967296).0 first.1, parts.1)
+
+pub store-allowed :
+    (readable writable : ℕ → Bool) (before : Cpu Registers) (width : Width) (base : Register) (offset : ℕ) (s : Register)
+    → Allowed thumb (plain readable writable) (store width base offset s) before
+    → (W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296)
+      × (all_below (width_bytes width) (λ i. writable (W.wrap word32 (value before.registers (reg base) + offset) + i)) ≡ true)
+unfolding permits view RattleCoreMachine.Machine.readable_all W.modulus
+store-allowed readable writable before width base offset s h =
+    let A = W.wrap word32 (value before.registers (reg base) + offset) in
+    let n = width_bytes width in
+    let rest = both (leb (A + n) 4294967296) (all_below n (λ i. writable (A + i))) h in
+    ((leb-eq-true_iff (A + n) 4294967296).0 rest.0, rest.1)
+
+-- ## Ops
+
+pub simulates-hint :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (next : ℕ)
+    → At thumb image (program_counter thumb before) hint next
+    → Allowed thumb rights hint before
+    → Runs code_chip image rights (Performs thumb next hint before) before
+unfolding
+    permits is_plain expand bytes_of append count_bytes registers_after memory_after counter_after view
+    program_counter RattleThumbMachine.Execute.execute RattleThumbMachine.Execute.only
+    RattleThumbMachine.State.with_pc RattleThumbMachine.State.value RattleThumb.RoundTrip.encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    RattleThumb.Encode.entry_of encode RattleThumb.Encode.branch_entry RattleThumb.Encode.bytes_of
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+simulates-hint image (atomic a) before next placed allowed = absurd (false≢true allowed)
+simulates-hint image (plain readable writable) before next placed allowed =
+    let at = program_counter thumb before in
+    let code = expansion image at hint next (yield ∷ []) placed refl in
+    let here = (holds-append image.bytes at (encode yield) [] code.0).0 in
+    let fetched = fetch-inst image at yield refl (holds-lies image at (encode yield) here) code.2 in
+    runs-inst image (plain readable writable) before yield 4
+      (record { registers = with_pc before.registers (before.registers.pc + 4); bytes = before.bytes;
+                reads = []; writes = [] })
+      refl fetched refl refl
+      (arrives ((λ r. refl), (λ a. refl), sym code.1, λ k _. refl))
+
+pub simulates-wfi :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (next : ℕ)
+    → At thumb image (program_counter thumb before) wfi next
+    → Allowed thumb rights wfi before
+    → Runs code_chip image rights (Performs thumb next wfi before) before
+unfolding
+    permits is_plain expand bytes_of append count_bytes registers_after memory_after counter_after view
+    program_counter RattleThumbMachine.Execute.execute RattleThumbMachine.Execute.only
+    RattleThumbMachine.State.with_pc RattleThumbMachine.State.value RattleThumb.RoundTrip.encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    RattleThumb.Encode.entry_of encode RattleThumb.Encode.branch_entry RattleThumb.Encode.bytes_of
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+simulates-wfi image (atomic a) before next placed allowed = absurd (false≢true allowed)
+simulates-wfi image (plain readable writable) before next placed allowed =
+    let at = program_counter thumb before in
+    let code = expansion image at wfi next (T.wfi ∷ []) placed refl in
+    let here = (holds-append image.bytes at (encode T.wfi) [] code.0).0 in
+    let fetched = fetch-inst image at T.wfi refl (holds-lies image at (encode T.wfi) here) code.2 in
+    runs-inst image (plain readable writable) before T.wfi 4
+      (record { registers = with_pc before.registers (before.registers.pc + 4); bytes = before.bytes;
+                reads = []; writes = [] })
+      refl fetched refl refl
+      (arrives ((λ r. refl), (λ a. refl), sym code.1, λ k _. refl))
+
+-- ## Branches
+
+pub far-target :
+    (from to k : ℕ) → far_offset from to ≡ some k → branch_target from k 24 ≡ to
+unfolding far_offset distance branch_target RattleThumbMachine.Execute.wrap
+far-target from to k reach = grind (reach)
+
+pub far-small : (from to k : ℕ) → far_offset from to ≡ some k → ltb k 16777216 ≡ true
+unfolding far_offset distance
+far-small from to k reach = grind (reach)
+
+pub jump-shape :
+    (at target : ℕ) (insts : List Inst) → expand at (jump target) ≡ some insts
+    → (k : ℕ) × (far_offset at target ≡ some k) × (insts ≡ b k ∷ [])
+unfolding expand then_one map_b
+jump-shape at target insts e = go (far_offset at target) refl e
+  where
+    go : (o : Option ℕ) → far_offset at target ≡ o → then_one (map_b b o) ≡ some insts
+        → (k : ℕ) × (far_offset at target ≡ some k) × (insts ≡ b k ∷ [])
+    go none reach e = absurd (some-ne-none _ (sym e))
+    go (some k) reach e = (k, reach, some-injective _ _ (sym e))
+
+pub simulates-jump :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (target next : ℕ)
+    → At thumb image (program_counter thumb before) (jump target) next
+    → Allowed thumb rights (jump target) before
+    → Runs code_chip image rights (Performs thumb next (jump target) before) before
+unfolding
+    permits is_plain expand bytes_of append count_bytes registers_after memory_after counter_after view
+    program_counter RattleThumbMachine.Execute.execute RattleThumbMachine.Execute.only
+    RattleThumbMachine.State.with_pc RattleThumbMachine.State.value RattleThumb.RoundTrip.encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    RattleThumb.Encode.entry_of encode RattleThumb.Encode.branch_entry RattleThumb.Encode.bytes_of
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+simulates-jump image (atomic a) before target next placed allowed = never a (jump target) before refl allowed
+simulates-jump image (plain readable writable) before target next placed allowed =
+    let at = program_counter thumb before in
+    let shape = jump-shape at target placed.0 placed.1 in
+    let expanded : expand at (jump target) ≡ some (b shape.0 ∷ []) = placed.1 ∙ ap some shape.2 in
+    let code = expansion image at (jump target) next (b shape.0 ∷ []) placed expanded in
+    let here = (holds-append image.bytes at (encode (b shape.0)) [] code.0).0 in
+    let fetched =
+        fetch-inst image at (b shape.0) (far-small at target shape.0 shape.1)
+          (holds-lies image at (encode (b shape.0)) here) code.2 in
+    runs-inst image (plain readable writable) before (b shape.0) 4
+      (record { registers = with_pc before.registers (branch_target at shape.0 24); bytes = before.bytes;
+                reads = []; writes = [] })
+      refl fetched refl refl
+      (arrives ((λ r. refl), (λ a. refl), far-target at target shape.0 shape.1, λ k _. refl))
+
+-- ## Register ops
+
+pub mov-shape :
+    (at : ℕ) (d s : Register) (insts : List Inst) → expand at (mov d s) ≡ some insts
+    → ((same d s ≡ true) × (insts ≡ nop ∷ [])) ⊎ ((same d s ≡ false) × (insts ≡ mov_reg (reg d) (reg s) ∷ []))
+unfolding expand
+mov-shape at d s insts e = go (same d s) refl e
+  where
+    go : (c : Bool) → same d s ≡ c → cond c (some (nop ∷ [])) (some (mov_reg (reg d) (reg s) ∷ [])) ≡ some insts
+        → ((same d s ≡ true) × (insts ≡ nop ∷ [])) ⊎ ((same d s ≡ false) × (insts ≡ mov_reg (reg d) (reg s) ∷ []))
+    go true h e = inl (h, some-injective _ _ (sym e))
+    go false h e = inr (h, some-injective _ _ (sym e))
+
+pub put-same :
+    (regs : Registers) (d s r : Register) → same d s ≡ true
+    → value regs (reg r) ≡ cond (same_register r d) (value regs (reg s)) (value regs (reg r))
+unfolding same reg RattleArmv8m.Expand.T_number
+put-same regs d s r h = grind (h)
+
+pub exec-mov :
+    (regs : Registers) (bytes : ℕ → ℕ) (d s : Register) → same d s ≡ false
+    → execute (mov_reg (reg d) (reg s)) 4 regs bytes
+      ≡ some (record { registers = assign (with_pc regs (regs.pc + 4)) (reg d) (value regs (reg s));
+                       bytes = bytes; reads = []; writes = [] })
+unfolding execute only same reg RattleArmv8m.Expand.T_number reg_number E.general_or_sp E.is_sp
+exec-mov regs bytes d s h = grind (h)
+
+pub simulates-mov :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (d s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (mov d s) next
+    → Allowed thumb rights (mov d s) before
+    → (is_sp d ≡ true → value before.registers (reg s) % 4 ≡ 0)
+    → Runs code_chip image rights (Performs thumb next (mov d s) before) before
+unfolding
+    permits is_plain bytes_of append count_bytes registers_after memory_after counter_after view put
+    program_counter RattleThumbMachine.Execute.only RattleThumbMachine.State.with_pc Straight
+    encode RattleThumb.Encode.bytes_of RattleThumb.Encode.entry_of RattleThumb.Encode.dp_reg_entry
+    RattleThumb.Encode.branch_entry RattleThumb.RoundTrip.encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all execute value assign
+simulates-mov image (atomic a) before d s next placed allowed aligned = never a (mov d s) before refl allowed
+simulates-mov image (plain readable writable) before d s next placed allowed aligned =
+    let at = program_counter thumb before in
+    let regs = before.registers in
+    elim (mov-shape at d s placed.0 placed.1) [
+      inl alike ↦
+        let code = expansion image at (mov d s) next (nop ∷ []) placed (placed.1 ∙ ap some alike.1) in
+        let e : Effect = record { registers = with_pc regs (regs.pc + 4); bytes = before.bytes; reads = []; writes = [] } in
+        straight-runs image (plain readable writable) nop [] before (after_effect e) code.0 code.2
+          (e, refl, refl, refl, refl, refl)
+          (arrives ((λ r. put-same regs d s r alike.0), (λ a. refl), sym code.1, λ k _. refl))
+    | inr other ↦
+        let code = expansion image at (mov d s) next (mov_reg (reg d) (reg s) ∷ []) placed (placed.1 ∙ ap some other.1) in
+        let e : Effect = record { registers = assign (with_pc regs (regs.pc + 4)) (reg d) (value regs (reg s));
+                         bytes = before.bytes; reads = []; writes = [] } in
+        straight-runs image (plain readable writable) (mov_reg (reg d) (reg s)) [] before (after_effect e) code.0 code.2
+          (e, exec-mov regs before.bytes d s other.0, refl, refl, refl, refl)
+          (arrives ((λ r. view-assign-aligned (with_pc regs (regs.pc + 4)) d r (value regs (reg s)) (value-small regs (reg s)) aligned),
+           (λ a. refl), sym code.1, keeps-assign (with_pc regs (regs.pc + 4)) d (value regs (reg s)))) ]
+
+pub constant-one :
+    (regs : Registers) (d r : Register) (n : ℕ) → is_sp d ≡ false → ltb (n % 4294967296) 65536 ≡ true
+    → value (assign (with_pc regs (regs.pc + 4)) (reg d) (n % 65536)) (reg r)
+      ≡ cond (same_register r d) (W.wrap word32 n) (value regs (reg r))
+unfolding value assign with_pc reg reg_number is_sp W.wrap W.modulus
+constant-one regs d r n h small = grind (h, small)
+
+pub constant-two :
+    (regs : Registers) (d r : Register) (n : ℕ) → is_sp d ≡ false
+    → value
+        (let first = assign (with_pc regs (regs.pc + 4)) (reg d) (n % 65536) in
+         assign (with_pc first (first.pc + 4)) (reg d) (n % 4294967296 / 65536 * 65536 + value first (reg d) % 65536))
+        (reg r)
+      ≡ cond (same_register r d) (W.wrap word32 n) (value regs (reg r))
+unfolding value assign with_pc reg reg_number is_sp W.wrap W.modulus
+constant-two regs d r n h = grind (h)
+
+pub simulates-constant :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (d : Register) (n next : ℕ)
+    → At thumb image (program_counter thumb before) (constant d n) next
+    → Allowed thumb rights (constant d n) before
+    → Runs code_chip image rights (Performs thumb next (constant d n) before) before
+unfolding
+    permits is_plain bytes_of append count_bytes registers_after memory_after counter_after view put
+    program_counter RattleThumbMachine.Execute.only RattleThumbMachine.State.with_pc Straight
+    encode RattleThumb.Encode.bytes_of RattleThumb.Encode.entry_of RattleThumb.Encode.plain_entry
+    RattleThumb.RoundTrip.encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all value assign
+    RattleArmv8m.Expand.when expand
+simulates-constant image (atomic a) before d n next placed allowed = never a (constant d n) before refl allowed
+simulates-constant image (plain readable writable) before d n next placed allowed =
+    let at = program_counter thumb before in
+    let regs = before.registers in
+    let rights = plain readable writable in
+    let shape = when-shape (not (is_sp d)) (constant_into (reg d) n) placed.0 placed.1 in
+    let d_ok = not-sp d shape.0 in
+    let g = general-reg d d_ok in
+    elim (constant-shape (reg d) n) [
+      inl one ↦
+        let insts = movw (reg d) (n % 65536) ∷ [] in
+        let code = expansion image at (constant d n) next insts placed (placed.1 ∙ ap some (shape.1 ∙ one.1)) in
+        let e : Effect = record { registers = assign (with_pc regs (regs.pc + 4)) (reg d) (n % 65536);
+                                  bytes = before.bytes; reads = []; writes = [] } in
+        straight-runs image rights (movw (reg d) (n % 65536)) [] before (after_effect e) code.0 code.2
+          (e, exec-movw regs before.bytes (reg d) (n % 65536) g, encodable-low n, refl, refl, refl)
+          (arrives ((λ r. constant-one regs d r n d_ok one.0), (λ a. refl), sym code.1,
+           keeps-assign (with_pc regs (regs.pc + 4)) d (n % 65536)))
+    | inr two ↦
+        let insts = movw (reg d) (n % 65536) ∷ movt (reg d) (n % 4294967296 / 65536) ∷ [] in
+        let code = expansion image at (constant d n) next insts placed (placed.1 ∙ ap some (shape.1 ∙ two.1)) in
+        let first = assign (with_pc regs (regs.pc + 4)) (reg d) (n % 65536) in
+        let e1 : Effect = record { registers = first; bytes = before.bytes; reads = []; writes = [] } in
+        let high = n % 4294967296 / 65536 in
+        let e2 : Effect =
+            record { registers = assign (with_pc first (first.pc + 4)) (reg d) (high * 65536 + value first (reg d) % 65536);
+                     bytes = before.bytes; reads = []; writes = [] } in
+        straight-runs image rights (movw (reg d) (n % 65536)) (movt (reg d) high ∷ []) before (after_effect e2) code.0 code.2
+          (e1, exec-movw regs before.bytes (reg d) (n % 65536) g, encodable-low n, refl, refl,
+           (e2, exec-movt first before.bytes (reg d) high g, encodable-high n, refl, refl, refl))
+          (arrives ((λ r. constant-two regs d r n d_ok), (λ a. refl), omega only (code.1),
+           keeps_trans {a = regs} {b = first} {c = e2.registers} (keeps-assign (with_pc regs (regs.pc + 4)) d (n % 65536))
+             (keeps-assign (with_pc first (first.pc + 4)) d (high * 65536 + value first (reg d) % 65536)))) ]
+
+-- ## One instruction that writes one register of the view
+
+pub runs-one :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (op : Op) (next : ℕ) (i : Inst)
+    (d : Register) (x : ℕ)
+    → At thumb image (program_counter thumb before) op next
+    → expand (program_counter thumb before) op ≡ some (i ∷ [])
+    → usable is_calm i ≡ true
+    → count_bytes (encode i) ≡ 4
+    → execute i (entry_of i).size before.registers before.bytes
+      ≡ only (assign (with_pc before.registers (before.registers.pc + 4)) (reg d) x) before.bytes
+    → x < 4294967296
+    → (is_sp d ≡ true → x % 4 ≡ 0)
+    → ((r : Register) → registers_after thumb op (view thumb before.registers) before.bytes r
+         ≡ cond (same_register r d) x (value before.registers (reg r)))
+    → ((a : ℕ) → before.bytes a ≡ memory_after thumb op (view thumb before.registers) before.bytes next a)
+    → (next ≡ counter_after thumb op (view thumb before.registers) before.bytes next)
+    → Runs code_chip image (plain readable writable) (Performs thumb next op before) before
+unfolding
+    bytes_of append count_bytes view program_counter RattleThumbMachine.Execute.only RattleThumbMachine.State.with_pc Straight
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all value assign
+runs-one image readable writable before op next i d x placed expanded ok size ran small aligned regs memory counter =
+    let at = program_counter thumb before in
+    let r0 = before.registers in
+    let code = expansion image at op next (i ∷ []) placed expanded in
+    let c = count-append (encode i) [] in
+    let e : Effect = record { registers = assign (with_pc r0 (r0.pc + 4)) (reg d) x; bytes = before.bytes; reads = []; writes = [] } in
+    straight-runs image (plain readable writable) i [] before (after_effect e) code.0 code.2
+      (e, ran, ok, refl, ap (λ n. r0.pc + n) (sym size), refl)
+      (arrives ((λ r. view-assign-aligned (with_pc r0 (r0.pc + 4)) d r x small aligned ∙ sym (regs r)),
+       memory, omega only (code.1, size, c) ∙ counter, keeps-assign (with_pc r0 (r0.pc + 4)) d x))
+
+pub simulates-alu :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : AluOp) (d s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (alu op d s) next
+    → Allowed thumb rights (alu op d s) before
+    → Runs code_chip image rights (Performs thumb next (alu op d s) before) before
+unfolding permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+simulates-alu image (atomic a) before op d s next placed allowed = never a (alu op d s) before refl allowed
+simulates-alu image (plain readable writable) before op d s next placed allowed =
+    let regs = before.registers in
+    let i = alu_inst op (reg d) (reg d) (reg s) in
+    let shape = when-shape (not (is_sp d || is_sp s)) (i ∷ []) placed.0 placed.1 in
+    let sps = neither-sp d s shape.0 in
+    let x = W.alu word32 op (value regs (reg d)) (value regs (reg s)) in
+    runs-one image readable writable before (alu op d s) next i d x placed (placed.1 ∙ ap some shape.1)
+      (alu-encodable op d s) (alu-size op d s) (exec-alu regs before.bytes op d s sps.0 sps.1)
+      (alu-small op (value regs (reg d)) (value regs (reg s))) (not-aligned d x sps.0)
+      (λ r. refl) (λ a. refl) refl
+
+-- An expansion that is a `nop`, for an op that leaves the view as it is.
+pub runs-nop :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (op : Op) (next : ℕ)
+    → At thumb image (program_counter thumb before) op next
+    → expand (program_counter thumb before) op ≡ some (nop ∷ [])
+    → ((r : Register) → value before.registers (reg r)
+         ≡ registers_after thumb op (view thumb before.registers) before.bytes r)
+    → ((a : ℕ) → before.bytes a ≡ memory_after thumb op (view thumb before.registers) before.bytes next a)
+    → (next ≡ counter_after thumb op (view thumb before.registers) before.bytes next)
+    → Runs code_chip image (plain readable writable) (Performs thumb next op before) before
+unfolding
+    bytes_of append count_bytes view program_counter RattleThumbMachine.Execute.only RattleThumbMachine.State.with_pc Straight
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all value
+    execute encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.branch_entry RattleThumb.RoundTrip.encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+runs-nop image readable writable before op next placed expanded regs memory counter =
+    let at = program_counter thumb before in
+    let r0 = before.registers in
+    let code = expansion image at op next (nop ∷ []) placed expanded in
+    let e : Effect = record { registers = with_pc r0 (r0.pc + 4); bytes = before.bytes; reads = []; writes = [] } in
+    straight-runs image (plain readable writable) nop [] before (after_effect e) code.0 code.2
+      (e, refl, refl, refl, refl, refl)
+      (arrives (regs, memory, sym code.1 ∙ counter, λ k _. refl))
+
+pub simulates-extend :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (signed : Bool) (v : Width) (d : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (extend signed v d) next
+    → Allowed thumb rights (extend signed v d) before
+    → Runs code_chip image rights (Performs thumb next (extend signed v d) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.register_entry RattleThumb.Encode.width_code count_bytes encode
+    RattleThumb.Encode.bytes_of RattleThumbMachine.Execute.only
+simulates-extend image (atomic a) before signed v d next placed allowed = never a (extend signed v d) before refl allowed
+simulates-extend image (plain readable writable) before signed bits8 d next placed allowed =
+    let regs = before.registers in
+    let i = T.extend signed T.byte (reg d) (reg d) in
+    let shape = when-shape (not (is_sp d)) (i ∷ []) placed.0 placed.1 in
+    let h = not-sp d shape.0 in
+    let x = W.extend word32 signed bits8 (value regs (reg d)) in
+    runs-one image readable writable before (extend signed bits8 d) next i d x placed (placed.1 ∙ ap some shape.1)
+      refl refl (exec-extend regs before.bytes signed T.byte bits8 d h)
+      (extend-small signed bits8 (value regs (reg d)) (value-small regs (reg d))) (not-aligned d x h)
+      (λ r. refl) (λ a. refl) refl
+simulates-extend image (plain readable writable) before signed bits16 d next placed allowed =
+    let regs = before.registers in
+    let i = T.extend signed T.half (reg d) (reg d) in
+    let shape = when-shape (not (is_sp d)) (i ∷ []) placed.0 placed.1 in
+    let h = not-sp d shape.0 in
+    let x = W.extend word32 signed bits16 (value regs (reg d)) in
+    runs-one image readable writable before (extend signed bits16 d) next i d x placed (placed.1 ∙ ap some shape.1)
+      refl refl (exec-extend regs before.bytes signed T.half bits16 d h)
+      (extend-small signed bits16 (value regs (reg d)) (value-small regs (reg d))) (not-aligned d x h)
+      (λ r. refl) (λ a. refl) refl
+simulates-extend image (plain readable writable) before signed bits32 d next placed allowed =
+    let regs = before.registers in
+    let shape = when-shape (not (is_sp d)) (nop ∷ []) placed.0 placed.1 in
+    runs-nop image readable writable before (extend signed bits32 d) next placed (placed.1 ∙ ap some shape.1)
+      (λ r. extend-same regs signed d r) (λ a. refl) refl
+simulates-extend image (plain readable writable) before signed bits64 d next placed allowed =
+    absurd (some-ne-none _ (sym placed.1))
+
+-- ## Two instructions: ip, then a register of the view
+
+pub runs-ip-then :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (op : Op) (next : ℕ) (i j : Inst)
+    (d : Register) (y x : ℕ)
+    → At thumb image (program_counter thumb before) op next
+    → expand (program_counter thumb before) op ≡ some (i ∷ j ∷ [])
+    → usable is_calm i ≡ true → usable is_calm j ≡ true
+    → count_bytes (encode i) ≡ 4 → count_bytes (encode j) ≡ 4
+    → execute i (entry_of i).size before.registers before.bytes
+      ≡ only (assign (with_pc before.registers (before.registers.pc + 4)) T.r12 y) before.bytes
+    → execute j (entry_of j).size (assign (with_pc before.registers (before.registers.pc + 4)) T.r12 y) before.bytes
+      ≡ only (assign (with_pc (assign (with_pc before.registers (before.registers.pc + 4)) T.r12 y) (before.registers.pc + 4 + 4))
+                (reg d) x) before.bytes
+    → x < 4294967296
+    → is_sp d ≡ false
+    → ((r : Register) → registers_after thumb op (view thumb before.registers) before.bytes r
+         ≡ cond (same_register r d) x (value before.registers (reg r)))
+    → ((a : ℕ) → before.bytes a ≡ memory_after thumb op (view thumb before.registers) before.bytes next a)
+    → (next ≡ counter_after thumb op (view thumb before.registers) before.bytes next)
+    → Runs code_chip image (plain readable writable) (Performs thumb next op before) before
+unfolding
+    bytes_of append count_bytes view program_counter RattleThumbMachine.Execute.only Straight
+    RattleThumbMachine.Step.program_counter RattleThumbMachine.Step.permits RattleThumbMachine.Step.all assign with_pc
+runs-ip-then image readable writable before op next i j d y x placed expanded ok_i ok_j size_i size_j ran_i ran_j small h regs memory counter =
+    let at = program_counter thumb before in
+    let r0 = before.registers in
+    let code = expansion image at op next (i ∷ j ∷ []) placed expanded in
+    let c = count-append (encode i) (append (encode j) []) in
+    let c2 = count-append (encode j) [] in
+    let mid = assign (with_pc r0 (r0.pc + 4)) T.r12 y in
+    let e1 : Effect = record { registers = mid; bytes = before.bytes; reads = []; writes = [] } in
+    let e2 : Effect =
+        record { registers = assign (with_pc mid (r0.pc + 4 + 4)) (reg d) x; bytes = before.bytes; reads = []; writes = [] } in
+    straight-runs image (plain readable writable) i (j ∷ []) before (after_effect e2) code.0 code.2
+      (e1, ran_i, ok_i, refl, ap (λ n. r0.pc + n) (sym size_i),
+       (e2, ran_j, ok_j, refl, ap (λ n. r0.pc + 4 + n) (sym size_j), refl))
+      (arrives ((λ r. view-ip-then r0 d r y x small h ∙ sym (regs r)),
+       memory, omega only (code.1, size_i, size_j, c, c2) ∙ counter,
+       keeps_trans {a = r0} {b = mid} {c = e2.registers} (keeps-ip (with_pc r0 (r0.pc + 4)) y)
+         (keeps-assign (with_pc mid (r0.pc + 4 + 4)) d x)))
+
+pub simulates-shift-imm :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : ShiftOp) (d : Register) (n next : ℕ)
+    → At thumb image (program_counter thumb before) (shift_imm op d n) next
+    → Allowed thumb rights (shift_imm op d n) before
+    → Runs code_chip image rights (Performs thumb next (shift_imm op d n) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    entry_of RattleThumb.Encode.dp_reg_entry count_bytes encode RattleThumb.Encode.bytes_of
+simulates-shift-imm image (atomic a) before op d n next placed allowed = never a (shift_imm op d n) before refl allowed
+simulates-shift-imm image (plain readable writable) before op d n next placed allowed =
+    let regs = before.registers in
+    let i = T.shift_imm (kind op) (reg d) (reg d) (n % 32) in
+    let shape = when-shape (not (is_sp d)) (cond (eqb (n % 32) 0) (nop ∷ []) (i ∷ [])) placed.0 placed.1 in
+    let h = not-sp d shape.0 in
+    elim (cond-shape (eqb (n % 32) 0) (nop ∷ []) (i ∷ [])) [
+      inl z ↦
+        runs-nop image readable writable before (shift_imm op d n) next placed (placed.1 ∙ ap some (shape.1 ∙ z.1))
+          (λ r. shift-zero regs op d r n z.0) (λ a. refl) refl
+    | inr z ↦
+        let x = W.shift word32 op (value regs (reg d)) n in
+        runs-one image readable writable before (shift_imm op d n) next i d x placed (placed.1 ∙ ap some (shape.1 ∙ z.1))
+          (shift-imm-encodable op d n z.0) refl (exec-shift-imm regs before.bytes op d n h z.0)
+          (shift-small op (value regs (reg d)) n) (not-aligned d x h)
+          (λ r. refl) (λ a. refl) refl ]
+
+pub simulates-shift :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : ShiftOp) (d s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (shift op d s) next
+    → Allowed thumb rights (shift op d s) before
+    → Runs code_chip image rights (Performs thumb next (shift op d s) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    entry_of RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.register_entry count_bytes encode
+    RattleThumb.Encode.bytes_of encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm assign with_pc RattleThumb.Encode.dp_code
+simulates-shift image (atomic a) before op d s next placed allowed = never a (shift op d s) before refl allowed
+simulates-shift image (plain readable writable) before op d s next placed allowed =
+    let regs = before.registers in
+    let i = T.dp_imm T.and_op false T.r12 (reg s) 31 in
+    let j = T.shift_reg (kind op) (reg d) (reg d) T.r12 in
+    let shape = when-shape (not (is_sp d || is_sp s)) (i ∷ j ∷ []) placed.0 placed.1 in
+    let sps = neither-sp d s shape.0 in
+    let y = bit_and (E.wrap (value regs (reg s))) 31 in
+    let mid = assign (with_pc regs (regs.pc + 4)) T.r12 y in
+    let x = E.shift_far (kind op) (value mid (reg d)) (value mid T.r12 % 256) in
+    let agree = shift-agrees regs op d s sps.0 in
+    runs-ip-then image readable writable before (shift op d s) next i j d y x placed (placed.1 ∙ ap some shape.1)
+      refl refl refl refl (exec-and-ip regs before.bytes s sps.1) (exec-shift-reg mid before.bytes (kind op) d sps.0)
+      (subst (λ z. z < 4294967296) (sym agree) (shift-small op (value regs (reg d)) (value regs (reg s)))) sps.0
+      (λ r. ap (λ z. cond (same_register r d) z (value regs (reg r))) (sym agree)) (λ a. refl) refl
+
+pub simulates-count :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : CountOp) (d : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (count op d) next
+    → Allowed thumb rights (count op d) before
+    → Runs code_chip image rights (Performs thumb next (count op d) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    entry_of RattleThumb.Encode.register_entry count_bytes encode RattleThumb.Encode.bytes_of encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    assign with_pc W.count
+simulates-count image (atomic a) before op d next placed allowed = never a (count op d) before refl allowed
+simulates-count image (plain readable writable) before clz d next placed allowed =
+    let regs = before.registers in
+    let i = T.clz (reg d) (reg d) in
+    let shape = when-shape (not (is_sp d)) (i ∷ []) placed.0 placed.1 in
+    let h = not-sp d shape.0 in
+    let g = general-reg d h in
+    let x = W.leading_zeros 32 (value regs (reg d)) in
+    runs-one image readable writable before (count clz d) next i d x placed (placed.1 ∙ ap some shape.1)
+      refl refl (exec-clz regs before.bytes (reg d) (reg d) g g)
+      (let le = leading-le 32 (value regs (reg d)) in omega only (le)) (not-aligned d x h)
+      (λ r. refl) (λ a. refl) refl
+simulates-count image (plain readable writable) before ctz d next placed allowed =
+    let regs = before.registers in
+    let i = T.rbit T.r12 (reg d) in
+    let j = T.clz (reg d) T.r12 in
+    let shape = when-shape (not (is_sp d)) (i ∷ j ∷ []) placed.0 placed.1 in
+    let h = not-sp d shape.0 in
+    let g = general-reg d h in
+    let y = E.reversed 32 (value regs (reg d)) 0 in
+    let mid = assign (with_pc regs (regs.pc + 4)) T.r12 y in
+    let x = W.leading_zeros 32 (value mid T.r12) in
+    let agree = ctz-agrees regs d h in
+    runs-ip-then image readable writable before (count ctz d) next i j d y x placed (placed.1 ∙ ap some shape.1)
+      refl refl refl refl (exec-rbit regs before.bytes T.r12 (reg d) general-ip g) (exec-clz mid before.bytes (reg d) T.r12 g general-ip)
+      (let le = leading-le 32 (value mid T.r12) in omega only (le)) h
+      (λ r. ap (λ z. cond (same_register r d) z (value regs (reg r))) (sym agree)) (λ a. refl) refl
+simulates-count image (plain readable writable) before popcount d next placed allowed =
+    absurd (some-ne-none _ (sym placed.1))
+
+pub rem-parts :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (signed : Bool) (d s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (divide (cond signed srem urem) d s) next
+    → Allowed thumb (plain readable writable) (divide (cond signed srem urem) d s) before
+    → ((is_sp d ≡ false) × (is_sp s ≡ false))
+      × (expand (program_counter thumb before) (divide (cond signed srem urem) d s)
+         ≡ some (cond signed (T.sdiv T.r12 (reg d) (reg s)) (T.udiv T.r12 (reg d) (reg s)) ∷ T.mls (reg d) T.r12 (reg s) (reg d) ∷ []))
+      × (usable is_calm (cond signed (T.sdiv T.r12 (reg d) (reg s)) (T.udiv T.r12 (reg d) (reg s))) ≡ true)
+      × (count_bytes (encode (cond signed (T.sdiv T.r12 (reg d) (reg s)) (T.udiv T.r12 (reg d) (reg s)))) ≡ 4)
+      × (not (eqb (value before.registers (reg s)) 0) ≡ true)
+unfolding
+    permits expand RattleArmv8m.Expand.when encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.multiply_entry count_bytes encode
+    RattleThumb.Encode.bytes_of view
+rem-parts image readable writable before true d s next placed allowed =
+    let shape = when-shape (not (is_sp d || is_sp s))
+        (T.sdiv T.r12 (reg d) (reg s) ∷ T.mls (reg d) T.r12 (reg s) (reg d) ∷ []) placed.0 placed.1 in
+    (neither-sp d s shape.0, placed.1 ∙ ap some shape.1, refl, refl,
+     divide-nonzero srem (value before.registers (reg d)) (value before.registers (reg s)) (value-small before.registers (reg s)) (lands-ok d _ _ allowed).0)
+rem-parts image readable writable before false d s next placed allowed =
+    let shape = when-shape (not (is_sp d || is_sp s))
+        (T.udiv T.r12 (reg d) (reg s) ∷ T.mls (reg d) T.r12 (reg s) (reg d) ∷ []) placed.0 placed.1 in
+    (neither-sp d s shape.0, placed.1 ∙ ap some shape.1, refl, refl,
+     divide-nonzero urem (value before.registers (reg d)) (value before.registers (reg s)) (value-small before.registers (reg s)) (lands-ok d _ _ allowed).0)
+
+-- `urem` and `srem`: the quotient into ip, then `mls`.
+pub simulates-rem :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (signed : Bool) (d s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (divide (cond signed srem urem) d s) next
+    → Allowed thumb (plain readable writable) (divide (cond signed srem urem) d s) before
+    → Runs code_chip image (plain readable writable) (Performs thumb next (divide (cond signed srem urem) d s) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    entry_of RattleThumb.Encode.multiply_entry count_bytes encode RattleThumb.Encode.bytes_of encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    assign with_pc
+simulates-rem image readable writable before signed d s next placed allowed =
+    let regs = before.registers in
+    let op = cond signed srem urem in
+    let i = cond signed (T.sdiv T.r12 (reg d) (reg s)) (T.udiv T.r12 (reg d) (reg s)) in
+    let j = T.mls (reg d) T.r12 (reg s) (reg d) in
+    let vd = value regs (reg d) in
+    let vs = value regs (reg s) in
+    let parts = rem-parts image readable writable before signed d s next placed allowed in
+    let sps = parts.0 in
+    let gd = general-reg d sps.0 in
+    let gs = general-reg s sps.1 in
+    let y = cond signed (W.divide word32 sdiv vd vs) (vd / vs) in
+    let mid = assign (with_pc regs (regs.pc + 4)) T.r12 y in
+    let x = E.wrap (value mid (reg d) + E.inverted (E.wrap (value mid T.r12 * value mid (reg s))) + 1) in
+    let agree = rem-agrees regs signed d s sps.0 sps.1 in
+    runs-ip-then image readable writable before (divide op d s) next i j d y x placed parts.1
+      parts.2 refl parts.3 refl
+      (exec-divide regs before.bytes signed T.r12 (reg d) (reg s) general-ip gd gs parts.4)
+      (exec-mls mid before.bytes (reg d) T.r12 (reg s) (reg d) gd general-ip gs gd)
+      (subst (λ z. z < 4294967296) (sym agree) (divide-small op vd vs (value-small regs (reg d)) (value-small regs (reg s))))
+      sps.0
+      (λ r. ap (λ z. cond (same_register r d) z (value regs (reg r))) (sym agree)) (λ a. refl) refl
+
+pub simulates-divide :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : DivideOp) (d s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (divide op d s) next
+    → Allowed thumb rights (divide op d s) before
+    → Runs code_chip image rights (Performs thumb next (divide op d s) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    entry_of RattleThumb.Encode.multiply_entry count_bytes encode RattleThumb.Encode.bytes_of encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+    assign with_pc
+simulates-divide image (atomic a) before op d s next placed allowed = never a (divide op d s) before refl allowed
+simulates-divide image (plain readable writable) before udiv d s next placed allowed =
+    let regs = before.registers in
+    let i = T.udiv (reg d) (reg d) (reg s) in
+    let shape = when-shape (not (is_sp d || is_sp s)) (i ∷ []) placed.0 placed.1 in
+    let sps = neither-sp d s shape.0 in
+    let gd = general-reg d sps.0 in
+    let gs = general-reg s sps.1 in
+    let vd = value regs (reg d) in
+    let vs = value regs (reg s) in
+    let nz = divide-nonzero udiv vd vs (value-small regs (reg s)) (lands-ok d _ _ allowed).0 in
+    let agree = udiv-agrees vd vs (value-small regs (reg d)) (value-small regs (reg s)) in
+    runs-one image readable writable before (divide udiv d s) next i d (vd / vs) placed (placed.1 ∙ ap some shape.1)
+      refl refl (exec-divide regs before.bytes false (reg d) (reg d) (reg s) gd gd gs nz)
+      (subst (λ z. z < 4294967296) (sym agree) (divide-small udiv vd vs (value-small regs (reg d)) (value-small regs (reg s))))
+      (not-aligned d (vd / vs) sps.0)
+      (λ r. ap (λ z. cond (same_register r d) z (value regs (reg r))) (sym agree)) (λ a. refl) refl
+simulates-divide image (plain readable writable) before sdiv d s next placed allowed =
+    let regs = before.registers in
+    let i = T.sdiv (reg d) (reg d) (reg s) in
+    let shape = when-shape (not (is_sp d || is_sp s)) (i ∷ []) placed.0 placed.1 in
+    let sps = neither-sp d s shape.0 in
+    let gd = general-reg d sps.0 in
+    let gs = general-reg s sps.1 in
+    let vd = value regs (reg d) in
+    let vs = value regs (reg s) in
+    let nz = divide-nonzero sdiv vd vs (value-small regs (reg s)) (lands-ok d _ _ allowed).0 in
+    let x = W.divide word32 sdiv vd vs in
+    runs-one image readable writable before (divide sdiv d s) next i d x placed (placed.1 ∙ ap some shape.1)
+      refl refl (exec-divide regs before.bytes true (reg d) (reg d) (reg s) gd gd gs nz)
+      (divide-small sdiv vd vs (value-small regs (reg d)) (value-small regs (reg s))) (not-aligned d x sps.0)
+      (λ r. refl) (λ a. refl) refl
+simulates-divide image (plain readable writable) before urem d s next placed allowed =
+    simulates-rem image readable writable before false d s next placed allowed
+simulates-divide image (plain readable writable) before srem d s next placed allowed =
+    simulates-rem image readable writable before true d s next placed allowed
+
+-- `aligned` is what the core's `lands` says of a write to sp.
+pub simulates-alu-imm :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : AluOp) (d : Register) (n next : ℕ)
+    → At thumb image (program_counter thumb before) (alu_imm op d n) next
+    → Allowed thumb rights (alu_imm op d n) before
+    → (is_sp d ≡ true → W.alu word32 op (value before.registers (reg d)) n % 4 ≡ 0)
+    → Runs code_chip image rights (Performs thumb next (alu_imm op d n) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    Straight only assign with_pc RattleThumbMachine.Step.permits RattleThumbMachine.Step.all program_counter
+    RattleThumbMachine.Step.program_counter
+simulates-alu-imm image (atomic a) before op d n next placed allowed aligned = never a (alu_imm op d n) before refl allowed
+simulates-alu-imm image (plain readable writable) before op d n next placed allowed aligned =
+    let regs = before.registers in
+    let at = program_counter thumb before in
+    let j = alu_inst op (reg d) (reg d) T.r12 in
+    let insts = X.append (constant_into T.r12 n) (j ∷ []) in
+    let shape = when-shape (not (is_sp d) || adjusts op) insts placed.0 placed.1 in
+    let code = expansion image at (alu_imm op d n) next insts placed (placed.1 ∙ ap some shape.1) in
+    let total = bytes-append (constant_into T.r12 n) (j ∷ []) in
+    let counts = count-append (bytes_of thumb (constant_into T.r12 n)) (bytes_of thumb (j ∷ [])) in
+    constant-ip-runs image readable writable n (j ∷ []) before code.0 code.2
+      (λ mid pc ip hr cr.
+         let mr = mid.registers in
+         let x = W.alu word32 op (value mr (reg d)) (value mr T.r12) in
+         let e : Effect = record { registers = assign (with_pc mr (mr.pc + 4)) (reg d) x; bytes = mid.bytes; reads = []; writes = [] } in
+         let agree : x ≡ W.alu word32 op (value regs (reg d)) n =
+             ap (λ v. W.alu word32 op v (value mr T.r12)) (ip-view n before mid ip d)
+               ∙ ap (W.alu word32 op (value regs (reg d))) ip.1 ∙ alu-wrapped op (value regs (reg d)) n in
+         let size = alu-ip-size op d in
+         let one = bytes-one j in
+         straight-leads image (plain readable writable) (j ∷ []) mid (after_effect e) hr cr
+           (e, exec-alu-ip mr mid.bytes op d shape.0, alu-ip-encodable op d, refl, ap (λ k. mr.pc + k) (sym size), refl)
+           (arrives
+             ((λ r. ip-then-view-aligned n before mid (mr.pc + 4) d r x ip (alu-small op (value mr (reg d)) (value mr T.r12))
+                      (λ t. ap (λ z. z % 4) agree ∙ aligned t)
+                    ∙ ap (λ z. cond (same_register r d) z (value regs (reg r))) agree),
+              (λ a. ap (λ f. f a) ip.3),
+              omega only (pc, code.1, size, one, counts, ap count_bytes total),
+              keeps_trans {a = regs} {b = mr} {c = e.registers} (ip-keeps n before mid ip)
+                (keeps-assign (with_pc mr (mr.pc + 4)) d x))))
+
+-- ## Conditional skips
+
+pub set-view :
+    (regs : Registers) (F : Flags) (p q : ℕ) (d r : Register) (k : ℕ) → k < 4294967296 → is_sp d ≡ false
+    → value (with_pc (assign (with_pc (with_flags (with_pc regs (regs.pc + 4)) F) p) (reg d) k) q) (reg r)
+      ≡ cond (same_register r d) k (value regs (reg r))
+unfolding value assign with_pc with_flags reg reg_number is_sp
+set-view regs F p q d r k small h = grind (small, h)
+
+pub set-view-one :
+    (regs : Registers) (F : Flags) (p q s : ℕ) (d r : Register) → is_sp d ≡ false
+    → value (assign (with_pc (with_pc (assign (with_pc (with_flags (with_pc regs (regs.pc + 4)) F) p) (reg d) 0) q) s) (reg d) 1) (reg r)
+      ≡ cond (same_register r d) 1 (value regs (reg r))
+unfolding value assign with_pc with_flags reg reg_number is_sp
+set-view-one regs F p q s d r h = grind (h)
+
+pub simulates-set :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (c : Condition) (d ra rb : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (set c d ra rb) next
+    → Allowed thumb rights (set c d ra rb) before
+    → Runs code_chip image rights (Performs thumb next (set c d ra rb) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when X.append
+    Straight only assign with_pc with_flags RattleThumbMachine.Step.permits RattleThumbMachine.Step.all program_counter
+    RattleThumbMachine.Step.program_counter encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.dp_imm_entry
+    RattleThumb.Encode.branch_entry count_bytes bytes_of encode RattleThumb.Encode.bytes_of append execute
+    RattleThumb.Encode.dp_code reg_number
+simulates-set image (atomic x) before c d ra rb next placed allowed = never x (set c d ra rb) before refl allowed
+simulates-set image (plain readable writable) before c d ra rb next placed allowed =
+    let rights = plain readable writable in
+    let regs = before.registers in
+    let at = regs.pc in
+    let cmp = T.cmp_reg (reg ra) (reg rb) in
+    let zero_d = T.mov_imm (reg d) 0 in
+    let skip = T.b_cond (opposite c) 2 in
+    let one_d = T.mov_imm (reg d) 1 in
+    let insts = cmp ∷ zero_d ∷ skip ∷ one_d ∷ [] in
+    let shape = when-shape (not (is_sp d || is_sp ra || is_sp rb) && ltb (at + 16) 4294967296) insts placed.0 placed.1 in
+    let ok = three-ok d ra rb (ltb (at + 16) 4294967296) shape.0 in
+    let top : at + 16 < 4294967296 = (ltb-eq-true_iff (at + 16) 4294967296).0 ok.3 in
+    let code = expansion image at (set c d ra rb) next insts placed (placed.1 ∙ ap some shape.1) in
+    let va = value regs (reg ra) in
+    let vb = value regs (reg rb) in
+    let F = compared va vb in
+    let r1 = with_flags (with_pc regs (at + 4)) F in
+    let e1 : Effect = record { registers = r1; bytes = before.bytes; reads = []; writes = [] } in
+    let r2 = assign (with_pc r1 (at + 4 + 4)) (reg d) 0 in
+    let e2 : Effect = record { registers = r2; bytes = before.bytes; reads = []; writes = [] } in
+    let taken = E.holds (opposite c) F in
+    let r3 = with_pc r2 (cond taken (E.branch_target (at + 4 + 4) 2 20) (at + 4 + 4 + 4)) in
+    let e3 : Effect = record { registers = r3; bytes = before.bytes; reads = []; writes = [] } in
+    let opp = holds-opposite c va vb (value-small regs (reg ra)) (value-small regs (reg rb)) in
+    prefix-runs image rights cmp (zero_d ∷ []) (skip ∷ one_d ∷ []) before (after_effect e2) code.0 code.2
+      (e1, exec-cmp regs before.bytes ra rb ok.2, refl, refl, refl,
+       (e2, exec-mov-imm r1 before.bytes d 0 ok.0 omega, refl, refl, refl, refl))
+      omega
+      (λ hr cr.
+        inst-leads image rights skip (one_d ∷ []) (after_effect e2) e3 hr cr refl refl refl
+          (λ hs cs.
+            elim (bool-case (W.compare word32 c va vb)) [
+              inl held ↦
+                let r4 = assign (with_pc r3 (r3.pc + 4)) (reg d) 1 in
+                let e4 : Effect = record { registers = r4; bytes = before.bytes; reads = []; writes = [] } in
+                let stays : taken ≡ false = opp ∙ ap not held in
+                straight-leads image rights (one_d ∷ []) (after_effect e3) (after_effect e4)
+                  (rw (stays) hs) (rw (stays) cs)
+                  (e4, exec-mov-imm r3 before.bytes d 1 ok.0 omega, refl, refl, refl, refl)
+                  (arrives
+                    ((λ r. rw (held) (set-view-one regs F (at + 4 + 4) (cond taken (E.branch_target (at + 4 + 4) 2 20) (at + 4 + 4 + 4)) (r3.pc + 4) d r ok.0)),
+                     (λ k. refl), rw (stays) (omega only (code.1)),
+                     keeps_trans {a = regs} {b = r2} {c = r4} (keeps-assign (with_pc r1 (at + 4 + 4)) d 0)
+                       (keeps-assign (with_pc r3 (r3.pc + 4)) d 1)))
+            | inr failed ↦
+                let goes : taken ≡ true = opp ∙ ap not failed in
+                arrives
+                  ((λ r. rw (failed) (set-view regs F (at + 4 + 4) (cond taken (E.branch_target (at + 4 + 4) 2 20) (at + 4 + 4 + 4)) d r 0 omega ok.0)),
+                   (λ k. refl), rw (goes, skip-target (at + 4 + 4) omega) (omega only (code.1)),
+                   keeps-assign (with_pc r1 (at + 4 + 4)) d 0) ]))
+
+pub select-view-stay :
+    (regs : Registers) (F : Flags) (p : ℕ) (d s r : Register)
+    → value (with_pc (with_flags (with_pc regs (regs.pc + 4)) F) p) (reg r)
+      ≡ cond (same_register r d) (value regs (reg d)) (value regs (reg r))
+unfolding value with_pc with_flags reg reg_number
+select-view-stay regs F p d s r = grind
+
+pub select-view-move :
+    (regs : Registers) (F : Flags) (p q : ℕ) (d s r : Register) → is_sp d ≡ false
+    → value (assign (with_pc (with_pc (with_flags (with_pc regs (regs.pc + 4)) F) p) q) (reg d)
+               (value (with_pc (with_flags (with_pc regs (regs.pc + 4)) F) p) (reg s))) (reg r)
+      ≡ cond (same_register r d) (value regs (reg s)) (value regs (reg r))
+unfolding value assign with_pc with_flags reg reg_number is_sp
+select-view-move regs F p q d s r h = grind (h)
+
+pub simulates-select :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (c : Condition) (d s ra rb : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (select c d s ra rb) next
+    → Allowed thumb rights (select c d s ra rb) before
+    → Runs code_chip image rights (Performs thumb next (select c d s ra rb) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when X.append
+    Straight only assign with_pc with_flags RattleThumbMachine.Step.permits RattleThumbMachine.Step.all program_counter
+    RattleThumbMachine.Step.program_counter encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_reg_entry
+    RattleThumb.Encode.branch_entry count_bytes bytes_of encode RattleThumb.Encode.bytes_of append execute
+    RattleThumb.Encode.dp_code reg_number
+simulates-select image (atomic x) before c d s ra rb next placed allowed = never x (select c d s ra rb) before refl allowed
+simulates-select image (plain readable writable) before c d s ra rb next placed allowed =
+    let rights = plain readable writable in
+    let regs = before.registers in
+    let at = regs.pc in
+    let cmp = T.cmp_reg (reg ra) (reg rb) in
+    let skip = T.b_cond (opposite c) 2 in
+    let move = T.mov_reg (reg d) (reg s) in
+    let insts = cmp ∷ skip ∷ move ∷ [] in
+    let shape =
+        when-shape (not (is_sp d || is_sp s || is_sp ra || is_sp rb) && ltb (at + 12) 4294967296) insts placed.0 placed.1 in
+    let ok = four-ok d s ra rb (ltb (at + 12) 4294967296) shape.0 in
+    let top : at + 12 < 4294967296 = (ltb-eq-true_iff (at + 12) 4294967296).0 ok.4 in
+    let code = expansion image at (select c d s ra rb) next insts placed (placed.1 ∙ ap some shape.1) in
+    let va = value regs (reg ra) in
+    let vb = value regs (reg rb) in
+    let F = compared va vb in
+    let r1 = with_flags (with_pc regs (at + 4)) F in
+    let e1 : Effect = record { registers = r1; bytes = before.bytes; reads = []; writes = [] } in
+    let taken = E.holds (opposite c) F in
+    let r2 = with_pc r1 (cond taken (E.branch_target (at + 4) 2 20) (at + 4 + 4)) in
+    let e2 : Effect = record { registers = r2; bytes = before.bytes; reads = []; writes = [] } in
+    let opp = holds-opposite c va vb (value-small regs (reg ra)) (value-small regs (reg rb)) in
+    prefix-runs image rights cmp [] (skip ∷ move ∷ []) before (after_effect e1) code.0 code.2
+      (e1, exec-cmp regs before.bytes ra rb ok.3, refl, refl, refl, refl)
+      refl
+      (λ hr cr.
+        inst-leads image rights skip (move ∷ []) (after_effect e1) e2 hr cr refl refl refl
+          (λ hs cs.
+            elim (bool-case (W.compare word32 c va vb)) [
+              inl held ↦
+                let r3 = assign (with_pc r2 (r2.pc + 4)) (reg d) (value r2 (reg s)) in
+                let e3 : Effect = record { registers = r3; bytes = before.bytes; reads = []; writes = [] } in
+                let stays : taken ≡ false = opp ∙ ap not held in
+                straight-leads image rights (move ∷ []) (after_effect e2) (after_effect e3)
+                  (rw (stays) hs) (rw (stays) cs)
+                  (e3, exec-mov-from r2 before.bytes d s ok.0, refl, refl, refl, refl)
+                  (arrives
+                    ((λ r. rw (held) (select-view-move regs F (cond taken (E.branch_target (at + 4) 2 20) (at + 4 + 4)) (r2.pc + 4) d s r ok.0)),
+                     (λ k. refl), rw (stays) (omega only (code.1)),
+                     keeps-assign (with_pc r2 (r2.pc + 4)) d (value r2 (reg s))))
+            | inr failed ↦
+                let goes : taken ≡ true = opp ∙ ap not failed in
+                arrives
+                  ((λ r. rw (failed) (select-view-stay regs F (cond taken (E.branch_target (at + 4) 2 20) (at + 4 + 4)) d s r)),
+                   (λ k. refl), rw (goes, skip-target (at + 4) omega) (omega only (code.1)),
+                   λ k _. refl) ]))
+
+-- ## Conditional branches
+
+pub near-target :
+    (from to k : ℕ) → X.near_offset from to ≡ some k → branch_target from k 20 ≡ to
+unfolding X.near_offset distance branch_target RattleThumbMachine.Execute.wrap
+near-target from to k reach = grind (reach)
+
+pub near-small : (from to k : ℕ) → X.near_offset from to ≡ some k → ltb k 1048576 ≡ true
+unfolding X.near_offset distance
+near-small from to k reach = grind (reach)
+
+pub cond-none :
+    {A : Type 0} (ok : Bool) (x : Option A) (y : A) → cond ok none x ≡ some y → (ok ≡ false) × (x ≡ some y)
+cond-none true x y e = absurd (some-ne-none _ (sym e))
+cond-none false x y e = (refl, e)
+
+-- The two ways `branch_to` goes: `b<c>.w` within reach, or `b<¬c>.w` over a `b.w`.
+unfoldable pub Branches : (at : ℕ) → Condition → (ra rb : Register) → (target : ℕ) → List Inst → Type 0
+Branches at c ra rb target insts =
+    ((k : ℕ) × (X.near_offset (at + 4) target ≡ some k)
+       × (insts ≡ T.cmp_reg (reg ra) (reg rb) ∷ T.b_cond (X.condition c) k ∷ []))
+    ⊎ ((k : ℕ) × (far_offset (at + 8) target ≡ some k) × (at + 12 < 4294967296)
+       × (insts ≡ T.cmp_reg (reg ra) (reg rb) ∷ T.b_cond (opposite c) 2 ∷ b k ∷ []))
+
+pub branch-shape :
+    (at : ℕ) (c : Condition) (ra rb : Register) (target : ℕ) (insts : List Inst)
+    → X.branch_to at c ra rb target ≡ some insts → Branches at c ra rb target insts
+unfolding X.branch_to Branches
+branch-shape at c ra rb target insts e = near (X.near_offset (at + 4) target) refl e
+  where
+    far : (o : Option ℕ) → far_offset (at + 8) target ≡ o
+        → elim o [ none ↦ none
+                 | some k ↦ X.when (ltb (at + 12) 4294967296) (T.cmp_reg (reg ra) (reg rb) ∷ T.b_cond (opposite c) 2 ∷ b k ∷ []) ]
+          ≡ some insts
+        → Branches at c ra rb target insts
+    far none reach e = absurd (some-ne-none _ (sym e))
+    far (some k) reach e =
+        let shape = when-shape (ltb (at + 12) 4294967296) (T.cmp_reg (reg ra) (reg rb) ∷ T.b_cond (opposite c) 2 ∷ b k ∷ []) insts e in
+        inr (k, reach, (ltb-eq-true_iff (at + 12) 4294967296).0 shape.0, shape.1)
+    near : (o : Option ℕ) → X.near_offset (at + 4) target ≡ o
+        → elim o [
+            some k ↦ some (T.cmp_reg (reg ra) (reg rb) ∷ T.b_cond (X.condition c) k ∷ [])
+          | none ↦
+              elim (far_offset (at + 8) target) [
+                none ↦ none
+              | some k ↦ X.when (ltb (at + 12) 4294967296) (T.cmp_reg (reg ra) (reg rb) ∷ T.b_cond (opposite c) 2 ∷ b k ∷ []) ] ]
+          ≡ some insts
+        → Branches at c ra rb target insts
+    near (some k) reach e = inl (k, reach, some-injective _ _ (sym e))
+    near none reach e = far (far_offset (at + 8) target) refl e
+
+pub branch-view :
+    (regs : Registers) (F : Flags) (p q : ℕ) (r : Register)
+    → value (with_pc (with_flags (with_pc regs p) F) q) (reg r) ≡ value regs (reg r)
+unfolding value with_pc with_flags
+branch-view regs F p q r = refl
+
+pub simulates-branch-if :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (c : Condition) (ra rb : Register) (target next : ℕ)
+    → At thumb image (program_counter thumb before) (branch_if c ra rb target) next
+    → Allowed thumb rights (branch_if c ra rb target) before
+    → Runs code_chip image rights (Performs thumb next (branch_if c ra rb target) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put X.append
+    Straight only with_pc with_flags RattleThumbMachine.Step.permits RattleThumbMachine.Step.all program_counter
+    RattleThumbMachine.Step.program_counter encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_reg_entry
+    RattleThumb.Encode.branch_entry count_bytes bytes_of encode RattleThumb.Encode.bytes_of append execute
+    RattleThumb.Encode.dp_code reg_number Branches
+simulates-branch-if image (atomic x) before c ra rb target next placed allowed = never x (branch_if c ra rb target) before refl allowed
+simulates-branch-if image (plain readable writable) before c ra rb target next placed allowed =
+    let rights = plain readable writable in
+    let regs = before.registers in
+    let at = regs.pc in
+    let outer = cond-none (is_sp ra || is_sp rb) (X.branch_to at c ra rb target) placed.0 placed.1 in
+    let sps : (is_sp ra ≡ false) × (is_sp rb ≡ false) = grind (outer.0) in
+    let cmp = T.cmp_reg (reg ra) (reg rb) in
+    let va = value regs (reg ra) in
+    let vb = value regs (reg rb) in
+    let F = compared va vb in
+    let r1 = with_flags (with_pc regs (at + 4)) F in
+    let e1 : Effect = record { registers = r1; bytes = before.bytes; reads = []; writes = [] } in
+    elim (branch-shape at c ra rb target placed.0 outer.1) [
+      inl near ↦
+        let k = near.0 in
+        let jump = T.b_cond (X.condition c) k in
+        let code = expansion image at (branch_if c ra rb target) next (cmp ∷ jump ∷ []) placed (placed.1 ∙ ap some near.2) in
+        let r2 = with_pc r1 (cond (E.holds (X.condition c) F) (branch_target (at + 4) k 20) (at + 4 + 4)) in
+        let e2 : Effect = record { registers = r2; bytes = before.bytes; reads = []; writes = [] } in
+        let after : next ≡ at + 4 + 4 = omega only (code.1) in
+        prefix-runs image rights cmp [] (jump ∷ []) before (after_effect e1) code.0 code.2
+          (e1, exec-cmp regs before.bytes ra rb sps.1, refl, refl, refl, refl)
+          refl
+          (λ hr cr.
+            inst-leads image rights jump [] (after_effect e1) e2 hr cr (near-small (at + 4) target k near.1) refl refl
+              (λ hs cs.
+                arrives
+                  ((λ r. branch-view regs F (at + 4) (cond (E.holds (X.condition c) F) (branch_target (at + 4) k 20) (at + 4 + 4)) r),
+                   (λ a. refl),
+                   rw (holds-condition c va vb (value-small regs (reg ra)) (value-small regs (reg rb)),
+                       near-target (at + 4) target k near.1, after) refl,
+                   λ q _. refl)))
+    | inr far ↦
+        let k = far.0 in
+        let skip = T.b_cond (opposite c) 2 in
+        let go = b k in
+        let code = expansion image at (branch_if c ra rb target) next (cmp ∷ skip ∷ go ∷ []) placed (placed.1 ∙ ap some far.3) in
+        let taken = E.holds (opposite c) F in
+        let r2 = with_pc r1 (cond taken (branch_target (at + 4) 2 20) (at + 4 + 4)) in
+        let e2 : Effect = record { registers = r2; bytes = before.bytes; reads = []; writes = [] } in
+        let opp = holds-opposite c va vb (value-small regs (reg ra)) (value-small regs (reg rb)) in
+        prefix-runs image rights cmp [] (skip ∷ go ∷ []) before (after_effect e1) code.0 code.2
+          (e1, exec-cmp regs before.bytes ra rb sps.1, refl, refl, refl, refl)
+          refl
+          (λ hr cr.
+            inst-leads image rights skip (go ∷ []) (after_effect e1) e2 hr cr refl refl refl
+              (λ hs cs.
+                elim (bool-case (W.compare word32 c va vb)) [
+                  inl held ↦
+                    let stays : taken ≡ false = opp ∙ ap not held in
+                    let r3 = with_pc r2 (branch_target (at + 4 + 4) k 24) in
+                    let e3 : Effect = record { registers = r3; bytes = before.bytes; reads = []; writes = [] } in
+                    let eight : at + 8 ≡ at + 4 + 4 = omega in
+                    let lands : branch_target (at + 4 + 4) k 24 ≡ target =
+                        subst (λ z. branch_target z k 24 ≡ target) eight (far-target (at + 8) target k far.1) in
+                    inst-leads image rights go [] (after_effect e2) e3 (rw (stays) hs) (rw (stays) cs)
+                      (far-small (at + 8) target k far.1) (rw (stays) refl) refl
+                      (λ ht ct.
+                        arrives
+                          ((λ r. branch-view regs F (at + 4) (branch_target (at + 4 + 4) k 24) r),
+                           (λ a. refl),
+                           rw (held, lands) refl,
+                           λ q _. refl))
+                | inr failed ↦
+                    let goes : taken ≡ true = opp ∙ ap not failed in
+                    arrives
+                      ((λ r. branch-view regs F (at + 4) (cond taken (branch_target (at + 4) 2 20) (at + 4 + 4)) r),
+                       (λ a. refl),
+                       rw (goes, failed, skip-target (at + 4) omega) (omega only (code.1)),
+                       λ q _. refl) ])) ]
+
+-- ## Jumps through a register
+
+pub simulates-jump-register :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (r : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (jump_register r) next
+    → Allowed thumb rights (jump_register r) before
+    → Runs code_chip image rights (Performs thumb next (jump_register r) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    program_counter RattleThumbMachine.Step.program_counter RattleArmv8m.Plugin.code_address value with_pc
+simulates-jump-register image (atomic x) before r next placed allowed = never x (jump_register r) before refl allowed
+simulates-jump-register image (plain readable writable) before r next placed allowed =
+    let regs = before.registers in
+    let at = regs.pc in
+    let insts = T.dp_imm T.orr_op false T.r12 (reg r) 1 ∷ T.bx T.r12 ∷ [] in
+    let shape = when-shape (not (is_sp r)) insts placed.0 placed.1 in
+    let code = expansion image at (jump_register r) next insts placed (placed.1 ∙ ap some shape.1) in
+    let y = bit_or (E.wrap (value regs (reg r))) 1 in
+    ip-jump-runs image readable writable before (reg r) (orr-usable (reg r) (reg-not-pc r)) (bx-usable T.r12)
+      (general-reg r (not-sp r shape.0)) code.0 code.2
+      ((λ q. jump-view regs (at + 4) y (value regs (reg r) / 2 * 2) q),
+       (λ a. refl), refl, jump-keeps regs (at + 4) y (value regs (reg r) / 2 * 2))
+
+-- ## Returns
+
+pub simulates-return :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (next : ℕ)
+    → At thumb image (program_counter thumb before) return next
+    → Allowed thumb rights return before
+    → Runs code_chip image rights (Performs thumb next return before) before
+unfolding
+    permits RattleCoreMachine.Machine.readable_all expand registers_after memory_after counter_after view put
+    program_counter RattleThumbMachine.Step.program_counter RattleArmv8m.Plugin.code_address popped
+    reg Straight RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+    encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.memory_entry count_bytes bytes_of
+    encode RattleThumb.Encode.bytes_of append X.append RattleThumb.Encode.dp_code assign with_pc only reg_number
+simulates-return image (atomic x) before next placed allowed = absurd (false≢true allowed)
+simulates-return image (plain readable writable) before next placed allowed =
+    let rights = plain readable writable in
+    let R = before.registers in
+    let at = R.pc in
+    let a = value R T.sp in
+    let w = W.read before.bytes a 4 in
+    let load = T.load T.word T.r12 T.sp 0 in
+    let up = T.dp_imm T.add_op false T.sp T.sp 4 in
+    let insts = load ∷ up ∷ T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ [] in
+    let code = expansion image at return next insts placed refl in
+    let r1 = assign (with_pc R (at + 4)) T.r12 w in
+    let e1 : Effect = record { registers = r1; bytes = before.bytes; reads = E.addresses a 4; writes = [] } in
+    let r2 = assign (with_pc r1 (r1.pc + 4)) T.sp (E.wrap (value r1 T.sp + 4)) in
+    let e2 : Effect = record { registers = r2; bytes = before.bytes; reads = []; writes = [] } in
+    let reads : RattleThumbMachine.Step.all readable (E.addresses a 4) ≡ true =
+        addresses-all readable a 4 (sp-room R) allowed in
+    let ip = return-ip R w (at + 4) (r1.pc + 4) (E.wrap (value r1 T.sp + 4)) (read-small before.bytes a) in
+    let y = bit_or (E.wrap (value r2 T.r12)) 1 in
+    prefix-runs image rights load (up ∷ []) (T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ []) before (after_effect e2)
+      code.0 code.2
+      (e1, exec-load-sp R before.bytes T.r12 general-ip, refl, rw (reads) refl, refl,
+       (e2, exec-add-sp r1 before.bytes, refl, refl, refl, refl))
+      omega
+      (λ hr cr.
+        let run = ip-jump-runs image readable writable (after_effect e2) T.r12 (orr-usable T.r12 refl) (bx-usable T.r12) general-ip hr cr
+            ((λ r. return-view R w (at + 4) (r1.pc + 4) (r2.pc + 4) y (value r2 T.r12 / 2 * 2) r),
+             (λ k. refl),
+             rw (ip) refl,
+             return-keeps R w (at + 4) (r1.pc + 4) (E.wrap (value r1 T.sp + 4)) (r2.pc + 4) y (value r2 T.r12 / 2 * 2)) in
+        steps run.0 run.1)
+
+-- ## Calls
+
+pub call-shape :
+    (at target : ℕ) (insts : List Inst) → expand at (call target) ≡ some insts
+    → ((k : ℕ) × (far_offset (at + 16) target ≡ some k) × (insts ≡ X.append (X.push_link (at + 20)) (b k ∷ [])))
+      ⊎ ((target % 2 ≡ 0) × (target < 4294967296)
+         × (insts ≡ X.append (X.push_link (at + 30)) (X.long_jump target)))
+unfolding expand
+call-shape at target insts e = go (far_offset (at + 16) target) refl e
+  where
+    go : (o : Option ℕ) → far_offset (at + 16) target ≡ o
+        → elim o [
+            none ↦ X.when (eqb (target % 2) 0 && ltb target 4294967296)
+              (X.append (X.push_link (at + 30)) (X.long_jump target))
+          | some k ↦ some (X.append (X.push_link (at + 20)) (b k ∷ [])) ] ≡ some insts
+        → ((k : ℕ) × (far_offset (at + 16) target ≡ some k) × (insts ≡ X.append (X.push_link (at + 20)) (b k ∷ [])))
+          ⊎ ((target % 2 ≡ 0) × (target < 4294967296)
+             × (insts ≡ X.append (X.push_link (at + 30)) (X.long_jump target)))
+    go none reach e =
+        let shape = when-shape (eqb (target % 2) 0 && ltb target 4294967296)
+          (X.append (X.push_link (at + 30)) (X.long_jump target)) insts e in
+        inr (grind (shape.0), grind (shape.0), shape.1)
+    go (some k) reach e = inl (k, reach, some-injective _ _ (sym e))
+
+pub not-sp-same : (r : Register) → is_sp r ≡ false → same_register r sp ≡ false
+unfolding is_sp reg reg_number
+not-sp-same r h = grind (h)
+
+pub simulates-call :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (target next : ℕ)
+    → At thumb image (program_counter thumb before) (call target) next
+    → Allowed thumb rights (call target) before
+    → Runs code_chip image rights (Performs thumb next (call target) before) before
+unfolding
+    permits RattleCoreMachine.Machine.readable_all registers_after memory_after counter_after view put
+    program_counter RattleThumbMachine.Step.program_counter RattleArmv8m.Plugin.link reg execute only
+    RattleThumbMachine.Step.permits RattleThumbMachine.Step.all Pushed with_pc X.push_link X.append encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry
+    RattleThumb.Encode.memory_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.bx_entry count_bytes bytes_of
+    encode RattleThumb.Encode.bytes_of append X.long_jump reg_number
+simulates-call image (atomic x) before target next placed allowed = never x (call target) before refl allowed
+simulates-call image (plain readable writable) before target next placed allowed =
+    let rights = plain readable writable in
+    let R = before.registers in
+    let at = R.pc in
+    elim (call-shape at target placed.0 placed.1) [
+      inl shape ↦
+        let k = shape.0 in
+        let insts = X.append (X.push_link (at + 20)) (b k ∷ []) in
+        let code = expansion image at (call target) next insts placed (placed.1 ∙ ap some shape.2) in
+        let after : next ≡ at + 20 = omega only (code.1) in
+        let pa = pushed-agrees R in
+        let room = subst (λ z. RattleCoreMachine.Machine.readable_all writable z 4 ≡ true) pa (grind_qf (allowed)) in
+        push-runs image readable writable (at + 20) (b k ∷ []) before code.0 code.2 room
+          (λ mid pc pushed hr cr.
+            let e : Effect = record {
+                registers = with_pc mid.registers (branch_target mid.registers.pc k 24); bytes = mid.bytes;
+                reads = []; writes = [] } in
+            inst-leads image rights (b k) [] mid e hr cr (far-small (at + 16) target k shape.1) refl refl
+              (λ hs cs.
+                arrives
+                  ((λ r. rw (pa) (pc-view mid.registers (branch_target mid.registers.pc k 24) r ∙ pushed.0 r)),
+                   (λ a. rw (pa, after) (pushed.1 a)),
+                   rw (pc) (far-target (at + 16) target k shape.1),
+                   keeps_trans {a = R} {b = mid.registers} {c = e.registers} pushed.2 (λ q _. refl))))
+    | inr far ↦
+        let insts = X.append (X.push_link (at + 30)) (X.long_jump target) in
+        let code = expansion image at (call target) next insts placed (placed.1 ∙ ap some far.2) in
+        let after : next ≡ at + 30 = omega only (code.1) in
+        let pa = pushed-agrees R in
+        let room = subst (λ z. RattleCoreMachine.Machine.readable_all writable z 4 ≡ true) pa (grind_qf (allowed)) in
+        let jump = T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ [] in
+        push-runs image readable writable (at + 30) (X.long_jump target) before code.0 code.2 room
+          (λ mid pc pushed hr cr.
+            let M = mid.registers in
+            let loaded =
+                pair-ip-runs image readable writable target jump mid hr cr
+                  (λ two pc2 ip hr2 cr2.
+                    let N = two.registers in
+                    let y = bit_or (E.wrap (value N T.r12)) 1 in
+                    let goes : value N T.r12 / 2 * 2 ≡ target = rw (ip.1) (omega (far.0, far.1)) in
+                    let run =
+                        ip-jump-runs image readable writable two T.r12 (orr-usable T.r12 refl) (bx-usable T.r12) general-ip hr2 cr2
+                          ((λ q. rw (pa) (jump-view N (N.pc + 4) y (value N T.r12 / 2 * 2) q
+                                 ∙ ip-view target mid two ip q ∙ pushed.0 q)),
+                           (λ a. rw (pa, after, ip.3) (pushed.1 a)),
+                           goes,
+                           keeps_trans {a = R} {b = M}
+                             {c = with_pc (assign (with_pc N (N.pc + 4)) T.r12 y) (value N T.r12 / 2 * 2)}
+                             pushed.2
+                             (keeps_trans {a = M} {b = N}
+                                {c = with_pc (assign (with_pc N (N.pc + 4)) T.r12 y) (value N T.r12 / 2 * 2)}
+                                (ip-keeps target mid two ip) (jump-keeps N (N.pc + 4) y (value N T.r12 / 2 * 2)))) in
+                    steps run.0 run.1) in
+            steps loaded.0 loaded.1) ]
+
+pub simulates-call-register :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (r : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (call_register r) next
+    → Allowed thumb rights (call_register r) before
+    → Runs code_chip image rights (Performs thumb next (call_register r) before) before
+unfolding
+    permits RattleCoreMachine.Machine.readable_all registers_after memory_after counter_after view put
+    program_counter RattleThumbMachine.Step.program_counter RattleArmv8m.Plugin.link reg expand RattleArmv8m.Expand.when
+    Pushed with_pc X.push_link X.append encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry
+    RattleThumb.Encode.memory_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.bx_entry count_bytes bytes_of
+    encode RattleThumb.Encode.bytes_of append RattleArmv8m.Plugin.code_address
+simulates-call-register image (atomic x) before r next placed allowed = never x (call_register r) before refl allowed
+simulates-call-register image (plain readable writable) before r next placed allowed =
+    let rights = plain readable writable in
+    let R = before.registers in
+    let at = R.pc in
+    let jump = T.dp_imm T.orr_op false T.r12 (reg r) 1 ∷ T.bx T.r12 ∷ [] in
+    let insts = X.append (X.push_link (at + 22)) jump in
+    let shape = when-shape (not (is_sp r)) insts placed.0 placed.1 in
+    let h = not-sp r shape.0 in
+    let code = expansion image at (call_register r) next insts placed (placed.1 ∙ ap some shape.1) in
+    let after : next ≡ at + 22 = omega only (code.1) in
+    let pa = pushed-agrees R in
+    let room = subst (λ z. RattleCoreMachine.Machine.readable_all writable z 4 ≡ true) pa (grind_qf (allowed)) in
+    push-runs image readable writable (at + 22) jump before code.0 code.2 room
+      (λ mid pc pushed hr cr.
+        let M = mid.registers in
+        let y = bit_or (E.wrap (value M (reg r))) 1 in
+        let kept : value M (reg r) ≡ value R (reg r) = pushed.0 r ∙ rw (not-sp-same r h) refl in
+        let run =
+            ip-jump-runs image readable writable mid (reg r) (orr-usable (reg r) (reg-not-pc r)) (bx-usable T.r12)
+              (general-reg r h) hr cr
+              ((λ q. rw (pa) (jump-view M (M.pc + 4) y (value M (reg r) / 2 * 2) q ∙ pushed.0 q)),
+               (λ a. rw (pa, after) (pushed.1 a)),
+               rw (kept) refl,
+               keeps_trans {a = R} {b = M} {c = with_pc (assign (with_pc M (M.pc + 4)) T.r12 y) (value M (reg r) / 2 * 2)}
+                 pushed.2 (jump-keeps M (M.pc + 4) y (value M (reg r) / 2 * 2))) in
+        steps run.0 run.1)
+
+-- ## Addresses
+
+-- `aligned` is what the core's `lands` says of a write to sp.
+pub simulates-address :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (d base : Register) (offset next : ℕ)
+    → At thumb image (program_counter thumb before) (address d base offset) next
+    → Allowed thumb rights (address d base offset) before
+    → (is_sp d ≡ true → W.wrap word32 (value before.registers (reg base) + offset) % 4 ≡ 0)
+    → Runs code_chip image rights (Performs thumb next (address d base offset) before) before
+unfolding
+    permits is_plain expand registers_after memory_after counter_after view put RattleArmv8m.Expand.when
+    Straight only assign with_pc RattleThumbMachine.Step.permits RattleThumbMachine.Step.all program_counter
+    RattleThumbMachine.Step.program_counter Offset encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.plain_entry
+    RattleThumb.Encode.dp_reg_entry count_bytes encode RattleThumb.Encode.bytes_of W.wrap W.alu
+simulates-address image (atomic a) before d base offset next placed allowed aligned = never a (address d base offset) before refl allowed
+simulates-address image (plain readable writable) before d base offset next placed allowed aligned =
+    let regs = before.registers in
+    let at = program_counter thumb before in
+    let vb = value regs (reg base) in
+    let x = W.wrap word32 (vb + offset) in
+    let far = T.dp_reg T.add_op false (reg d) (reg base) T.r12 ∷ [] in
+    let insts = with_offset base offset (T.addw (reg d)) (T.subw (reg d)) far in
+    let shape = when-shape (not (is_sp d) || is_sp base) insts placed.0 placed.1 in
+    let small : x < 4294967296 = alu-small add vb offset in
+    elim (offset-shape base offset (T.addw (reg d)) (T.subw (reg d)) far placed.0 shape.1) [
+      inl near ↦
+        let i = T.addw (reg d) (reg base) (offset % 4294967296) in
+        runs-one image readable writable before (address d base offset) next i d x placed (placed.1 ∙ ap some near.1)
+          (rw ((ltb-eq-true_iff (offset % 4294967296) 4096).1 near.0, reg-not-pc base) refl) refl
+          (exec-addw regs before.bytes d base (offset % 4294967296) shape.0
+             ∙ ap (λ z. only (assign (with_pc regs (regs.pc + 4)) (reg d) z) before.bytes) (addw-value vb offset (value-small regs (reg base))))
+          small aligned (λ r. refl) (λ a. refl) refl
+    | inr other ↦
+        elim other [
+          inl back ↦
+            let i = T.subw (reg d) (reg base) (4294967296 - offset % 4294967296) in
+            let k : 4294967296 - offset % 4294967296 < 4096 = omega (back.0) in
+            runs-one image readable writable before (address d base offset) next i d x placed (placed.1 ∙ ap some back.2)
+              (rw ((ltb-eq-true_iff (4294967296 - offset % 4294967296) 4096).1 k, reg-not-pc base) refl) refl
+              (exec-subw regs before.bytes d base (4294967296 - offset % 4294967296) shape.0
+                 ∙ ap (λ z. only (assign (with_pc regs (regs.pc + 4)) (reg d) z) before.bytes)
+                     (subw-value vb offset (value-small regs (reg base)) back.1))
+              small aligned (λ r. refl) (λ a. refl) refl
+        | inr ahead ↦
+            let j = T.dp_reg T.add_op false (reg d) (reg base) T.r12 in
+            let code = expansion image at (address d base offset) next (X.append (constant_into T.r12 offset) far) placed
+                (placed.1 ∙ ap some ahead.2) in
+            let total = bytes-append (constant_into T.r12 offset) far in
+            let counts = count-append (bytes_of thumb (constant_into T.r12 offset)) (bytes_of thumb far) in
+            constant-ip-runs image readable writable offset far before code.0 code.2
+              (λ mid pc ip hr cr.
+                 let mr = mid.registers in
+                 let y = E.wrap (value mr (reg base) + value mr T.r12) in
+                 let e : Effect = record { registers = assign (with_pc mr (mr.pc + 4)) (reg d) y; bytes = mid.bytes; reads = []; writes = [] } in
+                 let agree : y ≡ x =
+                     ap (λ v. E.wrap (v + value mr T.r12)) (ip-view offset before mid ip base)
+                       ∙ ap (λ v. E.wrap (vb + v)) ip.1 ∙ addw-value vb offset (value-small regs (reg base)) in
+                 let one = bytes-one j in
+                 straight-leads image (plain readable writable) far mid (after_effect e) hr cr
+                   (e, exec-add-ip mr mid.bytes d base shape.0, dp-encodable T.add_op false (reg d) (reg base) T.r12 (reg-not-pc d) (reg-not-pc base),
+                    refl, refl, refl)
+                   (arrives
+                     ((λ r. ip-then-view-aligned offset before mid (mr.pc + 4) d r y ip (subst (λ z. z < 4294967296) (sym agree) small)
+                              (λ t. ap (λ z. z % 4) agree ∙ aligned t)
+                            ∙ ap (λ z. cond (same_register r d) z (value regs (reg r))) agree),
+                      (λ a. ap (λ f. f a) ip.3),
+                      omega only (pc, code.1, one, counts, ap count_bytes total),
+                      keeps_trans {a = regs} {b = mr} {c = e.registers} (ip-keeps offset before mid ip)
+                        (keeps-assign (with_pc mr (mr.pc + 4)) d y)))) ] ]
+
+-- ## Loads and stores
+
+-- `fits` is what the core's `fits_below` says of the bytes.
+pub load-runs :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (width : Width) (w : T.Width)
+    (d base : Register) (offset next : ℕ)
+    → At thumb image (program_counter thumb before) (load width d base offset) next
+    → expand (program_counter thumb before) (load width d base offset)
+      ≡ X.when (not (is_sp d))
+          (with_offset base offset (T.load w (reg d)) (T.load_neg w (reg d))
+             (T.dp_reg T.add_op false T.r12 (reg base) T.r12 ∷ T.load w (reg d) T.r12 0 ∷ []))
+    → E.width_size w ≡ width_bytes width → width_bytes width ≤ 4
+    → all_below (width_bytes width) (λ i. readable (W.wrap word32 (value before.registers (reg base) + offset) + i)) ≡ true
+    → W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296
+    → Runs code_chip image (plain readable writable) (Performs thumb next (load width d base offset) before) before
+unfolding
+    registers_after memory_after counter_after view put Straight only with_pc RattleThumbMachine.Step.permits
+    RattleThumbMachine.Step.all program_counter RattleThumbMachine.Step.program_counter Offset encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm loaded
+    entry_of RattleThumb.Encode.memory_entry RattleThumb.Encode.dp_reg_entry count_bytes encode RattleThumb.Encode.bytes_of
+    bytes_of append assign reg_number
+load-runs image readable writable before width w d base offset next placed form ws four room fits =
+    let rights = plain readable writable in
+    let regs = before.registers in
+    let at = program_counter thumb before in
+    let vb = value regs (reg base) in
+    let addr = W.wrap word32 (vb + offset) in
+    let size = width_bytes width in
+    let far = T.dp_reg T.add_op false T.r12 (reg base) T.r12 ∷ T.load w (reg d) T.r12 0 ∷ [] in
+    let shape = when-shape (not (is_sp d)) (with_offset base offset (T.load w (reg d)) (T.load_neg w (reg d)) far)
+        placed.0 (sym form ∙ placed.1) in
+    let hd = not-sp d shape.0 in
+    let small = read-below before.bytes addr size four in
+    let rv : (A : ℕ) → A ≡ addr → E.read before.bytes A (E.width_size w) ≡ W.read before.bytes addr size =
+        λ A e. rw (e, ws) (read-agrees before.bytes addr size fits) in
+    let perm : (A : ℕ) → A ≡ addr → (all readable (E.addresses A (E.width_size w)) && all writable []) ≡ true =
+        λ A e. rw (e, ws, addresses-all readable addr size fits room) refl in
+    let finish : (R : Registers) (q A : ℕ) → A ≡ addr → ((r : Register) → value R (reg r) ≡ value regs (reg r))
+        → (r : Register)
+        → value (assign (with_pc R q) (reg d) (E.read before.bytes A (E.width_size w))) (reg r)
+          ≡ cond (same_register r d) (W.read before.bytes addr size) (value regs (reg r)) =
+        λ R q A e same r.
+          view-assign-aligned (with_pc R q) d r (E.read before.bytes A (E.width_size w)) (rw (rv A e) small)
+              (not-aligned d (E.read before.bytes A (E.width_size w)) hd)
+            ∙ ap (λ z. cond (same_register r d) z (value (with_pc R q) (reg r))) (rv A e)
+            ∙ ap (λ z. cond (same_register r d) (W.read before.bytes addr size) z) (pc-view R q r ∙ same r) in
+    elim (offset-shape base offset (T.load w (reg d)) (T.load_neg w (reg d)) far placed.0 shape.1) [
+      inl near ↦
+        let k = offset % 4294967296 in
+        let i = T.load w (reg d) (reg base) k in
+        let A = E.wrap (vb + k) in
+        let Aeq = addw-value vb offset (value-small regs (reg base)) in
+        let e = loaded regs before.bytes w d A in
+        let code = expansion image at (load width d base offset) next (i ∷ []) placed (placed.1 ∙ ap some near.1) in
+        straight-runs image rights i [] before (after_effect e) code.0 code.2
+          (e, exec-load regs before.bytes w d base k hd, (ltb-eq-true_iff k 4096).1 near.0, perm A Aeq,
+           ap (λ z. at + z) (sym (load-size w (reg d) (reg base) k)), refl)
+          (arrives
+            ((λ r. finish regs (at + 4) A Aeq (λ q. refl) r), (λ a. refl),
+             omega only (code.1, bytes-one i, load-size w (reg d) (reg base) k),
+             keeps-assign (with_pc regs (at + 4)) d (E.read before.bytes A (E.width_size w))))
+    | inr other ↦
+        elim other [
+          inl back ↦
+            let k = 4294967296 - offset % 4294967296 in
+            let i = T.load_neg w (reg d) (reg base) k in
+            let A = E.wrap (vb + E.inverted k + 1) in
+            let Aeq = subw-value vb offset (value-small regs (reg base)) back.1 in
+            let e = loaded regs before.bytes w d A in
+            let code = expansion image at (load width d base offset) next (i ∷ []) placed (placed.1 ∙ ap some back.2) in
+            let fits8 : k < 256 = omega (back.0) in
+            straight-runs image rights i [] before (after_effect e) code.0 code.2
+              (e, exec-load-neg regs before.bytes w d base k hd, (ltb-eq-true_iff k 256).1 fits8, perm A Aeq,
+               ap (λ z. at + z) (sym (load-neg-size w (reg d) (reg base) k)), refl)
+              (arrives
+                ((λ r. finish regs (at + 4) A Aeq (λ q. refl) r), (λ a. refl),
+                 omega only (code.1, bytes-one i, load-neg-size w (reg d) (reg base) k),
+                 keeps-assign (with_pc regs (at + 4)) d (E.read before.bytes A (E.width_size w))))
+        | inr ahead ↦
+            let code = expansion image at (load width d base offset) next (X.append (constant_into T.r12 offset) far) placed
+                (placed.1 ∙ ap some ahead.2) in
+            let total = bytes-append (constant_into T.r12 offset) far in
+            let counts = count-append (bytes_of thumb (constant_into T.r12 offset)) (bytes_of thumb far) in
+            let eight : count_bytes (bytes_of thumb far) ≡ 8 = refl in
+            constant-ip-runs image readable writable offset far before code.0 code.2
+              (λ mid pc ip hr cr.
+                 let mr = mid.registers in
+                 let y = E.wrap (value mr (reg base) + value mr T.r12) in
+                 let r1 = assign (with_pc mr (mr.pc + 4)) T.r12 y in
+                 let e1 : Effect = record { registers = r1; bytes = mid.bytes; reads = []; writes = [] } in
+                 let yeq : y ≡ addr =
+                     ap (λ v. E.wrap (v + value mr T.r12)) (ip-view offset before mid ip base)
+                       ∙ ap (λ v. E.wrap (vb + v)) ip.1 ∙ addw-value vb offset (value-small regs (reg base)) in
+                 let ysmall : y < 4294967296 = subst (λ z. z < 4294967296) (sym yeq) (wrap-small (vb + offset)) in
+                 let A = E.wrap (value r1 T.r12 + 0) in
+                 let Aeq : A ≡ addr =
+                     ap (λ v. E.wrap (v + 0)) (ip-value (with_pc mr (mr.pc + 4)) y ysmall) ∙ wrap-zero y ysmall ∙ yeq in
+                 let e2 = loaded r1 mid.bytes w d A in
+                 let rest : (r : Register) → value r1 (reg r) ≡ value regs (reg r) =
+                     λ r. view-ip (with_pc mr (mr.pc + 4)) r y ∙ pc-view mr (mr.pc + 4) r ∙ ip-view offset before mid ip r in
+                 straight-leads image rights far mid (after_effect e2) hr cr
+                   (e1, exec-ip-base mr mid.bytes base, dp-encodable T.add_op false T.r12 (reg base) T.r12 refl (reg-not-pc base),
+                    refl, refl,
+                    (e2, exec-load-ip r1 mid.bytes w d hd, refl, perm A Aeq, ap (λ z. r1.pc + z) (sym (load-size w (reg d) T.r12 0)), refl))
+                   (arrives
+                     ((λ r. rw (ip.3) (finish r1 (r1.pc + 4) A Aeq rest r)),
+                      (λ a. ap (λ f. f a) ip.3),
+                      omega only (pc, code.1, counts, ap count_bytes total, eight),
+                      keeps_trans {a = regs} {b = mr} {c = e2.registers} (ip-keeps offset before mid ip)
+                        (keeps_trans {a = mr} {b = r1} {c = e2.registers} (keeps-ip (with_pc mr (mr.pc + 4)) y)
+                           (keeps-assign (with_pc r1 (r1.pc + 4)) d (E.read mid.bytes A (E.width_size w))))))) ] ]
+
+pub simulates-load :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (width : Width) (d base : Register) (offset next : ℕ)
+    → At thumb image (program_counter thumb before) (load width d base offset) next
+    → Allowed thumb (plain readable writable) (load width d base offset) before
+    → W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296
+    → Runs code_chip image (plain readable writable) (Performs thumb next (load width d base offset) before) before
+unfolding permits RattleCoreMachine.Machine.readable_all view expand X.thumb_width E.width_size
+simulates-load image readable writable before bits8 d base offset next placed allowed fits =
+    load-runs image readable writable before bits8 T.byte d base offset next placed refl refl omega
+      (load-allowed readable writable before bits8 d base offset allowed).1 fits
+simulates-load image readable writable before bits16 d base offset next placed allowed fits =
+    load-runs image readable writable before bits16 T.half d base offset next placed refl refl omega
+      (load-allowed readable writable before bits16 d base offset allowed).1 fits
+simulates-load image readable writable before bits32 d base offset next placed allowed fits =
+    load-runs image readable writable before bits32 T.word d base offset next placed refl refl omega
+      (load-allowed readable writable before bits32 d base offset allowed).1 fits
+simulates-load image readable writable before bits64 d base offset next placed allowed fits =
+    absurd (some-ne-none _ (sym placed.1))
+
+pub store-runs :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (width : Width) (w : T.Width)
+    (base : Register) (offset : ℕ) (s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (store width base offset s) next
+    → expand (program_counter thumb before) (store width base offset s)
+      ≡ X.when (not (is_sp s))
+          (with_offset base offset (T.store w (reg s)) (T.store_neg w (reg s))
+             (T.dp_reg T.add_op false T.r12 (reg base) T.r12 ∷ T.store w (reg s) T.r12 0 ∷ []))
+    → E.width_size w ≡ width_bytes width
+    → all_below (width_bytes width) (λ i. writable (W.wrap word32 (value before.registers (reg base) + offset) + i)) ≡ true
+    → W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296
+    → Runs code_chip image (plain readable writable) (Performs thumb next (store width base offset s) before) before
+unfolding
+    registers_after memory_after counter_after view put Straight only with_pc RattleThumbMachine.Step.permits
+    RattleThumbMachine.Step.all program_counter RattleThumbMachine.Step.program_counter Offset encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm stored
+    entry_of RattleThumb.Encode.memory_entry RattleThumb.Encode.dp_reg_entry count_bytes encode RattleThumb.Encode.bytes_of
+    bytes_of append assign reg_number
+store-runs image readable writable before width w base offset s next placed form ws room fits =
+    let rights = plain readable writable in
+    let regs = before.registers in
+    let at = program_counter thumb before in
+    let vb = value regs (reg base) in
+    let addr = W.wrap word32 (vb + offset) in
+    let size = width_bytes width in
+    let far = T.dp_reg T.add_op false T.r12 (reg base) T.r12 ∷ T.store w (reg s) T.r12 0 ∷ [] in
+    let shape = when-shape (not (is_sp s)) (with_offset base offset (T.store w (reg s)) (T.store_neg w (reg s)) far)
+        placed.0 (sym form ∙ placed.1) in
+    let hs = not-sp s shape.0 in
+    let wv : (A : ℕ) → A ≡ addr → (a : ℕ)
+        → E.write before.bytes A (E.width_size w) (value regs (reg s)) a ≡ W.write before.bytes addr size (value regs (reg s)) a =
+        λ A e a. rw (e, ws) (write-agrees before.bytes addr size (value regs (reg s)) a fits) in
+    let perm : (A : ℕ) → A ≡ addr → (all readable [] && all writable (E.addresses A (E.width_size w))) ≡ true =
+        λ A e. rw (e, ws, addresses-all writable addr size fits room) refl in
+    elim (offset-shape base offset (T.store w (reg s)) (T.store_neg w (reg s)) far placed.0 shape.1) [
+      inl near ↦
+        let k = offset % 4294967296 in
+        let i = T.store w (reg s) (reg base) k in
+        let A = E.wrap (vb + k) in
+        let Aeq = addw-value vb offset (value-small regs (reg base)) in
+        let e = stored regs before.bytes w s A in
+        let code = expansion image at (store width base offset s) next (i ∷ []) placed (placed.1 ∙ ap some near.1) in
+        straight-runs image rights i [] before (after_effect e) code.0 code.2
+          (e, exec-store regs before.bytes w s base k hs, (ltb-eq-true_iff k 4096).1 near.0, perm A Aeq,
+           ap (λ z. at + z) (sym (store-size w (reg s) (reg base) k)), refl)
+          (arrives
+            ((λ r. pc-view regs (at + 4) r), wv A Aeq,
+             omega only (code.1, bytes-one i, store-size w (reg s) (reg base) k),
+             λ q _. refl))
+    | inr other ↦
+        elim other [
+          inl back ↦
+            let k = 4294967296 - offset % 4294967296 in
+            let i = T.store_neg w (reg s) (reg base) k in
+            let A = E.wrap (vb + E.inverted k + 1) in
+            let Aeq = subw-value vb offset (value-small regs (reg base)) back.1 in
+            let e = stored regs before.bytes w s A in
+            let code = expansion image at (store width base offset s) next (i ∷ []) placed (placed.1 ∙ ap some back.2) in
+            let fits8 : k < 256 = omega (back.0) in
+            straight-runs image rights i [] before (after_effect e) code.0 code.2
+              (e, exec-store-neg regs before.bytes w s base k hs, (ltb-eq-true_iff k 256).1 fits8, perm A Aeq,
+               ap (λ z. at + z) (sym (store-neg-size w (reg s) (reg base) k)), refl)
+              (arrives
+                ((λ r. pc-view regs (at + 4) r), wv A Aeq,
+                 omega only (code.1, bytes-one i, store-neg-size w (reg s) (reg base) k),
+                 λ q _. refl))
+        | inr ahead ↦
+            let code = expansion image at (store width base offset s) next (X.append (constant_into T.r12 offset) far) placed
+                (placed.1 ∙ ap some ahead.2) in
+            let total = bytes-append (constant_into T.r12 offset) far in
+            let counts = count-append (bytes_of thumb (constant_into T.r12 offset)) (bytes_of thumb far) in
+            let eight : count_bytes (bytes_of thumb far) ≡ 8 = refl in
+            constant-ip-runs image readable writable offset far before code.0 code.2
+              (λ mid pc ip hr cr.
+                 let mr = mid.registers in
+                 let y = E.wrap (value mr (reg base) + value mr T.r12) in
+                 let r1 = assign (with_pc mr (mr.pc + 4)) T.r12 y in
+                 let e1 : Effect = record { registers = r1; bytes = mid.bytes; reads = []; writes = [] } in
+                 let yeq : y ≡ addr =
+                     ap (λ v. E.wrap (v + value mr T.r12)) (ip-view offset before mid ip base)
+                       ∙ ap (λ v. E.wrap (vb + v)) ip.1 ∙ addw-value vb offset (value-small regs (reg base)) in
+                 let ysmall : y < 4294967296 = subst (λ z. z < 4294967296) (sym yeq) (wrap-small (vb + offset)) in
+                 let A = E.wrap (value r1 T.r12 + 0) in
+                 let Aeq : A ≡ addr =
+                     ap (λ v. E.wrap (v + 0)) (ip-value (with_pc mr (mr.pc + 4)) y ysmall) ∙ wrap-zero y ysmall ∙ yeq in
+                 let e2 = stored r1 mid.bytes w s A in
+                 let rest : (r : Register) → value r1 (reg r) ≡ value regs (reg r) =
+                     λ r. view-ip (with_pc mr (mr.pc + 4)) r y ∙ pc-view mr (mr.pc + 4) r ∙ ip-view offset before mid ip r in
+                 straight-leads image rights far mid (after_effect e2) hr cr
+                   (e1, exec-ip-base mr mid.bytes base, dp-encodable T.add_op false T.r12 (reg base) T.r12 refl (reg-not-pc base),
+                    refl, refl,
+                    (e2, exec-store-ip r1 mid.bytes w s hs, refl, perm A Aeq, ap (λ z. r1.pc + z) (sym (store-size w (reg s) T.r12 0)), refl))
+                   (arrives
+                     ((λ r. pc-view r1 (r1.pc + 4) r ∙ rest r),
+                      (λ a. rw (ip.3, rest s) (wv A Aeq a)),
+                      omega only (pc, code.1, counts, ap count_bytes total, eight),
+                      keeps_trans {a = regs} {b = mr} {c = e2.registers} (ip-keeps offset before mid ip)
+                        (keeps_trans {a = mr} {b = r1} {c = e2.registers} (keeps-ip (with_pc mr (mr.pc + 4)) y) (λ q _. refl))))) ] ]
+
+pub simulates-store :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (width : Width) (base : Register) (offset : ℕ) (s : Register)
+    (next : ℕ)
+    → At thumb image (program_counter thumb before) (store width base offset s) next
+    → Allowed thumb (plain readable writable) (store width base offset s) before
+    → W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296
+    → Runs code_chip image (plain readable writable) (Performs thumb next (store width base offset s) before) before
+unfolding permits RattleCoreMachine.Machine.readable_all view expand X.thumb_width E.width_size
+simulates-store image readable writable before bits8 base offset s next placed allowed fits =
+    store-runs image readable writable before bits8 T.byte base offset s next placed refl refl (store-allowed readable writable before bits8 base offset s allowed).1 fits
+simulates-store image readable writable before bits16 base offset s next placed allowed fits =
+    store-runs image readable writable before bits16 T.half base offset s next placed refl refl (store-allowed readable writable before bits16 base offset s allowed).1 fits
+simulates-store image readable writable before bits32 base offset s next placed allowed fits =
+    store-runs image readable writable before bits32 T.word base offset s next placed refl refl (store-allowed readable writable before bits32 base offset s allowed).1 fits
+simulates-store image readable writable before bits64 base offset s next placed allowed fits =
+    absurd (some-ne-none _ (sym placed.1))
+
+-- ## Traps
+
+pub simulates-trap :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (next : ℕ)
+    → At thumb image (program_counter thumb before) trap next
+    → Allowed thumb rights trap before
+    → Runs code_chip image rights (Performs thumb next trap before) before
+unfolding permits
+simulates-trap image rights before next placed allowed = absurd (false≢true allowed)
+
+-- ## Two words
+
+pub multiply-runs :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (signed : Bool) (dh dl s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (multiply_wide signed dh dl s) next
+    → expand (program_counter thumb before) (multiply_wide signed dh dl s)
+      ≡ some (cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s)) (T.umull (reg dl) (reg dh) (reg dl) (reg s)) ∷ [])
+    → not (is_sp dh || is_sp dl || is_sp s || same dh dl) ≡ true
+    → Runs code_chip image (plain readable writable) (Performs thumb next (multiply_wide signed dh dl s) before) before
+unfolding
+    registers_after memory_after counter_after view put only RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+    program_counter RattleThumbMachine.Step.program_counter Straight bytes_of assign with_pc count_bytes value
+multiply-runs image readable writable before signed dh dl s next placed expanded good =
+    let regs = before.registers in
+    let at = regs.pc in
+    let i = cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s)) (T.umull (reg dl) (reg dh) (reg dl) (reg s)) in
+    let ok = multiply-ok dh dl s good in
+    let code = expansion image at (multiply_wide signed dh dl s) next (i ∷ []) placed expanded in
+    let product = W.multiply_wide word32 signed (value regs (reg dl)) (value regs (reg s)) in
+    let lo = W.wrap word32 product in
+    let hi = W.high word32 product in
+    let e : Effect = record { registers = assign (assign (with_pc regs (at + 4)) (reg dl) lo) (reg dh) hi;
+                              bytes = before.bytes; reads = []; writes = [] } in
+    let parts = multiply-parts signed dh dl s in
+    straight-runs image (plain readable writable) i [] before (after_effect e) code.0 code.2
+      (e, exec-multiply regs before.bytes signed dh dl s good, parts.0, refl, ap (λ k. at + k) (sym parts.1), refl)
+      (arrives
+        ((λ r. view-two (with_pc regs (at + 4)) dh dl r lo hi (wrap-small product) (high-small product) ok.0 ok.1),
+         (λ k. refl), omega only (code.1, parts.1, count-append (encode i) []),
+         keeps-two (with_pc regs (at + 4)) dh dl lo hi))
+
+pub simulates-multiply-wide :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (signed : Bool) (dh dl s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (multiply_wide signed dh dl s) next
+    → Allowed thumb rights (multiply_wide signed dh dl s) before
+    → Runs code_chip image rights (Performs thumb next (multiply_wide signed dh dl s) before) before
+unfolding permits is_plain expand RattleArmv8m.Expand.when
+simulates-multiply-wide image (atomic x) before signed dh dl s next placed allowed = never x (multiply_wide signed dh dl s) before refl allowed
+simulates-multiply-wide image (plain readable writable) before true dh dl s next placed allowed =
+    let shape = when-shape (not (is_sp dh || is_sp dl || is_sp s || same dh dl))
+        (T.smull (reg dl) (reg dh) (reg dl) (reg s) ∷ []) placed.0 placed.1 in
+    multiply-runs image readable writable before true dh dl s next placed (placed.1 ∙ ap some shape.1) shape.0
+simulates-multiply-wide image (plain readable writable) before false dh dl s next placed allowed =
+    let shape = when-shape (not (is_sp dh || is_sp dl || is_sp s || same dh dl))
+        (T.umull (reg dl) (reg dh) (reg dl) (reg s) ∷ []) placed.0 placed.1 in
+    multiply-runs image readable writable before false dh dl s next placed (placed.1 ∙ ap some shape.1) shape.0
+
+pub pair-direct :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (op : PairOp) (dh dl sh sl : Register)
+    (next : ℕ)
+    → At thumb image (program_counter thumb before) (alu_pair op dh dl sh sl) next
+    → expand (program_counter thumb before) (alu_pair op dh dl sh sl)
+      ≡ some (T.dp_reg (low_op op) true (reg dl) (reg dl) (reg sl) ∷ T.dp_reg (high_op op) false (reg dh) (reg dh) (reg sh) ∷ [])
+    → not (is_sp dh || is_sp dl || is_sp sh || is_sp sl || same dh dl) ≡ true
+    → same dl sh ≡ false
+    → Runs code_chip image (plain readable writable) (Performs thumb next (alu_pair op dh dl sh sl) before) before
+unfolding
+    registers_after memory_after counter_after view put only RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+    program_counter RattleThumbMachine.Step.program_counter Straight bytes_of assign with_pc with_flags count_bytes value
+    encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.dp_reg_entry append
+pair-direct image readable writable before op dh dl sh sl next placed expanded good apart =
+    let regs = before.registers in
+    let at = regs.pc in
+    let ok = pair-ok dh dl sh sl good in
+    let gdh = general-reg dh ok.0 in
+    let gdl = general-reg dl ok.1 in
+    let gsh = general-reg sh ok.2 in
+    let gsl = general-reg sl ok.3 in
+    let i1 = T.dp_reg (low_op op) true (reg dl) (reg dl) (reg sl) in
+    let i2 = T.dp_reg (high_op op) false (reg dh) (reg dh) (reg sh) in
+    let code = expansion image at (alu_pair op dh dl sh sl) next (i1 ∷ i2 ∷ []) placed expanded in
+    let out1 = E.data_processing (low_op op) (value regs (reg dl)) (value regs (reg sl)) regs.flags.c regs.flags in
+    let R1 = assign (with_flags (with_pc regs (at + 4)) out1.flags) (reg dl) out1.result in
+    let out2 = E.data_processing (high_op op) (value R1 (reg dh)) (value R1 (reg sh)) R1.flags.c R1.flags in
+    let R2 = assign (with_pc R1 (R1.pc + 4)) (reg dh) out2.result in
+    let e1 : Effect = record { registers = R1; bytes = before.bytes; reads = []; writes = [] } in
+    let e2 : Effect = record { registers = R2; bytes = before.bytes; reads = []; writes = [] } in
+    let P = W.alu_pair word32 op (value regs (reg dh)) (value regs (reg dl)) (value regs (reg sh)) (value regs (reg sl)) in
+    let arith =
+        pair-arith op (value regs (reg dh)) (value regs (reg dl)) (value regs (reg sh)) (value regs (reg sl)) regs.flags.c
+          regs.flags (value-small regs (reg dh)) (value-small regs (reg dl)) (value-small regs (reg sh))
+          (value-small regs (reg sl)) in
+    let mid = with_flags (with_pc regs (at + 4)) out1.flags in
+    let vdh = other-value mid dl (reg dh) out1.result ok.4 in
+    let vsh = other-value mid dl (reg sh) out1.result (distinct-reg' dl sh apart) in
+    let high_eq : out2.result ≡ W.high word32 P = rw (vdh, vsh) arith.1 in
+    let small_lo : out1.result < 4294967296 = subst (λ z. z < 4294967296) (sym arith.0) (wrap-small P) in
+    let small_hi : out2.result < 4294967296 = subst (λ z. z < 4294967296) (sym high_eq) (high-small P) in
+    straight-runs image (plain readable writable) i1 (i2 ∷ []) before (after_effect e2) code.0 code.2
+      (e1, exec-dp regs before.bytes (low_op op) true (reg dl) (reg dl) (reg sl) gdl gdl gsl,
+       dp-encodable (low_op op) true (reg dl) (reg dl) (reg sl) (reg-not-pc dl) (reg-not-pc dl), refl, refl,
+       (e2, exec-dp R1 before.bytes (high_op op) false (reg dh) (reg dh) (reg sh) gdh gdh gsh,
+        dp-encodable (high_op op) false (reg dh) (reg dh) (reg sh) (reg-not-pc dh) (reg-not-pc dh), refl, refl, refl))
+      (arrives
+        ((λ r. pair-view regs out1.flags (at + 4) (R1.pc + 4) dh dl r out1.result out2.result small_lo small_hi ok.0 ok.1
+               ∙ ap (λ z. cond (same_register r dh) z (cond (same_register r dl) out1.result (value regs (reg r)))) high_eq
+               ∙ ap (λ z. cond (same_register r dh) (W.high word32 P) (cond (same_register r dl) z (value regs (reg r)))) arith.0),
+         (λ k. refl), omega only (code.1),
+         keeps_trans {a = regs} {b = R1} {c = R2} (keeps-assign mid dl out1.result)
+           (keeps-assign (with_pc R1 (R1.pc + 4)) dh out2.result)))
+
+pub pair-copy :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (op : PairOp) (dh dl sh sl : Register)
+    (next : ℕ)
+    → At thumb image (program_counter thumb before) (alu_pair op dh dl sh sl) next
+    → expand (program_counter thumb before) (alu_pair op dh dl sh sl)
+      ≡ some (T.mov_reg T.r12 (reg sh) ∷ T.dp_reg (low_op op) true (reg dl) (reg dl) (reg sl)
+                ∷ T.dp_reg (high_op op) false (reg dh) (reg dh) T.r12 ∷ [])
+    → not (is_sp dh || is_sp dl || is_sp sh || is_sp sl || same dh dl) ≡ true
+    → Runs code_chip image (plain readable writable) (Performs thumb next (alu_pair op dh dl sh sl) before) before
+unfolding
+    registers_after memory_after counter_after view put only RattleThumbMachine.Step.permits RattleThumbMachine.Step.all
+    program_counter RattleThumbMachine.Step.program_counter Straight bytes_of assign with_pc with_flags count_bytes value
+    encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.dp_reg_entry append encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm reg_number
+pair-copy image readable writable before op dh dl sh sl next placed expanded good =
+    let regs = before.registers in
+    let at = regs.pc in
+    let ok = pair-ok dh dl sh sl good in
+    let gdh = general-reg dh ok.0 in
+    let gdl = general-reg dl ok.1 in
+    let gsl = general-reg sl ok.3 in
+    let i0 = T.mov_reg T.r12 (reg sh) in
+    let i1 = T.dp_reg (low_op op) true (reg dl) (reg dl) (reg sl) in
+    let i2 = T.dp_reg (high_op op) false (reg dh) (reg dh) T.r12 in
+    let code = expansion image at (alu_pair op dh dl sh sl) next (i0 ∷ i1 ∷ i2 ∷ []) placed expanded in
+    let y = value regs (reg sh) in
+    let R0 = assign (with_pc regs (at + 4)) T.r12 y in
+    let out1 = E.data_processing (low_op op) (value R0 (reg dl)) (value R0 (reg sl)) R0.flags.c R0.flags in
+    let mid = with_flags (with_pc R0 (at + 4 + 4)) out1.flags in
+    let R1 = assign mid (reg dl) out1.result in
+    let out2 = E.data_processing (high_op op) (value R1 (reg dh)) (value R1 T.r12) R1.flags.c R1.flags in
+    let R2 = assign (with_pc R1 (R1.pc + 4)) (reg dh) out2.result in
+    let e0 : Effect = record { registers = R0; bytes = before.bytes; reads = []; writes = [] } in
+    let e1 : Effect = record { registers = R1; bytes = before.bytes; reads = []; writes = [] } in
+    let e2 : Effect = record { registers = R2; bytes = before.bytes; reads = []; writes = [] } in
+    let P = W.alu_pair word32 op (value regs (reg dh)) (value regs (reg dl)) (value regs (reg sh)) (value regs (reg sl)) in
+    let arith =
+        pair-arith op (value regs (reg dh)) (value regs (reg dl)) (value regs (reg sh)) (value regs (reg sl)) regs.flags.c
+          regs.flags (value-small regs (reg dh)) (value-small regs (reg dl)) (value-small regs (reg sh))
+          (value-small regs (reg sl)) in
+    let vdl = view-ip (with_pc regs (at + 4)) dl y in
+    let vsl = view-ip (with_pc regs (at + 4)) sl y in
+    let low_eq : out1.result ≡ W.wrap word32 P = rw (vdl, vsl) arith.0 in
+    let vdh = other-value mid dl (reg dh) out1.result ok.4 ∙ view-ip (with_pc regs (at + 4)) dh y in
+    let vip = other-value mid dl T.r12 out1.result (ip-not-reg dl) ∙ ip-copy (with_pc regs (at + 4)) regs sh in
+    let high_eq : out2.result ≡ W.high word32 P = rw (vdh, vip, vdl, vsl) arith.1 in
+    let small_lo : out1.result < 4294967296 = subst (λ z. z < 4294967296) (sym low_eq) (wrap-small P) in
+    let small_hi : out2.result < 4294967296 = subst (λ z. z < 4294967296) (sym high_eq) (high-small P) in
+    straight-runs image (plain readable writable) i0 (i1 ∷ i2 ∷ []) before (after_effect e2) code.0 code.2
+      (e0, exec-mov-ip regs before.bytes sh, refl, refl, refl,
+       (e1, exec-dp R0 before.bytes (low_op op) true (reg dl) (reg dl) (reg sl) gdl gdl gsl,
+        dp-encodable (low_op op) true (reg dl) (reg dl) (reg sl) (reg-not-pc dl) (reg-not-pc dl), refl, refl,
+        (e2, exec-dp R1 before.bytes (high_op op) false (reg dh) (reg dh) T.r12 gdh gdh general-ip,
+         dp-encodable (high_op op) false (reg dh) (reg dh) T.r12 (reg-not-pc dh) (reg-not-pc dh), refl, refl, refl)))
+      (arrives
+        ((λ r. pair-view R0 out1.flags (at + 4 + 4) (R1.pc + 4) dh dl r out1.result out2.result small_lo small_hi ok.0 ok.1
+               ∙ ap (λ z. cond (same_register r dh) z (cond (same_register r dl) out1.result (value R0 (reg r)))) high_eq
+               ∙ ap (λ z. cond (same_register r dh) (W.high word32 P) (cond (same_register r dl) z (value R0 (reg r)))) low_eq
+               ∙ ap (λ z. cond (same_register r dh) (W.high word32 P) (cond (same_register r dl) (W.wrap word32 P) z))
+                   (view-ip (with_pc regs (at + 4)) r y)),
+         (λ k. refl), omega only (code.1),
+         keeps_trans {a = regs} {b = R0} {c = R2} (keeps-ip (with_pc regs (at + 4)) y)
+           (keeps_trans {a = R0} {b = R1} {c = R2} (keeps-assign mid dl out1.result)
+              (keeps-assign (with_pc R1 (R1.pc + 4)) dh out2.result))))
+
+pub simulates-alu-pair :
+    (image : Image) (rights : Rights) (before : Cpu Registers) (op : PairOp) (dh dl sh sl : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (alu_pair op dh dl sh sl) next
+    → Allowed thumb rights (alu_pair op dh dl sh sl) before
+    → Runs code_chip image rights (Performs thumb next (alu_pair op dh dl sh sl) before) before
+unfolding permits is_plain expand RattleArmv8m.Expand.when X.pair_insts
+simulates-alu-pair image (atomic x) before op dh dl sh sl next placed allowed = never x (alu_pair op dh dl sh sl) before refl allowed
+simulates-alu-pair image (plain readable writable) before op dh dl sh sl next placed allowed =
+    let good = not (is_sp dh || is_sp dl || is_sp sh || is_sp sl || same dh dl) in
+    let copy = same dl sh in
+    let body = cond copy (T.mov_reg T.r12 (reg sh) ∷ X.with_carry op (reg dh) (reg dl) T.r12 (reg sl))
+                 (X.with_carry op (reg dh) (reg dl) (reg sh) (reg sl)) in
+    let shape = when-shape good body placed.0 placed.1 in
+    elim (cond-shape copy (T.mov_reg T.r12 (reg sh) ∷ X.with_carry op (reg dh) (reg dl) T.r12 (reg sl))
+            (X.with_carry op (reg dh) (reg dl) (reg sh) (reg sl))) [
+      inl copied ↦
+        pair-copy image readable writable before op dh dl sh sl next placed
+          (placed.1 ∙ ap some (shape.1 ∙ copied.1 ∙ ap (λ l. T.mov_reg T.r12 (reg sh) ∷ l) (with_carry-shape op (reg dh) (reg dl) T.r12 (reg sl))))
+          shape.0
+    | inr direct ↦
+        pair-direct image readable writable before op dh dl sh sl next placed
+          (placed.1 ∙ ap some (shape.1 ∙ direct.1 ∙ with_carry-shape op (reg dh) (reg dl) (reg sh) (reg sl)))
+          shape.0 direct.0 ]
+
+-- ## Every op
+
+-- What the core's `lands` and `fits_below` will say, once its permits carry them: a write to sp is
+-- a whole number of words, and a load or a store ends at or below 2^32.
+unfoldable pub Lands : Cpu Registers → Op → Type 0
+Lands before (mov d s) = is_sp d ≡ true → value before.registers (reg s) % 4 ≡ 0
+Lands before (constant d n) = Unit
+Lands before (address d base offset) =
+    is_sp d ≡ true → W.wrap word32 (value before.registers (reg base) + offset) % 4 ≡ 0
+Lands before (load width d base offset) =
+    W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296
+Lands before (store width base offset s) =
+    W.wrap word32 (value before.registers (reg base) + offset) + width_bytes width ≤ 4294967296
+Lands before (extend signed width d) = Unit
+Lands before (alu op d s) = Unit
+Lands before (alu_imm op d n) = is_sp d ≡ true → W.alu word32 op (value before.registers (reg d)) n % 4 ≡ 0
+Lands before (alu_pair op dh dl sh sl) = Unit
+Lands before (multiply_wide signed dh dl s) = Unit
+Lands before (shift op d s) = Unit
+Lands before (shift_imm op d n) = Unit
+Lands before (divide op d s) = Unit
+Lands before (count op d) = Unit
+Lands before (set c d ra rb) = Unit
+Lands before (select c d s ra rb) = Unit
+Lands before (jump target) = Unit
+Lands before (branch_if c ra rb target) = Unit
+Lands before (jump_register r) = Unit
+Lands before (call target) = Unit
+Lands before (call_register r) = Unit
+Lands before return = Unit
+Lands before trap = Unit
+Lands before hint = Unit
+Lands before wfi = Unit
+
+pub simulates-landing :
+    (image : Image) (readable writable : ℕ → Bool) (before : Cpu Registers) (op : Op) (next : ℕ)
+    → At thumb image (program_counter thumb before) op next
+    → Allowed thumb (plain readable writable) op before
+    → Lands before op
+    → Runs code_chip image (plain readable writable) (Performs thumb next op before) before
+unfolding Lands
+simulates-landing image readable writable before (mov d s) next placed allowed lands =
+    simulates-mov image (plain readable writable) before d s next placed allowed lands
+simulates-landing image readable writable before (constant d n) next placed allowed lands =
+    simulates-constant image (plain readable writable) before d n next placed allowed
+simulates-landing image readable writable before (address d base offset) next placed allowed lands =
+    simulates-address image (plain readable writable) before d base offset next placed allowed lands
+simulates-landing image readable writable before (load width d base offset) next placed allowed lands =
+    simulates-load image readable writable before width d base offset next placed allowed lands
+simulates-landing image readable writable before (store width base offset s) next placed allowed lands =
+    simulates-store image readable writable before width base offset s next placed allowed lands
+simulates-landing image readable writable before (extend signed width d) next placed allowed lands =
+    simulates-extend image (plain readable writable) before signed width d next placed allowed
+simulates-landing image readable writable before (alu op d s) next placed allowed lands =
+    simulates-alu image (plain readable writable) before op d s next placed allowed
+simulates-landing image readable writable before (alu_imm op d n) next placed allowed lands =
+    simulates-alu-imm image (plain readable writable) before op d n next placed allowed lands
+simulates-landing image readable writable before (alu_pair op dh dl sh sl) next placed allowed lands =
+    simulates-alu-pair image (plain readable writable) before op dh dl sh sl next placed allowed
+simulates-landing image readable writable before (multiply_wide signed dh dl s) next placed allowed lands =
+    simulates-multiply-wide image (plain readable writable) before signed dh dl s next placed allowed
+simulates-landing image readable writable before (shift op d s) next placed allowed lands =
+    simulates-shift image (plain readable writable) before op d s next placed allowed
+simulates-landing image readable writable before (shift_imm op d n) next placed allowed lands =
+    simulates-shift-imm image (plain readable writable) before op d n next placed allowed
+simulates-landing image readable writable before (divide op d s) next placed allowed lands =
+    simulates-divide image (plain readable writable) before op d s next placed allowed
+simulates-landing image readable writable before (count op d) next placed allowed lands =
+    simulates-count image (plain readable writable) before op d next placed allowed
+simulates-landing image readable writable before (set c d ra rb) next placed allowed lands =
+    simulates-set image (plain readable writable) before c d ra rb next placed allowed
+simulates-landing image readable writable before (select c d s ra rb) next placed allowed lands =
+    simulates-select image (plain readable writable) before c d s ra rb next placed allowed
+simulates-landing image readable writable before (jump target) next placed allowed lands =
+    simulates-jump image (plain readable writable) before target next placed allowed
+simulates-landing image readable writable before (branch_if c ra rb target) next placed allowed lands =
+    simulates-branch-if image (plain readable writable) before c ra rb target next placed allowed
+simulates-landing image readable writable before (jump_register r) next placed allowed lands =
+    simulates-jump-register image (plain readable writable) before r next placed allowed
+simulates-landing image readable writable before (call target) next placed allowed lands =
+    simulates-call image (plain readable writable) before target next placed allowed
+simulates-landing image readable writable before (call_register r) next placed allowed lands =
+    simulates-call-register image (plain readable writable) before r next placed allowed
+simulates-landing image readable writable before return next placed allowed lands =
+    simulates-return image (plain readable writable) before next placed allowed
+simulates-landing image readable writable before trap next placed allowed lands =
+    simulates-trap image (plain readable writable) before next placed allowed
+simulates-landing image readable writable before hint next placed allowed lands =
+    simulates-hint image (plain readable writable) before next placed allowed
+simulates-landing image readable writable before wfi next placed allowed lands =
+    simulates-wfi image (plain readable writable) before next placed allowed
+
+-- What the core allows gives what `Lands` asks.
+pub allowed-lands : (readable writable : ℕ → Bool) (before : Cpu Registers) (op : Op)
+    → Allowed thumb (plain readable writable) op before → Lands before op
+unfolding Lands permits RattleCoreMachine.Machine.is_plain view W.modulus
+allowed-lands readable writable before (mov d s) allowed = (lands-ok d _ _ allowed).1
+allowed-lands readable writable before (constant d n) allowed = tt
+allowed-lands readable writable before (address d base offset) allowed = (lands-ok d _ _ allowed).1
+allowed-lands readable writable before (load width d base offset) allowed =
+    (load-allowed readable writable before width d base offset allowed).0
+allowed-lands readable writable before (store width base offset s) allowed =
+    (store-allowed readable writable before width base offset s allowed).0
+allowed-lands readable writable before (extend signed width d) allowed = tt
+allowed-lands readable writable before (alu op d s) allowed = tt
+allowed-lands readable writable before (alu_imm op d n) allowed = (lands-ok d _ _ allowed).1
+allowed-lands readable writable before (alu_pair op dh dl sh sl) allowed = tt
+allowed-lands readable writable before (multiply_wide signed dh dl s) allowed = tt
+allowed-lands readable writable before (shift op d s) allowed = tt
+allowed-lands readable writable before (shift_imm op d n) allowed = tt
+allowed-lands readable writable before (divide op d s) allowed = tt
+allowed-lands readable writable before (count op d) allowed = tt
+allowed-lands readable writable before (set c d ra rb) allowed = tt
+allowed-lands readable writable before (select c d s ra rb) allowed = tt
+allowed-lands readable writable before (jump target) allowed = tt
+allowed-lands readable writable before (branch_if c ra rb target) allowed = tt
+allowed-lands readable writable before (jump_register r) allowed = tt
+allowed-lands readable writable before (call target) allowed = tt
+allowed-lands readable writable before (call_register r) allowed = tt
+allowed-lands readable writable before return allowed = tt
+allowed-lands readable writable before trap allowed = tt
+allowed-lands readable writable before hint allowed = tt
+allowed-lands readable writable before wfi allowed = tt
+
+-- The Cortex-M plug-in simulates every op on the Thumb core.
+pub simulates : Simulates thumb
+simulates image (plain readable writable) before op next placed allowed =
+    simulates-landing image readable writable before op next placed allowed
+      (allowed-lands readable writable before op allowed)
+simulates image (atomic access) before op next placed allowed =
+    let once = simulates-atomic image access before op next placed allowed in
+    (once.0, λ after step. arrives (once.1 after step))
+
+abbrev pub isa : Isa
+isa = record { plugin = thumb; simulates = simulates; simulates_atomic = simulates-atomic }

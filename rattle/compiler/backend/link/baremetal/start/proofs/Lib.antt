@@ -1,0 +1,62 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.link_baremetal_start.crate.needs use
+    start_op-returns-goal, emit_start-loop-k-preserved-goal, start_code-returns-goal
+from Rattle.link_baremetal_start.specs use at_of, laid, settings_of
+from Rattle.armv8m_emit.specs use lands, op_of
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use Bool, List, false, refl, true, ◌++◌, ◌≡◌, []
+from native.List use drop, get_elem?-eq-get_or, get_or, length, length-drop
+from std.List use ◌∷◌
+from std.Option use Option, none, some
+use RattleCoreMachine.Ops as O
+use RattleBaremetalRuntime.Start as S
+use RattleArmv8m.Expand as X
+
+pub ruleset default_tactic = (auto)
+
+pub drop-after : (xs ys : List ℕ) → drop (length xs) (xs ++ ys) ≡ ys
+drop-after [] ys = refl
+drop-after (x ∷ xs) ys = drop-after xs ys
+
+-- An expansion that went to the end of `old`.
+pub lands-true :
+    (x : Option (List ℕ)) (old new : List ℕ) → lands x true old new
+      → (x ≡ some (drop (length old) new)) × (new ≡ old ++ drop (length old) new)
+lands-true none old new h = absurd (cc only h)
+lands-true (some bytes) old new h = grind (h.1, drop-after old bytes)
+
+-- The first `k` ops' bytes, then the `k`th op's expansion, are the first `k + 1` ops' bytes.
+pub laid-step :
+    (at : ℕ → ℕ) (s : S.Settings) (k here : ℕ) (o : O.Op) (ok : Bool) (old new : List ℕ)
+      → laid at s k ≡ some old → S.op at s k ≡ some o → at k ≡ here → ok ≡ true
+      → lands (X.expansion_bytes here o) ok old new → here + (length new - length old) ≡ at (suc k)
+      → laid at s (suc k) ≡ some new
+laid-step at s k here o false old new hl ho hh never h hat = absurd (cc only never)
+laid-step at s k here o true old new hl ho hh _ h hat =
+    let l = lands-true (X.expansion_bytes here o) old new h in
+    grind (hl, ho, hh, l.0, l.1, hat, length-drop (length old) new)
+
+pub start_op-returns {𝓁} : start_op-returns-goal {𝓁}
+unfolding S.op S.ops S.nth
+start_op-returns known = grind (get_elem?-eq-get_or)
+
+pub emit_start-loop-k-preserved {𝓁} : emit_start-loop-k-preserved-goal {𝓁}
+emit_start-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let here : get_or known.args.at.now known.loop-k.k 0 ≡ known.element-at.value =
+        grind (get_elem?-eq-get_or known.args.at.now 0, known.element-at.is, inv.1) in
+    let next : get_or known.args.at.now (known.loop-k.k + 1) 0 ≡ known.element-at-2.value =
+        grind (get_elem?-eq-get_or known.args.at.now 0, known.element-at-2.is, inv.1) in
+    let step =
+        laid-step (at_of known.args.at.now) (settings_of known.args.s.now) known.loop-k.k known.element-at.value
+          (op_of known.start_op.result) known.emit.result known.loop-k.out known.borrow-emit.new inv.2
+          known.start_op.ensures.value here known.if-not-emit.is known.emit.ensures.value
+          (grind (known.if-here-at.is, known.len.ensures.value, known.len-before.ensures.value, next)) in
+    grind (step, inv.0, inv.1, known.loop-k-test.is)
+
+pub start_code-returns {𝓁} : start_code-returns-goal {𝓁}
+start_code-returns known =
+    grind (get_elem?-eq-get_or, known.element-at.is, known.if-at-base.is, known.emit_start-bytes.ensures.value)

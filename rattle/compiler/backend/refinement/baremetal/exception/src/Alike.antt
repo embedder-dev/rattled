@@ -1,0 +1,794 @@
+-- An instruction does the same from two states that agree on the registers and on what it reads.
+--
+-- The core's registers are kept as numbers of any size, of which an instruction reads the low 32
+-- bits (30 for `sp`), and register numbers from 15 up name nothing. An exception's return puts back
+-- what an instruction reads, not the numbers themselves. So registers agree here (`Alike`) when
+-- every instruction finds the same in them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetal.Machine use both_true, false≢true
+from RattleThumb.Encode use reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use
+    Inst, Reg, addw, b, b_cond, bl, blx, bx, clz, cmp_imm, cmp_reg, cpsid, cpsie, dp_imm, dp_reg,
+    extend, load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop,
+    pop, push, rbit, sdiv, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull,
+    wfi, yield
+from RattleThumbMachine.Execute use
+    Effect, Expanded, addresses, execute, expand_imm, general, general_or_sp, interworks, inverted,
+    is_add_or_sub, is_sp, length_of, listed, load_all, only, read, store_all, words_from, wrap,
+    write
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc, with_primask
+from RattleThumbMachine.Step use all
+from native.Bits use test_bit
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers
+
+-- What an instruction finds in register `k`.
+abbrev pub held : (r : ℕ → ℕ) (k : ℕ) → ℕ
+held r k = cond (eqb k 13) (r 13 % 2 ^ 32 / 4 * 4) (r k % 2 ^ 32)
+
+pub record Alike (a b : Registers) : Type 0 where
+  pub same : (k : ℕ) → k < 15 → held a.r k ≡ held b.r k
+  pub same_pc : a.pc ≡ b.pc
+  pub same_flags : a.flags ≡ b.flags
+  pub same_primask : a.primask ≡ b.primask
+
+pub alike-refl : (a : Registers) → Alike a a
+alike-refl a = record { same = λ _ _. refl; same_pc = refl; same_flags = refl; same_primask = refl }
+
+pub alike-sym : {a b : Registers} → Alike a b → Alike b a
+alike-sym h = record {
+  same = λ k lt. sym (h.same k lt);
+  same_pc = sym h.same_pc;
+  same_flags = sym h.same_flags;
+  same_primask = sym h.same_primask;
+}
+
+pub alike-trans : {a b c : Registers} → Alike a b → Alike b c → Alike a c
+alike-trans g h = record {
+  same = λ k lt. g.same k lt ∙ h.same k lt;
+  same_pc = g.same_pc ∙ h.same_pc;
+  same_flags = g.same_flags ∙ h.same_flags;
+  same_primask = g.same_primask ∙ h.same_primask;
+}
+
+not-pc : (x : Reg) → general_or_sp x ≡ true → reg_number x < 15
+unfolding general_or_sp reg_number
+not-pc T.pc h = absurd (false≢true h)
+not-pc T.r0 h = omega
+not-pc T.r1 h = omega
+not-pc T.r2 h = omega
+not-pc T.r3 h = omega
+not-pc T.r4 h = omega
+not-pc T.r5 h = omega
+not-pc T.r6 h = omega
+not-pc T.r7 h = omega
+not-pc T.r8 h = omega
+not-pc T.r9 h = omega
+not-pc T.r10 h = omega
+not-pc T.r11 h = omega
+not-pc T.r12 h = omega
+not-pc T.sp h = omega
+not-pc T.lr h = omega
+
+pub alike-value :
+    {a b : Registers} → Alike a b → (x : Reg) → general_or_sp x ≡ true → value a x ≡ value b x
+unfolding value
+alike-value h x ok = h.same (reg_number x) (not-pc x ok)
+
+pub alike-sp : {a b : Registers} → Alike a b → value a T.sp ≡ value b T.sp
+alike-sp h = alike-value h T.sp unfold general_or_sp reg_number in refl
+
+pub general-only : (x : Reg) → general x ≡ true → general_or_sp x ≡ true
+unfolding general general_or_sp
+general-only x h = grind_qf h
+
+sp-or-general : (x : Reg) → (general x || is_sp x) ≡ true → general_or_sp x ≡ true
+unfolding general general_or_sp is_sp
+sp-or-general x h = grind h
+
+-- The first operand of `add` and `sub`, by what their guards say.
+first-of-three : (g m a s d : Bool) (n : Reg)
+    → ((g && general n && m) || (a && s && is_sp n && d && m)) ≡ true
+    → general_or_sp n ≡ true
+first-of-three g m a s d n h = sp-or-general n (grind_qf h)
+
+first-of-two : (g a d : Bool) (n : Reg)
+    → ((g && general n) || (a && is_sp n && d)) ≡ true
+    → general_or_sp n ≡ true
+first-of-two g a d n h = sp-or-general n (grind_qf h)
+
+first-of-plain :
+    (g d : Bool) (n : Reg) → ((g && general n) || (is_sp n && d)) ≡ true → general_or_sp n ≡ true
+first-of-plain g d n h = sp-or-general n (grind_qf h)
+
+pub alike-assign : {a b : Registers}
+    → Alike a b
+    → (x : Reg) (v w : ℕ) → v ≡ w
+    → Alike (assign a x v) (assign b x w)
+unfolding assign
+alike-assign {a} {b} h x v w e = record {
+  same = λ k lt. go k (h.same k lt);
+  same_pc = h.same_pc;
+  same_flags = h.same_flags;
+  same_primask = h.same_primask;
+}
+  where
+    go : (k : ℕ)
+        → held a.r k ≡ held b.r k
+        → held
+            (λ k.
+              cond
+                (eqb k (reg_number x))
+                (cond (eqb k 13) (v % 2 ^ 32 / 4 * 4) (v % 2 ^ 32))
+                (a.r k))
+            k
+          ≡ held
+              (λ k.
+                cond
+                  (eqb k (reg_number x))
+                  (cond (eqb k 13) (w % 2 ^ 32 / 4 * 4) (w % 2 ^ 32))
+                  (b.r k))
+              k
+    go k same = grind (same, e)
+
+pub alike-pc : {a b : Registers} → Alike a b → (p q : ℕ) → p ≡ q → Alike (with_pc a p) (with_pc b q)
+unfolding with_pc
+alike-pc h p q e = record {
+  same = h.same;
+  same_pc = e;
+  same_flags = h.same_flags;
+  same_primask = h.same_primask;
+}
+
+pub alike-flags :
+    {a b : Registers} → Alike a b → (f g : Flags) → f ≡ g → Alike (with_flags a f) (with_flags b g)
+unfolding with_flags
+alike-flags h f g e = record {
+  same = h.same;
+  same_pc = h.same_pc;
+  same_flags = e;
+  same_primask = h.same_primask;
+}
+
+pub alike-primask : {a b : Registers}
+    → Alike a b
+    → (p q : Bool) → p ≡ q
+    → Alike (with_primask a p) (with_primask b q)
+unfolding with_primask
+alike-primask h p q e = record {
+  same = h.same;
+  same_pc = h.same_pc;
+  same_flags = h.same_flags;
+  same_primask = e;
+}
+
+pub alike-put : {a b : Registers}
+    → Alike a b
+    → (k v : ℕ)
+    → Alike
+        (record {
+          r = λ j. cond (eqb j k) v (a.r j);
+          pc = cond (eqb k 15) v a.pc;
+          flags = a.flags;
+          primask = a.primask;
+        })
+        (record {
+          r = λ j. cond (eqb j k) v (b.r j);
+          pc = cond (eqb k 15) v b.pc;
+          flags = b.flags;
+          primask = b.primask;
+        })
+alike-put {a} {b} h k v = record {
+  same = λ j lt. go j (h.same j lt);
+  same_pc = ap (λ z. cond (eqb k 15) v z) h.same_pc;
+  same_flags = h.same_flags;
+  same_primask = h.same_primask;
+}
+  where
+    go : (j : ℕ)
+        → held a.r j ≡ held b.r j
+        → held (λ j. cond (eqb j k) v (a.r j)) j ≡ held (λ j. cond (eqb j k) v (b.r j)) j
+    go j same = grind same
+
+-- ## Memory
+
+-- Two memories, `c` and `d`, after the same writes: a byte is the same in both, or neither changed
+-- it.
+abbrev pub Both : (c d c' d' : ℕ → ℕ) → Type 0
+Both c d c' d' = (a : ℕ) → (c' a ≡ d' a) ⊎ ((c' a ≡ c a) × (d' a ≡ d a))
+
+both-byte : (c d c' d' : ℕ → ℕ) (x y v w a : ℕ)
+    → x ≡ y
+    → v % 256 ≡ w % 256
+    → (c' a ≡ d' a) ⊎ ((c' a ≡ c a) × (d' a ≡ d a))
+    → (t : Bool) → eqb a x ≡ t
+    → (cond (eqb a x) (v % 256) (c' a) ≡ cond (eqb a y) (w % 256) (d' a))
+      ⊎ ((cond (eqb a x) (v % 256) (c' a) ≡ c a) × (cond (eqb a y) (w % 256) (d' a) ≡ d a))
+both-byte c d c' d' x y v w a e same rest true t = rw (← e, t) (inl same)
+both-byte c d c' d' x y v w a e same rest false t = rw (← e, t) rest
+
+pub both-write : (c d c' d' : ℕ → ℕ)
+    → Both c d c' d'
+    → (address n v : ℕ) → Both c d (write c' address n v) (write d' address n v)
+unfolding write
+both-write c d c' d' h address zero v = h
+both-write c d c' d' h address (suc n) v = λ a.
+    both-byte c d (write c' (address + 1) n (v / 256)) (write d' (address + 1) n (v / 256))
+      (wrap address) (wrap address) v v a refl refl
+      (both-write c d c' d' h (address + 1) n (v / 256) a) (eqb a (wrap address)) refl
+
+-- A word is its low 32 bits.
+word-low : (bytes : ℕ → ℕ) (address v : ℕ)
+    → write bytes address 4 (v % 4294967296) ≡ write bytes address 4 v
+unfolding write
+word-low bytes address v =
+    let e0 : v % 4294967296 % 256 ≡ v % 256 = omega in
+    let e1 : v % 4294967296 / 256 % 256 ≡ v / 256 % 256 = omega in
+    let e2 : v % 4294967296 / 256 / 256 % 256 ≡ v / 256 / 256 % 256 = omega in
+    let e3 : v % 4294967296 / 256 / 256 / 256 % 256 ≡ v / 256 / 256 / 256 % 256 = omega in
+    rw (e0, e1, e2, e3) refl
+
+pub both-word : (c d c' d' : ℕ → ℕ)
+    → Both c d c' d'
+    → (address v w : ℕ) → v % 4294967296 ≡ w % 4294967296
+    → Both c d (write c' address 4 v) (write d' address 4 w)
+both-word c d c' d' h address v w e =
+    subst (λ f. Both c d f (write d' address 4 w)) (word-low c' address v)
+      (subst (λ f. Both c d (write c' address 4 (v % 4294967296)) f) (word-low d' address w)
+        (subst (λ x. Both c d (write c' address 4 (v % 4294967296)) (write d' address 4 x)) e
+          (both-write c d c' d' h address 4 (v % 4294967296))))
+
+abbrev is_stored : ℕ → Bool
+is_stored k = ltb k 15 && not (eqb k 13)
+
+stored-listed : (fuel k mask : ℕ)
+    → fuel + k ≤ 16
+    → test_bit mask 13 ≡ false
+    → test_bit mask 15 ≡ false
+    → all is_stored (listed fuel k mask) ≡ true
+unfolding all listed
+stored-listed zero k mask room no_sp no_pc = refl
+stored-listed (suc fuel) k mask room no_sp no_pc =
+    go (test_bit mask k) refl (stored-listed fuel (suc k) mask omega no_sp no_pc)
+  where
+    go : (t : Bool)
+        → test_bit mask k ≡ t
+        → all is_stored (listed fuel (suc k) mask) ≡ true
+        → all is_stored (cond t (k ∷ listed fuel (suc k) mask) (listed fuel (suc k) mask)) ≡ true
+    go false e rest = rest
+    go true e rest =
+        let not_sp : eqb k 13 ≡ true → ⊥ = λ is.
+          false≢true (sym no_sp ∙ ap (test_bit mask) (sym ((eqb-eq-true_iff k 13).0 is)) ∙ e) in
+        let not_pc : eqb k 15 ≡ true → ⊥ = λ is.
+          false≢true (sym no_pc ∙ ap (test_bit mask) (sym ((eqb-eq-true_iff k 15).0 is)) ∙ e) in
+        rw (here not_sp not_pc, rest) refl
+      where
+        here : (eqb k 13 ≡ true → ⊥) → (eqb k 15 ≡ true → ⊥) → is_stored k ≡ true
+        here not_sp not_pc = pick (eqb k 13) refl (eqb k 15) refl
+          where
+            pick : (x : Bool) → eqb k 13 ≡ x → (y : Bool) → eqb k 15 ≡ y → is_stored k ≡ true
+            pick true ex y ey = absurd (not_sp ex)
+            pick false ex true ey = absurd (not_pc ey)
+            pick false ex false ey = grind (ex, ey, room)
+
+both-store_all : {a b : Registers}
+    → Alike a b
+    → (c d c' d' : ℕ → ℕ) → Both c d c' d'
+    → (address : ℕ) (rs : List ℕ) → all is_stored rs ≡ true
+    → Both c d (store_all a c' address rs) (store_all b d' address rs)
+unfolding store_all all
+both-store_all h c d c' d' so_far address [] ok = so_far
+both-store_all {a} {b} h c d c' d' so_far address (k ∷ rs) ok =
+    let parts = both_true (is_stored k) (all is_stored rs) ok in
+    let same = h.same k (grind only parts.0) in
+    let low : a.r k % 4294967296 ≡ b.r k % 4294967296 = grind only (parts.0, same) in
+    both-store_all h c d (write c' address 4 (a.r k)) (write d' address 4 (b.r k))
+      (both-word c d c' d' so_far address (a.r k) (b.r k) low) (address + 4) rs parts.1
+
+mod _ (p : ℕ → Bool) (c d : ℕ → ℕ) (agree : (a : ℕ) → p a ≡ true → c a ≡ d a) where
+  pub read-same :
+      (address n : ℕ) → all p (addresses address n) ≡ true → read c address n ≡ read d address n
+  unfolding read addresses all
+  read-same address zero h = refl
+  read-same address (suc n) h =
+      let parts = both_true (p (wrap address)) (all p (addresses (address + 1) n)) h in
+      rw (agree (wrap address) parts.0, read-same (address + 1) n parts.1) refl
+
+  all-parts : (xs ys : List ℕ) → all p (xs ++ ys) ≡ true → (all p xs ≡ true) × (all p ys ≡ true)
+  unfolding all
+  all-parts [] ys h = (refl, h)
+  all-parts (x ∷ xs) ys h =
+      let parts = both_true (p x) (all p (xs ++ ys)) h in
+      let rest = all-parts xs ys parts.1 in (rw (parts.0, rest.0) refl, rest.1)
+
+  alike-load_all : (rs : List ℕ) (address : ℕ) {a b : Registers}
+      → Alike a b
+      → all p (words_from address rs) ≡ true
+      → Alike (load_all a c address rs) (load_all b d address rs)
+  unfolding load_all words_from
+  alike-load_all [] address h ok = h
+  alike-load_all (k ∷ rs) address {a} {b} h ok =
+      let parts = all-parts (addresses address 4) (words_from (address + 4) rs) ok in
+      let word = read-same address 4 parts.0 in
+      alike-load_all rs (address + 4)
+        (subst
+          (λ w.
+            Alike
+              (record {
+                r = λ j. cond (eqb j k) (read c address 4) (a.r j);
+                pc = cond (eqb k 15) (read c address 4) a.pc;
+                flags = a.flags;
+                primask = a.primask;
+              })
+              (record {
+                r = λ j. cond (eqb j k) w (b.r j);
+                pc = cond (eqb k 15) w b.pc;
+                flags = b.flags;
+                primask = b.primask;
+              }))
+          word (alike-put h k (read c address 4)))
+        parts.1
+
+  -- ## Effects
+
+  pub record Likewise (e e' : Effect) : Type 0 where
+    pub registers : Alike e.registers e'.registers
+    pub reads : e'.reads ≡ e.reads
+    pub writes : e'.writes ≡ e.writes
+    pub bytes : Both c d e.bytes e'.bytes
+
+  -- If the first runs and reads only where the memories agree, the second does the same.
+  unfoldable Same : Option Effect → Option Effect → Type 0
+  Same none y = Unit {0}
+  Same (some e) y = all p e.reads ≡ true → (e' : Effect) × (y ≡ some e') × Likewise e e'
+
+  untouched : Both c d c d
+  untouched = λ a. inr (refl, refl)
+
+  same-only : {a b : Registers} → Alike a b → Same (only a c) (only b d)
+  unfolding Same only
+  same-only {a} {b} h =
+      λ _. (_, refl, record { registers = h; reads = refl; writes = refl; bytes = untouched })
+
+  same-cond : (test : Bool) (x y : Option Effect)
+      → (test ≡ true → Same x y)
+      → Same (cond test x none) (cond test y none)
+  unfolding Same
+  same-cond true x y h = h refl
+  same-cond false x y h = tt
+
+  same-test : (test test' : Bool) (x y : Option Effect)
+      → test ≡ test'
+      → (test ≡ true → Same x y)
+      → Same (cond test x none) (cond test' y none)
+  same-test test test' x y e h =
+      subst (λ t. Same (cond test x none) (cond t y none)) e (same-cond test x y h)
+
+  guarded : (test : Bool) {a b : Registers}
+      → (test ≡ true → Alike a b)
+      → Same (cond test (only a c) none) (cond test (only b d) none)
+  guarded test h = same-cond test _ _ λ ok. same-only (h ok)
+
+  same-expanded : (x : Option Expanded) (k k' : Expanded → Option Effect)
+      → ((e : Expanded) → Same (k e) (k' e))
+      → Same
+          ((elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            k)
+          ((elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            k')
+  unfolding Same
+  same-expanded none k k' f = tt
+  same-expanded (some e) k k' f = f e
+
+  same-interworks : {a b : Registers}
+      → Alike a b
+      → (x y : ℕ) → x ≡ y
+      → Same
+          ((elim (interworks a x) as (λ x. (ℕ → ℕ) → Option Effect) [
+            | none ↦ λ bytes. none
+            | some r ↦ λ bytes. only r bytes
+          ])
+            c)
+          ((elim (interworks b y) as (λ x. (ℕ → ℕ) → Option Effect) [
+            | none ↦ λ bytes. none
+            | some r ↦ λ bytes. only r bytes
+          ])
+            d)
+  unfolding interworks Same
+  same-interworks {a} {b} h x y e = rw (← e) (go (eqb (x % 2) 1))
+    where
+      go : (t : Bool)
+          → Same
+              ((elim (cond t (some (with_pc a (x - 1))) none) as (λ x. (ℕ → ℕ) → Option Effect) [
+                | none ↦ λ bytes. none
+                | some r ↦ λ bytes. only r bytes
+              ])
+                c)
+              ((elim (cond t (some (with_pc b (x - 1))) none) as (λ x. (ℕ → ℕ) → Option Effect) [
+                | none ↦ λ bytes. none
+                | some r ↦ λ bytes. only r bytes
+              ])
+                d)
+      go false = tt
+      go true = same-only (alike-pc h (x - 1) (x - 1) refl)
+
+  same-loaded : {a b : Registers} (reads : List ℕ)
+      → (all p reads ≡ true → Alike a b)
+      → Same
+          (some (record { registers = a; bytes = c; reads = reads; writes = [] }))
+          (some (record { registers = b; bytes = d; reads = reads; writes = [] }))
+  unfolding Same
+  same-loaded reads h =
+      λ ok. (_, refl, record { registers = h ok; reads = refl; writes = refl; bytes = untouched })
+
+  same-popped : {a b : Registers} (reads : List ℕ)
+      → (all p reads ≡ true → Alike a b)
+      → Same
+          ((elim (interworks a a.pc) as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+            | none ↦ λ bytes reads. none
+            | some r ↦ λ bytes reads.
+                some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+          ])
+            c reads)
+          ((elim (interworks b b.pc) as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+            | none ↦ λ bytes reads. none
+            | some r ↦ λ bytes reads.
+                some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+          ])
+            d reads)
+  unfolding Same interworks
+  same-popped {a} {b} reads h = go (eqb (a.pc % 2) 1) refl
+    where
+      after : (t : Bool) (r : Registers) → Option Effect
+      after t r =
+          (elim (cond t (some (with_pc r (r.pc - 1))) none)
+              as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+                | none ↦ λ bytes reads. none
+                | some r ↦ λ bytes reads.
+                    some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+              ])
+            d reads
+
+      go : (t : Bool)
+          → eqb (a.pc % 2) 1 ≡ t
+          → Same
+              ((elim (cond t (some (with_pc a (a.pc - 1))) none)
+                  as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+                    | none ↦ λ bytes reads. none
+                    | some r ↦ λ bytes reads.
+                        some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+                  ])
+                c reads)
+              (after (eqb (b.pc % 2) 1) b)
+      go false e = tt
+      go true e = λ ok.
+          let same = h ok in
+          (record { registers = with_pc b (b.pc - 1); bytes = d; reads = reads; writes = [] },
+            ap (λ t. after t b) (ap (λ x. eqb (x % 2) 1) (sym same.same_pc) ∙ e),
+            record {
+              registers = alike-pc same (a.pc - 1) (b.pc - 1) (ap (λ x. x - 1) same.same_pc);
+              reads = refl;
+              writes = refl;
+              bytes = untouched;
+            })
+
+  same-load : (test : Bool) {a b : Registers}
+      → (test ≡ true → Alike a b)
+      → (t : Reg) (x y n : ℕ) → (test ≡ true → x ≡ y)
+      → Same
+          (cond test
+            (some (record {
+              registers = assign a t (read c x n);
+              bytes = c;
+              reads = addresses x n;
+              writes = [];
+            }))
+            none)
+          (cond test
+            (some (record {
+              registers = assign b t (read d y n);
+              bytes = d;
+              reads = addresses y n;
+              writes = [];
+            }))
+            none)
+  same-load test {a} {b} h t x y n e = same-cond test _ _ λ on.
+      subst
+        (λ z.
+          Same
+            (some (record {
+              registers = assign a t (read c x n);
+              bytes = c;
+              reads = addresses x n;
+              writes = [];
+            }))
+            (some (record {
+              registers = assign b t (read d z n);
+              bytes = d;
+              reads = addresses z n;
+              writes = [];
+            })))
+        (e on) (same-loaded (addresses x n) λ ok. alike-assign (h on) t _ _ (read-same x n ok))
+
+  same-store : (test : Bool) {a b : Registers}
+      → (test ≡ true → Alike a b)
+      → (x y n v w : ℕ) → (test ≡ true → x ≡ y)
+      → (test ≡ true → v ≡ w)
+      → Same
+          (cond test
+            (some
+              (record { registers = a; bytes = write c x n v; reads = []; writes = addresses x n }))
+            none)
+          (cond test
+            (some
+              (record { registers = b; bytes = write d y n w; reads = []; writes = addresses y n }))
+            none)
+  unfolding Same
+  same-store test {a} {b} h x y n v w ex ev = same-cond test _ _ λ on _. (_, refl,
+      record {
+        registers = h on;
+        reads = refl;
+        writes = ap (λ z. addresses z n) (sym (ex on));
+        bytes =
+            subst (λ z. Both c d (write c x n v) (write d z n w)) (ex on)
+              (subst (λ z. Both c d (write c x n v) (write d x n z)) (ev on)
+                (both-write c d c d untouched x n v));
+      })
+
+  same-push : (test : Bool) {a b a' b' : Registers}
+      → Alike a b
+      → Alike a' b'
+      → (x : ℕ) (rs : List ℕ) → (test ≡ true → all is_stored rs ≡ true)
+      → Same
+          (cond test
+            (some (record {
+              registers = a';
+              bytes = store_all a c x rs;
+              reads = [];
+              writes = words_from x rs;
+            }))
+            none)
+          (cond test
+            (some (record {
+              registers = b';
+              bytes = store_all b d x rs;
+              reads = [];
+              writes = words_from x rs;
+            }))
+            none)
+  unfolding Same
+  same-push test h h' x rs ok = same-cond test _ _ λ on _. (_, refl,
+      record {
+        registers = h';
+        reads = refl;
+        writes = refl;
+        bytes = both-store_all h c d c d untouched x rs (ok on);
+      })
+
+  -- ## An instruction, from registers that agree
+
+  mod _ (r r' : ℕ → ℕ) (at : ℕ) (flags : Flags) (primask : Bool)
+      (same : (k : ℕ) → k < 15 → held r k ≡ held r' k) where
+    abbrev R : Registers
+    R = record { r = r; pc = at; flags = flags; primask = primask }
+
+    abbrev R' : Registers
+    R' = record { r = r'; pc = at; flags = flags; primask = primask }
+
+    alike : Alike R R'
+    alike = record { same = same; same_pc = refl; same_flags = refl; same_primask = refl }
+
+    v : (x : Reg) → general_or_sp x ≡ true → value R x ≡ value R' x
+    v x ok = alike-value alike x ok
+
+    g : (x : Reg) → general x ≡ true → value R x ≡ value R' x
+    g x ok = v x (general-only x ok)
+
+    next : (size : ℕ) → Alike (with_pc R (at + size)) (with_pc R' (at + size))
+    next size = alike-pc alike _ _ refl
+
+    to : (size : ℕ) (x : Reg) (n m : ℕ)
+        → n ≡ m
+        → Alike (assign (with_pc R (at + size)) x n) (assign (with_pc R' (at + size)) x m)
+    to size x n m e = alike-assign (next size) x n m e
+
+    to-flags : (size : ℕ) (s : Bool) (f f' : Flags) (x : Reg) (n m : ℕ)
+        → f ≡ f'
+        → n ≡ m
+        → Alike
+            (assign (cond s (with_flags (with_pc R (at + size)) f) (with_pc R (at + size))) x n)
+            (assign (cond s (with_flags (with_pc R' (at + size)) f') (with_pc R' (at + size))) x m)
+    to-flags size true f f' x n m ef e = alike-assign (alike-flags (next size) f f' ef) x n m e
+    to-flags size false f f' x n m ef e = alike-assign (next size) x n m e
+
+    sets : (size : ℕ) (f f' : Flags)
+        → f ≡ f'
+        → Alike (with_flags (with_pc R (at + size)) f) (with_flags (with_pc R' (at + size)) f')
+    sets size f f' ef = alike-flags (next size) f f' ef
+
+    same-execute : (i : Inst) (size : ℕ) → Same (execute i size R c) (execute i size R' d)
+    unfolding execute
+    same-execute (dp_reg op s d' n m) size = guarded _ λ ok.
+        let en = v n (
+          first-of-three (general d') (general m) (is_add_or_sub op) (not s) (general_or_sp d') n
+            ok) in
+        let em = g m (grind_qf ok) in
+        to-flags size s _ _ d' _ _ (rw (en, em) refl) (rw (en, em) refl)
+    same-execute (mov_reg d' m) size = guarded _ λ ok. to size d' _ _ (v m (grind_qf ok))
+    same-execute (cmp_reg n m) size =
+        guarded _ λ ok. sets size _ _ (rw (v n (grind_qf ok), g m (grind_qf ok)) refl)
+    same-execute (shift_imm kind d' m amount) size =
+        guarded _ λ ok. to size d' _ _ (rw (g m (grind_qf ok)) refl)
+    same-execute (dp_imm op s d' n imm12) size = same-cond _ _ _ λ ok. same-expanded _ _ _ λ e.
+        let en = v n (first-of-two (general d') (is_add_or_sub op) (general_or_sp d') n ok) in
+        same-only (to-flags size s _ _ d' _ _ (rw en refl) (rw en refl))
+    same-execute (mov_imm d' imm12) size = same-cond (general d') _ _ λ ok.
+        same-expanded (expand_imm imm12 flags.c)
+          (λ e. only (assign (with_pc R (at + size)) d' e.value) c)
+          (λ e. only (assign (with_pc R' (at + size)) d' e.value) d)
+          λ e. same-only (to size d' e.value e.value refl)
+    same-execute (cmp_imm n imm12) size =
+        same-cond _ _ _ λ ok. same-expanded _ _ _ λ e. same-only (sets size _ _ (rw (v n ok) refl))
+    same-execute (addw d' n imm12) size =
+        guarded _
+          λ ok. to size d' _ _ (rw (v n (first-of-plain (general d') (general_or_sp d') n ok)) refl)
+    same-execute (subw d' n imm12) size =
+        guarded _
+          λ ok. to size d' _ _ (rw (v n (first-of-plain (general d') (general_or_sp d') n ok)) refl)
+    same-execute (movw d' imm16) size = guarded _ λ ok. to size d' _ _ refl
+    same-execute (movt d' imm16) size = guarded _ λ ok. to size d' _ _ (rw (g d' ok) refl)
+    same-execute (shift_reg kind d' n m) size =
+        guarded _ λ ok. to size d' _ _ (rw (g n (grind_qf ok), g m (grind_qf ok)) refl)
+    same-execute (mul d' n m) size =
+        guarded _ λ ok. to size d' _ _ (rw (g n (grind_qf ok), g m (grind_qf ok)) refl)
+    same-execute (mls d' n m a) size =
+        guarded _
+          λ ok. to size d' _ _ (rw (g n (grind_qf ok), g m (grind_qf ok), g a (grind_qf ok)) refl)
+    same-execute (umull lo hi n m) size = guarded _ λ ok.
+        let en = g n (grind_qf ok) in
+        let em = g m (grind_qf ok) in
+        alike-assign (to size lo _ _ (rw (en, em) refl)) hi _ _ (rw (en, em) refl)
+    same-execute (smull lo hi n m) size = guarded _ λ ok.
+        let en = g n (grind_qf ok) in
+        let em = g m (grind_qf ok) in
+        alike-assign (to size lo _ _ (rw (en, em) refl)) hi _ _ (rw (en, em) refl)
+    same-execute (udiv d' n m) size =
+        guarded _ λ ok. to size d' _ _ (rw (g n (grind_qf ok), g m (grind_qf ok)) refl)
+    same-execute (sdiv d' n m) size =
+        guarded _ λ ok. to size d' _ _ (rw (g n (grind_qf ok), g m (grind_qf ok)) refl)
+    same-execute (clz d' m) size = guarded _ λ ok. to size d' _ _ (rw (g m (grind_qf ok)) refl)
+    same-execute (rbit d' m) size = guarded _ λ ok. to size d' _ _ (rw (g m (grind_qf ok)) refl)
+    same-execute (extend signed T.byte d' m) size =
+        guarded _ λ ok. to size d' _ _ (rw (g m (grind_qf ok)) refl)
+    same-execute (extend signed T.half d' m) size =
+        guarded _ λ ok. to size d' _ _ (rw (g m (grind_qf ok)) refl)
+    same-execute (extend signed T.word d' m) size = unfold Same in tt
+    same-execute (load w t n offset) size =
+        same-load _ (λ _. next size) t _ _ _ λ ok. rw (v n (grind_qf ok)) refl
+    same-execute (load_neg w t n offset) size =
+        same-load _ (λ _. next size) t _ _ _ λ ok. rw (v n (grind_qf ok)) refl
+    same-execute (store w t n offset) size =
+        same-store _ (λ _. next size) _ _ _ _ _ (λ ok. rw (v n (grind_qf ok)) refl)
+          λ ok. g t (grind_qf ok)
+    same-execute (store_neg w t n offset) size =
+        same-store _ (λ _. next size) _ _ _ _ _ (λ ok. rw (v n (grind_qf ok)) refl)
+          λ ok. g t (grind_qf ok)
+    same-execute (b offset) size = same-only (alike-pc alike _ _ refl)
+    same-execute (bl offset) size = same-only (alike-pc (alike-assign alike T.lr _ _ refl) _ _ refl)
+    same-execute (b_cond c' offset) size = same-only (alike-pc alike _ _ refl)
+    same-execute (bx m) size = same-cond _ _ _ λ ok. same-interworks alike _ _ (g m ok)
+    same-execute (blx m) size =
+        same-cond _ _ _ λ ok. same-interworks (alike-assign alike T.lr _ _ refl) _ _ (g m ok)
+    same-execute (udf imm16) size = unfold Same in tt
+    same-execute yield size = same-only (next size)
+    same-execute wfi size = same-only (next size)
+    same-execute nop size = same-only (next size)
+    same-execute (push mask) size =
+        let rs = listed 16 0 mask in
+        let e : value R T.sp ≡ value R' T.sp = alike-sp alike in
+        subst
+          (λ z. Same (execute (push mask) size R c) (
+            cond
+              (leb 2 (length_of rs)
+                && not (test_bit mask 13)
+                && not (test_bit mask 15)
+                && eqb (z % 4) 0)
+              (some (record {
+                registers =
+                    assign (with_pc R' (at + size)) T.sp
+                      (wrap (z + inverted (4 * length_of rs) + 1));
+                bytes = store_all R' d (wrap (z + inverted (4 * length_of rs) + 1)) rs;
+                reads = [];
+                writes = words_from (wrap (z + inverted (4 * length_of rs) + 1)) rs;
+              }))
+              none))
+          e
+          (same-push _ alike (to size T.sp _ _ refl) _ rs
+            λ ok. stored-listed 16 0 mask omega (grind_qf ok) (grind_qf ok))
+    same-execute (pop mask) size =
+        let rs = listed 16 0 mask in
+        let e : value R T.sp ≡ value R' T.sp = alike-sp alike in
+        let loaded = λ (q : Registers) (bytes : ℕ → ℕ) (z : ℕ).
+          load_all (assign (with_pc q (at + size)) T.sp (z + 4 * length_of rs)) bytes z rs in
+        subst
+          (λ z. Same (execute (pop mask) size R c) (
+            cond
+              (leb 2 (length_of rs)
+                && not (test_bit mask 13)
+                && not (test_bit mask 14 && test_bit mask 15)
+                && eqb (z % 4) 0)
+              (cond (test_bit mask 15)
+                ((elim (interworks (loaded R' d z) (loaded R' d z).pc)
+                    as (λ x. (ℕ → ℕ) → List ℕ → Option Effect) [
+                      | none ↦ λ bytes reads. none
+                      | some r ↦ λ bytes reads.
+                          some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+                    ])
+                  d (words_from z rs))
+                (some (record {
+                  registers = loaded R' d z;
+                  bytes = d;
+                  reads = words_from z rs;
+                  writes = [];
+                })))
+              none))
+          e
+          (same-cond _ _ _ λ ok.
+            let base = value R T.sp in
+            let both = λ (h : all p (words_from base rs) ≡ true).
+              alike-load_all rs base
+                (to size T.sp (base + 4 * length_of rs) (base + 4 * length_of rs) refl) h in
+            split (test_bit mask 15) _ _ _ _
+              (same-popped {a = loaded R c base} {b = loaded R' d base} (words_from base rs) both)
+              (same-loaded {a = loaded R c base} {b = loaded R' d base} (words_from base rs) both))
+      where
+        split : (t : Bool) (x y x' y' : Option Effect)
+            → Same x x'
+            → Same y y'
+            → Same (cond t x y) (cond t x' y')
+        split true x y x' y' h h' = h
+        split false x y x' y' h h' = h'
+    same-execute cpsid size = same-only (alike-primask (next size) _ _ refl)
+    same-execute cpsie size = same-only (alike-primask (next size) _ _ refl)
+    same-execute (mrs_primask d') size = guarded _ λ ok. to size d' _ _ refl
+    same-execute (msr_primask n) size =
+        guarded _ λ ok. alike-primask (next size) _ _ (rw (g n ok) refl)
+
+  pub execute-alike : {a b : Registers}
+      → Alike a b
+      → (i : Inst) (size : ℕ) (e : Effect) → execute i size a c ≡ some e
+      → all p e.reads ≡ true
+      → (e' : Effect) × (execute i size b d ≡ some e') × Likewise e e'
+  unfolding Same
+  execute-alike {a} {b} h i size e ran =
+      let shared : Registers = record {
+        r = b.r;
+        pc = a.pc;
+        flags = a.flags;
+        primask = a.primask;
+      } in
+      let is : shared ≡ b = λ t. record {
+        r = b.r;
+        pc = h.same_pc t;
+        flags = h.same_flags t;
+        primask = h.same_primask t;
+      } in
+      subst
+        (λ q. all p e.reads ≡ true → (e' : Effect) × (execute i size q d ≡ some e') × Likewise e e')
+        is
+        (subst (λ x. Same x (execute i size shared d)) ran
+          (same-execute a.r b.r a.pc a.flags a.primask h.same i size))

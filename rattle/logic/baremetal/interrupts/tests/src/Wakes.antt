@@ -1,0 +1,190 @@
+-- A task's ready flag, which a handler sets to wake the task and `main`'s executor loop takes, end
+-- to end on the core (WS5's H1 for the ready set). `main` takes the flag by reading and clearing it
+-- in one critical section. Taken that way it sees the handler's wake, and a wake whose line is
+-- pended inside the section waits for the section's end, so the wake is neither lost nor seen
+-- twice. Read outside a critical section, the flag races with the handler's write.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Prim.Native.String use String
+from RattleBaremetal.Interrupts use with_interrupts
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use with_devices
+from RattleDenotation.Operations use call
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleInterrupts.Core use Chip, MayEndOnCore, Vectors
+from RattleInterrupts.Nvic use NvicConfig, iser, nvic_machine, stir
+from RattleInterruptsTests.OnCore use Action, by_running_on_core, ending_on_core, takes, turn
+from RattleLanguage.Syntax use
+    Body, Function, Operand, Rvalue, Static, add, binary, block, constant, copy, i32, intrinsic, isize,
+    load, non_null, return, scalar_constant, skip, static_pointer, store, strict, system_call, unit,
+    ◌⨾◌
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use int
+from RattleMachine.Machine use Outcome, faulted, returned
+from RattleMachineTests.Build use at, first_call, fn, program, word, ◌≔◌
+from RattleMachineTests.Run use first_memory
+from RattleMachineTests.Script use no_scripts
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev config : NvicConfig
+config = record { lines = 32; priority_bits = 4; nmi = 65536 }
+
+abbrev chip : Chip
+chip = record { model = of_machine (nvic_machine config); raises = λ _ _. false; nvic = config }
+
+-- Function 1 handles line 5.
+abbrev vectors : Vectors
+vectors line =
+    cond (eqb line 5) (some (call (record { id = 1; generic_args = [] }) [] (scalar unit))) none
+
+-- The task's ready flag: 1 when it has been woken and not yet taken.
+abbrev ready : Static
+ready = record {
+  id = 0;
+  terms = [];
+  type = isize;
+  initial = scalar_constant isize 0;
+  writable = true;
+}
+
+abbrev sys : (name : String) → List Operand → Rvalue
+sys name = intrinsic (system_call name)
+
+abbrev on_chip : List Function → Program
+on_chip functions = record (program thumbv8m_main [] functions) {
+  system_calls = with_interrupts (with_devices chip.model λ _. none);
+  statics = [ ready ];
+}
+
+-- `READY = 1`: the line's handler wakes the task.
+abbrev wake : Function
+wake = fn [] unit [ non_null ] λ p.
+    p ≔ static_pointer 0
+    ⨾ store (at p isize) (constant isize 1)
+    ⨾ return (constant unit 0)
+    ⨾ skip
+
+-- Takes the flag into `seen` in one critical section: read it, then clear it.
+abbrev take : (old ignored p seen : ℕ) → Body
+take old ignored p seen =
+    old ≔ sys "mask_interrupts" []
+    ⨾ seen ≔ load (at p isize)
+    ⨾ store (at p isize) (constant isize 0)
+    ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+    ⨾ skip
+
+-- Line 5 at priority 0, enabled, then pended, and the flag taken after.
+abbrev woken : Program
+woken =
+    on_chip
+      [ fn [] isize [ isize, isize, non_null, isize ] λ old ignored p seen.
+          p ≔ static_pointer 0
+          ⨾ ignored ≔ sys "device_write" [ word iser, word 4, word 32 ]
+          ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+          ⨾ block (take old ignored p seen)
+          ⨾ return (copy seen)
+          ⨾ skip,
+        wake ]
+
+-- The same, with the flag read outside a critical section.
+abbrev unguarded : Program
+unguarded =
+    on_chip
+      [ fn [] isize [ isize, non_null, isize ] λ ignored p seen.
+          p ≔ static_pointer 0
+          ⨾ ignored ≔ sys "device_write" [ word iser, word 4, word 32 ]
+          ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+          ⨾ seen ≔ load (at p isize)
+          ⨾ return (copy seen)
+          ⨾ skip,
+        wake ]
+
+-- The line is pended inside the first take's critical section, and the flag taken twice. `main`
+-- returns `2 * first + second`.
+abbrev pended_inside : Program
+pended_inside =
+    on_chip
+      [ fn [] isize [ isize, isize, non_null, isize, isize, isize ] λ old ignored p first second sum.
+          p ≔ static_pointer 0
+          ⨾ ignored ≔ sys "device_write" [ word iser, word 4, word 32 ]
+          ⨾ old ≔ sys "mask_interrupts" []
+          ⨾ ignored ≔ sys "device_write" [ word stir, word 4, word 5 ]
+          ⨾ first ≔ load (at p isize)
+          ⨾ store (at p isize) (constant isize 0)
+          ⨾ ignored ≔ sys "restore_interrupts" [ copy old ]
+          ⨾ block (take old ignored p second)
+          ⨾ sum ≔ binary (add strict) isize (copy first) (copy first)
+          ⨾ sum ≔ binary (add strict) isize (copy sum) (copy second)
+          ⨾ return (copy sum)
+          ⨾ skip,
+        wake ]
+
+abbrev asking : (name : String) (arguments : List ℕ) → SystemRequest
+asking name arguments = record { name = name; arguments = arguments; sent = [] }
+
+-- One of `main`'s calls, with nothing in between.
+abbrev whole_call : SystemRequest → (result : ℕ) → List Event
+whole_call request result = [ requested 0 request,
+    replied 0 (record { request = request; received = []; result = pos result }) ]
+
+abbrev enabled : List Event
+enabled = whole_call (asking "device_write" [ iser, 4, 32 ]) 1
+
+abbrev pended : List Event
+pended = whole_call (asking "device_write" [ stir, 4, 5 ]) 1
+
+abbrev masked : List Event
+masked = whole_call (asking "mask_interrupts" []) 0
+
+abbrev restored : List Event
+restored = whole_call (asking "restore_interrupts" [ 0 ]) 1
+
+abbrev ending : Program → List Action → Option (Outcome × List Event)
+ending whole actions =
+    ending_on_core whole chip vectors (first_call whole []) actions
+      (first_memory whole (no_scripts whole))
+
+abbrev turns : ℕ → List Action
+turns zero = []
+turns (suc n) = turn 0 ∷ turns n
+
+-- The handler starts once `main` has made `calls` calls.
+abbrev woken_after : (calls : ℕ) → List Action
+woken_after calls = turns (calls + calls) ++ [ takes 5 ]
+
+-- Taken in a critical section, the flag is the handler's 1.
+woken_takes_one :
+    ending woken (woken_after 2)
+    ≡ some (returned (int i32 (pos 1)), enabled ++ pended ++ masked ++ restored)
+woken_takes_one = refl
+
+-- Read outside one, it races with the handler's write.
+unguarded_races : ending unguarded (woken_after 2) ≡ some (faulted, enabled ++ pended)
+unguarded_races = refl
+
+-- Pended inside the first take, the wake can't start the handler before the section ends: no such
+-- run.
+waits_for_the_section : ending pended_inside (woken_after 3) ≡ none
+waits_for_the_section = refl
+
+-- It starts the handler when the section ends, and the second take sees it: the first saw 0, the
+-- second 1.
+taken_once :
+    ending pended_inside (woken_after 4)
+    ≡ some (returned (int i32 (pos 1)), enabled ++ masked ++ pended ++ restored ++ masked ++ restored)
+taken_once = refl
+
+-- The steps behind it.
+taken_once_may_end :
+    MayEndOnCore pended_inside chip vectors
+      (first_call pended_inside [])
+      (returned (int i32 (pos 1)))
+      (enabled ++ masked ++ pended ++ restored ++ masked ++ restored)
+taken_once_may_end = by_running_on_core pended_inside chip vectors _ (woken_after 4) _ refl

@@ -1,0 +1,189 @@
+-- The contexts, one on another: `main` at the ground, and each handler over the context that it
+-- preempted (`Tower`). A preempted context is where it was, and what it knows of memory covers the
+-- interrupt's frame meanwhile (`Suspended`), so no handler can have changed that.
+--
+-- A handler begins and ends in its veneer (`Veneered`), and between runs compiled code as `main`
+-- does (`Busy`).
+
+use ChipThumb.Exceptions.{XState, frame_base, ipsr_of, is_thread}
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetalException.Frame use Stacked
+from RattleBaremetalException.Veneer use Fits, Place, Stage, called, raised_sp, returned
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasBytes, HasImage, Local, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, low, spare_of
+from RattleBaremetalInterrupted.Code use Origin, Stopped
+from RattleBaremetalInterrupted.Parts use IsMain, IsPart, RoutinePart, StartPart
+from RattleBaremetalInterrupted.Scene use Activity, Contexts, Pictures, Scene
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use Agree, is_private, own_part
+from RattleFunction.Function use CallSite
+from RattleFunction.Processor use Cpu
+from RattleInterrupts.Core use Core, Frame
+from RattleInterrupts.Preemptive use handler_call
+from RattleLanguage.Bytes use Range, end_of
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Thread use Thread, at_node, new_thread
+from RattleThumbMachine.State use Registers
+from RattleTrees.Node use ret
+from RattleTrees.Tree use pure
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- The preempted context knows `lower` while handlers run: the frame at `base` is now its own, and
+-- the rest is as it was.
+pub record Suspended (b : Build) (own lower : Local) (base : ℕ) : Type 0 where
+  pub is_it : lower ≡ record own { sp = base; bytes = lower.bytes }
+  pub above : base + 32 ≤ own.sp
+  pub same : (address : ℕ)
+      → (own.stack.start ≤ address × address < own.sp) ⊎ (lower.bytes address ≡ own.bytes address)
+  pub has_bytes : HasBytes own.bytes
+  pub has_image : HasImage b.setting own.bytes
+
+mod _ (b : Build) where
+  -- The handler of `frame`'s line, over the context that it preempted, which `rest` holds.
+  pub record Handling (frame : Frame) (rest : List Frame) : Type 0 where
+    pub handler : FunctionId
+    pub is_handler : b.handlers frame.line ≡ some handler
+    pub before : Registers  -- the preempted context's
+    pub lower : Local  -- and what it knows
+    pub fits :
+        Fits before
+          (b.veneers frame.line).at
+          (b.veneers frame.line).offset
+          (b.veneers frame.line).entry
+    pub pc_small : before.pc < 4294967296
+    pub unmasked : before.primask ≡ false
+    pub is_part : IsPart b lower.stack
+    pub lower_sp : lower.sp ≡ frame_base before
+    pub inside : frame_base before + 32 ≤ end_of lower.stack
+    pub has_room : low b + 24 + spare_of b (frame ∷ rest) + b.need handler ≤ frame_base before
+    pub enough : 8 ≤ spare_of b (frame ∷ rest)  -- for the panic routine's own call
+    pub stacked : Stacked before (ipsr_of rest) lower.bytes
+    pub is_free : (address : ℕ)
+        → frame_base before ≤ address
+        → address < frame_base before + 32
+        → is_private (on_stack b.setting lower.stack) lower.memory address ≡ true
+
+  mod _ {frame : Frame} {rest : List Frame} (it : Handling frame rest) where
+    abbrev pub base : ℕ
+    base = frame_base it.before
+
+    -- The handler's stack: all below the frame.
+    abbrev pub handler_stack : Range
+    handler_stack = record { start = low b; size = base - low b }
+
+    abbrev pub At : Place → Cpu Registers → Type 0
+    At =
+        Stage it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+          (b.veneers frame.line).offset (b.veneers frame.line).entry
+
+    abbrev pub KnowsFrame : (bytes : ℕ → ℕ) → Type 0
+    KnowsFrame bytes =
+        (address : ℕ)
+        → base ≤ address
+        → address < base + 32
+        → bytes address ≡ it.lower.bytes address
+
+    -- MIR's side while the core is in the veneer: the handler hasn't begun, or has returned.
+    abbrev pub ThreadAt : Place → Thread → Type 0
+    ThreadAt called _ = ⊥
+    ThreadAt returned thread = (value : Value) × (thread ≡ at_node (ret value) [])
+    ThreadAt raised_sp thread = (value : Value) × (thread ≡ at_node (ret value) [])
+    ThreadAt _ thread = thread ≡ new_thread (handler_call it.handler)
+
+    pub record Veneered (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+      pub place : Place
+      pub thread_at : ThreadAt place thread
+      pub stage : At place (record { registers = registers; bytes = own.bytes })
+      pub unmasked : registers.primask ≡ false
+      pub same_stack : own.stack ≡ handler_stack
+      pub has_sp : own.sp ≡ thumb_sp registers
+      pub nothing_touched : own.touched ≡ []
+      pub is_bare :
+          (block : BlockId) → own_part (on_stack b.setting handler_stack) own.memory block ≡ none
+      pub agrees : Agree (Describes b) own.memory own.bytes
+      pub knows_frame : KnowsFrame own.bytes
+
+    abbrev pub handler_site : CallSite
+    handler_site = record {
+      callee = record { id = it.handler; generic_args = [] };
+      arguments = [];
+      result_type = scalar Ty.unit;
+      way = 0;
+      callers = [ pure ];
+    }
+
+  mod _ (facts : Facts b) where
+    -- The handler's call, as its veneer made it.
+    pub record IsHandler {frame : Frame} {rest : List Frame} (it : Handling frame rest)
+        (origin : Origin b facts (handler_stack it) (spare_of b (frame ∷ rest))) : Type 0 where
+      pub site_is : origin.site ≡ handler_site it
+      pub stage : At it called origin.start.cpu
+      pub knows_frame : KnowsFrame it origin.start.cpu.bytes
+      pub has_image : HasImage b.setting origin.start.cpu.bytes
+      pub is_bare : (block : BlockId)
+          → own_part (on_stack b.setting (handler_stack it)) origin.start.memory block ≡ none
+      pub is_mine : (address : ℕ)
+          → low b ≤ address
+          → address < base it
+          → is_private (on_stack b.setting (handler_stack it)) origin.start.memory address ≡ true
+
+    -- How the innermost of these contexts began.
+    abbrev pub Began : List Frame → Type 0
+    Began [] = (origin : Origin b facts b.setting.stack b.spare_main) × IsMain b facts origin
+    Began (frame ∷ rest) = Handling frame rest
+
+  mod _ (facts : Facts b) (routines : RoutinePart b facts) (start : StartPart b facts) where
+    -- What `main` and a handler do alike.
+    abbrev pub Busy :
+        (depth : ℕ) (stack : Range) (spare : ℕ) → Origin b facts stack spare → Activity
+    Busy depth stack spare origin thread own registers =
+        Stopped b facts stack spare origin thread own registers
+        ⊎ routines.InRoutine stack spare origin thread own registers
+        ⊎ start.Ending depth stack spare thread own registers
+
+    abbrev pub Handles : {frame : Frame} {rest : List Frame} → Handling frame rest → Activity
+    Handles {frame} {rest} it thread own registers =
+        Veneered it thread own registers
+        ⊎ ((origin : Origin b facts (handler_stack it) (spare_of b (frame ∷ rest))) × IsHandler
+              facts it origin
+            × Busy (suc (length rest)) (handler_stack it) (spare_of b (frame ∷ rest)) origin thread
+                own registers)
+
+    abbrev pub Doing : (active : List Frame) → Began facts active → Activity
+    Doing [] began = Busy 0 b.setting.stack b.spare_main began.0
+    Doing (frame ∷ rest) it = Handles it
+
+    -- The contexts that are preempted.
+    pub data Tower (contexts : Contexts b) (locals : Pictures b)
+        : (active : List Frame) → Began facts active → Type 0 where
+      ground : {began : Began facts []} → Tower contexts locals [] began
+      over :
+          {frame : Frame} {rest : List Frame} {began : Began facts rest} (it : Handling frame rest)
+          (own : Local)
+          → Tower contexts locals rest began
+          → Doing rest began (contexts (length rest)) own it.before
+          → Suspended b own it.lower (frame_base it.before)
+          → locals (length rest) ≡ some it.lower
+          → Tower contexts locals (frame ∷ rest) it
+
+    -- The program is running.
+    pub record Live (s : XState b.rev) : Type 0 where
+      pub core : Core
+      pub g : Global
+      pub contexts : Contexts b
+      pub locals : Pictures b
+      pub scene : Scene b s core g contexts locals
+      pub active : List Frame
+      pub is_active : core.active ≡ active
+      pub began : Began facts active
+      pub own : Local
+      pub is_own : locals (length active) ≡ some own
+      pub doing : Doing active began (contexts (length active)) own s.core.cpu.registers
+      pub tower : Tower contexts locals active began

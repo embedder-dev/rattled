@@ -1,0 +1,153 @@
+-- One STM32H5 GPIO port's output data register (ODR) and bit set/reset register (BSRR), as a
+-- device machine (RM0481 13.4.6 and 13.4.7). A stub for the HAL's contracts until WS3's chip
+-- model gives whole ports in AnTT: the port's other registers aren't owned, so an access to them
+-- faults, and so does any access narrower than a word, as in WS3's model.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌
+from RattleBaremetal.Device use
+    DeviceEvent, DeviceModel, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Machine use DeviceMachine, both_true, false≢true, has_any, of_machine, step
+from RattleHalModel.Acting use Acts, All, Shows
+from native.Bits use bit_not, digit_laws, test_bit
+from native.Bool use
+    eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- GPIOA's non-secure address. Ports A to I follow, 0x400 apart (RM0481 2.3, WS3's `gpioBase`).
+abbrev pub gpio_base : ℕ
+gpio_base = 0x42020000
+
+abbrev pub odr : (port : ℕ) → ℕ
+odr port = gpio_base + 0x400 * port + 0x14
+
+abbrev pub bsrr : (port : ℕ) → ℕ
+bsrr port = gpio_base + 0x400 * port + 0x18
+
+-- What a write of `value` to BSRR leaves in ODR: each BRy clears ODy and each BSy sets it, and
+-- a set wins over a reset. Bits 31:16 of ODR stay 0.
+abbrev pub set_reset : (now value : ℕ) → ℕ
+set_reset now value = bit_or (bit_and now (bit_not 16 (value / 2 ^ 16))) (value % 2 ^ 16)
+
+-- Digit by digit.
+pub set_reset-digit : (now value i : ℕ)
+    → test_bit (set_reset now value) i
+      ≡ ((test_bit now i && (ltb i 16 && not (test_bit value (16 + i))))
+         || (ltb i 16 && test_bit value i))
+set_reset-digit now value i = simp digit_laws grind_qf
+
+mod _ (port : ℕ) where
+  abbrev pub is_odr : (address size : ℕ) → Bool
+  is_odr address size = eqb address (odr port) && eqb size 4
+
+  abbrev pub is_bsrr : (address size : ℕ) → Bool
+  is_bsrr address size = eqb address (bsrr port) && eqb size 4
+
+  abbrev pub owned : (address size : ℕ) → Bool
+  owned address size = is_odr address size || is_bsrr address size
+
+  -- The state is ODR. BSRR reads as 0. A write to ODR that sets a reserved bit is refused.
+  abbrev pub after : ℕ → DeviceEvent → List ℕ
+  after now (device_read address size value) =
+      cond (is_odr address size) (cond (eqb value now) [ now ] [])
+        (cond (is_bsrr address size && eqb value 0) [ now ] [])
+  after now (device_write address size value) =
+      cond (is_odr address size) (cond (ltb value (2 ^ 16)) [ value ] [])
+        (cond (is_bsrr address size) [ set_reset now value ] [])
+  after now device_tick = [ now ]
+  after now (device_input _) = []
+  after now (device_output _) = []
+
+  pub odr-is_odr : is_odr (odr port) 4 ≡ true
+  odr-is_odr = rw ((eqb-eq-true_iff (odr port) (odr port)).1 refl) refl
+
+  pub bsrr-is_bsrr : is_bsrr (bsrr port) 4 ≡ true
+  bsrr-is_bsrr = rw ((eqb-eq-true_iff (bsrr port) (bsrr port)).1 refl) refl
+
+  pub bsrr-not_odr : is_odr (bsrr port) 4 ≡ false
+  bsrr-not_odr = grind_qf
+
+  -- A state above 32 bits, which no run reaches, has no answer that fits a word, so its ODR
+  -- read faults.
+  abbrev pub refuses : ℕ → (address size : ℕ) → Bool
+  refuses now address size = is_odr address size && leb 4294967296 now
+
+  pub reads : (now address size : ℕ) → owned address size ≡ true
+      → refuses now address size ≡ false
+      → (value : ℕ) × (value < 256 ^ size)
+        × (has_any (after now (device_read address size value)) ≡ true)
+  reads now address size own refused = go (is_odr address size) refl
+    where
+      odr_read : size ≡ 4 → is_odr address size ≡ true → (small : Bool)
+          → ltb now 4294967296 ≡ small
+          → (value : ℕ) × (value < 256 ^ size)
+            × (has_any (after now (device_read address size value)) ≡ true)
+      odr_read four known true small =
+          (now, rw four (omega ((ltb-eq-true_iff now 4294967296).0 small)),
+           rw (known, (eqb-eq-true_iff now now).1 refl) refl)
+      odr_read four known false large =
+          let above : leb 4294967296 now ≡ true =
+              (leb-eq-true_iff 4294967296 now).1 ((ltb-eq-false_iff now 4294967296).0 large) in
+          let never : true ≡ false =
+              subst (λ b. (b && true) ≡ false) known
+                (subst (λ c. (is_odr address size && c) ≡ false) above refused) in
+          absurd (false≢true (sym never))
+
+      go : (b : Bool) → is_odr address size ≡ b
+          → (value : ℕ) × (value < 256 ^ size)
+            × (has_any (after now (device_read address size value)) ≡ true)
+      go true known =
+          let four : size ≡ 4 =
+              (eqb-eq-true_iff size 4).0 (both_true (eqb address (odr port)) (eqb size 4) known).1 in
+          odr_read four known (ltb now 4294967296) refl
+      go false known =
+          let bsrr_owned : is_bsrr address size ≡ true =
+              subst (λ b. (b || is_bsrr address size) ≡ true) known own in
+          let four : size ≡ 4 =
+              (eqb-eq-true_iff size 4).0
+                (both_true (eqb address (bsrr port)) (eqb size 4) bsrr_owned).1 in
+          (0, rw four omega, rw (known, bsrr_owned) refl)
+
+  abbrev pub machine : DeviceMachine
+  machine = record {
+    State = ℕ;
+    reset = [ 0 ];
+    reset_any = refl;
+    owns = owned;
+    after = after;
+    refuses = refuses;
+    refuses_write = λ _ _ _ _. false;
+    answers = reads;
+    raises = λ _ _. false;
+  }
+
+  abbrev pub model : DeviceModel
+  model = of_machine machine
+
+  -- The two facts that the HAL's contracts stand on.
+
+  pub bsrr-acts : (value : ℕ) → Acts machine (device_write (bsrr port) 4 value) (λ now. set_reset now value)
+  bsrr-acts value now = rw (bsrr-not_odr, bsrr-is_bsrr) refl
+
+  pub odr-shows : Shows machine (odr port) 4 (λ now. now)
+  odr-shows now value some = go (eqb value now) refl
+    where
+      go : (b : Bool) → eqb value now ≡ b → value ≡ now
+      go true same = (eqb-eq-true_iff value now).0 same
+      go false differ =
+          let none : has_any (after now (device_read (odr port) 4 value)) ≡ false =
+              rw (odr-is_odr, differ) refl in
+          absurd (false≢true (sym none ∙ some))
+
+  -- A read of ODR keeps only the states that it shows.
+  pub odr-read-keeps : (value : ℕ) (states : List ℕ)
+      → All (λ now. now ≡ value) (step machine states (device_read (odr port) 4 value))
+  odr-read-keeps value [] = tt
+  odr-read-keeps value (now ∷ rest) = go (eqb value now) refl (odr-read-keeps value rest)
+    where
+      go : (b : Bool) → eqb value now ≡ b
+          → All (λ now. now ≡ value) (step machine rest (device_read (odr port) 4 value))
+          → All (λ now. now ≡ value) (step machine (now ∷ rest) (device_read (odr port) 4 value))
+      go true same later = rw (odr-is_odr, same) (sym ((eqb-eq-true_iff value now).0 same), later)
+      go false differ later = rw (odr-is_odr, differ) later

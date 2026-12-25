@@ -1,0 +1,36 @@
+# executor
+
+WS5's async executor for bare-metal Rattle: tasks fixed at startup, a run queue changed only in critical sections, static wakers, and `WFI` when idle. Its design and proof plan are in [`docs/ws5`](../../../docs/ws5/README.md). The crate itself has the parts that need no interrupts: `ReadySet<N>`, the run queue, `Timers<N>`, the timer queue, and `Task<A, B>`, which holds tasks of two future types. The tests below run tasks with them.
+
+## The crate
+
+| Item | What it does | Proved |
+|---|---|---|
+| `ReadySet<N>` | A ready flag per task and a cursor. `wake(i)` queues task `i`, and `next` takes the first queued task from the cursor on, cyclically, and moves the cursor just past it. | `next` gives only a queued index below N and clears it, or `None` when nothing is queued (`specs.Next`); every task it passed over was not queued (`specs.FirstFrom`); the cursor stays below N. Q3: a queued task is taken by one of the next N calls of `next`, whatever the wakes in between queue (`served_within_n`, `proofs/Fair.antt`). |
+| `Timers<N>` | A deadline per task, in ticks of a clock that the caller keeps. `set` and `cancel` change one, and `expire(now, queue)` queues every task whose deadline is `now` or earlier and forgets that deadline. | `expire` queues exactly the tasks that are due and clears their deadlines, and leaves every other task's deadline and flag as they were (`specs.Expired`). |
+| `Task<A, B>` | An application's tasks of two future types, one variant each, so that one array holds them. A run loop polls a task with a `match` on its variant. | The run loop's invariant `specs.Tracked` over `specs.EitherReaches` (each task stays in its variant and is where its polls took it, and a queued task is pending), with the lemmas that keep it in `lemmas/Loop.antt` and `lemmas/Polls.antt`. Other crates import them as `Rattle.executor.specs.Lemmas.Loop` and `.Polls`. |
+| `Wakes` | One atomic flag per task, for at most 32, which handlers set and a run loop takes. | `wake` and `take` are total. See below. |
+
+Both are plain data, changed by whoever holds them. On the chip, that is a critical section, since a handler will wake tasks (steps E3 and E4 of the design). Neither divides, so `next` needs no `%` on a Cortex-M33 without a fast divider.
+
+The crate `executor/masked` gives those critical sections, over WS1's `device` crate. Its `wake` and `next` mask interrupts with `device::mask`, change the ready set as `ReadySet`'s do, and put back what the mask gave with `device::restore_interrupts`. Each keeps the `ReadySet` method's contract, and its `io` clause says its calls are a critical section around no device access (`DoesMasked io.old io.new []`). A section inside another one leaves interrupts masked, since it puts back what its own mask gave. It is a separate crate because a Linux program can't link the chip's calls, so the host tests below use `executor` alone.
+
+For a program whose handlers wake its tasks:
+
+- `executor`'s `Wakes` is one atomic flag per task, for at most 32, which a handler reaches through a `static`, since a handler is a plain `fn()`. `wake(i)` is one store to task `i`'s flag, so it is total and needs no critical section, and a handler that wakes stays plain. `take(i)` clears the flag if it was set, and says whether it was. Setting a flag twice is the same as setting it once, so no wake is lost whatever the handlers' priorities: a flag that `take` cleared is followed by a poll of its task, which comes after every wake that the flag held.
+- `executor/woken`'s `run(turns, tasks, wakes)` queues every task at the start. Each turn it takes each task's flag, queues each woken task that hasn't finished, and polls the next queued task with a `match` on its `Task` variant. It is proved to keep `Tracked`, so a finished task is never polled again, whatever flags the handlers set. It makes no system call, and it panics only if a poll does. It is its own crate because its tasks are pinned from `alloc`, which supports only `x86_64-linux` so far, while `executor` lists the Thumb target too.
+
+## How tasks are kept
+
+A future is polled through `&pin mut`, and an `async fn`'s future isn't `Unpin`. So each task has to sit in memory that is never moved or reused before it is dropped. The executor gets that from `PinBox`, which pins a box from the program's global allocator (`library/alloc/src/pin.rt`). A box from an arena can't be pinned, since `reset` could reuse its memory.
+
+So the startup arena is the program's global allocator: one block, from which every task is boxed and pinned once at startup, and nothing is freed. On the host, the tests use `bump::PerThread`. On the chip, it will be a bump allocator over one static block, which needs WS1's fixed-address statics. Data that is never pinned, such as queues and buffers, can also use `arena::local::Arena::from_block`, which needs no atomics.
+
+## Tests
+
+| Test | What it shows |
+|---|---|
+| `tests/pinned_task` | An `async fn`'s future in `Box::pin`, polled through `PinBox::as_mut` with `Waker::noop()`, with no `std`. Proved: the poll loop keeps the future's `reaches` invariant, and `main` is total and doesn't panic. Run: it exits with 42. |
+| `tests/n_tasks` | N tasks of two future types in an enum `Task<A, B>`, pinned from the startup allocator, run with the crate's `ReadySet<N>` and `Timers<N>` against a clock that counts the loop's turns. `run` polls a task with a `match` on its variant, each arm a direct call to that future's `poll`. A task that is pending is given a deadline two ticks on, as a timer would wake it, and a finished task's deadline is cancelled. Proved: the loop's invariant `Tracked` (each task stays in its variant and is where its polls took it, and a task that is queued or has a deadline is still pending), so a finished task is never polled again, and `run` is total and doesn't panic when the tasks' polls are. `main` then drops each task on its own, from the state `run` says it left it in. Run: three tasks finish, and it exits with 42. |
+| `tests/timer_wake` | TIM1's update interrupt (line 42, TIM1_UP) waking task 0 of `woken::run`, through a `pub static WAKES: Wakes`. `on_tim1_up` is a plain handler: `#[interrupt(line = 42, registers = [(0x4001_2C10, 4)])]` and `#[total]`, with no other clause, so a program's verdict covers the runs where it fires. It writes `~UIF` to TIM1's SR with `device::write_in_handler`, which clears only UIF, then sets task 0's flag. The crate lists the Thumb target. A program for the chip calls `arm`, then `woken::run(turns, tasks, &WAKES)`, from `main`. Proved: `arm` makes exactly its five writes (PSC, ARR, UIE in DIER, line 42 in NVIC's ISER1, then CEN), and the handler is total. |
+| `tests/run_queue` | Step E1 of [the design](../../../docs/ws5/executor-design.md): two tasks of different types, pinned from the startup allocator, run by a ready set that picks the next one round-robin, until both finish or a poll budget runs out. Proved: `next` gives only a ready index below 2 and clears it, a queued task is always pending, so a finished task is never polled again, a queued task is taken by one of the next two calls of `next` (Q3, `proofs/Fair.antt`), and `run` is total and doesn't panic when the tasks' polls are. Run: both finish, and it exits with 42. |

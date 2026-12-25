@@ -1,0 +1,739 @@
+//! The showcase firmware for the NUCLEO-H563ZI, in Rattle, built by Rattle for the chip. It has the
+//! rustc shell's two modes. In the replay mode (`C`, then `S` for each step) the host sends a
+//! configuration and then samples over USART3 (the ST-LINK's virtual COM port), and gets each step's
+//! actions back, in the format of ../vectors/README.md. In the physical mode (`P`) the shell samples
+//! PA5 with ADC1 at 10 kHz, takes a press of the user button (PC13) as the reset command, drives
+//! TIM8's 20 kHz PWM on PC6 from each step, and sends the status frames. PD14 is high from the end of
+//! a conversion until the output is set for it, for the latency measurement of SR-046. The core runs
+//! at 100 MHz from PLL1, the most VOS3 allows, so that the step fits SR-046's 20 µs; a trip forces
+//! the PWM pin low rather than letting it go, and the status frame goes out one byte a step, so the
+//! sampling never pauses for it. DAC1's channel
+//! 2 holds PA5 at midscale through its unbuffered output (about 13 kΩ), so the monitor can be armed
+//! with nothing wired, and a jumper from PA5 to ground is an overcurrent. All of them are on the
+//! NUCLEO's CN7: PC6 is pin 1, GND pin 8, PA5 pin 10 and PD14 pin 16. The monitor's crates are the
+//! ones proved on the host.
+//!
+//! `main` claims which accesses it makes, one at a time (`specs.Good`): only these registers, each
+//! write only once what it needs has been done, as GPIOD's and USART3's clocks before their registers,
+//! and a byte to TDR only after ISR showed TXE, TIM8's set-up only with the values the drivers use,
+//! and ADC1's commands only in the order RM0481 28.4.10 gives. That is what a proof that no access faults on the
+//! H5 needs, so the shell makes its accesses itself rather than through the drivers, whose contracts
+//! don't yet bound each step.
+
+use stm32h5_registers::gpio::{self, Mode};
+use stm32h5_registers::rcc;
+use hal::bits;
+
+use monitor::State;
+use trip::{Config, Sample};
+
+/// The clock tree (RM0481 11.4, 7.3.4): FLASH's ACR, and RCC's CR, CFGR1, PLL1CFGR and PLL1DIVR.
+const FLASH_ACR: u32 = 0x4002_2000;
+const RCC_CR: u32 = 0x4402_0C00;
+const RCC_CFGR1: u32 = 0x4402_0C1C;
+const RCC_PLL1CFGR: u32 = 0x4402_0C28;
+const RCC_PLL1DIVR: u32 = 0x4402_0C34;
+/// 4 wait states, WRHIGHFREQ 2 and the prefetch on: what 100 MHz needs in VOS3, the voltage range
+/// from reset (RM0481 table 48).
+const FLASH_100MHZ: u32 = 0x124;
+/// PLL1 from the 32 MHz HSI over DIVM1 4: an 8 MHz reference (PLL1RGE 3), the wide VCO and the P
+/// output on.
+const PLL1_SOURCE: u32 = 0x1_040D;
+/// N 25 for a 200 MHz VCO, P 2 for 100 MHz, and Q and R as at reset.
+const PLL1_DIVIDERS: u32 = 0x0101_0218;
+/// RCC's AHB2ENR, APB1LENR and APB2ENR, where the clocks of the GPIO ports, ADC12, DAC12, USART3
+/// and TIM8 are (RM0481 11.8).
+const AHB2ENR: u32 = 0x4402_0C8C;
+const APB1LENR: u32 = 0x4402_0C9C;
+const APB2ENR: u32 = 0x4402_0CA4;
+/// GPIOCEN, GPIODEN, ADC12EN and DAC12EN.
+const CLOCKS: u32 = 0xC0C;
+/// PC13: the user button, B1, which reads high while pressed (UM3115 7.14).
+const GPIOC_MODER: u32 = 0x4202_0800;
+const GPIOC_PUPDR: u32 = 0x4202_080C;
+const GPIOC_IDR: u32 = 0x4202_0810;
+/// PC6: TIM8_CH1 on AF3 (CN7 pin 1).
+const GPIOC_AFRL: u32 = 0x4202_0820;
+/// PD14: the latency marker (CN7 pin 16), set (bit 14) and reset (bit 30) through BSRR.
+const GPIOD_BSRR: u32 = 0x4202_0C18;
+const MARK_HIGH: u32 = 0x4000;
+const MARK_LOW: u32 = 0x4000_0000;
+/// TIM8 (RM0481 43), set up as `stm32h5_drivers::tim1` sets up TIM1, whose twin it is.
+const TIM8_CR1: u32 = 0x4001_3400;
+const TIM8_SR: u32 = 0x4001_3410;
+const TIM8_EGR: u32 = 0x4001_3414;
+const TIM8_CCMR1: u32 = 0x4001_3418;
+const TIM8_CCER: u32 = 0x4001_3420;
+const TIM8_PSC: u32 = 0x4001_3428;
+const TIM8_ARR: u32 = 0x4001_342C;
+const TIM8_CCR1: u32 = 0x4001_3434;
+const TIM8_BDTR: u32 = 0x4001_3444;
+/// 20 kHz from the 100 MHz kernel clock: 5000 counts a period, high for the first 2500.
+const PERIOD: u32 = 4999;
+const DUTY: u32 = 2500;
+/// CCMR1: channel 1 in PWM mode 1, or forced inactive, with CCR1 preloaded. CR1: ARPE and CEN.
+const PWM_MODE_1: u32 = 0x68;
+const FORCED_LOW: u32 = 0x48;
+const RUN: u32 = 0x81;
+/// SR with every bit set but UIF's, which clears UIF only.
+const CLEAR_UIF: u32 = 0xFFFF_FFFE;
+/// BDTR with MOE alone, and CCER with CC1E.
+const MAIN_OUTPUT: u32 = 0x8000;
+const CHANNEL_1: u32 = 1;
+/// ADC12's common CCR with CKMODE 2: the ADC clock is the AHB clock over 2, 50 MHz.
+const ADC_CCR: u32 = 0x4202_8308;
+const HCLK_OVER_2: u32 = 0x2_0000;
+/// ADC1 (RM0481 28): its ISR, CR, SQR1 and DR.
+const ADC1_ISR: u32 = 0x4202_8000;
+const ADC1_CR: u32 = 0x4202_8008;
+const ADC1_SQR1: u32 = 0x4202_8030;
+const ADC1_DR: u32 = 0x4202_8040;
+/// ADC1's CR in each step from reset: out of deep power-down, the regulator on, calibrating, enabled,
+/// and enabled with a conversion started.
+const AWAKE: u32 = 0;
+const REGULATOR: u32 = 0x1000_0000;
+const CALIBRATE: u32 = 0x9000_0000;
+const ENABLE: u32 = 0x1000_0001;
+const START: u32 = 0x1000_0005;
+/// SQR1 with one conversion of channel 19, PA5 (DS14258 table 16).
+const CHANNEL_19: u32 = 0x4C0;
+/// DAC1 (RM0481 30): channel 2 unbuffered on PA5 (MCR's MODE2 at 010, and HFSEL 1 for an AHB clock
+/// over 80 MHz), at midscale (DHR12R2), and on (CR's EN2). PA5 is in analog mode from reset.
+const DAC_CR: u32 = 0x4202_8400;
+const DAC_DHR12R2: u32 = 0x4202_8414;
+const DAC_MCR: u32 = 0x4202_843C;
+const UNBUFFERED: u32 = 0x2_4000;
+const MIDSCALE: u32 = 2048;
+const EN2: u32 = 0x1_0000;
+/// The physical mode's configuration: midscale offset, 12.5 mA per count, 20 A.
+const BOARD_OFFSET: u16 = 2048;
+const BOARD_GAIN: u16 = 3200;
+const BOARD_I_MAX: u32 = 20_000;
+
+/// GPIOD's MODER and AFRH.
+const GPIOD_MODER: u32 = 0x4202_0C00;
+const GPIOD_AFRH: u32 = 0x4202_0C24;
+
+/// USART3's registers.
+const USART3_CR1: u32 = 0x4000_4800;
+const USART3_BRR: u32 = 0x4000_480C;
+const USART3_ISR: u32 = 0x4000_481C;
+const USART3_RDR: u32 = 0x4000_4824;
+const USART3_TDR: u32 = 0x4000_4828;
+
+/// USART3_TX on PD8 and USART3_RX on PD9 are alternate function 7 (DS14258 table 16).
+const AF7: u32 = 7;
+
+/// The 100 MHz APB1 kernel clock over 115200 baud.
+const BRR: u32 = 868;
+
+/// UE, TE and RE in CR1.
+const CR1_ON: u32 = 13;
+
+/// DBGMCU_IDCODE: DEV_ID in bits 11:0, REV_ID in bits 31:16 (RM0481 59.12.4).
+const IDCODE: u32 = 0x4402_4000;
+
+#[partial]
+fn main()
+    always io { specs.Own specs.Good io.log }
+{
+    set_clock();
+    enable_clocks();
+    route(8);
+    route(9);
+    enable_usart3();
+    start_usart();
+    enable_tim8();
+    start_pwm();
+    route_pc6();
+    set_up_pins();
+    start_dac();
+    start_adc();
+    banner();
+    let mut replaying: Option<State> = None;
+    loop {
+        let command = next_byte();
+        if command == 72 {
+            banner();
+        } else if command == 67 {
+            output(false);
+            let offset = next_u16();
+            let gain = next_u16();
+            let i_max = next_u32();
+            if offset > 4095 || gain == 0 || i_max > trip::I_MAX_LIMIT {
+                replaying = None;
+                send(101);
+            } else {
+                replaying = Some(State::new(Config::new(offset as u16, gain as u16, i_max)));
+                send(99);
+            }
+        } else if command == 83 {
+            let counts = next_u16();
+            let flags = next_byte();
+            match &mut replaying {
+                None => send(101),
+                Some(state) => {
+                    let sample = Sample { counts: counts as u16, valid: flags % 2 == 1, reset: flags / 2 % 2 == 1 };
+                    let actions = monitor::step(state, sample);
+                    output(actions.pwm_enable);
+                    reply(actions);
+                }
+            }
+        } else if command == 80 {
+            physical();
+        }
+    }
+}
+
+/// The physical mode, for good: a conversion of PA5 every other update of TIM8 (10 kHz), PD14 high
+/// from its end until the output is set for it, the button as the reset command, and the status
+/// frames as they come.
+#[partial]
+fn physical()
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let mut state = State::new(Config::new(BOARD_OFFSET, BOARD_GAIN, BOARD_I_MAX));
+    let mut frame: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut sent: usize = 8;
+    loop {
+        let counts = convert();
+        mark(MARK_HIGH);
+        let reset = button();
+        let actions = monitor::step(&mut state, Sample { counts: counts as u16, valid: true, reset });
+        output(actions.pwm_enable);
+        mark(MARK_LOW);
+        match actions.frame {
+            None => {}
+            Some(next) => {
+                frame = next;
+                sent = 0;
+            }
+        }
+        if sent < 8 {
+            if try_send(frame[sent] as u32) {
+                sent += 1;
+            }
+        }
+        wait_update();
+        wait_update();
+    }
+}
+
+/// The system clock at 100 MHz from PLL1, as RM0481 7.3.4 and 11.4.8 order it: the flash's wait
+/// states first, read back until they show, PLL1's setup while it is off, PLL1 on and read until it
+/// locks, and then the switch to it, read until it shows. VCORE stays in VOS3, as from reset. The
+/// wait states are read back until LATENCY's bit 2 shows: 4 or more, all that 100 MHz needs.
+#[partial]
+fn set_clock()
+    requires io { specs.Good io.old × specs.Fresh (specs.bus io.old) × ((specs.bus io.old).pll_on ≡ false) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Fresh (specs.bus io.new) }
+{
+    write(FLASH_ACR, FLASH_100MHZ);
+    let mut acr = read(FLASH_ACR);
+    'latency: while acr / 4 % 2 == 0 {
+        acr = read(FLASH_ACR);
+    }
+    write(RCC_PLL1CFGR, PLL1_SOURCE);
+    write(RCC_PLL1DIVR, PLL1_DIVIDERS);
+    let cr = read(RCC_CR);
+    write(RCC_CR, bits::with_field(cr, 24, 1, 1));
+    let mut locked = read(RCC_CR);
+    'locking: while locked / 33554432 % 2 == 0 {
+        locked = read(RCC_CR);
+    }
+    let cfgr1 = read(RCC_CFGR1);
+    write(RCC_CFGR1, bits::with_field(cfgr1, 0, 2, 3));
+    let mut sws = read(RCC_CFGR1);
+    'switching: while sws / 8 % 4 != 3 {
+        sws = read(RCC_CFGR1);
+    }
+}
+
+/// The clocks of GPIOC, GPIOD, ADC12 and DAC12: AHB2ENR read, and written back with them set.
+#[partial]
+fn enable_clocks()
+    requires io { specs.Good io.old × specs.Fresh (specs.bus io.old) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Clocked (specs.bus io.new) × specs.Fresh (specs.bus io.new) }
+{
+    let was = read(AHB2ENR);
+    write(AHB2ENR, was | CLOCKS);
+}
+
+/// USART3's clock: APB1LENR read, and written back with USART3EN set.
+#[partial]
+fn enable_usart3()
+    requires io { specs.Good io.old × specs.Clocked (specs.bus io.old) × specs.Fresh (specs.bus io.old) }
+    always io { specs.Own specs.Good io.log }
+    ensures io {
+        specs.Good io.new × specs.Clocked (specs.bus io.new) × specs.Fresh (specs.bus io.new)
+        × ((specs.bus io.new).usart ≡ true)
+    }
+{
+    let was = read(APB1LENR);
+    write(APB1LENR, rcc::with_apb1lenr_usart3en(was, true));
+}
+
+/// Gives PD8 or PD9 to USART3: its alternate function first, then its mode.
+#[partial]
+fn route(pin: u32)
+    requires { (pin ≡ 8) ⊎ (pin ≡ 9) }
+    requires io { specs.Good io.old × specs.Clocked (specs.bus io.old) × specs.Fresh (specs.bus io.old) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Clocked (specs.bus io.new) × specs.Fresh (specs.bus io.new) }
+{
+    let afrh = read(GPIOD_AFRH);
+    write(GPIOD_AFRH, gpio::with_afrh_afsel(afrh, pin, AF7));
+    let moder = read(GPIOD_MODER);
+    write(GPIOD_MODER, gpio::with_mode(moder, pin, Mode::Alternate));
+}
+
+/// USART3 at 115200 baud, 8N1: BRR, and then CR1 turns it on.
+#[partial]
+fn start_usart()
+    requires io {
+        specs.Good io.old × specs.Clocked (specs.bus io.old) × specs.Fresh (specs.bus io.old)
+        × ((specs.bus io.old).usart ≡ true)
+    }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Talking (specs.bus io.new) }
+{
+    write(USART3_BRR, BRR);
+    write(USART3_CR1, CR1_ON);
+}
+
+/// TIM8's clock: APB2ENR read, and written back with TIM8EN (bit 13) set.
+#[partial]
+fn enable_tim8()
+    requires io { specs.Good io.old × specs.Talking (specs.bus io.old) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) 0 }
+{
+    let was = read(APB2ENR);
+    write(APB2ENR, bits::with_field(was, 13, 1, 1));
+}
+
+/// TIM8 counting at 20 kHz with its output forced low, as `stm32h5_drivers::tim1::start_pwm(0, 4999,
+/// 2500)` sets up TIM1 but for the mode: PSC, ARR, CCR1, CCMR1, an update to load them, SR clearing
+/// the UIF it set, and CR1; then BDTR with MOE and CCER with CC1E, so the pin is driven from here on.
+#[partial]
+fn start_pwm()
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 0 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) 0 }
+{
+    set(TIM8_PSC, 0);
+    set(TIM8_ARR, PERIOD);
+    set(TIM8_CCR1, DUTY);
+    set(TIM8_CCMR1, FORCED_LOW);
+    set(TIM8_EGR, 1);
+    set(TIM8_SR, CLEAR_UIF);
+    set(TIM8_CR1, RUN);
+    set(TIM8_BDTR, MAIN_OUTPUT);
+    set(TIM8_CCER, CHANNEL_1);
+}
+
+/// Gives PC6 to TIM8's channel 1: AF3 in AFRL first, then alternate mode in MODER.
+#[partial]
+fn route_pc6()
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 0 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) 0 }
+{
+    let afrl = read(GPIOC_AFRL);
+    write(GPIOC_AFRL, bits::with_field(afrl, 24, 4, 3));
+    let moder = read(GPIOC_MODER);
+    write(GPIOC_MODER, bits::with_field(moder, 12, 2, 2));
+}
+
+/// PC13 an input with its pull-down, and PD14 an output, low from reset.
+#[partial]
+fn set_up_pins()
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 0 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) 0 }
+{
+    let moder = read(GPIOC_MODER);
+    write(GPIOC_MODER, bits::with_field(moder, 26, 2, 0));
+    let pupdr = read(GPIOC_PUPDR);
+    write(GPIOC_PUPDR, bits::with_field(pupdr, 26, 2, 2));
+    let marker = read(GPIOD_MODER);
+    write(GPIOD_MODER, bits::with_field(marker, 28, 2, 1));
+}
+
+/// DAC1's channel 2 on PA5 at midscale, unbuffered: MCR, DHR12R2, and then CR.
+#[partial]
+fn start_dac()
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 0 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) 0 }
+{
+    write(DAC_MCR, UNBUFFERED);
+    write(DAC_DHR12R2, MIDSCALE);
+    write(DAC_CR, EN2);
+}
+
+/// ADC1 from reset to converting PA5 (channel 19) on demand, as `stm32h5_drivers::adc`'s
+/// `power_up`, `calibrate`, `turn_on` and `select_channel` do: its clock first (CKMODE in the common
+/// CCR, which may change only while ADC1 is off), out of deep power-down, the
+/// regulator on and two updates of TIM8 (at least 50 µs, where RM0481 asks for 10), the calibration, ADRDY
+/// cleared, enabled until ADRDY, and SQR1.
+#[partial]
+fn start_adc()
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 0 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    write(ADC_CCR, HCLK_OVER_2);
+    command(AWAKE);
+    command(REGULATOR);
+    wait_update();
+    wait_update();
+    command(CALIBRATE);
+    let mut cr = adc_control();
+    'calibrating: while cr / 2147483648 % 2 == 1 {
+        cr = adc_control();
+    }
+    clear_ready();
+    command(ENABLE);
+    let mut isr = adc_flags();
+    'enabling: while isr % 2 == 0 {
+        isr = adc_flags();
+    }
+    write(ADC1_SQR1, CHANNEL_19);
+}
+
+/// One conversion of PA5: ADSTART, reads of ISR until EOC, and a read of DR, which clears EOC.
+#[partial]
+fn convert() -> u32
+    ensures { result < 65536 }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    command(START);
+    let mut isr = adc_flags();
+    'converting: while isr / 4 % 2 == 0 {
+        isr = adc_flags();
+    }
+    adc_data() % 65536
+}
+
+/// ADC1's CR set to `value`, the command its phase allows.
+#[partial]
+fn command(value: u32)
+    ghost phase: { ℕ }
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) phase × (specs.command phase value ≡ true) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) (phase + 1) }
+{
+    write(ADC1_CR, value);
+}
+
+/// ADC1's CR, which shows when the calibration ends.
+#[partial]
+fn adc_control() -> u32
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 3 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) (specs.calibrated 3 result) }
+{
+    read(ADC1_CR)
+}
+
+/// ADC1's ISR, which shows when it is ready and when a conversion ends.
+#[partial]
+fn adc_flags() -> u32
+    ghost phase: { ℕ }
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) phase }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) (specs.flagged phase result) }
+{
+    read(ADC1_ISR)
+}
+
+/// ADC1's DR, once a conversion has ended.
+#[partial]
+fn adc_data() -> u32
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 8 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    read(ADC1_DR)
+}
+
+/// ADRDY cleared, before ADC1 is enabled.
+#[partial]
+fn clear_ready()
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) 4 }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) 4 }
+{
+    write(ADC1_ISR, 1);
+}
+
+/// A write of TIM8 that `specs.timer` allows.
+#[partial]
+fn set(address: u32, value: u32)
+    ghost phase: { ℕ }
+    requires { specs.timer address value ≡ true }
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) phase }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) phase }
+{
+    write(address, value);
+}
+
+/// Waits for TIM8's next update, once a period: reads of SR until UIF, then a write clearing it.
+#[partial]
+fn wait_update()
+    ghost phase: { ℕ }
+    requires io { specs.Good io.old × specs.Armed (specs.bus io.old) phase }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Armed (specs.bus io.new) phase }
+{
+    let mut sr = read(TIM8_SR);
+    'counting: while sr % 2 == 0 {
+        sr = read(TIM8_SR);
+    }
+    set(TIM8_SR, CLEAR_UIF);
+}
+
+/// The PWM on PC6, or the pin driven low: channel 1's mode in CCMR1, PWM mode 1 or forced inactive.
+/// One write either way, which takes effect at once (RM0481 43.3.11).
+#[partial]
+fn output(on: bool)
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    if on {
+        set(TIM8_CCMR1, PWM_MODE_1);
+    } else {
+        set(TIM8_CCMR1, FORCED_LOW);
+    }
+}
+
+/// PD14 set or reset through BSRR.
+#[partial]
+fn mark(value: u32)
+    requires { (value ≡ 16384) ⊎ (value ≡ 1073741824) }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    write(GPIOD_BSRR, value);
+}
+
+/// Whether the user button is pressed: PC13 in GPIOC's IDR.
+#[partial]
+fn button() -> bool
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    read(GPIOC_IDR) / 8192 % 2 == 1
+}
+
+/// The step's actions: one byte (bit 0 PWM on, bit 1 a frame follows), then the frame's 8 bytes.
+#[partial]
+fn reply(actions: monitor::Actions)
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let pwm: u32 = if actions.pwm_enable { 1 } else { 0 };
+    match actions.frame {
+        None => send(pwm),
+        Some(frame) => {
+            send(pwm + 2);
+            send_frame(frame);
+        }
+    }
+}
+
+/// A status frame's 8 bytes.
+#[partial]
+fn send_frame(frame: [u8; 8])
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let mut i: usize = 0;
+    while i < 8 {
+        send(frame[i] as u32);
+        i += 1;
+    }
+}
+
+/// `h5-monitor dev=DDD rev=RRRR build=rattle`, from DBGMCU_IDCODE.
+#[partial]
+fn banner()
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let idcode = read(IDCODE);
+    text_h5_monitor();
+    send(32);
+    send(100);
+    send(101);
+    send(118);
+    send(61);
+    hex(idcode % 4096, 3);
+    send(32);
+    send(114);
+    send(101);
+    send(118);
+    send(61);
+    hex(idcode / 65536, 4);
+    send(32);
+    send(98);
+    send(117);
+    send(105);
+    send(108);
+    send(100);
+    send(61);
+    send(114);
+    send(97);
+    send(116);
+    send(116);
+    send(108);
+    send(101);
+    send(13);
+    send(10);
+}
+
+#[partial]
+fn text_h5_monitor()
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    send(104);
+    send(53);
+    send(45);
+    send(109);
+    send(111);
+    send(110);
+    send(105);
+    send(116);
+    send(111);
+    send(114);
+}
+
+/// `value`'s low `digits` nibbles in lower-case hex, the most significant first.
+#[partial]
+fn hex(value: u32, digits: u32)
+    requires { digits ≤ 8 }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let mut left = digits;
+    while left > 0 {
+        left -= 1;
+        let nibble = (value >> (4 * (left % 8))) & 15;
+        if nibble < 10 {
+            send(48 + nibble);
+        } else {
+            send(87 + nibble);
+        }
+    }
+}
+
+/// Sends `byte` once TDR can take it: reads of ISR until TXE, then a write of TDR.
+#[partial]
+fn send(byte: u32)
+    requires { byte < 256 }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let mut isr = read(USART3_ISR);
+    'wait: while isr / 128 % 2 == 0 {
+        isr = read(USART3_ISR);
+    }
+    write(USART3_TDR, byte);
+}
+
+/// Sends `byte` if TDR can take it now: one read of ISR, and a write of TDR if it showed TXE.
+#[partial]
+fn try_send(byte: u32) -> bool
+    requires { byte < 256 }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let isr = read(USART3_ISR);
+    if isr / 128 % 2 == 1 {
+        write(USART3_TDR, byte);
+        true
+    } else {
+        false
+    }
+}
+
+/// Waits for a byte and takes it: reads of ISR until RXNE, then a read of RDR.
+#[partial]
+fn next_byte() -> u32
+    ensures { result < 256 }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let mut isr = read(USART3_ISR);
+    'wait: while isr / 32 % 2 == 0 {
+        isr = read(USART3_ISR);
+    }
+    read(USART3_RDR) % 256
+}
+
+#[partial]
+fn next_u16() -> u32
+    ensures { result < 65536 }
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let low = next_byte();
+    let high = next_byte();
+    low + high * 256
+}
+
+#[partial]
+fn next_u32() -> u32
+    requires io { specs.Ready io.old }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Ready io.new }
+{
+    let low = next_u16();
+    let high = next_u16();
+    low + high * 65536
+}
+
+/// Reads the word at `address`, one of the registers that `specs.may_read` allows now.
+#[partial]
+fn read(address: u32) -> u32
+    requires io { specs.Good io.old × (specs.may_read (specs.bus io.old) address ≡ true) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Does io.old io.new [ specs.device_read address 4 result ] }
+{
+    let word = device::read(address as usize, 4);
+    if word < -2147483648 || word > 2147483647 {
+        loop {}
+    }
+    (word as i32).cast_unsigned()
+}
+
+/// Writes the word `value` at `address`, as `specs.writes` allows now.
+#[partial]
+fn write(address: u32, value: u32)
+    requires io { specs.Good io.old × (specs.writes (specs.bus io.old) address value ≡ true) }
+    always io { specs.Own specs.Good io.log }
+    ensures io { specs.Good io.new × specs.Does io.old io.new [ specs.device_write address 4 value ] }
+{
+    device::write(address as usize, 4, value as usize);
+}

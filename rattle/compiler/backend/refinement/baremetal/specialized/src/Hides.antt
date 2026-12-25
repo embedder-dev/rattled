@@ -1,0 +1,126 @@
+-- The specialized program hides the source's calls: each of its functions refines what it was made of.
+--
+-- This is `specialized_refines` of the specializer's `Proofs/Theorem.antt`, which keeps it to itself.
+-- That library is in the logic of every optimizing crate, so naming it `pub` there would have each of
+-- them checked again. Once that library changes anyway, use its own.
+
+from RattleDenotation.Operations use call, for_frame, for_tables
+from RattleDenotation.Program use Program, tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee, with_functions
+from RattleMirOptimizer.Proofs.Copying use setting_of
+from RattleMirOptimizer.Proofs.Hiding.Calls use any_tables, target_is
+from RattleMirOptimizer.Proofs.Hiding.Relation use CallHides, EntersHiding, ProgramHides
+from RattleMirOptimizer.Proofs.Optimized.Derived use Improves, faults_on_arguments, unchanged_call
+from RattleMirOptimizer.Proofs.Optimized.Latitude use leeway_for
+from RattleMirOptimizer.Proofs.Refinement use doomed_later, doomed_now
+from RattleMirOptimizer.Proofs.Refinement.Relation use IsDoomed, Leeway, ProgramSetting, Setting
+from RattleSpecializer.Proofs.Widening use improves_wider
+from RattleSpecializer.Specialized use AreSpecialized
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use root
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {source : Program} {functions : Functions} (it : AreSpecialized source functions) where
+  abbrev target : Program
+  target = with_functions source functions
+
+  abbrev pub leeway : Leeway
+  leeway = leeway_for source functions it.instances it.changed []
+
+  abbrev whole : ProgramSetting
+  whole = record { source = source; leeway = leeway; begins = none }
+
+  abbrev setting : Setting
+  setting = setting_of source leeway
+
+  improves : (id : FunctionId) (listed : IsIn id it.changed)
+      → Improves source leeway (origin (it.instances id) id) (it.versions id listed).0
+  improves id listed = improves_wider (λ _ _ h. h) (it.versions id listed).2
+
+  -- A changed function refines its origin.
+  changed_call : (id : FunctionId)
+      → IsIn id it.changed
+      → (values : List Value) (result : Concrete)
+      → CallHides setting target
+          (call (plain_callee id) values result)
+          (call (origin (it.instances id) id) values result)
+  changed_call id listed values result =
+      let (new, is_new, _) = it.versions id listed in
+      let callee = origin (it.instances id) id in
+      let better = improves id listed in
+      let own = call (plain_callee id) values result in
+      let old = call callee values result in
+      inr (inr (id, listed, refl, refl),
+        coe 1 0
+          (i.
+            EntersHiding setting own old (tree_for source (is_new i) own)
+              (tree_for source (better.is_old i) old))
+          (any_tables own old (builds_tables new) (builds_tables better.old) (λ _ knows. knows)
+            (better.refines values result)))
+
+  -- The source can't call an instance, or give generic arguments to a function that takes none.
+  same_call : (id : FunctionId)
+      → IsIn id it.changed
+      → (instance : Option Callee) → it.instances id ≡ instance
+      → (arguments : List Concrete) (values : List Value) (result : Concrete)
+      → let invocation = call (record { id = id; generic_args = arguments }) values result in
+        CallHides setting target invocation invocation
+  same_call id _ (some callee) p arguments values result = inl (
+      subst
+        (λ f. IsDoomed (root (
+            tree_for source f (call (record { id = id; generic_args = arguments }) values result))))
+        (sym (it.are_instances.are_new id callee p))
+        (doomed_later true for_frame (
+          doomed_now {code = source.foreign id values result}
+            λ i. it.are_instances.are_unused id callee p i values result)).out)
+  same_call id listed none p [] values result =
+      subst
+        (λ instance.
+          CallHides setting target (call (plain_callee id) values result)
+            (call (origin instance id) values result))
+        p (changed_call id listed values result)
+  same_call id listed none p (first ∷ rest) values result =
+      let better =
+        subst (λ instance. Improves source leeway (origin instance id) (it.versions id listed).0) p
+          (improves id listed) in
+      inl (
+        subst
+          (λ f. IsDoomed (root (
+              tree_for source f
+                (call (record { id = id; generic_args = first ∷ rest }) values result))))
+          (sym better.is_old)
+          (doomed_later true for_frame (
+            doomed_later (builds_tables better.old) for_tables
+              (doomed_now (faults_on_arguments better.old_starts first rest values result)))).out)
+
+  pub specialized_refines : ProgramHides setting target
+  specialized_refines = record {
+    same_calls = elim [
+      | call callee values result ↦ elim (it.others callee.id) [
+        | inl listed ↦ same_call callee.id listed _ refl callee.generic_args values result
+        | inr (_, same) ↦ inr (inl (refl, inl same),
+            inl λ known knows.
+              (target_is (λ i. tree_for source (same i) (call callee values result))
+                  (unchanged_call source it.instances leeway (λ _ _ h. h) it.are_instances.is_tame
+                    callee values result)).from
+                known knows.0)
+      ]
+    ];
+    replaced_calls = λ _ _ (id, callee, values, result, p, new, old). elim (it.others id) [
+      | inl listed ↦ coe 1 0 (i. CallHides setting target (new i) (old i)) (
+          subst
+            (λ instance.
+              CallHides setting target (call (plain_callee id) values result)
+                (call (origin instance id) values result))
+            p (changed_call id listed values result))
+      | inr never ↦ absurd (none-ne-some callee (sym never.0 ∙ p))
+    ];
+  }

@@ -1,0 +1,283 @@
+-- A program with interrupt handlers as the build makes it, and what the theorem takes as given of
+-- it (`Facts`): from the linker's layout, from the shared core, and from WS1's verdict on MIR's
+-- core.
+--
+-- `main` and the handlers use one stack. A handler's part of it ends where the interrupt's frame
+-- begins, so every context's stack starts at the same address.
+
+from ChipBridge.H5 use h5
+use ChipThumb.Exceptions.{vector_address}
+use ChipThumb.Nvic.{XTracks, h5_nvic, xmodel}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Machine use of_machine, possible
+from RattleBaremetal.Verified use chip_calls
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalChip.Routine use ReadArgs, RoutineCode, WriteArgs
+from RattleBaremetalException.Veneer use HasVeneer
+from RattleBaremetalH5.Boot use CodeInFlash, Flashed
+from RattleBaremetalH5.Ends use Masks
+use RattleBaremetalH5.Start as Start
+from RattleBaremetalH5.Start use Laid
+from RattleBaremetalHandlers.Awake use AwakeSteps
+from RattleBaremetalHandlers.Sharing.OnCore use MayFault
+from RattleBaremetalHandlers.Sharing.Scene use on_stack
+from RattleBaremetalHandlers.Within use CoreImplementsAnyway
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use mask_insts, restore_insts
+from RattleBaremetalRuntime.Boot use Fits, Grants
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleBaremetalStack.Frames use Covers, Frames
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Machine use Listing, bytes_of
+from RattleCoreMachine.Ops use word32
+from RattleCoreMachine.Plugin use machine_of
+from RattleCoreMachine.Words use modulus
+from RattleCoreRefinement.Convention use PointsToCode, core_abi
+from RattleCoreRefinement.Values use IsWordSized
+from RattleDenotation.Operations use system_call as calls
+from RattleDenotation.Program use Program
+from RattleFunction.Operations use at_builtin
+from RattleFunction.Processor use
+    Processor, Routine, Setting, function, overflow, panic, program_in, system_call
+from RattleInstances.Declaring use plain
+from RattleIntegers.Integer use pos
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Core use Core, Frame, Vectors, may_take_in, on_core
+from RattleInterrupts.Preemptive use handler_calls
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, IntTy, Ty
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Provenance, Value, int
+from RattleMachine.Machine use is_asleep, running
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleThumbMachine.Execute use branch_target, read
+from RattleThumbMachine.Step use code_bytes
+from RattleTrees.Node use ret
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The code by which a line gets to its handler: the vector names the veneer at `at`, whose `b.w`
+-- holds `offset` and gets to the handler's code at `entry`.
+pub record Veneer : Type 0 where
+  pub at : ℕ
+  pub offset : ℕ
+  pub entry : ℕ
+
+pub record Build : Type 0 where
+  pub rev : Revision
+  pub setting : Setting  -- with the whole stack, which is `main`'s
+  pub chip : Mir.Chip
+  pub main : FunctionId
+  pub handlers : (line : ℕ) → Option FunctionId
+  pub veneers : (line : ℕ) → Veneer  -- of the lines that have a handler
+  pub frames : Frames
+  pub need : FunctionId → ℕ  -- the stack that each function needs, with those it calls
+  pub spare_main : ℕ  -- the stack that `main` leaves for all the handlers that may be active
+  pub hook : ℕ
+  -- The start code: its ops, where each is, and what the linker filled in.
+  pub listing : Listing
+  pub at : ℕ → ℕ
+  pub settings : Settings
+  pub flash : (address : ℕ) → Option ℕ
+  pub statics : Memory  -- MIR's first memory
+
+abbrev pub P : Processor
+P = machine_of thumb (core_abi thumb)
+
+-- What entry pushes (at most 36 bytes), the veneer's 24, and the 8 that a context's end may use
+-- below the `sp` that its code left.
+abbrev pub entry_bytes : ℕ
+entry_bytes = 68
+
+mod _ (b : Build) where
+  abbrev pub program : Program
+  program = b.setting.program
+
+  abbrev pub vectors : Vectors
+  vectors = handler_calls b.handlers
+
+  -- MIR's core out of reset.
+  abbrev pub first : Core
+  first = on_core (Start.first b.main b.statics)
+
+  abbrev pub Describes : Provenance → Type 0
+  Describes = PointsToCode b.setting.image
+
+  abbrev pub low : ℕ
+  low = b.setting.stack.start
+
+  -- What a line's handler takes of the stack that the context below it leaves for handlers.
+  abbrev pub takes : (line : ℕ) → ℕ
+  takes line = entry_bytes + elim (b.handlers line) [ none ↦ 0 | some handler ↦ b.need handler ]
+
+  -- What the innermost context leaves for handlers: a handler leaves what it doesn't take itself.
+  -- So a line needs no bound of its own, which a program that changes priorities may not have.
+  abbrev pub spare_of : List Frame → ℕ
+  spare_of [] = b.spare_main
+  spare_of (frame ∷ rest) = spare_of rest - takes frame.line
+
+  abbrev pub handler_routine : FunctionId → Routine
+  handler_routine id = function (record { id = id; generic_args = [] }) (scalar Ty.unit) 0
+
+  -- MIR's core may get there.
+  abbrev pub Reached : Core → Type 0
+  Reached core = AwakeSteps program b.chip vectors first core
+
+  -- ## What the linker lays out for a line with a handler
+  pub record LineCode (line : ℕ) (handler : FunctionId) : Type 0 where
+    pub in_image :
+        (k : ℕ) → k < 32 → is_some (b.setting.image.bytes ((b.veneers line).at + k)) ≡ true
+    pub veneer : HasVeneer (code_bytes b.setting.image) (b.veneers line).at (b.veneers line).offset
+    pub vector_in_image :
+        (k : ℕ) → k < 4 → is_some (b.setting.image.bytes (vector_address line + k)) ≡ true
+    pub vector : read (code_bytes b.setting.image) (vector_address line) 4 ≡ (b.veneers line).at + 1
+    pub off_stack :
+        ((b.veneers line).at + 32 ≤ low) ⊎ (end_of b.setting.stack ≤ (b.veneers line).at)
+    pub even : (b.veneers line).at % 2 ≡ 0
+    pub below : (b.veneers line).at + 32 ≤ 4294967296
+    pub near : (b.veneers line).offset < 16777216
+    pub reaches :
+        branch_target ((b.veneers line).at + 20) (b.veneers line).offset 24 ≡ (b.veneers line).entry
+    pub enters : b.setting.image.entry (handler_routine handler) ≡ some (b.veneers line).entry
+
+  -- ## The routines
+  -- The image has no other routines than the program's functions, the panic routine and the four
+  -- that a bare-metal program calls.
+  abbrev pub IsKnown : Routine → Type 0
+  IsKnown (function _ _ _) = Unit
+  IsKnown panic = Unit
+  IsKnown (system_call name) =
+      (name ≡ "mask_interrupts")
+      ⊎ (name ≡ "restore_interrupts")
+      ⊎ (name ≡ "device_read")
+      ⊎ (name ≡ "device_write")
+  IsKnown _ = ⊥
+
+  pub record RestoreArgs (operands : List Value) : Type 0 where
+    pub ty : IntTy
+    pub m : ℕ
+    pub shape : operands ≡ [ int ty (pos m) ]
+    pub sized : IsWordSized word32 ty
+    pub is_bit : leb m 1 ≡ true
+
+  -- Some context of a core that MIR may get to calls this with these operands.
+  abbrev pub Asks : String → List Value → Type 0
+  Asks name operands =
+      (core : Core) × (threads : List Thread) × (world : World) × (next : _) × (callers : List
+        Caller)
+      × Reached core
+      × (core.state ≡ running threads world)
+      × (get_elem? threads (length core.active)
+          ≡ some (at_builtin (calls name operands) next callers))
+      × (is_asleep world (length core.active) ≡ false)
+
+  pub record Routines : Type 0 where
+    pub only : (routine : Routine) (entry : ℕ)
+        → b.setting.image.entry routine ≡ some entry
+        → IsKnown routine
+    pub row : (name : String)
+        → IsKnown (system_call name)
+        → program.system_calls name ≡ chip_calls (of_machine (xmodel b.rev)) name
+    pub mask_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "mask_interrupts") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb mask_insts) 24
+    pub restore_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "restore_interrupts") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb restore_insts) 30
+    pub read_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "device_read") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb read_insts) 70
+    pub write_code : (entry : ℕ)
+        → b.setting.image.entry (system_call "device_write") ≡ some entry
+        → RoutineCode b.setting entry (bytes_of thumb write_insts) 86
+    pub mask_args : (operands : List Value) → Asks "mask_interrupts" operands → operands ≡ []
+    pub restore_args :
+        (operands : List Value) → Asks "restore_interrupts" operands → RestoreArgs operands
+    pub read_args : (operands : List Value) → Asks "device_read" operands → ReadArgs operands
+    pub write_args : (operands : List Value) → Asks "device_write" operands → WriteArgs operands
+
+  -- ## The start code
+  -- What the build gives of the start code, before `main` and after it.
+  pub record StartCode : Type 0 where
+    pub readable : (address : ℕ) → Bool
+    pub writable : (address : ℕ) → Bool
+    pub placed : Placed thumb b.listing b.setting.image b.at b.settings
+    pub fits : Fits thumb b.settings
+    pub grants : Grants thumb b.settings readable writable
+    pub rights : InMemory readable writable
+    pub inside : CodeInFlash b.setting.image
+    pub flashed : Flashed b.setting.image b.flash (b.at 0)
+    pub laid : Laid b.settings b.setting b.main b.flash b.statics
+    pub masks : Masks b.listing b.setting.image b.at b.settings
+    pub panic_at : b.setting.image.entry panic ≡ some (b.at 25)
+    pub link_fits : thumb.link (b.at 19) < modulus thumb.word
+    pub even : b.at 19 % 2 ≡ 0
+    pub hook_is : b.settings.hook ≡ b.hook
+    -- `main` has the whole stack but the word for its result, and `spare_main` below what it needs.
+    pub top_is : b.settings.stack_top + 4 ≡ end_of b.setting.stack
+    pub main_room : low + b.spare_main + b.need b.main ≤ b.settings.stack_top
+    pub enough : 8 ≤ b.spare_main  -- for the panic routine's own call
+    pub main_spare : low + b.spare_main + 4 ≤ b.settings.stack_top
+
+  -- ## All that is given
+  pub record Facts : Type 1 where
+    -- The layout, and what the image leaves out.
+    pub layout : Layout b.setting
+    pub has_lines :
+        (line : ℕ) (handler : FunctionId) → b.handlers line ≡ some handler → LineCode line handler
+    pub routines : Routines
+    pub start_code : StartCode
+    pub no_overflow : b.setting.image.entry overflow ≡ none
+    pub hook_off_code : in_range b.setting.image.code b.hook ≡ false
+    pub hook_off_veneers : (line : ℕ) (handler : FunctionId)
+        → b.handlers line ≡ some handler
+        → (b.hook < (b.veneers line).at) ⊎ ((b.veneers line).at + 32 ≤ b.hook)
+    -- The generated code, on any part of the stack.
+    pub covers : Covers b.frames b.need
+    pub code : (stack : _) → CoreImplementsAnyway P (on_stack b.setting stack) thumb_sp b.frames
+    -- MIR's program and its chip.
+    pub plain_program : program_in b.setting ≡ plain program
+    pub on_target : program.declarations.target ≡ thumbv8m_main
+    pub on_nvic : b.chip.nvic ≡ h5_nvic
+    pub raises : (accesses : List DeviceEvent) (d : (h5 b.rev).State) (line : ℕ)
+        → XTracks b.rev (possible (xmodel b.rev) accesses) d
+        → (h5 b.rev).raises d line ≡ true
+        → b.chip.raises accesses line ≡ true
+    -- WS1's verdict: no run of MIR's core is undefined.
+    pub never_faults : (core : Core) → Reached core → ¬ MayFault program b.chip vectors core
+    pub no_nmi : (core : Core) → Reached core → core.pending h5_nvic.nmi ≡ false
+    -- Where a line may preempt, the context there leaves its handler enough of the stack, with 8 more
+    -- for the panic routine's own call. `spare_main` is enough if it is 8 and what each line with a
+    -- handler takes, since no line is active twice.
+    pub has_room :
+        (core : Core) (threads : List Thread) (world : World) (line : ℕ) (handler : FunctionId)
+        → Reached core
+        → core.state ≡ running threads world
+        → may_take_in b.chip world core line ≡ true
+        → b.handlers line ≡ some handler
+        → 8 + entry_bytes + b.need handler ≤ spare_of core.active
+    -- A handler returns with interrupts unmasked, as it found them.
+    pub unmasks :
+        (core : Core) (threads : List Thread) (world : World) (frame : Frame) (rest : List Frame)
+        (value : Value)
+        → Reached core
+        → core.state ≡ running threads world
+        → core.active ≡ frame ∷ rest
+        → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+        → is_asleep world (length core.active) ≡ false
+        → is_masked world.trace ≡ false

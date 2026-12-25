@@ -1,0 +1,213 @@
+-- The start code's two ends on the core, when a handler may run before any instruction and leaves the
+-- registers and the stack from `sp` up as they were, the stack from `start` to `sp` holding
+-- anything: from where `main` has returned, and from the panic routine. The start code's ops are
+-- `RattleBaremetalRuntime.End`'s, run as Thumb by `lifts` (each op's expansion runs from every state
+-- that a handler may leave, mid-way too), and `mask_interrupts` is `mask-returns`.
+--
+-- Each end has two parts. Up to `mask_interrupts`' return a handler may preempt it, and it writes
+-- only the eight bytes below the `sp` it began with (`main-masks`, `panic-masks`). Then interrupts are
+-- masked, and it pushes the link to the final loop at the stack's top and enters the hook
+-- (`main-calls`, `panic-calls`). In a handler's panic that word is another context's, `main`'s own
+-- link.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Preempted.Alone use op-anyway
+from RattleBaremetalRoutines.Interrupts use mask_insts
+from RattleBaremetalRoutines.Preempted use mask-returns
+from RattleBaremetalRuntime.Boot use Fits, Room, WritesSlot
+use RattleBaremetalRuntime.End as E
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleBaremetalRuntime.Steps use machine, read-word
+from RattleCoreMachine.Machine use At, Holds, Listing, Performs, bytes_of, count_bytes, view
+from RattleCoreMachine.Ops use sp, word32, word_bytes
+use RattleCoreMachine.Preempted as Pr
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+use RattleThumb.Inst as T
+from RattleThumbMachine.Calm use calm-never-unmasks, wider-anyway
+from RattleThumbMachine.State use Registers, value
+use RattleThumbMachine.Step as TS
+from RattleThumbMachine.Step use chip_of, never_unmasks
+from native.Bool use all_below, all_below_of_forall
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, true
+from std.Option use some
+from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- Thumb's words have 32 bits.
+pub thumb-modulus : W.modulus thumb.word ≡ 4294967296
+unfolding W.modulus
+thumb-modulus = refl
+
+mod _ (listing : Listing) (image : Image) (at : ℕ → ℕ) (settings : Settings) where
+  -- `mask_interrupts` where the start code calls it, and the links back from its two calls.
+  pub record Masks : Type 0 where
+    pub holds : Holds image.bytes settings.mask (bytes_of thumb mask_insts)
+    pub in_code :
+        all_below
+          (count_bytes (bytes_of thumb mask_insts))
+          (λ k. in_range image.code (settings.mask + k))
+        ≡ true
+    pub fits_main : thumb.link (at 21) < W.modulus thumb.word
+    pub even_main : at 21 % 2 ≡ 0
+    pub fits_panic : thumb.link (at 27) < W.modulus thumb.word
+    pub even_panic : at 27 % 2 ≡ 0
+
+  mod _ (readable writable : ℕ → Bool) (placed : Placed thumb listing image at settings) where
+    -- What a call of `mask_interrupts` from `under` needs of the eight bytes below it: the start
+    -- code's `Room`, and the routine's rights to read its link and write its answer.
+    pub record Lends (under : ℕ) : Type 0 where
+      pub room : Room thumb listing image at settings readable writable placed under
+      pub reads : (a : ℕ) → under - 8 ≤ a → a < under - 4 → readable a ≡ true
+      pub answer : (a : ℕ) → under - 4 ≤ a → a < under → writable a ≡ true
+
+    mod _ (start : ℕ) (Shielded : (top : ℕ) → Type 0) where
+      abbrev pub sp_of : Registers → ℕ
+      sp_of r = view thumb r sp
+
+      abbrev pub Thumbs : (Cpu Registers → Type 0) → Cpu Registers → Type 0
+      Thumbs =
+          Pr.Anyway (chip_of never_unmasks) start sp_of image (plain readable writable) Shielded
+
+      -- The start code's ops as Thumb, under interrupts.
+      lifts : E.Steps thumb listing image at settings readable writable placed start Shielded Thumbs
+      unfolding TS.program_counter RattleCoreMachine.Machine.program_counter
+      lifts Pre Post Goal pre_stays post_stays pre_shields post_shields once go now pre =
+          let (op, next, (listed, placed), allowed) = (once now pre).0 in
+          let goes : (cpu after : Cpu Registers)
+              → Pr.Clobbers TS.code_chip start sp_of now cpu
+              → Performs thumb next op cpu after
+              → Post after =
+            λ cpu after first performs.
+              (once cpu (pre_stays now cpu (as-machine first) pre)).1 after (op, next,
+                subst⁻¹
+                  (λ r.
+                    (listing (thumb.chip.program_counter r) ≡ some op)
+                    × At thumb image (thumb.chip.program_counter r) op next)
+                  first.same_registers (listed, placed),
+                performs) in
+          Pr.anyway-then (chip_of never_unmasks) start sp_of image (plain readable writable)
+            Shielded go
+            (wider-anyway calm-never-unmasks image (plain readable writable) start sp_of (
+              op-anyway start image readable writable Shielded now op next placed allowed
+                (pre_shields now pre)
+                (λ cpu after first performs. post_shields after (goes cpu after first performs))
+                λ cpu after left first performs last.
+                  Pr.arrives
+                    (post_stays after left (as-machine last) (goes cpu after first performs))))
+        where
+          as-machine : {before after : Cpu Registers}
+              → Pr.Clobbers TS.code_chip start sp_of before after
+              → Pr.Clobbers (machine thumb listing) start sp_of before after
+          as-machine it = record {
+            same_registers = it.same_registers;
+            same_bytes = it.same_bytes;
+            has_bytes = it.has_bytes;
+          }
+
+      abbrev pub Entering : (back under : ℕ) → Cpu Registers → Type 0
+      Entering = E.Entering thumb listing image at settings readable writable placed start
+
+      abbrev pub AtOp : (k top : ℕ) → Cpu Registers → Type 0
+      AtOp = E.AtOp thumb listing image at settings readable writable placed start
+
+      abbrev pub Called : Cpu Registers → Type 0
+      Called = E.Called thumb listing image at settings readable writable placed start
+
+      -- `sp` is `Shielded` from `under` down to where the call of `mask_interrupts` leaves it.
+      abbrev pub ShieldsCall : (under : ℕ) → Type 0
+      ShieldsCall under = (top : ℕ) → under - 8 ≤ top → top ≤ under → Shielded top
+
+      -- Back from `mask_interrupts` at `at back`, with interrupts masked.
+      abbrev pub Masked : (back top : ℕ) → Cpu Registers → Type 0
+      Masked back top c = AtOp back top c × (c.registers.primask ≡ true)
+
+      pub masks-anyway :
+          Masks
+          → (back under : ℕ) → thumb.link (at back) < W.modulus thumb.word
+          → at back % 2 ≡ 0
+          → Lends under
+          → ShieldsCall under
+          → (c : Cpu Registers) → Entering back under c
+          → Thumbs (Masked back (under - 4)) c
+      unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+          RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg RattleArmv8m.Plugin.code_address
+          W.wrap
+      masks-anyway masks back under fits even lends shields c m =
+          let room = lends.room in
+          let modulus : W.modulus thumb.word ≡ 4294967296 = thumb-modulus in
+          let sp0 : value c.registers T.sp ≡ under - 8 = m.1 ∙ omega only room.low in
+          let link : W.read c.bytes (under - 4 - word_bytes thumb.word) (word_bytes thumb.word)
+              ≡ thumb.link (at back) =
+            read-word thumb.word c.bytes _ _ m.2 ∙ mod-eq_of_lt fits in
+          let addr : under - 4 - word_bytes thumb.word ≡ under - 8 = omega only room.low in
+          let link8 : W.read c.bytes (under - 8) 4 ≡ thumb.link (at back) = rw addr at link in
+          let back_pc : W.read c.bytes (value c.registers T.sp) 4 / 2 * 2 ≡ at back =
+            rw (sp0, link8) (thumb.links_back (at back) even) in
+          let up0 : W.wrap word32 (under - 8 + 4) ≡ under - 4 =
+            mod-eq_of_lt (omega only (room.in_word, room.low, modulus)) ∙ omega only room.low in
+          let up : W.wrap word32 (value c.registers T.sp + 4) ≡ under - 4 = rw sp0 up0 in
+          Pr.anyway-map (chip_of never_unmasks) start sp_of image (plain readable writable) Shielded
+            (λ c2 done. ((done.0 ∙ back_pc, done.1 ∙ up), done.2))
+            (mask-returns image start readable writable Shielded c (rw m.0 masks.holds)
+              (rw m.0 masks.in_code) (rw sp0 (omega only (room.in_word, room.low, modulus)))
+              (rw sp0 (
+                all_below_of_forall 4 (λ i. readable (under - 8 + i))
+                  λ i l. lends.reads _ omega (omega only (l, room.low))))
+              (rw sp0 (
+                all_below_of_forall 4 (λ i. writable (under - 8 + 4 + i))
+                  λ i l. lends.answer _ (omega only room.low) (omega only (l, room.low))))
+              (shields _ (omega sp0) (omega sp0))
+              (shields _ (omega sp0) (omega only (sp0, room.low))))
+
+      -- ## The two ends
+
+      -- Once `main` has returned, at `at 19` with `sp` at the stack's top.
+      pub main-masks :
+          Masks
+          → Lends settings.stack_top
+          → ShieldsCall settings.stack_top
+          → (c : Cpu Registers) → AtOp 19 settings.stack_top c
+          → Thumbs (Masked 21 (settings.stack_top - 4)) c
+      main-masks masks lends shields =
+          E.to-mask thumb listing image at settings readable writable placed start Shielded Thumbs
+            lifts lends.room (λ top above under. shields top (omega above) under)
+            (masks-anyway masks 21 settings.stack_top masks.fits_main masks.even_main lends shields)
+
+      -- From the panic routine's first instruction, with room below `sp`.
+      pub panic-masks :
+          Masks
+          → (c : Cpu Registers) → c.registers.pc ≡ at 25
+          → Lends (view thumb c.registers sp)
+          → ShieldsCall (view thumb c.registers sp)
+          → Thumbs (Masked 27 (view thumb c.registers sp - 4)) c
+      unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+      panic-masks masks c here lends shields =
+          E.panics thumb listing image at settings readable writable placed start Shielded Thumbs
+            lifts (view thumb c.registers sp) lends.room (λ top above under. shields top (omega above) under)
+            (masks-anyway masks 27 (view thumb c.registers sp) masks.fits_panic masks.even_panic
+              lends shields)
+            c (here, refl)
+
+      pub main-calls :
+          Fits thumb settings
+          → WritesSlot thumb settings writable
+          → 4 ≤ settings.stack_top
+          → ((top : ℕ) → Shielded top)
+          → (c : Cpu Registers) → AtOp 21 (settings.stack_top - 4) c
+          → Thumbs Called c
+      main-calls fits slot four shield =
+          E.mask-done thumb listing image at settings readable writable placed start Shielded Thumbs
+            lifts fits slot four shield λ c called. Pr.arrives called
+
+      pub panic-calls :
+          Fits thumb settings
+          → WritesSlot thumb settings writable
+          → ((top : ℕ) → Shielded top)
+          → (top : ℕ) (c : Cpu Registers) → AtOp 27 top c
+          → Thumbs Called c
+      panic-calls fits slot shield top c here =
+          E.panic-masked thumb listing image at settings readable writable placed start Shielded
+            Thumbs lifts fits slot shield (λ c called. Pr.arrives called) c here.0

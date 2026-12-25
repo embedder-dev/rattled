@@ -1,0 +1,440 @@
+-- Making and freeing stack blocks, and with that, every plain operation of the innermost context.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
+from RattleBaremetalHandlers.Sharing.Accesses use
+    LocalOutcome, SharedAfter, access_made, followed, local_outcome, memory_is_defined,
+    no_other_block, on_expose, on_find_static, on_load, on_store, own_range, present,
+    seen_is_current, spans_in_picture
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals, effect_of, shared_after
+from RattleBaremetalHandlers.Sharing.Changes use core_born, core_freed
+from RattleBaremetalHandlers.Sharing.Effect use inside_itself, is_born, is_freed, lies_wider
+from RattleBaremetalHandlers.Sharing.Pictured use
+    IsKnown, Twins, innermost_view, plain_at, present_accessed
+from RattleBaremetalHandlers.Sharing.Recorded use with_history
+from RattleBaremetalHandlers.Sharing.Replaced use unknown_has
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, Present, Shared, is_dead_for, on_stack
+from RattleFunction.Agreement use has_byte, is_own, is_private, is_real, lies_on
+from RattleFunction.Operations use IsLocal, MayFollow, perform_local_on
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test, unknown_block
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.MemoryOp use
+    MemoryOp, allocate_stack, expose, find_static, free_stack, load, store
+from RattleLanguage.Options use all, any, repeat
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Pointer, Provenance, uninit
+from RattleMachine.History use Access, History, record_access
+from RattleMachine.World use World, perform_plain
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, ThreadId, has_address, is_clear_of, is_stack, new_block,
+    perform_memory, pointer_into, stack
+from RattleMemory.Result use Result, assume, done, impossible, require, undefined, ◌>>=◌
+from RattleThreads.Proofs.Landing.Facts use both_true, one_true
+from RattleThreads.Proofs.Sharing.Blocks use
+    Replaces, append_length, append_replaces, block_at, block_cases, block_found_at, block_padded,
+    block_past, set_length, set_replaces, view_shape, which_has
+from RattleThreads.Proofs.Sharing.Lookup use Spans, access_cases, access_is, spans_has
+from native.Bool use all_below_of_forall, eqb, ltb, of_all_below
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all_blocks : (test : Block → Bool) (memory : Memory)
+    → ((id : BlockId) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
+    → all test memory ≡ true
+all_blocks _ [] _ = refl
+all_blocks test (first ∷ rest) each =
+    ap₂ ◌&&◌ (each 0 first refl) (all_blocks test rest λ id. each (suc id))
+
+each_block : (test : Block → Bool) (memory : Memory)
+    → all test memory ≡ true
+    → (id : BlockId) (block : Block) → get_elem? memory id ≡ some block
+    → test block ≡ true
+each_block _ [] _ _ block found = absurd (none-ne-some block found)
+each_block test (first ∷ _) passes zero block found =
+    ap test (sym (some-injective first block found)) ∙ (both_true (test first) _ passes).0
+each_block test (first ∷ rest) passes (suc id) block found =
+    each_block test rest (both_true (test first) _ passes).1 id block found
+
+repeat_length : (count : ℕ) (block : Block) → length (repeat count block) ≡ count
+repeat_length zero _ = refl
+repeat_length (suc count) block = ap suc (repeat_length count block)
+
+abbrev if_assumed : (a b c : Bool) → Pointer × Memory → Result (Pointer × Memory)
+if_assumed a b c result = assume a >>= λ _. assume b >>= λ _. assume c >>= λ _. done result
+
+all_assumed : (a b c : Bool) (result : Pointer × Memory)
+    → ¬ (if_assumed a b c result ≡ impossible)
+    → (a ≡ true) × (b ≡ true) × (c ≡ true)
+all_assumed true true true _ _ = (refl, refl, refl)
+all_assumed true true false _ possible = absurd (possible refl)
+all_assumed true false _ _ possible = absurd (possible refl)
+all_assumed false _ _ _ possible = absurd (possible refl)
+
+abbrev IsClearOf : Range → Block → Type 0
+IsClearOf part old =
+    (address : ℕ) → in_range part address ≡ true → ¬ (has_address old address ≡ true)
+
+found_clear : (part : Range) (old : Block) → is_clear_of part old ≡ true → IsClearOf part old
+found_clear part old passes address is_in has =
+    let overlaps : old.live && overlap old.addresses part ≡ true = grind_qf only (is_in, has) in
+    let same : part.start + (address - part.start) ≡ address = grind_qf only is_in in
+    false≢true (
+      sym (ap not (ap (has_address old) same ∙ has))
+      ∙ of_all_below part.size (λ i. not (has_address old (part.start + i)))
+          (rw (overlaps, is_clear_of) at passes) (address - part.start) (grind_qf only is_in))
+
+tests_clear : (part : Range) (old : Block) → IsClearOf part old → is_clear_of part old ≡ true
+tests_clear part old clear =
+    by_test (old.live && overlap old.addresses part)
+      (λ overlaps. rw overlaps (
+        all_below_of_forall part.size (λ i. not (has_address old (part.start + i)))
+          λ i less.
+            by_test (has_address old (part.start + i))
+              (λ has. absurd (clear (part.start + i) (grind_qf only less) has)) (ap not)))
+      λ apart. rw apart
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) {g : Global}
+    {locals : Locals target setting Describes} {me : ThreadId} {own : Local}
+    (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+    (world : World) (same_memory : world.memory ≡ g.memory)
+    (same_history : world.history ≡ g.known.history) where
+  abbrev inner : Setting
+  inner = on_stack setting own.stack
+
+  abbrev mine : Present target setting Describes g me own
+  mine = present target setting Describes shared is_own_local
+
+  abbrev After : Memory → History → Memory → List Access → Type 0
+  After = SharedAfter target setting Describes {g = g} {locals = locals} {me = me} {own = own}
+
+  abbrev Outcome : (o : MemoryOp) → MemoryChoice o → Type 0
+  Outcome =
+      LocalOutcome target setting Describes {g = g} {locals = locals} {me = me} {own = own} world
+
+  mod _ (part : Range) (lies : lies_on own.stack part ≡ true)
+      (clear : (block : BlockId) → IsClearOf part (block_at own.memory block)) where
+    -- The picture has every block on the context's stack.
+    really_clear : (block : BlockId) → IsClearOf part (block_at g.memory block)
+    really_clear block address is_in has =
+        let actual = block_at g.memory block in
+        let is_mine =
+          (mine.really_formed.fine block).is_owned address has (grind_qf only (is_in, lies)) in
+        let live : actual.live ≡ true = grind_qf only has in
+        let same =
+          (view_shape inner actual _
+            (sym (innermost_view target setting Describes g own mine shared.is_innermost block))
+            (ap₂ ◌&&◌ live is_mine)).0 in
+        clear block address is_in (
+          (λ i.
+            has_address
+              (record actual {
+                addresses = same.addresses i;
+                live = same.live i;
+                holes = same.holes i;
+              })
+              address)
+          ∙ has)
+
+    shared_allocated : (history : History) (picture : Memory)
+        → let block = length g.memory in
+          let new = new_block stack part λ _. uninit in
+          record_access me (plain_at block part true) g.known.history ≡ done history
+          → Replaces own.memory block new picture
+          → length picture ≤ suc block
+          → After (g.memory ++ [ new ]) history picture (plain_at block part true ∷ own.touched)
+    shared_allocated history picture went in_picture short =
+        let block = length g.memory in
+        let new = new_block stack part λ _. uninit in
+        let was_unknown = block_past g.memory block omega in
+        let in_memory = append_replaces g.memory new in
+        let noted =
+          own_range target setting Describes shared is_own_local block part true history went
+            λ _ _ _ i. (was_unknown i).writable in
+        let middle : Global = record g {
+          known = with_history g.known history;
+          held = noted.held;
+        } in
+        let on_it : (address : ℕ)
+            → has_byte address new ≡ true
+            → in_range own.stack address ≡ true =
+          λ address has. grind_qf only (has, lies) in
+        let unused : (other : BlockId) (address : ℕ)
+            → in_range part address ≡ true
+            → ¬ (has_byte address (block_at own.memory other) ≡ true) =
+          λ other address is_in has.
+            clear other address is_in (both_true (is_real (block_at own.memory other)) _ has).1 in
+        let private : (address : ℕ)
+            → has_byte address new ≡ true
+            → is_private inner own.memory address ≡ true =
+          λ address has. ap₂ ◌&&◌ (on_it address has) (
+            by_test (any (has_byte address) own.memory)
+              (λ used.
+                let found = which_has own.memory address used in
+                absurd (unused found.0 address (grind_qf only has) found.1))
+              (ap not)) in
+        let known : (address : ℕ)
+            → has_byte address new ≡ true
+            → IsKnown target setting Describes g own address =
+          λ address has.
+            by_test (is_dead_for target setting Describes g own address) inl
+              λ alive. inr (sym (mine.same_private address (private address has) alive)) in
+        let twins : Twins target setting Describes g own block (in_range part) true new new =
+          record {
+            place = record {
+              kind = refl;
+              addresses = refl;
+              writable = refl;
+              live = λ it. it;
+              holes = λ _ it. it;
+            };
+            view = refl;
+            visible = one_true (is_real new) _ (inr lies);
+            fits = inr (lies, refl,
+                λ address has.
+                  (on_it address has, λ other. unused other address (grind_qf only has)));
+            freed = λ address has.
+                absurd (unknown_has _ address (block_past own.memory block mine.shorter) has);
+            alone = λ other address is_in has. absurd (unused other address is_in has);
+            within = λ address _ has. (has, refl, known address has, inl refl);
+            beyond = λ _ is_out has. absurd (grind_qf only (is_out, has));
+          } in
+        let effect =
+          effect_of target setting Describes noted mine.has_stack in_memory
+            (is_born was_unknown lies)
+            (λ address has. absurd (unknown_has _ address was_unknown has))
+            λ outer inside_outer _. inr (lies_wider own.stack outer part inside_outer lies, refl,
+              λ address has. (grind_qf only (on_it address has, inside_outer),
+                λ other also.
+                  really_clear other address (grind_qf only has)
+                    (both_true (is_real (block_at g.memory other)) _ also).1)) in
+        (noted.held,
+          shared_after target setting Describes shared is_own_local
+            (core_born target setting Describes {g = middle} noted.core me in_memory omega
+              (λ address has. noted.wrote address refl (grind_qf only has)) refl)
+            effect
+            (present_accessed target setting Describes g own mine shared.is_innermost twins
+              noted.accessed in_picture in_memory noted.held noted.has_held
+              (omega only (short, append_length g.memory [ new ]))
+              (effect.forms own.stack (inside_itself own.stack) mine.laid_out mine.really_formed)),
+          effect.blocks)
+
+  on_allocate : (size align start : ℕ)
+      → lies_on own.stack (range start size) ≡ true
+      → ((skipped : ℕ)
+          → ¬ (
+              perform_local_on target own.memory (allocate_stack size align) start skipped
+              ≡ impossible))
+      → ¬ (perform_plain target me (allocate_stack size align) start world ≡ undefined)
+      → Outcome (allocate_stack size align) start
+  on_allocate size align start lies possible defined =
+      let o : MemoryOp = allocate_stack size align in
+      let part = range start size in
+      let new = new_block stack part λ _. uninit in
+      let skipped = length g.memory - length own.memory in
+      let padded = own.memory ++ repeat skipped unknown_block in
+      let same_length : length padded ≡ length g.memory =
+        omega (append_length own.memory (repeat skipped unknown_block),
+          repeat_length skipped unknown_block, mine.shorter) in
+      let tests =
+        all_assumed (ltb 0 start && eqb (start % align) 0)
+          (ltb (end_of part) (address_space target)) (all (is_clear_of part) padded)
+          (pointer_into (length padded) start, padded ++ [ new ]) (possible skipped) in
+      let allocates : (memory : Memory)
+          → all (is_clear_of part) memory ≡ true
+          → perform_memory target o start memory
+            ≡ done (pointer_into (length memory) start, memory ++ [ new ]) =
+        λ memory is_clear i.
+          if_assumed (tests.0 i) (tests.1 i) (is_clear i)
+            (pointer_into (length memory) start, memory ++ [ new ]) in
+      let clear : (block : BlockId) → IsClearOf part (block_at own.memory block) = λ block.
+        found_clear part (block_at own.memory block) (
+          sym (ap (is_clear_of part) (block_padded own.memory skipped block))
+          ∙ elim (block_cases padded block) [
+            | inl (found, _) ↦ each_block (is_clear_of part) padded tests.2 block _ found
+            | inr (_, unknown, _) ↦ ap (is_clear_of part) unknown
+          ]) in
+      local_outcome target setting Describes {g = g} {locals = locals} {me = me} {own = own} world
+        same_memory same_history o start defined skipped (pointer_into (length g.memory) start)
+        (g.memory ++ [ new ]) (padded ++ [ new ])
+        (allocates g.memory (
+          all_blocks (is_clear_of part) g.memory λ block _ found.
+            sym (ap (is_clear_of part) (block_found_at g.memory block found))
+            ∙ tests_clear part (block_at g.memory block) (really_clear part lies clear block)))
+        (allocates padded tests.2 ∙ λ i.
+          done (pointer_into (same_length i) start, padded ++ [ new ]))
+        (some (plain_at (length g.memory) part true)) refl
+        λ history went.
+          shared_allocated part lies clear history (padded ++ [ new ]) went
+            (subst (λ block. Replaces own.memory block new (padded ++ [ new ])) same_length
+              (record {
+                at = λ other. elim ((append_replaces padded new).at other) [
+                  | inl here ↦ inl here
+                  | inr (differs, is_old) ↦
+                      inr (differs, is_old ∙ block_padded own.memory skipped other)
+                ];
+                grows = omega (append_length padded [ new ],
+                    append_length own.memory (repeat skipped unknown_block));
+              }))
+            (omega (same_length, append_length padded [ new ]))
+
+  on_free : (pointer : Pointer) (size : ℕ)
+      → MayFollow inner own.memory pointer
+      → lies_on own.stack (range pointer.address size) ≡ true
+      → ¬ (perform_plain target me (free_stack pointer size) tt world ≡ undefined)
+      → Outcome (free_stack pointer size) tt
+  on_free pointer size follows lies defined =
+      let o : MemoryOp = free_stack pointer size in
+      let not_undefined : ¬ (perform_memory target o tt g.memory ≡ undefined) =
+        subst (λ it. ¬ (perform_memory target o tt it ≡ undefined)) same_memory
+          (memory_is_defined target me o tt world defined) in
+      elim (access_cases g.memory pointer size) [
+        | inr never ↦ absurd (not_undefined (rw never))
+        | inl (block, has_block, spans) ↦
+            let part = range pointer.address size in
+            let seen = block_at own.memory block in
+            let actual = block_at g.memory block in
+            let is_whole : Block → Bool = λ it. eqb size it.addresses.size && is_stack it.kind in
+            let freed : Memory → Memory =
+              λ memory. set memory block (record (block_at memory block) { live = false }) in
+            let frees : (memory : Memory)
+                → Spans memory pointer size block
+                → (test : Bool) → is_whole (block_at memory block) ≡ test
+                → perform_memory target o tt memory
+                  ≡ (require test >>= (λ _. done (freed memory)) >>= λ after. done (tt, after)) =
+              λ memory inside _ known.
+                let checked : perform_memory target o tt memory ≡ (
+                    require (is_whole (block_at memory block))
+                    >>= (λ _. done (freed memory))
+                    >>= λ after. done (tt, after)) =
+                  rw (access_is memory pointer size block has_block inside).0 in
+                checked ∙ λ i.
+                require (known i) >>= (λ _. done (freed memory)) >>= λ after. done (tt, after) in
+            by_test (is_whole actual)
+              (λ whole_block.
+                let parts =
+                  both_true (eqb size actual.addresses.size) (is_stack actual.kind) whole_block in
+                let visible =
+                  followed target setting Describes shared is_own_local world same_memory
+                    same_history pointer size follows block has_block in
+                let place = mine.places block visible in
+                let in_picture =
+                  spans_in_picture target setting Describes shared is_own_local block visible
+                    pointer size spans in
+                let lies_there : lies_on own.stack actual.addresses ≡ true =
+                  grind_qf only (spans.0, lies, parts.0) in
+                let is_mine : is_own inner actual ≡ true = ap₂ ◌&&◌ parts.1 lies_there in
+                let is_there = spans_has g.memory pointer size block spans in
+                let covered : (address : ℕ)
+                    → in_range actual.addresses address ≡ true
+                    → in_range part address ≡ true =
+                  λ _ is_in. grind_qf only (is_in, spans.0, parts.0) in
+                let writable = (mine.really_formed.fine block).on_stack_is_writable parts.1 in
+                let in_memory =
+                  set_replaces g.memory block (record actual { live = false })
+                    (access_is g.memory pointer size block has_block spans).1 in
+                local_outcome target setting Describes {g = g} {locals = locals} {me = me}
+                  {own = own} world same_memory same_history o tt defined 0 tt (freed g.memory)
+                  (freed own.memory) (frees _ spans true whole_block)
+                  (frees _ in_picture true (
+                    sym (λ i.
+                      is_whole (record seen { kind = place.kind i; addresses = place.addresses i }))
+                    ∙ whole_block))
+                  _
+                  (access_made target setting Describes shared is_own_local world same_memory
+                    same_history pointer size follows true block has_block)
+                  λ history went.
+                    let noted =
+                      own_range target setting Describes shared is_own_local block part true history
+                        went λ _ _ _. writable in
+                    let middle : Global = record g {
+                      known = with_history g.known history;
+                      held = noted.held;
+                    } in
+                    let twins : Twins target setting Describes g own block (in_range part) true
+                        (record seen { live = false }) (record actual { live = false }) =
+                      record {
+                        place = record {
+                          kind = place.kind;
+                          addresses = place.addresses;
+                          writable = place.writable;
+                          live = λ it. it;
+                          holes = place.holes;
+                        };
+                        view = refl;
+                        visible = visible;
+                        fits =
+                            inr
+                              (sym (λ i. is_own inner (record seen {
+                                kind = place.kind i;
+                                addresses = place.addresses i;
+                              }))
+                                  ∙ is_mine,
+                                sym place.writable ∙ writable,
+                                λ _ never. absurd (grind_qf only never));
+                        freed = λ address has.
+                            let is_in = covered address (grind_qf only (has, place.addresses)) in
+                            inr
+                              (seen_is_current target setting Describes shared is_own_local block
+                                visible address (is_there address is_in) has
+                                (noted.accessed.has_seen address is_in)).1.1;
+                        alone = λ other address is_in.
+                            no_other_block target setting Describes shared is_own_local block
+                              visible other address (is_there address is_in);
+                        within = λ _ _ never. absurd (grind_qf only never);
+                        beyond = λ _ _ never. absurd (grind_qf only never);
+                      } in
+                    let effect =
+                      effect_of target setting Describes noted mine.has_stack in_memory
+                        (is_freed refl is_mine)
+                        (λ address has. inr (writable, refl, covered address (grind_qf only has)))
+                        λ outer inside_outer _.
+                          inr
+                            (ap₂ ◌&&◌ parts.1 (
+                                lies_wider own.stack outer actual.addresses inside_outer
+                                  lies_there),
+                              writable, λ _ never. absurd (grind_qf only never)) in
+                    (noted.held,
+                      shared_after target setting Describes shared is_own_local
+                        (core_freed target setting Describes {g = middle} noted.core me in_memory
+                          refl)
+                        effect
+                        (present_accessed target setting Describes g own mine shared.is_innermost
+                          twins noted.accessed
+                          (set_replaces own.memory block _
+                            (access_is own.memory pointer size block has_block in_picture).1)
+                          in_memory noted.held noted.has_held
+                          (omega (set_length own.memory block (record seen { live = false }),
+                            mine.shorter, in_memory.grows))
+                          (effect.forms own.stack (inside_itself own.stack) mine.laid_out
+                            mine.really_formed)),
+                      effect.blocks))
+              λ partial. absurd (not_undefined (frees _ spans false partial))
+      ]
+
+  -- A context's own plain operation keeps the invariant, unless MIR is at fault.
+  pub on_local : (o : MemoryOp) (choice : MemoryChoice o)
+      → IsLocal inner own.memory o choice
+      → ((skipped : ℕ) → ¬ (perform_local_on target own.memory o choice skipped ≡ impossible))
+      → ¬ (perform_plain target me o choice world ≡ undefined)
+      → Outcome o choice
+  on_local (load pointer size align) _ follows _ defined =
+      on_load target setting Describes shared is_own_local world same_memory same_history pointer
+        size follows align defined
+  on_local (store pointer size align bytes) _ follows _ defined =
+      on_store target setting Describes shared is_own_local world same_memory same_history pointer
+        size follows align bytes defined
+  on_local (allocate_stack size align) start lies possible defined =
+      on_allocate size align start lies possible defined
+  on_local (free_stack pointer size) _ is_local _ defined =
+      on_free pointer size is_local.0 is_local.1 defined
+  on_local (expose pointer) _ is_shared _ _ =
+      on_expose target setting Describes shared is_own_local world same_memory same_history pointer
+        is_shared
+  on_local (find_static item) _ _ _ defined =
+      on_find_static target setting Describes shared is_own_local world same_memory same_history
+        item defined
+  on_local _ _ never _ _ = absurd never

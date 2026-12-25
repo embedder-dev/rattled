@@ -1,0 +1,324 @@
+-- The drivers' device events on WS3's STM32H5 (revision X), from a power-on reset, computed. Each list is
+-- what the drivers' io contracts give for the values that the chip's registers read as.
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bits use bit_not
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+from Stm32h5Lean.Init.Data.Nat.Bitwise.Basic use Nat-bitwise-nat
+from Stm32h5Lean.Stm32h5.Config use Revision, Revision-x-con, Revision-z-con
+use ChipBridge.H5.{h5}
+from RattleBaremetal.Device use DeviceEvent, device_output, device_read, device_tick, device_write, follows
+from RattleBaremetal.Machine use of_machine
+
+-- As the drivers' specs and the generated writers compute it.
+abbrev with_field : ℕ → ℕ → ℕ → ℕ → ℕ
+with_field value lsb width x = bit_or (bit_and value (bit_not 32 ((2 ^ width - 1) * 2 ^ lsb))) (x * 2 ^ lsb)
+
+-- Whether the chip allows these events, in this order, from reset.
+abbrev allowed : List DeviceEvent → Bool
+allowed events = follows (of_machine (h5 Revision-x-con)).allows events
+
+-- The same on another revision.
+abbrev allowed-on : Revision → List DeviceEvent → Bool
+allowed-on rev events = follows (of_machine (h5 rev)).allows events
+
+-- rcc::enable_ahb2 0 reads AHB2ENR (0x44020C8C) at its reset value, 0xC000_0000, and sets GPIOAEN. Then
+-- gpio::set_mode GPIOA 5 Output reads MODER (0x42020000) at its reset value, 0xABFF_FFFF, and writes mode 1
+-- for pin 5; gpio::set_high GPIOA 5 writes 2 ^ 5 to BSRR (0x42020018). ODR (0x42020014) then reads 0x20.
+pa5_high : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 0 1 1),
+    device_read 1107427328 4 2885681151,
+    device_write 1107427328 4 (with_field 2885681151 (2 * 5) 2 1),
+    device_write 1107427352 4 (2 ^ 5),
+    device_read 1107427348 4 32 ] ≡ true
+unfolding Nat-bitwise-nat
+pa5_high = refl
+
+pa5_still_low : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 0 1 1),
+    device_read 1107427328 4 2885681151,
+    device_write 1107427328 4 (with_field 2885681151 (2 * 5) 2 1),
+    device_write 1107427352 4 (2 ^ 5),
+    device_read 1107427348 4 0 ] ≡ false
+unfolding Nat-bitwise-nat
+pa5_still_low = refl
+
+-- gpio::set_low GPIOA 5 after that writes 2 ^ (16 + 5) to BSRR, and ODR reads 0 again.
+pa5_low_again : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 0 1 1),
+    device_write 1107427352 4 (2 ^ 5),
+    device_write 1107427352 4 (2 ^ (16 + 5)),
+    device_read 1107427348 4 0 ] ≡ true
+unfolding Nat-bitwise-nat
+pa5_low_again = refl
+
+-- Without rcc::enable_ahb2 first, set_mode's read of MODER gets no answer.
+pa5_unclocked : allowed [ device_read 1107427328 4 2885681151 ] ≡ false
+unfolding Nat-bitwise-nat
+pa5_unclocked = refl
+
+-- rcc::enable_apb1l 17 reads APB1LENR (0x44020C9C) at 0 and sets USART2EN. usart::start USART2 278 (32 MHz
+-- over 115200 baud) writes BRR (0x4000440C), then CR1 (0x40004400).
+usart2_started : allowed [
+    device_read 1140984988 4 0,
+    device_write 1140984988 4 (with_field 0 17 1 1),
+    device_write 1073759244 4 278,
+    device_write 1073759232 4 13 ] ≡ true
+unfolding Nat-bitwise-nat
+usart2_started = refl
+
+usart2_unclocked : allowed [ device_write 1073759244 4 278 ] ≡ false
+unfolding Nat-bitwise-nat
+usart2_unclocked = refl
+
+-- usart::can_send then reads ISR (0x4000441C) as 0xC0: TXE (bit 7) and TC, so it gives true.
+usart2_can_send : allowed [
+    device_read 1140984988 4 0,
+    device_write 1140984988 4 (with_field 0 17 1 1),
+    device_write 1073759244 4 278,
+    device_write 1073759232 4 13,
+    device_read 1073759260 4 192 ] ≡ true
+unfolding Nat-bitwise-nat
+usart2_can_send = refl
+
+
+-- The ADC's own steps are `device_tick` events, which the chip may take between any two of the program's.
+
+-- rcc::enable_ahb2 10 (ADC12EN), then adc::power_up ADC1 (0x42028000): CR (0x42028008) resets to 0x2000_0000,
+-- in deep power-down. Then adc::calibrate: one poll still sees ADCAL, the ADC finishes, and the next sees it
+-- clear. adc::turn_on then clears ADRDY in ISR (0x42028000), sets ADEN, and polls until the ADC is ready.
+adc1_on : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 10 1 1),
+    device_read 1107460104 4 536870912,
+    device_write 1107460104 4 (with_field 536870912 29 1 0),
+    device_read 1107460104 4 0,
+    device_write 1107460104 4 (with_field 0 28 1 1),
+    device_read 1107460104 4 268435456,
+    device_write 1107460104 4 (with_field 268435456 31 1 1),
+    device_read 1107460104 4 2415919104,
+    device_tick,
+    device_read 1107460104 4 268435456,
+    device_write 1107460096 4 1,
+    device_read 1107460104 4 268435456,
+    device_write 1107460104 4 (with_field 268435456 0 1 1),
+    device_read 1107460096 4 0,
+    device_tick,
+    device_read 1107460096 4 1 ] ≡ true
+unfolding Nat-bitwise-nat
+adc1_on = refl
+
+-- Without the tick, calibration hasn't ended, so a poll can't see ADCAL clear yet.
+adc1_still_calibrating : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 10 1 1),
+    device_read 1107460104 4 536870912,
+    device_write 1107460104 4 (with_field 536870912 29 1 0),
+    device_read 1107460104 4 0,
+    device_write 1107460104 4 (with_field 0 28 1 1),
+    device_read 1107460104 4 268435456,
+    device_write 1107460104 4 (with_field 268435456 31 1 1),
+    device_read 1107460104 4 268435456 ] ≡ false
+unfolding Nat-bitwise-nat
+adc1_still_calibrating = refl
+
+-- Then adc::convert: start sets ADSTART, a poll of ISR sees only ADRDY, the ADC converts channel 0 (SQR1 at
+-- reset), and the next poll sees EOSMP, EOC and EOS; DR (0x42028040) has channel 0's code, 0 until an input
+-- event brings another.
+adc1_converts : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 10 1 1),
+    device_read 1107460104 4 536870912,
+    device_write 1107460104 4 (with_field 536870912 29 1 0),
+    device_read 1107460104 4 0,
+    device_write 1107460104 4 (with_field 0 28 1 1),
+    device_read 1107460104 4 268435456,
+    device_write 1107460104 4 (with_field 268435456 31 1 1),
+    device_read 1107460104 4 2415919104,
+    device_tick,
+    device_read 1107460104 4 268435456,
+    device_write 1107460096 4 1,
+    device_read 1107460104 4 268435456,
+    device_write 1107460104 4 (with_field 268435456 0 1 1),
+    device_read 1107460096 4 0,
+    device_tick,
+    device_read 1107460096 4 1,
+    device_read 1107460104 4 268435457,
+    device_write 1107460104 4 (with_field 268435457 2 1 1),
+    device_read 1107460096 4 1,
+    device_tick,
+    device_read 1107460096 4 15,
+    device_read 1107460160 4 0 ] ≡ true
+unfolding Nat-bitwise-nat
+adc1_converts = refl
+
+
+-- usart::write_byte USART2 0x41 after start: its first poll of ISR sees TXE, then it writes TDR (0x40004428).
+usart2_writes : allowed [
+    device_read 1140984988 4 0,
+    device_write 1140984988 4 (with_field 0 17 1 1),
+    device_write 1073759244 4 278,
+    device_write 1073759232 4 13,
+    device_read 1073759260 4 192,
+    device_write 1073759272 4 65 ] ≡ true
+unfolding Nat-bitwise-nat
+usart2_writes = refl
+
+
+-- clock::boost from reset: FLASH_ACR (0x40022000) gets 5 wait states and WRHIGHFREQ 2, then PWR_VOSCR
+-- (0x44020810) selects VOS0 straight from VOS3. PWR_VOSSR (0x44020814) reads ACTVOS 3 but not VOSRDY until VCORE
+-- gets there, in a step of the chip's own. PLL1CFGR (0x44020C28) and PLL1DIVR (0x44020C34) set PLL1 to 250 MHz
+-- from the 32 MHz HSI; RCC_CR (0x44020C00), 0x2B at reset, gets PLL1ON, and PLL1RDY follows once PLL1 locks.
+-- Then CFGR1 (0x44020C1C) selects PLL1, and SWS follows once the switch is done.
+abbrev boost-events : List DeviceEvent
+boost-events = [
+    device_write 1073881088 4 37,
+    device_write 1140983824 4 48,
+    device_read 1140983828 4 49152,
+    device_tick,
+    device_read 1140983828 4 57352,
+    device_write 1140984872 4 67593,
+    device_write 1140984884 4 16843388,
+    device_read 1140984832 4 43,
+    device_write 1140984832 4 (with_field 43 24 1 1),
+    device_read 1140984832 4 16777259,
+    device_tick,
+    device_read 1140984832 4 50331691,
+    device_read 1140984860 4 0,
+    device_write 1140984860 4 (with_field 0 0 2 3),
+    device_read 1140984860 4 3,
+    device_tick,
+    device_read 1140984860 4 27 ]
+
+clock_boosted : allowed boost-events ≡ true
+unfolding Nat-bitwise-nat
+clock_boosted = refl
+
+-- Revision Z has ES0565 2.2.18, but these events read no flash, so the chip allows them there too. Fetching
+-- this code from flash between the VOSCR write and VCORE's step is what the erratum forbids.
+clock_boosted_z : allowed-on Revision-z-con boost-events ≡ true
+unfolding Nat-bitwise-nat
+clock_boosted_z = refl
+
+-- Switching to PLL1's 250 MHz while VCORE is still in VOS3, whose limit is 100 MHz: the switch is done, but the
+-- chip's next step is refused. With VOS0 first, as boost does, it goes on.
+clock_too_fast : allowed [
+    device_write 1140984872 4 67593,
+    device_write 1140984884 4 16843388,
+    device_read 1140984832 4 43,
+    device_write 1140984832 4 (with_field 43 24 1 1),
+    device_tick,
+    device_read 1140984832 4 50331691,
+    device_read 1140984860 4 0,
+    device_write 1140984860 4 (with_field 0 0 2 3),
+    device_tick,
+    device_read 1140984860 4 27,
+    device_tick ] ≡ false
+unfolding Nat-bitwise-nat
+clock_too_fast = refl
+
+clock_fast_enough : allowed (boost-events ++ [ device_tick ]) ≡ true
+unfolding Nat-bitwise-nat
+clock_fast_enough = refl
+
+
+
+-- TIM1's outputs are events of the chip's own, which the trace takes as `device_output` codes (`Stm32h5.Trace`):
+-- channel 1 driving `o` is `ch1 o`, with 0 for released and 3 + 4 × (high + 2^17 × period) for a PWM wave.
+abbrev ch1 : ℕ → ℕ
+ch1 o = 3 + 8 * (1 + 256 * o)
+
+abbrev pwm : ℕ → ℕ → ℕ
+pwm high period = ch1 (3 + 4 * (high + 2 ^ 17 * period))
+
+-- The showcase's PWM: rcc::enable_ahb2 4 (GPIOEEN) and rcc::enable_apb2 11 (TIM1EN), both registers read at
+-- their reset values. gpio::set_alternate GPIOE 9 1 reads AFRH (0x42021024) as 0 and gives PE9 AF1, then reads
+-- MODER (0x42021000) as 0xFFFF_FFFF, all analog, and puts PE9 in alternate mode. TIM1's channel 1 then reaches
+-- PE9, released. tim1::start_pwm 0 1599 800 writes PSC, ARR, CCR1 (0x40012C28, 2C, 34), CCMR1 (18) with PWM
+-- mode 1, EGR (14) with UG, SR (10) clearing UIF, and CR1 (00) with ARPE and CEN; tim1::output_on writes BDTR (44)
+-- with MOE and CCER (20) with CC1E. PE9 then shows a wave high for 800 counts of every 1600: 20 kHz from the
+-- 32 MHz reset clock, at 50 %.
+abbrev pwm-setup : List DeviceEvent
+pwm-setup = [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 4 1 1),
+    device_read 1140984996 4 0,
+    device_write 1140984996 4 (with_field 0 11 1 1),
+    device_read 1107431460 4 0,
+    device_write 1107431460 4 (with_field 0 (4 * (9 % 8)) 4 1),
+    device_read 1107431424 4 4294967295,
+    device_write 1107431424 4 (with_field 4294967295 (2 * 9) 2 2),
+    device_write 1073818664 4 0,
+    device_write 1073818668 4 1599,
+    device_write 1073818676 4 800,
+    device_write 1073818648 4 104,
+    device_write 1073818644 4 1,
+    device_write 1073818640 4 4294967294,
+    device_write 1073818624 4 129,
+    device_write 1073818692 4 32768,
+    device_write 1073818656 4 1 ]
+
+abbrev pwm-on : List DeviceEvent
+pwm-on = pwm-setup ++ [ device_output (ch1 0), device_output (pwm 800 1600) ]
+
+tim1_pwm_on : allowed pwm-on ≡ true
+unfolding Nat-bitwise-nat
+tim1_pwm_on = refl
+
+tim1_pwm_not_other : allowed (pwm-setup ++ [ device_output (ch1 0), device_output (pwm 400 1600) ]) ≡ false
+unfolding Nat-bitwise-nat
+tim1_pwm_not_other = refl
+
+-- Without TIM1's clock, start_pwm's first write is refused.
+tim1_unclocked : allowed [ device_write 1073818664 4 0 ] ≡ false
+unfolding Nat-bitwise-nat
+tim1_unclocked = refl
+
+-- tim1::wait_update: SR reads 0 until the counter overflows, a step of the chip's own, and then has UIF; the write
+-- of 0xFFFF_FFFE clears it again.
+tim1_update : allowed (pwm-on ++ [
+    device_read 1073818640 4 0,
+    device_tick,
+    device_read 1073818640 4 1,
+    device_write 1073818640 4 4294967294,
+    device_read 1073818640 4 0 ]) ≡ true
+unfolding Nat-bitwise-nat
+tim1_update = refl
+
+tim1_no_update_yet : allowed (pwm-on ++ [ device_read 1073818640 4 1 ]) ≡ false
+unfolding Nat-bitwise-nat
+tim1_no_update_yet = refl
+
+-- tim1::set_duty 400 while it runs: CCR1 is preloaded, so the wave changes only at the next update.
+tim1_duty_at_update : allowed (pwm-on ++ [
+    device_write 1073818676 4 400,
+    device_tick,
+    device_output (pwm 400 1600) ]) ≡ true
+unfolding Nat-bitwise-nat
+tim1_duty_at_update = refl
+
+tim1_duty_not_at_once : allowed (pwm-on ++ [ device_write 1073818676 4 400, device_output (pwm 400 1600) ]) ≡ false
+unfolding Nat-bitwise-nat
+tim1_duty_not_at_once = refl
+
+-- tim1::output_off releases PE9, and output_on puts the same wave back.
+tim1_off_on : allowed (pwm-on ++ [
+    device_write 1073818656 4 0,
+    device_output (ch1 0),
+    device_write 1073818692 4 32768,
+    device_write 1073818656 4 1,
+    device_output (pwm 800 1600) ]) ≡ true
+unfolding Nat-bitwise-nat
+tim1_off_on = refl
+
+-- adc::select_channel ADC1 0 (PA0) writes SQR1 (0x42028030) with L 0 and SQ1 0, once ADC12EN is on.
+adc1_channel_0 : allowed [
+    device_read 1140984972 4 3221225472,
+    device_write 1140984972 4 (with_field 3221225472 10 1 1),
+    device_write 1107460144 4 (0 * 64) ] ≡ true
+unfolding Nat-bitwise-nat
+adc1_channel_0 = refl

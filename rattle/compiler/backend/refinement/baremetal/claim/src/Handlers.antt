@@ -1,0 +1,56 @@
+-- The bare-metal claim for a program with interrupt handlers (D10). It is `Claim`'s, with the
+-- machine's runs replaced by the core's (`RattleInterrupts.Core`): on the chip with its
+-- exceptions, from reset, the image does only what MIR's core allows. Every point of every run, up
+-- to the safe-state hook, is a point of a run of the core with the same reads and writes of devices
+-- in the same order, whichever lines the devices raise and whenever their handlers start.
+--
+-- A handler and `main` may share an atomic static. MIR's core says what each may read of the
+-- other's writes, and that sharing anything else outside a critical section is undefined, so a
+-- program that WS1 verifies on the core (`IsVerifiedOnCore`) never does.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalClaim.Chip use Chip, RunsTo
+from RattleBaremetalClaim.Claim use HasEnded, KeepsClaim
+from RattleBaremetalLoading.Elf use runs_of_elf
+from RattleBaremetalLoading.Runs use Run, disjoint, placed
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleInterrupts.Core use Core, CoreSteps, StartsOnCore, Vectors
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Preemptive use handler_calls
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Machine use trace_of
+from native.Bool use eqb
+from std.Bool use Bool, true
+from std.List use List
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- A run of the core got to `last` with these device accesses, and MIR has ended if the chip is at
+-- the safe-state hook.
+pub record IsExplainedOnCore (program : Program) (core : Mir.Chip) (vectors : Vectors)
+    (main : FunctionId) (accesses : List DeviceEvent) (at_hook : Bool) : Type 0 where
+  pub first : Core
+  pub last : Core
+  pub starts : StartsOnCore program core vectors (main_call main) first
+  pub steps : CoreSteps program core vectors first last
+  pub same_accesses : device_view (trace_of last.state) ≡ accesses
+  pub has_ended : at_hook ≡ true → HasEnded last.state
+
+-- `core` is what MIR's core is told of the chip: its devices, the lines they may raise and its
+-- NVIC. The handlers are the program's, by line.
+pub record IsCompiledForCore {κ μ} (chip : Chip) (core : Mir.Chip) (program : Program)
+    (main : FunctionId) (handlers : ℕ → Option FunctionId) (claim : Claim {κ, μ}) (file : List ℕ)
+    (hook : ℕ) : Type (κ ⊔ μ) where
+  pub segments : List Run
+  pub reads : runs_of_elf file ≡ some segments
+  pub apart : disjoint segments ≡ true
+  pub explained : (now : chip.State) (accesses : List DeviceEvent)
+      → RunsTo chip (placed segments) hook now accesses
+      → ∥ IsExplainedOnCore program core (handler_calls handlers) main accesses
+            (eqb (chip.program_counter now) hook) ∥₁
+  pub keeps : (now : chip.State) (accesses : List DeviceEvent)
+      → RunsTo chip (placed segments) hook now accesses
+      → KeepsClaim claim accesses (eqb (chip.program_counter now) hook)

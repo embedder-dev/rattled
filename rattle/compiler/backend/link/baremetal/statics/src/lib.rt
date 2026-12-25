@@ -1,0 +1,122 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A check of the statics that a bare-metal build placed, from which the chip theorem gets that MIR's
+//! first memory is the one that the start code leaves.
+//!
+//! The build may place the statics as it likes. This compiles each one that the crates declare again,
+//! and looks for its bytes at its place.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.codegen.specs.Program use as_static, selected, without_id };
+ghost { from Rattle.layout.specs.Internal.Memos use Includes };
+ghost { from Rattle.link_baremetal_items.specs.Program use declared };
+ghost { from Rattle.link_baremetal_statics.specs.Checked use Extends };
+ghost { from Rattle.link_baremetal_statics.specs.Placed use ArePlaced, statics_of };
+ghost { from RattleLanguage.Limits use CompilationConfig as Limits };
+ghost { from RattleLanguage.Types use Declarations };
+ghost { from RattleLanguage.Target use thumbv8m_main };
+ghost { from std.Bool use true };
+ghost { from std.List use map };
+
+mod bytes;
+mod place;
+
+use crate::place::{is_apart, place_of, Span};
+use codegen::{Named, Unit};
+use layout::ItemMap;
+use link_baremetal_made::Statics;
+use mir::{Declaration, PackedDeclaration};
+
+/// Where the image has the parts that hold statics.
+#[derive(Clone, Copy)]
+pub struct Starts {
+    pub rodata: u64,
+    pub data: u64,
+    pub bss: u64,
+}
+
+/// Whether each static that the crates declare has a place of its own, with its first value there. A
+/// static that holds the address of a function or of a table never does. `items` has what the crates
+/// declare.
+#[partial]
+pub fn check(crates: &[Unit], items: &ItemMap, statics: &Statics, starts: &Starts) -> bool
+    ensures {
+        (limits : Limits)
+        → Includes (declared limits crates.now) items.now
+        → result ≡ true
+        → ArePlaced (declared limits crates.now) statics.now
+            (record { rodata = starts.now.rodata; «data» = starts.now.«data»; bss = starts.now.bss })
+            (statics_of crates.now)
+    }
+{
+    let mut spans = Vec::new();
+    for unit in crates {
+        if !check_all(unit.declarations(), items, statics, starts, &mut spans) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Adds the spans of these declarations' statics, if each is apart from those before it.
+#[partial]
+fn check_all(
+    declarations: &[Named<PackedDeclaration>],
+    items: &ItemMap,
+    statics: &Statics,
+    starts: &Starts,
+    spans: &mut Vec<Span>,
+) -> bool
+    ensures {
+        (program : Declarations)
+        → program.target ≡ thumbv8m_main
+        → Includes program items.now
+        → result ≡ true
+        → Extends program statics.now starts.now spans.old
+            (map without_id (selected as_static declarations.now))
+            spans.new
+    }
+{
+    for named in declarations {
+        if !check_one(named, items, statics, starts, spans) {
+            return false;
+        }
+    }
+    true
+}
+
+#[partial]
+fn check_one(
+    named: &Named<PackedDeclaration>,
+    items: &ItemMap,
+    statics: &Statics,
+    starts: &Starts,
+    spans: &mut Vec<Span>,
+) -> bool
+    ensures {
+        (program : Declarations)
+        → program.target ≡ thumbv8m_main
+        → Includes program items.now
+        → result ≡ true
+        → Extends program statics.now starts.now spans.old
+            (map without_id (selected as_static [ named.now ]))
+            spans.new
+    }
+{
+    let declaration = named.item().get();
+    let Declaration::Static(item) = &declaration else {
+        return true;
+    };
+    let Some(span) = place_of(item, items, statics, starts) else {
+        return false;
+    };
+    if !is_apart(spans, span) {
+        return false;
+    }
+    spans.push(span);
+    true
+}

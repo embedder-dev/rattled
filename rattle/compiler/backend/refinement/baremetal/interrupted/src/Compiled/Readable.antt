@@ -1,0 +1,252 @@
+-- Where a context's code may read and write: what its rights cover is memory of the chip, never a
+-- device, and the instruction that it runs is the image's own. `RattleBaremetalChip.InChip` has the
+-- same for a program alone. Here the picture may lack what other contexts have done, so this goes by
+-- the memory that MIR really has (`IsPlaced`).
+
+use ChipThumb.Memory.{readable-of-writable, readable_mem, writable_mem}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBaremetalChip.Atomics use atomic-covers
+from RattleBaremetalChip.CodeStep use decode-positive, image-byte, same-decode
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalHandlers.Picture use writes_to
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Effect use
+    BlockChange, Reshapes, is_born, is_freed, is_rewritten, is_untouched
+from RattleBaremetalHandlers.Sharing.Instructions use writable_cases
+from RattleBaremetalHandlers.Sharing.Renewal use Fresh
+from RattleBaremetalHandlers.Sharing.Scene use
+    Global, HasImage, Local, Present, Shared, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Scene use IsPlaced
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleFunction.Agreement use has_byte, is_own, is_private
+from RattleFunction.Operations use IsAtomic, is_readable, is_writable, perform_atomic
+from RattleFunction.Processor use Access, Cpu, Image, Rights, Setting, atomic
+from RattleFunction.Proofs.Blocks use any_found
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Access as Touch
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Block, Memory, ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Proofs.Landing.Facts use both_true, either_true
+from RattleThreads.Proofs.Sharing.Blocks use
+    SameShape, block_at, block_found_at, shape_has, which_has
+from RattleThumb.Encode use decode
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use StepOf, code_bytes, fetch, run_fetched, step_of
+from native.Bool use all_below, of_all_below
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The code
+
+fetch-in-code : (image : Image) (at : ℕ) (found : Inst × ℕ)
+    → fetch image at ≡ some found
+    → in_range image.code at ≡ true
+unfolding fetch
+fetch-in-code image at found it = go (decode (code_bytes image) at) refl it
+  where
+    inside : (g : Inst × ℕ)
+        → decode (code_bytes image) at ≡ some g
+        → (all : Bool) → all_below g.1 (λ i. in_range image.code (at + i)) ≡ all
+        → cond all (some g) none ≡ some found
+        → in_range image.code at ≡ true
+    inside g decodes true all _ =
+        ap (in_range image.code) omega
+        ∙ of_all_below g.1 (λ i. in_range image.code (at + i)) all 0
+            (decode-positive (code_bytes image) at g decodes)
+    inside _ _ false _ never = absurd (none-ne-some found never)
+
+    go : (x : Option (Inst × ℕ))
+        → decode (code_bytes image) at ≡ x
+        → (elim x [
+          | none ↦ none
+          | some g ↦ cond (all_below g.1 λ i. in_range image.code (at + i)) (some g) none
+        ])
+          ≡ some found
+        → in_range image.code at ≡ true
+    go none _ never = absurd (none-ne-some found never)
+    go (some g) decodes it = inside g decodes _ refl it
+
+-- Whatever its rights, an instruction that runs is in the code.
+pub runs-in-code : (may : Inst → Bool) (image : Image) (rights : Rights) (now after : Cpu Registers)
+    → StepOf may image rights now after
+    → in_range image.code now.registers.pc ≡ true
+unfolding step_of run_fetched
+runs-in-code may image rights now after it = go (fetch image now.registers.pc) refl it
+  where
+    go : (x : Option (Inst × ℕ))
+        → fetch image now.registers.pc ≡ x
+        → run_fetched may rights now x ≡ some after
+        → in_range image.code now.registers.pc ≡ true
+    go none _ never = absurd (none-ne-some after never)
+    go (some found) fetched _ = fetch-in-code image now.registers.pc found fetched
+
+-- There the chip's bytes are the image's.
+pub decodes-alike : (setting : Setting)
+    → Layout setting
+    → (bytes : ℕ → ℕ) → HasImage setting bytes
+    → (pc : ℕ) → in_range setting.image.code pc ≡ true
+    → decode (code_bytes setting.image) pc ≡ decode bytes pc
+decodes-alike setting layout bytes has_image pc in_code =
+    same-decode setting.image bytes pc λ k less.
+      image-byte (setting.image.bytes (pc + k)) (bytes (pc + k))
+        (layout.code_window pc k in_code less) λ n is_byte. has_image (pc + k) n is_byte
+
+-- ## Memory
+
+-- A real block of a thread's own is on its stack, not in the stack's shadow.
+own_is_on_stack : (setting : Setting) (block : Block) (address : ℕ)
+    → is_own setting block ≡ true
+    → has_byte address block ≡ true
+    → in_range setting.stack address ≡ true
+own_is_on_stack setting block address mine has = grind (mine, has)
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0)
+    (layout : Layout setting) (stack : Range) (starts : stack.start ≡ setting.stack.start)
+    (ends : end_of stack ≤ end_of setting.stack) where
+  abbrev inner : Setting
+  inner = on_stack setting stack
+
+  pub stack_in_sram : (address : ℕ) → in_range stack address ≡ true → writable_mem address ≡ true
+  stack_in_sram address inside = layout.stack_in_sram address (grind (inside, starts, ends))
+
+  -- A step of the context leaves MIR's memory in the chip's.
+  pub placed-reshaped : {memory after : Memory}
+      → Reshapes target setting Describes stack memory after
+      → IsPlaced memory
+      → IsPlaced after
+  placed-reshaped {memory} {after} blocks placed = record {
+    reads = λ block address has. elim (origin block address (blocks block) has) [
+      | inl (had, _) ↦ placed.reads block address had
+      | inr on ↦ readable-of-writable address (stack_in_sram address on)
+    ];
+    writes = λ block address both.
+        let parts = both_true (has_byte address (block_at after block)) _ both in
+        elim (origin block address (blocks block) parts.0) [
+          | inl (had, same) ↦ placed.writes block address (rw (had, same) parts.1)
+          | inr on ↦ stack_in_sram address on
+        ];
+  }
+    where
+      origin : (block : BlockId) (address : ℕ)
+          → BlockChange target setting Describes stack
+              (block_at memory block)
+              (block_at after block)
+          → has_byte address (block_at after block) ≡ true
+          → ((has_byte address (block_at memory block) ≡ true)
+              × ((block_at memory block).writable ≡ (block_at after block).writable))
+            ⊎ (in_range stack address ≡ true)
+      origin block address (is_untouched same) has =
+          inl (ap (has_byte address) (sym same) ∙ has, λ i. (sym same i).writable)
+      origin block address (is_rewritten shape _) has =
+          inl (sym (shape_has shape address) ∙ has, sym shape.writable)
+      origin block address (is_born _ mine) has =
+          inr (own_is_on_stack inner (block_at after block) address (both_true _ _ mine).1 has)
+      origin block address (is_freed same _) has =
+          absurd (grind_qf only (ap (has_byte address) (sym same) ∙ has))
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0)
+    (layout : Layout setting) {g : Global} {me : ThreadId} {own : Local}
+    (starts : own.stack.start ≡ setting.stack.start)
+    (ends : end_of own.stack ≤ end_of setting.stack) (placed : IsPlaced g.memory) where
+  abbrev mine : Setting
+  mine = on_stack setting own.stack
+
+  in_sram : (address : ℕ) → in_range own.stack address ≡ true → writable_mem address ≡ true
+  in_sram = stack_in_sram target setting Describes layout own.stack starts ends
+
+  -- What a plain instruction may touch.
+  pub live-in-memory : {locals : Locals target setting Describes}
+      → Shared target setting Describes g me locals
+      → locals me ≡ some own
+      → InMemory
+          (λ address.
+            not (is_dead_for target setting Describes g own address)
+            && is_readable mine own.memory own.touched address)
+          (is_writable mine own.memory own.touched)
+  live-in-memory {locals} shared is_own_local =
+      let present : Present target setting Describes g me own =
+        shared.present me own is_own_local in
+      let of_image : (address : ℕ)
+          → is_some (setting.image.bytes address) ≡ true
+          → readable_mem address ≡ true =
+        λ address is_byte. (layout.image_in_flash address is_byte).0 in
+      record {
+        reads = λ address both.
+            let readable = (both_true _ _ both).1 in
+            let is_mine = is_private mine own.memory address in
+            let is_claimed =
+              any (has_byte address) own.memory
+              && any (λ (it : Touch). in_range it.location.addresses address) own.touched in
+            let is_constant =
+              any (λ (block : Block). has_byte address block && not block.writable) own.memory in
+            elim (either_true (is_mine || is_claimed || is_constant) _ readable) [
+              | inr in_image ↦ of_image address in_image
+              | inl first ↦ elim (either_true (is_mine || is_claimed) _ first) [
+                | inr constant ↦
+                    let found = any_found _ own.memory constant in
+                    let same = block_found_at own.memory found.0 found.2 in
+                    let parts = both_true (has_byte address found.1) _ found.3 in
+                    placed.reads found.0 address (
+                      present.constants found.0 address (ap (has_byte address) same ∙ parts.0)
+                        ((λ i. (same i).writable) ∙ grind_qf only parts.1))
+                | inl second ↦ elim (either_true is_mine _ second) [
+                  | inl private ↦
+                      readable-of-writable address
+                        (in_sram address (both_true (in_range own.stack address) _ private).0)
+                  | inr claimed ↦
+                      let parts = both_true (any (has_byte address) own.memory) _ claimed in
+                      let found = which_has own.memory address parts.0 in
+                      placed.reads found.0 address
+                        (present.claimed found.0 address found.1 parts.1).0
+                ]
+              ]
+            ];
+        writes = λ address writable.
+            elim (writable_cases target setting Describes shared is_own_local address writable) [
+              | inl private ↦ in_sram address (both_true (in_range own.stack address) _ private).0
+              | inr (block, has, wrote) ↦
+                  let held : writes_to (g.held me) block address ≡ true =
+                    ap (λ list. writes_to list block address) present.has_held ∙ wrote in
+                  placed.writes block address
+                    (rw (has, shared.core.held_writable me block address held) refl)
+            ];
+      }
+
+  -- And what an atomic may, on a picture just taken.
+  pub atomic-in-memory : {thread later : Thread} {after : Memory} {access : Access}
+      → Fresh target setting Describes g me own
+      → IsAtomic mine own.memory thread access
+      → perform_atomic thread own.memory ≡ done (later, after)
+      → InMemory (may_read (atomic access)) (may_write (atomic access))
+  atomic-in-memory {thread} {later} {after} fresh is_access performed =
+      let covers = atomic-covers mine own.memory thread later after is_access performed in
+      let shape : (block : BlockId)
+          → SameShape (block_at g.memory block) (block_at own.memory block) =
+        fresh.alike.shape in
+      record {
+        reads = λ address may. elim (covers.reads address may) [
+          | inl has ↦
+              let found = which_has own.memory address has in
+              placed.reads found.0 address (sym (shape_has (shape found.0) address) ∙ found.1)
+          | inr on ↦ readable-of-writable address (in_sram address on)
+        ];
+        writes = λ address may. elim (covers.writes address may) [
+          | inl has ↦
+              let found = any_found _ own.memory has in
+              let same = block_found_at own.memory found.0 found.2 in
+              let parts = both_true (has_byte address found.1) _ found.3 in
+              placed.writes found.0 address (
+                rw (sym (shape_has (shape found.0) address) ∙ ap (has_byte address) same ∙ parts.0,
+                    sym (shape found.0).writable ∙ (λ i. (same i).writable) ∙ parts.1)
+                  refl)
+          | inr on ↦ in_sram address on
+        ];
+      }

@@ -1,0 +1,1003 @@
+-- The device routines beside MIR. At a call of `device_read` or `device_write`, the chip runs the
+-- routine (`RattleBaremetalH5.Convention`: `read-call`, `write-call`) while MIR stands at the call.
+-- Once the chip has made the access, MIR makes the request and gets the reply that the chip's device
+-- gave (`mirror-read`, `mirror-write`); the device model allows that reply, since the chip's devices
+-- answer only as it allows (`ChipThumb.Model.allowed`). At the routine's return the simulation goes
+-- on from the routine's `IsReturn` (`read-goal`, `write-goal`).
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent, DeviceModel, device_read, device_write
+from RattleBaremetalChip.InChip use Layout
+from RattleFunction.Agreement use Agree, has_byte, is_private
+from RattleFunction.Proofs.Blocks use any_at
+from RattleLanguage.Value use Provenance
+from RattleMemory.Memory use Memory
+from native.Decide use dec_lt
+from RattleBaremetalChip.Settle use Bare, Beside, P, steps-then
+from RattleBaremetalClaim.Chip use RunsTo, then_step
+from RattleBaremetalChip.Follow use Code, GoalFrom, Origin, Rules, Track
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleBaremetalChip.Valid use kept-bytes
+from RattleFunction.Cache use no_updates
+from RattleFunction.Simulation use encoding, the_cache
+from RattleBaremetalChip.Mirror use Mirrors, mirror-read, mirror-write
+from RattleBaremetalChip.Devices use
+    after_read, after_write, asked_read, asked_write, device_view-append, read-view, write-view,
+    write_exchange
+from RattleBaremetalClaim.Claim use IsExplained
+from RattleBaremetalH5.Device use ReadAlong, ReadGoal, WriteAlong, WriteGoal
+from RattleBaremetalH5.Leads use Leads, arrives, steps
+from RattleBaremetalH5.Ways use Called
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Compose use WholeSimulation
+use RattleInstances.Proofs.ToMir as ToMir
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Proofs.Value use fits-from_bits
+from RattleMachine.Thread use Thread
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+use ChipThumb.Chip.{State as ChipState, Step as ChipStep, chip}
+from RattleFunction.Operations use
+    IsRoutine, at_builtin, calls_system, calls_system_with_six, maps, remaps, resumed, routine_result_on,
+    spawns, unmaps, waits, wakes
+from RattleFunction.Simulation use IsCall, IsReturn, Reaches, State, after_step
+use RattleDenotation.Operations as O
+use RattleInstances.Machine as Own
+from RattleIntegers.Integer use ℤ
+from RattleMachine.Machine use running
+use RattleMachine.Machine as Mir
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World
+from RattleBaremetal.Machine use allows, has_any, of_machine, possible, run_from-snoc
+from RattleBaremetal.Platform use device_view, fits_word, is_word_or_less, reply_allowed, write_row
+from RattleBaremetal.Verified use chip_calls
+from RattleBaremetalH5.Convention use CodeApart, StackInSram, read-call, read-entry, read-returns, word-only, write-call, write-entry,
+    write-returns, word-padded
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleCoreMachine.Machine use bytes_of
+from RattleCoreRefinement.Values use IsWordSized
+from RattleCoreRefinement.Convention use IsStart, result_place
+from RattleFunction.Processor use Cpu
+from RattleThumbMachine.State use Registers, value
+use RattleThumb.Inst as T
+from RattleCoreMachine.Ops use word32
+from RattleFunction.Processor use
+    Processor, Routine, Setting, function, map_pages, panic, program_in, remap_pages, spawn, system_call,
+    unmap_pages, wait, wake
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use IntTy, i32
+from RattleLanguage.Value use Value, fits, from_bits, int
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+from RattleThumb.RoundTrip use lies_at
+from RattleThumbMachine.Step use code_bytes
+from native.List use length, take
+from Prim.Native.String use String
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.Memory.{readable_mem, writable_mem}
+use ChipThumb.Model.{allowed, model}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+-- The routines that the image has: `main`'s and the program's functions, the panic routine, and the
+-- two device routines.
+abbrev pub DeviceRoutine : Routine → Type 0
+DeviceRoutine (function _ _ _) = Unit
+DeviceRoutine panic = Unit
+DeviceRoutine (system_call name) = (name ≡ "device_read") ⊎ (name ≡ "device_write")
+DeviceRoutine _ = ⊥
+
+-- A routine's code: in the image's code, with the routine's bytes.
+pub record RoutineCode (setting : Setting) (at : ℕ) (xs : List ℕ) (size : ℕ) : Type 0 where
+  pub in_code : (k : ℕ) → k < size → in_range setting.image.code (at + k) ≡ true
+  pub lies : lies_at (code_bytes setting.image) at xs
+  pub length_is : length xs ≡ size
+  pub apart : CodeApart setting at size
+
+-- A device call's operands, as the program makes them.
+pub record ReadArgs (ops : List Value) : Type 0 where
+  pub ty : IntTy
+  pub ty' : IntTy
+  pub A : ℕ
+  pub z : ℕ
+  pub shape : ops ≡ [ int ty (pos A), int ty' (pos z) ]
+  pub sized : IsWordSized word32 ty
+  pub sized' : IsWordSized word32 ty'
+  pub small : A < 4294967296
+  pub small' : z < 4294967296
+  pub word : is_word_or_less z ≡ true
+  pub away : readable_mem A ≡ false
+
+pub record WriteArgs (ops : List Value) : Type 0 where
+  pub ty : IntTy
+  pub ty' : IntTy
+  pub ty'' : IntTy
+  pub A : ℕ
+  pub z : ℕ
+  pub V : ℕ
+  pub shape : ops ≡ [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+  pub sized : IsWordSized word32 ty
+  pub sized' : IsWordSized word32 ty'
+  pub sized'' : IsWordSized word32 ty''
+  pub small : A < 4294967296
+  pub small' : z < 4294967296
+  pub small'' : V < 4294967296
+  pub word : is_word_or_less z ≡ true
+  pub fits : V < 256 ^ z
+  pub away : readable_mem A ≡ false
+
+-- Bytes that agree where the list lies agree on the list.
+pub lies-transfer : (f g : ℕ → ℕ) (at : ℕ) (xs : List ℕ)
+    → ((k : ℕ) → k < length xs → f (at + k) ≡ g (at + k))
+    → lies_at f at xs → lies_at g at xs
+unfolding lies_at
+lies-transfer f g at [] same h = h
+lies-transfer f g at (x ∷ xs) same h =
+    (subst (λ a. g a ≡ f a) (let e : at + 0 ≡ at = omega in e) (sym (same 0 omega)) ∙ h.0,
+     lies-transfer f g (suc at) xs
+       (λ k lt. subst (λ a. f a ≡ g a) (let e : at + suc k ≡ suc at + k = omega in e) (same (suc k) (omega lt)))
+       h.1)
+
+cond-same : (b : Bool) → cond b true true ≡ true
+cond-same true = refl
+cond-same false = refl
+
+pub ltb-of : (a b : ℕ) → a < b → ltb a b ≡ true
+ltb-of a b lt = grind_qf lt
+
+-- A read that the chip's devices answered is one whose reply the model allows.
+pub reply-ok : (rev : Revision) (seen : List DeviceEvent) (A z v : ℕ) → v < 4294967296
+    → has_any (possible (model rev) (seen ++ [ device_read A z v ])) ≡ true
+    → reply_allowed (of_machine (model rev)) seen [ A, z ] (from_bits i32 v) ≡ true
+reply-ok rev seen A z v small any =
+    let allowed : allows (model rev) seen (device_read A z v) ≡ true =
+      rw (← run_from-snoc (model rev) (model rev).reset seen (device_read A z v)) any in
+    rw (to_bits-from_bits i32 v small, allowed) (cond-same _)
+
+-- Outside a word, given that the word's bytes can't be it.
+pub window : (a q : ℕ) → (q ≤ a → a < q + 4 → ⊥) → (a < q) ⊎ (q + 4 ≤ a)
+window a q inside = elim (dec_lt a q) [
+  | yes below ↦ inl below
+  | no not_below ↦ elim (dec_lt a (q + 4)) [
+    | yes inner ↦ absurd (inside (omega only not_below) inner)
+    | no above ↦ inr (omega only above)
+  ]
+]
+
+-- Memory agrees with the bytes after a routine that wrote only a word that MIR can't reach.
+pub agree-after : (setting : Setting) (D : Provenance → Type 0) (memory : Memory) (before after : ℕ → ℕ)
+    (q : ℕ)
+    → Agree D memory before
+    → ((x : ℕ) → (x < q) ⊎ (q + 4 ≤ x) → after x ≡ before x)
+    → ((x : ℕ) → q ≤ x → x < q + 4 → is_private setting memory x ≡ true)
+    → Agree D memory after
+agree-after setting D memory before after q agree same private id block x found has =
+    let taken = any_at (has_byte x) memory id block found has in
+    let apart = window x q (λ low high. grind_qf (private x low high, taken)) in
+    rw (same x apart) (agree id block x found has)
+
+mod _ (rev : Revision) (setting : Setting) (bare : Bare thumb setting) (layout : Layout setting) where
+  abbrev Q : Processor
+  Q = P thumb setting bare layout
+
+  abbrev pub Model : DeviceModel
+  Model = of_machine (model rev)
+
+  -- What the image and WS1's verdict give of the routines: the device rows are the model's, the
+  -- image has only the device routines besides the program's own code and the panic routine, and
+  -- the program calls them with words, at addresses that aren't memory.
+  pub record Devices (first : Mir.State) : Type 0 where
+    pub calls_read : (program_in setting).system_calls "device_read" ≡ chip_calls Model "device_read"
+    pub calls_write : (program_in setting).system_calls "device_write" ≡ chip_calls Model "device_write"
+    pub only_devices : (r : Routine) (e : ℕ) → setting.image.entry r ≡ some e → DeviceRoutine r
+    pub stack_in_sram : StackInSram setting
+    pub read_code : (e : ℕ) → setting.image.entry (system_call "device_read") ≡ some e
+        → RoutineCode setting e (bytes_of thumb read_insts) 70
+    pub write_code : (e : ℕ) → setting.image.entry (system_call "device_write") ≡ some e
+        → RoutineCode setting e (bytes_of thumb write_insts) 86
+    pub read_args : (ops : List Value) (next : ℤ → Computation) (callers : List Caller) (world : World)
+        → Own.Steps (program_in setting) first
+            (running [ at_builtin (O.system_call "device_read" ops) next callers ] world)
+        → ReadArgs ops
+    pub write_args : (ops : List Value) (next : ℤ → Computation) (callers : List Caller) (world : World)
+        → Own.Steps (program_in setting) first
+            (running [ at_builtin (O.system_call "device_write" ops) next callers ] world)
+        → WriteArgs ops
+
+  -- The routine's bytes are in the chip's memory, as the image has them.
+  pub routine-bytes : (here : State Q) (world : World) (e : ℕ) (xs : List ℕ) (size : ℕ)
+      → Beside thumb setting bare layout here world → RoutineCode setting e xs size
+      → lies_at here.cpu.bytes e xs
+  unfolding code_bytes
+  routine-bytes here world e xs size beside code =
+      lies-transfer (code_bytes setting.image) here.cpu.bytes e xs
+        (λ k lt.
+          let inside = code.in_code k (rw (code.length_is) at lt) in
+          let some_byte = layout.code_window (e + k) 0 inside omega in
+          elim (setting.image.bytes (e + k + 0)) as
+              (λ o. is_some o ≡ true → setting.image.bytes (e + k) ≡ o → code_bytes setting.image (e + k) ≡ here.cpu.bytes (e + k)) [
+            | none ↦ λ never _. absurd (grind_qf never)
+            | some n ↦ λ _ found.
+                rw (found) (sym (beside.well_formed.has_image (e + k) n found))
+          ] some_byte (ap setting.image.bytes omega))
+        code.lies
+
+  -- The result's word of a device call, above its arguments' words.
+  pub read-place : (c : Cpu Registers) (ty ty' : IntTy) (A z : ℕ)
+      → IsWordSized word32 ty → IsWordSized word32 ty'
+      → (x : ℕ) → value c.registers T.sp + 12 ≤ x → x < value c.registers T.sp + 12 + 4
+      → in_range (result_place thumb setting c (system_call "device_read") [ int ty (pos A), int ty' (pos z) ]) x
+        ≡ true
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  read-place c ty ty' A z sized sized' x low high =
+      rw (word-padded setting.program.declarations ty sized, word-padded setting.program.declarations ty' sized')
+        (grind (low, high))
+
+  pub write-place : (c : Cpu Registers) (ty ty' ty'' : IntTy) (A z V : ℕ)
+      → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+      → (x : ℕ) → value c.registers T.sp + 16 ≤ x → x < value c.registers T.sp + 16 + 4
+      → in_range
+          (result_place thumb setting c (system_call "device_write") [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ])
+          x
+        ≡ true
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  write-place c ty ty' ty'' A z V sized sized' sized'' x low high =
+      rw (word-padded setting.program.declarations ty sized, word-padded setting.program.declarations ty' sized',
+          word-padded setting.program.declarations ty'' sized'')
+        (grind (low, high))
+
+  mod _ (program : Program) (main : FunctionId) (hook : ℕ) (first : Mir.State)
+      (rules : Rules rev setting bare layout program main hook first)
+      (Entry : Type 0) (startOf : Entry → State Q) (DoneOf : Entry → State Q → Type 0)
+      (wholeOf : (entry : Entry) → WholeSimulation Q setting (startOf entry) (DoneOf entry))
+      (flash : ℕ → Option ℕ) (devices : Devices first) where
+    abbrev OriginOf : Type 0
+    OriginOf = Origin rev setting bare layout program main hook first rules Entry startOf DoneOf wholeOf
+
+    abbrev GoalOf : OriginOf → State Q → Type 0
+    GoalOf = GoalFrom rev setting bare layout program main hook first rules Entry startOf DoneOf wholeOf
+
+    abbrev ExplainedAt : List DeviceEvent → ChipState rev → Type 0
+    ExplainedAt made s = ∥ IsExplained program main made (eqb s.cpu.registers.pc hook) ∥₁
+
+    -- A point of MIR's run explains the chip's state short of the hook.
+    pub explain-mir : (made : List DeviceEvent) (s : ChipState rev) (thread : Thread) (world : World)
+        → Own.Steps (program_in setting) first (running [ thread ] world)
+        → device_view world.trace ≡ made
+        → ¬ (s.cpu.registers.pc ≡ hook)
+        → ExplainedAt made s
+    explain-mir made s thread world mir view away = ∣ record {
+      first = first;
+      last = running [ thread ] world;
+      starts = rules.starts;
+      steps = ToMir.steps
+        (subst (λ q. Own.Steps q first (running [ thread ] world)) rules.plain_program mir);
+      same_accesses = view;
+      has_ended = λ at. absurd (away ((eqb-eq-true_iff _ _).0 at));
+    } ∣₁
+
+    -- Inside a routine's code, the core is short of the hook.
+    pub routine-away : (s : ChipState rev) (at size : ℕ)
+        → ((k : ℕ) → k < size → in_range setting.image.code (at + k) ≡ true)
+        → at ≤ s.cpu.registers.pc → s.cpu.registers.pc < at + size
+        → ¬ (s.cpu.registers.pc ≡ hook)
+    routine-away s at size code low high at_hook =
+        let inside = code (s.cpu.registers.pc - at) (omega (low, high)) in
+        let e : at + (s.cpu.registers.pc - at) ≡ hook = omega (low, at_hook) in
+        absurd (grind_qf (rules.hook_off_code, subst (λ x. in_range setting.image.code x ≡ true) e inside))
+
+    -- ## `device_read`
+
+    abbrev ReadOps : IntTy → IntTy → ℕ → ℕ → List Value
+    ReadOps ty ty' A z = [ int ty (pos A), int ty' (pos z) ]
+
+    -- The chip in `device_read`, MIR at its call, and the accesses since the call.
+    pub record Reading (made : List DeviceEvent) (s : ChipState rev) : Type 0 where
+      pub origin : OriginOf
+      pub here : State Q
+      pub there : World
+      pub made0 : List DeviceEvent
+      pub beside : Beside thumb setting bare layout here there
+      pub mir : Own.Steps (program_in setting) first (running [ here.thread ] there)
+      pub view : device_view there.trace ≡ made0
+      pub ty : IntTy
+      pub ty' : IntTy
+      pub A : ℕ
+      pub z : ℕ
+      pub next : ℤ → Computation
+      pub callers : List Caller
+      pub is_at : here.thread ≡ at_builtin (O.system_call "device_read" (ReadOps ty ty' A z)) next callers
+      pub is_call : IsCall Q setting (system_call "device_read") (ReadOps ty ty' A z) here
+      pub then : (answer : ℤ) (later : State Q)
+          → IsReturn Q setting (system_call "device_read") (ReadOps ty ty' A z) here
+              (routine_result_on (Q).target (O.system_call "device_read" (ReadOps ty ty' A z)) answer)
+              later
+          → Reaches Q setting (GoalOf origin)
+              (record (after_step Q setting here (resumed (next answer) callers) later.memory) {
+                cpu = later.cpu; tables = later.tables; touched = [] })
+      pub sized : IsWordSized word32 ty
+      pub sized' : IsWordSized word32 ty'
+      pub word : is_word_or_less z ≡ true
+      pub in_sram : Called here.cpu 70 4
+      pub code : (k : ℕ) → k < 70 → in_range setting.image.code (here.cpu.registers.pc + k) ≡ true
+      pub rel : List DeviceEvent
+      pub so_far : made ≡ made0 ++ rel
+      pub along : ReadAlong here.cpu.registers.pc A z rel s
+      pub go : (accesses : List DeviceEvent) (t : ChipState rev) → ChipStep rev s accesses t
+          → Leads (chip rev) (ReadAlong here.cpu.registers.pc A z) (ReadGoal here.cpu A z)
+              (rel ++ accesses) t
+
+    -- MIR's request and reply, once the chip has read `v`.
+    read-mir : {made : List DeviceEvent} {s : ChipState rev} (r : Reading made s) (v : ℕ) → v < 4294967296
+        → has_any (possible (model rev) (r.made0 ++ [ device_read r.A r.z v ])) ≡ true
+        → Own.Steps (program_in setting) (running [ r.here.thread ] r.there)
+            (running [ resumed (r.next (from_bits i32 v)) r.callers ]
+              (after_read Model (program_in setting).declarations.target r.there r.A r.z (from_bits i32 v)))
+          × ((later : State Q) → later.memory ≡ r.here.memory
+              → Mirrors setting later
+                  (after_read Model (program_in setting).declarations.target r.there r.A r.z (from_bits i32 v)))
+    read-mir r v small any =
+        let t = (program_in setting).declarations.target in
+        let seen : device_view (asked_read Model t r.there r.A r.z).trace ≡ r.made0 =
+          device_view-append r.there.trace _ ∙ append-nil _ ∙ r.view in
+        let ok :
+            fits (signed_word t) (from_bits i32 v)
+              && reply_allowed Model (device_view (asked_read Model t r.there r.A r.z).trace) [ r.A, r.z ]
+                   (from_bits i32 v)
+            ≡ true =
+          rw (bare.on_target, seen, fits-from_bits i32 v small, reply-ok rev r.made0 r.A r.z v small any) refl in
+        mirror-read setting Model r.here r.there r.A r.z r.ty r.ty' r.next r.callers (λ _. 0) (from_bits i32 v)
+          r.beside.mirrors devices.calls_read r.is_at r.sized r.sized' r.word ok
+
+    pub read-explained : {made : List DeviceEvent} {s : ChipState rev}
+        → RunsTo (chip rev) flash hook s made → Reading made s → ExplainedAt made s
+    read-explained {made} {s} run r =
+        let away = routine-away s r.here.cpu.registers.pc 70 r.code r.along.0 r.along.1 in
+        elim r.along.2 [
+          | inl empty ↦
+              explain-mir made s r.here.thread r.there r.mir
+                (r.view ∙ sym (append-nil r.made0) ∙ ap (λ xs. r.made0 ++ xs) (sym empty) ∙ sym r.so_far) away
+          | inr one ↦
+              let v = one.0 in
+              let small : v < 4294967296 = fits_word r.z v r.word one.1 in
+              let made_is : made ≡ r.made0 ++ [ device_read r.A r.z v ] =
+                r.so_far ∙ ap (λ xs. r.made0 ++ xs) one.2 in
+              let any : has_any (possible (model rev) (r.made0 ++ [ device_read r.A r.z v ])) ≡ true =
+                subst (λ m. has_any (possible (model rev) m) ≡ true) made_is (allowed rev flash hook s made run) in
+              let m = read-mir r v small any in
+              explain-mir made s _ _ (steps-then r.mir m.0)
+                (read-view Model (program_in setting).declarations.target r.there r.A r.z (from_bits i32 v)
+                  ∙ ap (λ x. device_view r.there.trace ++ [ device_read r.A r.z x ]) (to_bits-from_bits i32 v small)
+                  ∙ ap (λ xs. xs ++ [ device_read r.A r.z v ]) r.view
+                  ∙ sym made_is)
+                away
+        ]
+
+    abbrev CodeOf : List DeviceEvent → ChipState rev → Type 0
+    CodeOf = Code rev setting bare layout program main hook first rules Entry startOf DoneOf wholeOf
+
+    -- Back from `device_read`: MIR has made the request and got the reply, and the simulation goes
+    -- on from the routine's return.
+    read-return : {made : List DeviceEvent} {s : ChipState rev} (r : Reading made s)
+        (accesses : List DeviceEvent) (t : ChipState rev) (rel' : List DeviceEvent)
+        → RunsTo (chip rev) flash hook t (made ++ accesses)
+        → rel' ≡ r.rel ++ accesses
+        → ReadGoal r.here.cpu r.A r.z rel' t
+        → CodeOf (made ++ accesses) t
+    read-return {made} {s} r accesses t rel' run rel_is goal =
+        let D = (the_cache Q setting).Describes r.here.tables in
+        let v = goal.0 in
+        let small : v < 4294967296 = fits_word r.z v r.word goal.1 in
+        let rg = read-returns setting bare.on_target D r.here.memory r.here.cpu t.cpu r.ty r.ty' r.A r.z v
+          r.sized r.sized' small goal.3 in
+        let answer = from_bits i32 v in
+        let later : State Q = record r.here { cpu = t.cpu } in
+        let q = value r.here.cpu.registers T.sp + 12 in
+        let only = word-only r.here.cpu.bytes t.cpu.bytes q v goal.3.writes in
+        let private : (x : ℕ) → q ≤ x → x < q + 4 → is_private setting r.here.memory x ≡ true =
+          λ x low high.
+            r.is_call.passes.has_result_place.each x
+              (read-place r.here.cpu r.ty r.ty' r.A r.z r.sized r.sized' x low high) in
+        let is_return :
+            IsReturn Q setting (system_call "device_read") (ReadOps r.ty r.ty' r.A r.z) r.here
+              (routine_result_on (Q).target (O.system_call "device_read" (ReadOps r.ty r.ty' r.A r.z)) answer)
+              later = record {
+          in_sync = agree-after setting D r.here.memory r.here.cpu.bytes t.cpu.bytes q r.is_call.in_sync
+            only.0 private;
+          returns = rg.0;
+          memory = rg.1;
+          tables = no_updates;
+        } in
+        let made_is : made ++ accesses ≡ r.made0 ++ [ device_read r.A r.z v ] =
+          ap (λ m. m ++ accesses) r.so_far ∙ append_assoc r.made0 r.rel accesses
+            ∙ ap (λ xs. r.made0 ++ xs) (sym rel_is ∙ goal.2) in
+        let any : has_any (possible (model rev) (r.made0 ++ [ device_read r.A r.z v ])) ≡ true =
+          subst (λ m. has_any (possible (model rev) m) ≡ true) made_is
+            (allowed rev flash hook t (made ++ accesses) run) in
+        let m = read-mir r v small any in
+        let now : State Q =
+          record (after_step Q setting r.here (resumed (r.next answer) r.callers) later.memory) {
+            cpu = later.cpu; tables = later.tables; touched = [] } in
+        let i = r.beside.inside in
+        record {
+          origin = r.origin;
+          now = now;
+          world = after_read Model (program_in setting).declarations.target r.there r.A r.z answer;
+          reaches = r.then answer later is_return;
+          track = record {
+            beside = record {
+              mirrors = m.1 now refl;
+              well_formed =
+                kept-bytes thumb.target setting layout.no_cache r.here.cpu.bytes r.here.memory t.cpu.bytes
+                  (λ a. only.1 a (r.beside.well_formed.has_bytes a))
+                  (λ a n given. only.0 a (window a q λ low high.
+                    let flash_byte = layout.image_in_flash a (rw (given) refl) in
+                    let sram = r.in_sram.in_sram (a - value r.here.cpu.registers T.sp) (omega (low, high)) in
+                    let back : value r.here.cpu.registers T.sp + (a - value r.here.cpu.registers T.sp) ≡ a =
+                      omega (low) in
+                    grind_qf (flash_byte.1, subst (λ x. writable_mem x ≡ true) back sram)))
+                  r.beside.well_formed;
+              inside = record {
+                reads = i.reads;
+                writes = i.writes;
+                placed = i.placed;
+                touched_writes = λ a never _. absurd (grind_qf never);
+              };
+              tables = r.beside.tables;
+            };
+            cpu = refl;
+            mir = steps-then r.mir m.0;
+            view =
+              read-view Model (program_in setting).declarations.target r.there r.A r.z answer
+                ∙ ap (λ x. device_view r.there.trace ++ [ device_read r.A r.z x ]) (to_bits-from_bits i32 v small)
+                ∙ ap (λ xs. xs ++ [ device_read r.A r.z v ]) r.view
+                ∙ sym made_is;
+          };
+        }
+
+    -- On along `device_read`: still in it, or back.
+    read-next : {made : List DeviceEvent} {s : ChipState rev} (r : Reading made s)
+        (accesses : List DeviceEvent) (t : ChipState rev) (rel' : List DeviceEvent)
+        → RunsTo (chip rev) flash hook t (made ++ accesses)
+        → rel' ≡ r.rel ++ accesses
+        → Leads (chip rev) (ReadAlong r.here.cpu.registers.pc r.A r.z) (ReadGoal r.here.cpu r.A r.z) rel' t
+        → Reading (made ++ accesses) t ⊎ CodeOf (made ++ accesses) t
+    read-next r accesses t rel' run rel_is (arrives goal) = inr (read-return r accesses t rel' run rel_is goal)
+    read-next r accesses t rel' run rel_is (steps along go) = inl (record {
+      origin = r.origin;
+      here = r.here;
+      there = r.there;
+      made0 = r.made0;
+      beside = r.beside;
+      mir = r.mir;
+      view = r.view;
+      ty = r.ty;
+      ty' = r.ty';
+      A = r.A;
+      z = r.z;
+      next = r.next;
+      callers = r.callers;
+      is_at = r.is_at;
+      is_call = r.is_call;
+      then = r.then;
+      sized = r.sized;
+      sized' = r.sized';
+      word = r.word;
+      in_sram = r.in_sram;
+      code = r.code;
+      rel = rel';
+      so_far = ap (λ m. m ++ accesses) r.so_far ∙ append_assoc r.made0 r.rel accesses
+        ∙ ap (λ xs. r.made0 ++ xs) (sym rel_is);
+      along = along;
+      go = go;
+    })
+
+    pub read-step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+        (t : ChipState rev)
+        → RunsTo (chip rev) flash hook s made → ¬ (s.cpu.registers.pc ≡ hook)
+        → Reading made s → ChipStep rev s accesses t
+        → Reading (made ++ accesses) t ⊎ CodeOf (made ++ accesses) t
+    read-step accesses t run away r st =
+        read-next r accesses t (r.rel ++ accesses) (then_step run away st) refl (r.go accesses t st)
+
+    abbrev TrackOf : List DeviceEvent → ChipState rev → State Q → World → Type 0
+    TrackOf = Track rev setting bare layout program main hook first rules Entry startOf DoneOf wholeOf
+
+    -- What the simulation does once a routine returns.
+    abbrev pub Then : (origin : OriginOf) (here : State Q) (o : Builtin) (routine : Routine) (arguments : List Value)
+        (next : BuiltinAnswer o → Computation) (callers : List Caller) → Type 0
+    Then origin here o routine arguments next callers =
+        (answer : BuiltinAnswer o) (later : State Q)
+          → IsReturn Q setting routine arguments here (routine_result_on (Q).target o answer) later
+          → Reaches Q setting (GoalOf origin)
+              (record (after_step Q setting here (resumed (next answer) callers) later.memory) {
+                cpu = later.cpu; tables = later.tables; touched = [] })
+
+    read-first : {made : List DeviceEvent} {s : ChipState rev} (r0 : List DeviceEvent)
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        (ty ty' : IntTy) (A z : ℕ) (next : ℤ → Computation) (callers : List Caller)
+        → here.thread ≡ at_builtin (O.system_call "device_read" (ReadOps ty ty' A z)) next callers
+        → IsCall Q setting (system_call "device_read") (ReadOps ty ty' A z) here
+        → Then origin here (O.system_call "device_read" (ReadOps ty ty' A z)) (system_call "device_read")
+            (ReadOps ty ty' A z) next callers
+        → IsWordSized word32 ty → IsWordSized word32 ty' → is_word_or_less z ≡ true
+        → Called here.cpu 70 4
+        → ((k : ℕ) → k < 70 → in_range setting.image.code (here.cpu.registers.pc + k) ≡ true)
+        → r0 ≡ []
+        → Leads (chip rev) (ReadAlong here.cpu.registers.pc A z) (ReadGoal here.cpu A z) r0 s
+        → Reading made s
+    read-first r0 origin here there track ty ty' A z next callers is_at is_call then sized sized' word
+        called code empty (arrives goal) = absurd (grind_qf (sym empty ∙ goal.2))
+    read-first {made} r0 origin here there track ty ty' A z next callers is_at is_call then sized sized'
+        word called code empty (steps along go) = record {
+      origin = origin;
+      here = here;
+      there = there;
+      made0 = made;
+      beside = track.beside;
+      mir = track.mir;
+      view = track.view;
+      ty = ty;
+      ty' = ty';
+      A = A;
+      z = z;
+      next = next;
+      callers = callers;
+      is_at = is_at;
+      is_call = is_call;
+      then = then;
+      sized = sized;
+      sized' = sized';
+      word = word;
+      in_sram = called;
+      code = code;
+      rel = r0;
+      so_far = sym (append-nil made) ∙ ap (λ xs. made ++ xs) (sym empty);
+      along = along;
+      go = go;
+    }
+
+    -- At a call of `device_read`, the chip runs the routine.
+    read-shaped : {made : List DeviceEvent} {s : ChipState rev}
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        (ty ty' : IntTy) (A z : ℕ) (next : ℤ → Computation) (callers : List Caller)
+        → here.thread ≡ at_builtin (O.system_call "device_read" (ReadOps ty ty' A z)) next callers
+        → IsCall Q setting (system_call "device_read") (ReadOps ty ty' A z) here
+        → Then origin here (O.system_call "device_read" (ReadOps ty ty' A z)) (system_call "device_read")
+            (ReadOps ty ty' A z) next callers
+        → IsWordSized word32 ty → IsWordSized word32 ty' → A < 4294967296 → z < 4294967296
+        → is_word_or_less z ≡ true → readable_mem A ≡ false
+        → Reading made s
+    unfolding RattleThumbMachine.Step.program_counter
+    read-shaped {made} {s} origin here there track ty ty' A z next callers is_at is_call then sized sized'
+        small small' word away =
+        let pc = here.cpu.registers.pc in
+        let code = devices.read_code pc is_call.is_at in
+        let Stands = encoding Q setting here in
+        let isp = is_private setting here.memory in
+        let entry = read-entry setting Stands isp here.cpu ty ty' A z is_call.passes sized sized' small small'
+          devices.stack_in_sram code.apart in
+        let lead0 = read-call setting Stands isp s ty ty' A z
+          (subst (λ (c : Cpu Registers). IsStart thumb setting c Stands isp (system_call "device_read") (ReadOps ty ty' A z))
+            (sym track.cpu) is_call.passes)
+          sized sized' small small' devices.stack_in_sram
+          (subst (λ (c : Cpu Registers). CodeApart setting c.registers.pc 70) (sym track.cpu) code.apart)
+          (subst (λ (c : Cpu Registers). lies_at c.bytes c.registers.pc (bytes_of thumb read_insts)) (sym track.cpu)
+            (routine-bytes here there pc _ 70 track.beside code))
+          word away in
+        let lead = subst (λ (c : Cpu Registers). Leads (chip rev) (ReadAlong c.registers.pc A z) (ReadGoal c A z) [] s)
+          track.cpu lead0 in
+        read-first [] origin here there track ty ty' A z next callers is_at is_call then sized sized' word
+          entry.0 code.in_code refl lead
+
+    pub read-enter : {made : List DeviceEvent} {s : ChipState rev}
+        (ops : List Value) (next : ℤ → Computation) (callers : List Caller)
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        → here.thread ≡ at_builtin (O.system_call "device_read" ops) next callers
+        → IsCall Q setting (system_call "device_read") ops here
+        → Then origin here (O.system_call "device_read" ops) (system_call "device_read") ops next callers
+        → Reading made s
+    read-enter ops next callers origin here there track is_at is_call then =
+        let a = devices.read_args ops next callers there
+          (subst (λ th. Own.Steps (program_in setting) first (running [ th ] there)) is_at track.mir) in
+        read-shaped origin here there track a.ty a.ty' a.A a.z next callers
+          (subst (λ o. here.thread ≡ at_builtin (O.system_call "device_read" o) next callers) a.shape is_at)
+          (subst (λ o. IsCall Q setting (system_call "device_read") o here) a.shape is_call)
+          (subst (λ o. Then origin here (O.system_call "device_read" o) (system_call "device_read") o next callers)
+            a.shape then)
+          a.sized a.sized' a.small a.small' a.word a.away
+
+    -- ## `device_write`
+
+    abbrev WriteOps : IntTy → IntTy → IntTy → ℕ → ℕ → ℕ → List Value
+    WriteOps ty ty' ty'' A z V = [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+
+    -- The chip in `device_write`, MIR at its call, and the accesses since the call.
+    pub record Writing (made : List DeviceEvent) (s : ChipState rev) : Type 0 where
+      pub origin : OriginOf
+      pub here : State Q
+      pub there : World
+      pub made0 : List DeviceEvent
+      pub beside : Beside thumb setting bare layout here there
+      pub mir : Own.Steps (program_in setting) first (running [ here.thread ] there)
+      pub view : device_view there.trace ≡ made0
+      pub ty : IntTy
+      pub ty' : IntTy
+      pub ty'' : IntTy
+      pub A : ℕ
+      pub z : ℕ
+      pub V : ℕ
+      pub next : ℤ → Computation
+      pub callers : List Caller
+      pub is_at : here.thread ≡ at_builtin (O.system_call "device_write" (WriteOps ty ty' ty'' A z V)) next callers
+      pub is_call : IsCall Q setting (system_call "device_write") (WriteOps ty ty' ty'' A z V) here
+      pub then : Then origin here (O.system_call "device_write" (WriteOps ty ty' ty'' A z V))
+          (system_call "device_write") (WriteOps ty ty' ty'' A z V) next callers
+      pub sized : IsWordSized word32 ty
+      pub sized' : IsWordSized word32 ty'
+      pub sized'' : IsWordSized word32 ty''
+      pub word : (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+      pub in_sram : Called here.cpu 86 5
+      pub code : (k : ℕ) → k < 86 → in_range setting.image.code (here.cpu.registers.pc + k) ≡ true
+      pub rel : List DeviceEvent
+      pub so_far : made ≡ made0 ++ rel
+      pub along : WriteAlong here.cpu.registers.pc A z V rel s
+      pub go : (accesses : List DeviceEvent) (t : ChipState rev) → ChipStep rev s accesses t
+          → Leads (chip rev) (WriteAlong here.cpu.registers.pc A z V) (WriteGoal here.cpu A z V)
+              (rel ++ accesses) t
+
+    -- MIR's request and its reply, 0.
+    write-mir : {made : List DeviceEvent} {s : ChipState rev} (r : Writing made s)
+        → Own.Steps (program_in setting) (running [ r.here.thread ] r.there)
+            (running [ resumed (r.next (pos 0)) r.callers ]
+              (after_write Model (program_in setting).declarations.target r.there r.A r.z r.V (pos 0)))
+          × ((later : State Q) → later.memory ≡ r.here.memory
+              → Mirrors setting later
+                  (after_write Model (program_in setting).declarations.target r.there r.A r.z r.V (pos 0)))
+    write-mir r =
+        let t = (program_in setting).declarations.target in
+        let ok :
+            fits (signed_word t) (pos 0)
+              && (write_row Model).allows (asked_write Model t r.there r.A r.z r.V).trace
+                   (write_exchange Model t r.there r.A r.z r.V (pos 0))
+            ≡ true =
+          rw (bare.on_target) refl in
+        mirror-write setting Model r.here r.there r.A r.z r.V r.ty r.ty' r.ty'' r.next r.callers (λ _. 0) (pos 0)
+          r.beside.mirrors devices.calls_write r.is_at r.sized r.sized' r.sized'' r.word ok
+
+    abbrev written_view : {made : List DeviceEvent} {s : ChipState rev} (r : Writing made s)
+        → device_view (after_write Model (program_in setting).declarations.target r.there r.A r.z r.V (pos 0)).trace
+          ≡ r.made0 ++ [ device_write r.A r.z r.V ]
+    written_view r =
+        write-view Model (program_in setting).declarations.target r.there r.A r.z r.V (pos 0)
+          ∙ ap (λ xs. xs ++ [ device_write r.A r.z r.V ]) r.view
+
+    pub write-explained : {made : List DeviceEvent} {s : ChipState rev}
+        → RunsTo (chip rev) flash hook s made → Writing made s → ExplainedAt made s
+    write-explained {made} {s} run r =
+        let away = routine-away s r.here.cpu.registers.pc 86 r.code r.along.0 r.along.1 in
+        elim r.along.2 [
+          | inl empty ↦
+              explain-mir made s r.here.thread r.there r.mir
+                (r.view ∙ sym (append-nil r.made0) ∙ ap (λ xs. r.made0 ++ xs) (sym empty) ∙ sym r.so_far) away
+          | inr one ↦
+              explain-mir made s _ _ (steps-then r.mir (write-mir r).0)
+                (written_view r ∙ ap (λ xs. r.made0 ++ xs) (sym one) ∙ sym r.so_far)
+                away
+        ]
+
+    -- Back from `device_write`.
+    write-return : {made : List DeviceEvent} {s : ChipState rev} (r : Writing made s)
+        (accesses : List DeviceEvent) (t : ChipState rev) (rel' : List DeviceEvent)
+        → rel' ≡ r.rel ++ accesses
+        → WriteGoal r.here.cpu r.A r.z r.V rel' t
+        → CodeOf (made ++ accesses) t
+    write-return {made} {s} r accesses t rel' rel_is goal =
+        let D = (the_cache Q setting).Describes r.here.tables in
+        let rg = write-returns setting bare.on_target D r.here.memory r.here.cpu t.cpu r.ty r.ty' r.ty'' r.A r.z r.V
+          r.sized r.sized' r.sized'' goal.1 in
+        let answer : ℤ = pos 0 in
+        let later : State Q = record r.here { cpu = t.cpu } in
+        let q = value r.here.cpu.registers T.sp + 16 in
+        let only = word-only r.here.cpu.bytes t.cpu.bytes q 0 goal.1.writes in
+        let private : (x : ℕ) → q ≤ x → x < q + 4 → is_private setting r.here.memory x ≡ true =
+          λ x low high.
+            r.is_call.passes.has_result_place.each x
+              (write-place r.here.cpu r.ty r.ty' r.ty'' r.A r.z r.V r.sized r.sized' r.sized'' x low high) in
+        let is_return :
+            IsReturn Q setting (system_call "device_write") (WriteOps r.ty r.ty' r.ty'' r.A r.z r.V) r.here
+              (routine_result_on (Q).target (O.system_call "device_write" (WriteOps r.ty r.ty' r.ty'' r.A r.z r.V))
+                answer)
+              later = record {
+          in_sync = agree-after setting D r.here.memory r.here.cpu.bytes t.cpu.bytes q r.is_call.in_sync
+            only.0 private;
+          returns = rg.0;
+          memory = rg.1;
+          tables = no_updates;
+        } in
+        let made_is : made ++ accesses ≡ r.made0 ++ [ device_write r.A r.z r.V ] =
+          ap (λ m. m ++ accesses) r.so_far ∙ append_assoc r.made0 r.rel accesses
+            ∙ ap (λ xs. r.made0 ++ xs) (sym rel_is ∙ goal.0) in
+        let m = write-mir r in
+        let now : State Q =
+          record (after_step Q setting r.here (resumed (r.next answer) r.callers) later.memory) {
+            cpu = later.cpu; tables = later.tables; touched = [] } in
+        let i = r.beside.inside in
+        record {
+          origin = r.origin;
+          now = now;
+          world = after_write Model (program_in setting).declarations.target r.there r.A r.z r.V answer;
+          reaches = r.then answer later is_return;
+          track = record {
+            beside = record {
+              mirrors = m.1 now refl;
+              well_formed =
+                kept-bytes thumb.target setting layout.no_cache r.here.cpu.bytes r.here.memory t.cpu.bytes
+                  (λ a. only.1 a (r.beside.well_formed.has_bytes a))
+                  (λ a n given. only.0 a (window a q λ low high.
+                    let flash_byte = layout.image_in_flash a (rw (given) refl) in
+                    let sram = r.in_sram.in_sram (a - value r.here.cpu.registers T.sp) (omega (low, high)) in
+                    let back : value r.here.cpu.registers T.sp + (a - value r.here.cpu.registers T.sp) ≡ a =
+                      omega (low) in
+                    grind_qf (flash_byte.1, subst (λ x. writable_mem x ≡ true) back sram)))
+                  r.beside.well_formed;
+              inside = record {
+                reads = i.reads;
+                writes = i.writes;
+                placed = i.placed;
+                touched_writes = λ a never _. absurd (grind_qf never);
+              };
+              tables = r.beside.tables;
+            };
+            cpu = refl;
+            mir = steps-then r.mir m.0;
+            view = written_view r ∙ sym made_is;
+          };
+        }
+
+    write-next : {made : List DeviceEvent} {s : ChipState rev} (r : Writing made s)
+        (accesses : List DeviceEvent) (t : ChipState rev) (rel' : List DeviceEvent)
+        → rel' ≡ r.rel ++ accesses
+        → Leads (chip rev) (WriteAlong r.here.cpu.registers.pc r.A r.z r.V) (WriteGoal r.here.cpu r.A r.z r.V) rel' t
+        → Writing (made ++ accesses) t ⊎ CodeOf (made ++ accesses) t
+    write-next r accesses t rel' rel_is (arrives goal) = inr (write-return r accesses t rel' rel_is goal)
+    write-next r accesses t rel' rel_is (steps along go) = inl (record {
+      origin = r.origin;
+      here = r.here;
+      there = r.there;
+      made0 = r.made0;
+      beside = r.beside;
+      mir = r.mir;
+      view = r.view;
+      ty = r.ty;
+      ty' = r.ty';
+      ty'' = r.ty'';
+      A = r.A;
+      z = r.z;
+      V = r.V;
+      next = r.next;
+      callers = r.callers;
+      is_at = r.is_at;
+      is_call = r.is_call;
+      then = r.then;
+      sized = r.sized;
+      sized' = r.sized';
+      sized'' = r.sized'';
+      word = r.word;
+      in_sram = r.in_sram;
+      code = r.code;
+      rel = rel';
+      so_far = ap (λ m. m ++ accesses) r.so_far ∙ append_assoc r.made0 r.rel accesses
+        ∙ ap (λ xs. r.made0 ++ xs) (sym rel_is);
+      along = along;
+      go = go;
+    })
+
+    pub write-step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+        (t : ChipState rev)
+        → Writing made s → ChipStep rev s accesses t
+        → Writing (made ++ accesses) t ⊎ CodeOf (made ++ accesses) t
+    write-step accesses t r st = write-next r accesses t (r.rel ++ accesses) refl (r.go accesses t st)
+
+    write-first : {made : List DeviceEvent} {s : ChipState rev} (r0 : List DeviceEvent)
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        (ty ty' ty'' : IntTy) (A z V : ℕ) (next : ℤ → Computation) (callers : List Caller)
+        → here.thread ≡ at_builtin (O.system_call "device_write" (WriteOps ty ty' ty'' A z V)) next callers
+        → IsCall Q setting (system_call "device_write") (WriteOps ty ty' ty'' A z V) here
+        → Then origin here (O.system_call "device_write" (WriteOps ty ty' ty'' A z V)) (system_call "device_write")
+            (WriteOps ty ty' ty'' A z V) next callers
+        → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+        → (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+        → Called here.cpu 86 5
+        → ((k : ℕ) → k < 86 → in_range setting.image.code (here.cpu.registers.pc + k) ≡ true)
+        → r0 ≡ []
+        → Leads (chip rev) (WriteAlong here.cpu.registers.pc A z V) (WriteGoal here.cpu A z V) r0 s
+        → Writing made s
+    write-first r0 origin here there track ty ty' ty'' A z V next callers is_at is_call then sized sized'
+        sized'' word called code empty (arrives goal) = absurd (grind_qf (sym empty ∙ goal.0))
+    write-first {made} r0 origin here there track ty ty' ty'' A z V next callers is_at is_call then sized
+        sized' sized'' word called code empty (steps along go) = record {
+      origin = origin;
+      here = here;
+      there = there;
+      made0 = made;
+      beside = track.beside;
+      mir = track.mir;
+      view = track.view;
+      ty = ty;
+      ty' = ty';
+      ty'' = ty'';
+      A = A;
+      z = z;
+      V = V;
+      next = next;
+      callers = callers;
+      is_at = is_at;
+      is_call = is_call;
+      then = then;
+      sized = sized;
+      sized' = sized';
+      sized'' = sized'';
+      word = word;
+      in_sram = called;
+      code = code;
+      rel = r0;
+      so_far = sym (append-nil made) ∙ ap (λ xs. made ++ xs) (sym empty);
+      along = along;
+      go = go;
+    }
+
+    write-shaped : {made : List DeviceEvent} {s : ChipState rev}
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        (ty ty' ty'' : IntTy) (A z V : ℕ) (next : ℤ → Computation) (callers : List Caller)
+        → here.thread ≡ at_builtin (O.system_call "device_write" (WriteOps ty ty' ty'' A z V)) next callers
+        → IsCall Q setting (system_call "device_write") (WriteOps ty ty' ty'' A z V) here
+        → Then origin here (O.system_call "device_write" (WriteOps ty ty' ty'' A z V)) (system_call "device_write")
+            (WriteOps ty ty' ty'' A z V) next callers
+        → IsWordSized word32 ty → IsWordSized word32 ty' → IsWordSized word32 ty''
+        → A < 4294967296 → z < 4294967296 → V < 4294967296
+        → is_word_or_less z ≡ true → V < 256 ^ z → readable_mem A ≡ false
+        → Writing made s
+    unfolding RattleThumbMachine.Step.program_counter
+    write-shaped {made} {s} origin here there track ty ty' ty'' A z V next callers is_at is_call then sized
+        sized' sized'' small small' small'' word fit away =
+        let pc = here.cpu.registers.pc in
+        let code = devices.write_code pc is_call.is_at in
+        let Stands = encoding Q setting here in
+        let isp = is_private setting here.memory in
+        let entry = write-entry setting Stands isp here.cpu ty ty' ty'' A z V is_call.passes sized sized' sized''
+          small small' small'' devices.stack_in_sram code.apart in
+        let lead0 = write-call setting Stands isp s ty ty' ty'' A z V
+          (subst (λ (c : Cpu Registers).
+              IsStart thumb setting c Stands isp (system_call "device_write") (WriteOps ty ty' ty'' A z V))
+            (sym track.cpu) is_call.passes)
+          sized sized' sized'' small small' small'' devices.stack_in_sram
+          (subst (λ (c : Cpu Registers). CodeApart setting c.registers.pc 86) (sym track.cpu) code.apart)
+          (subst (λ (c : Cpu Registers). lies_at c.bytes c.registers.pc (bytes_of thumb write_insts)) (sym track.cpu)
+            (routine-bytes here there pc _ 86 track.beside code))
+          word away fit in
+        let lead = subst (λ (c : Cpu Registers). Leads (chip rev) (WriteAlong c.registers.pc A z V) (WriteGoal c A z V) [] s)
+          track.cpu lead0 in
+        write-first [] origin here there track ty ty' ty'' A z V next callers is_at is_call then sized sized' sized''
+          (rw (word, ltb-of V (256 ^ z) fit) refl) entry.0 code.in_code refl lead
+
+    pub write-enter : {made : List DeviceEvent} {s : ChipState rev}
+        (ops : List Value) (next : ℤ → Computation) (callers : List Caller)
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        → here.thread ≡ at_builtin (O.system_call "device_write" ops) next callers
+        → IsCall Q setting (system_call "device_write") ops here
+        → Then origin here (O.system_call "device_write" ops) (system_call "device_write") ops next callers
+        → Writing made s
+    write-enter ops next callers origin here there track is_at is_call then =
+        let a = devices.write_args ops next callers there
+          (subst (λ th. Own.Steps (program_in setting) first (running [ th ] there)) is_at track.mir) in
+        write-shaped origin here there track a.ty a.ty' a.ty'' a.A a.z a.V next callers
+          (subst (λ o. here.thread ≡ at_builtin (O.system_call "device_write" o) next callers) a.shape is_at)
+          (subst (λ o. IsCall Q setting (system_call "device_write") o here) a.shape is_call)
+          (subst (λ o. Then origin here (O.system_call "device_write" o) (system_call "device_write") o next callers)
+            a.shape then)
+          a.sized a.sized' a.sized'' a.small a.small' a.small'' a.word a.fits a.away
+
+    -- ## Either routine
+
+    abbrev pub InRoutine : List DeviceEvent → ChipState rev → Type 0
+    InRoutine made s = Reading made s ⊎ Writing made s
+
+    pub routine-explained : {made : List DeviceEvent} {s : ChipState rev}
+        → RunsTo (chip rev) flash hook s made → InRoutine made s → ExplainedAt made s
+    routine-explained run (inl r) = read-explained run r
+    routine-explained run (inr w) = write-explained run w
+
+    pub routine-step : {made : List DeviceEvent} {s : ChipState rev} (accesses : List DeviceEvent)
+        (t : ChipState rev)
+        → RunsTo (chip rev) flash hook s made → ¬ (s.cpu.registers.pc ≡ hook)
+        → InRoutine made s → ChipStep rev s accesses t
+        → InRoutine (made ++ accesses) t ⊎ CodeOf (made ++ accesses) t
+    routine-step accesses t run away (inl r) st =
+        elim (read-step accesses t run away r st) [
+          | inl r' ↦ inl (inl r')
+          | inr code ↦ inr code
+        ]
+    routine-step accesses t run away (inr w) st =
+        elim (write-step accesses t w st) [
+          | inl w' ↦ inl (inr w')
+          | inr code ↦ inr code
+        ]
+
+    six-read : (ops : List Value) → ReadArgs ops → take 6 ops ≡ ops
+    six-read ops a = subst (λ o. take 6 o ≡ o) (sym a.shape) refl
+
+    six-write : (ops : List Value) → WriteArgs ops → take 6 ops ≡ ops
+    six-write ops a = subst (λ o. take 6 o ≡ o) (sym a.shape) refl
+
+    -- A call of one of the device routines, `device_read` or `device_write`.
+    device-enter : {made : List DeviceEvent} {s : ChipState rev} (name : String) (ops arguments : List Value)
+        (next : ℤ → Computation) (callers : List Caller)
+        (origin : OriginOf) (here : State Q) (there : World) (track : TrackOf made s here there)
+        → here.thread ≡ at_builtin (O.system_call name ops) next callers
+        → (name ≡ "device_read") ⊎ (name ≡ "device_write")
+        → ((name ≡ "device_read" → ReadArgs ops → arguments ≡ ops)
+            × (name ≡ "device_write" → WriteArgs ops → arguments ≡ ops))
+        → IsCall Q setting (system_call name) arguments here
+        → Then origin here (O.system_call name ops) (system_call name) arguments next callers
+        → InRoutine made s
+    device-enter name ops arguments next callers origin here there track is_at (inl named) same is_call then =
+        let a = devices.read_args ops next callers there
+          (subst (λ th. Own.Steps (program_in setting) first (running [ th ] there))
+            (is_at ∙ ap (λ n. at_builtin (O.system_call n ops) next callers) named) track.mir) in
+        let e = same.0 named a in
+        inl (read-enter ops next callers origin here there track
+          (is_at ∙ ap (λ n. at_builtin (O.system_call n ops) next callers) named)
+          (subst (λ n. IsCall Q setting (system_call n) ops here) named
+            (subst (λ args. IsCall Q setting (system_call name) args here) e is_call))
+          (subst (λ n. Then origin here (O.system_call n ops) (system_call n) ops next callers) named
+            (subst (λ args. Then origin here (O.system_call name ops) (system_call name) args next callers) e then)))
+    device-enter name ops arguments next callers origin here there track is_at (inr named) same is_call then =
+        let a = devices.write_args ops next callers there
+          (subst (λ th. Own.Steps (program_in setting) first (running [ th ] there))
+            (is_at ∙ ap (λ n. at_builtin (O.system_call n ops) next callers) named) track.mir) in
+        let e = same.1 named a in
+        inr (write-enter ops next callers origin here there track
+          (is_at ∙ ap (λ n. at_builtin (O.system_call n ops) next callers) named)
+          (subst (λ n. IsCall Q setting (system_call n) ops here) named
+            (subst (λ args. IsCall Q setting (system_call name) args here) e is_call))
+          (subst (λ n. Then origin here (O.system_call n ops) (system_call n) ops next callers) named
+            (subst (λ args. Then origin here (O.system_call name ops) (system_call name) args next callers) e then)))
+
+    pub routine-enter :
+        {made : List DeviceEvent} {s : ChipState rev} {o : Builtin}
+        {next : BuiltinAnswer o → Computation} {callers : List Caller} {routine : Routine}
+        {arguments : List Value}
+        (origin : OriginOf) (here : State Q) (there : World)
+        → TrackOf made s here there
+        → here.thread ≡ at_builtin o next callers
+        → IsRoutine o routine arguments
+        → IsCall Q setting routine arguments here
+        → Then origin here o routine arguments next callers
+        → InRoutine made s
+    unfolding RattleThumbMachine.Step.program_counter
+    routine-enter origin here there track is_at (calls_system {name} {operands = ops}) is_call then =
+        device-enter name ops ops _ _ origin here there track is_at
+          (devices.only_devices (system_call name) _ is_call.is_at)
+          ((λ _ _. refl), (λ _ _. refl)) is_call then
+    routine-enter origin here there track is_at (calls_system_with_six {name} {operands = ops}) is_call then =
+        device-enter name ops (take 6 ops) _ _ origin here there track is_at
+          (devices.only_devices (system_call name) _ is_call.is_at)
+          ((λ _ a. six-read ops a), (λ _ a. six-write ops a)) is_call then
+    routine-enter origin here there track is_at maps is_call then =
+        absurd (devices.only_devices map_pages _ is_call.is_at)
+    routine-enter origin here there track is_at unmaps is_call then =
+        absurd (devices.only_devices unmap_pages _ is_call.is_at)
+    routine-enter origin here there track is_at remaps is_call then =
+        absurd (devices.only_devices remap_pages _ is_call.is_at)
+    routine-enter origin here there track is_at spawns is_call then =
+        absurd (devices.only_devices spawn _ is_call.is_at)
+    routine-enter origin here there track is_at waits is_call then =
+        absurd (devices.only_devices wait _ is_call.is_at)
+    routine-enter origin here there track is_at wakes is_call then =
+        absurd (devices.only_devices wake _ is_call.is_at)

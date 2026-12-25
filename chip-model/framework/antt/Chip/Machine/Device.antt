@@ -1,0 +1,72 @@
+-- The bus-device interface, shared with the MIR semantics (WS1). Twin of
+-- lean/Chip/Machine/Device.lean.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+use Chip.Base.Word.{Addr, Size, Word}
+use Chip.Config.Profile.{Le, Policy-admits, Profile}
+use Chip.Machine.Request.{DevReq, DevTree}
+use Chip.Machine.Tree.{Extends, ask, ret}
+
+-- `t` can end with `a`, showing the events `es`, when the profile answers its choices.
+pub data Yields {C E α : Type 0} (p : Profile C) : DevTree C E α → List E → α → Type 0 where
+  ret : {a : α} → Yields p (ret a) [] a
+  any : {bound n : ℕ} {k : ℕ → DevTree C E α} {es : List E} {a : α} (le : n ≤ bound)
+      (rest : Yields p (k n) es a) → Yields p (ask (DevReq.any bound) k) es a
+  choice : {c : C} {b : Bool} {k : Bool → DevTree C E α} {es : List E} {a : α}
+      (ok : Policy-admits (p c) b ≡ true) (rest : Yields p (k b) es a)
+      → Yields p (ask (DevReq.choice c) k) es a
+  emit : {e : E} {k : Unit → DevTree C E α} {es : List E} {a : α} (rest : Yields p (k tt) es a)
+      → Yields p (ask (DevReq.emit e) k) (e ∷ es) a
+
+pub Yields-mono : {C E α : Type 0} {p q : Profile C} → Le p q → {t : DevTree C E α} {es : List E}
+    {a : α} → Yields p t es a → Yields q t es a
+Yields-mono le Yields.ret = Yields.ret
+Yields-mono le (Yields.any l rest) = Yields.any l (Yields-mono le rest)
+Yields-mono le (Yields.choice {c = c} {b = b} ok rest) = Yields.choice (le c b ok) (Yields-mono le rest)
+Yields-mono le (Yields.emit rest) = Yields.emit (Yields-mono le rest)
+
+-- No answer that the profile admits leads `t` to a stuck leaf.
+pub data Total {C E α : Type 0} (p : Profile C) : DevTree C E α → Type 0 where
+  ret : {a : α} → Total p (ret a)
+  any : {bound : ℕ} {k : ℕ → DevTree C E α} (h : (n : ℕ) → n ≤ bound → Total p (k n))
+      → Total p (ask (DevReq.any bound) k)
+  choice : {c : C} {k : Bool → DevTree C E α}
+      (h : (b : Bool) → Policy-admits (p c) b ≡ true → Total p (k b))
+      → Total p (ask (DevReq.choice c) k)
+  emit : {e : E} {k : Unit → DevTree C E α} (h : Total p (k tt)) → Total p (ask (DevReq.emit e) k)
+
+-- Where `small` is total, it ends as `large` does.
+pub Yields-of_extends : {C E α : Type 0} {p : Profile C} {small large : DevTree C E α}
+    {es : List E} {a : α} → Extends small large → Total p small → Yields p large es a
+    → Yields p small es a
+Yields-of_extends Extends.stuck tot h = elim tot [ ]
+Yields-of_extends Extends.ret tot Yields.ret = Yields.ret
+Yields-of_extends (Extends.ask e) (Total.any t) (Yields.any {n = n} l rest) =
+  Yields.any l (Yields-of_extends (e n) (t n l) rest)
+Yields-of_extends (Extends.ask e) (Total.choice t) (Yields.choice {b = b} ok rest) =
+  Yields.choice ok (Yields-of_extends (e b) (t b ok) rest)
+Yields-of_extends (Extends.ask e) (Total.emit t) (Yields.emit rest) =
+  Yields.emit (Yields-of_extends (e tt) t rest)
+
+-- Everything on the bus outside the core, with state `S`.
+pub record Platform (C E P S : Type 0) : Type 0 where
+  pub load : S → Addr → Size → DevTree C E (Word × S)
+  pub store : S → Addr → Size → Word → DevTree C E S
+  pub step : S → DevTree C E S
+  pub irq : S → ℕ → Bool
+  pub input : S → P → DevTree C E S
+  pub device : Addr → Bool
+  pub block : Addr → ℕ
+
+-- `small` describes the platform as `large` does wherever it is not stuck.
+pub record Platform-Extends {C E P S : Type 0} (small large : Platform C E P S) : Type 0 where
+  pub load : (s : S) (a : Addr) (z : Size) → Extends (small.load s a z) (large.load s a z)
+  pub store : (s : S) (a : Addr) (z : Size) (v : Word)
+      → Extends (small.store s a z v) (large.store s a z v)
+  pub step : (s : S) → Extends (small.step s) (large.step s)
+  pub irq : (s : S) (n : ℕ) → small.irq s n ≡ large.irq s n
+  pub input : (s : S) (x : P) → Extends (small.input s x) (large.input s x)
+  pub device : (a : Addr) → small.device a ≡ large.device a
+  pub block : (a : Addr) → small.block a ≡ large.block a

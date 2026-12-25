@@ -1,0 +1,293 @@
+-- Each Core Machine op as Thumb-2 instructions. `ip` (r12) is the plug-in's scratch register and the
+-- flags are clobbered freely, as docs/backend/core-machine.md allows. An op that the instructions
+-- can't do as asked, such as one that would make Arm's rules call it UNPREDICTABLE, or a branch that
+-- doesn't reach, gives `none`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from RattleCoreMachine.Ops use
+    AluOp, Condition, Op, PairOp, Register, ShiftOp, Width, add, add_pair, address, alu, alu_imm, alu_pair, and, bits16,
+    bits32, bits64, bits8, branch_if, call, call_register, clz, constant, count, ctz, divide, eq,
+    extend, fp, hint, jump, jump_register, load, mov, mul, multiply_wide, ne, or, popcount, r0, r1,
+    r2, r3, r4, r5, return, sar, sdiv, select, set, sge, sgt, shift, shift_imm, shl, shr, sle, slt,
+    sp, srem, store, sub, sub_pair, trap, udiv, uge, ugt, ule, ult, urem, wfi, xor
+use RattleThumb.Inst as T
+from RattleThumb.Encode use encode
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub reg : Register → T.Reg
+reg r0 = T.r0
+reg r1 = T.r1
+reg r2 = T.r2
+reg r3 = T.r3
+reg r4 = T.r4
+reg r5 = T.r5
+reg fp = T.r7
+reg sp = T.sp
+
+unfoldable pub is_sp : Register → Bool
+is_sp sp = true
+is_sp r0 = false
+is_sp r1 = false
+is_sp r2 = false
+is_sp r3 = false
+is_sp r4 = false
+is_sp r5 = false
+is_sp fp = false
+
+unfoldable pub T_number : T.Reg → ℕ
+T_number T.r0 = 0
+T_number T.r1 = 1
+T_number T.r2 = 2
+T_number T.r3 = 3
+T_number T.r4 = 4
+T_number T.r5 = 5
+T_number T.r6 = 6
+T_number T.r7 = 7
+T_number T.r8 = 8
+T_number T.r9 = 9
+T_number T.r10 = 10
+T_number T.r11 = 11
+T_number T.r12 = 12
+T_number T.sp = 13
+T_number T.lr = 14
+T_number T.pc = 15
+
+unfoldable pub same : Register → Register → Bool
+same a b = eqb (T_number (reg a)) (T_number (reg b))
+
+unfoldable pub when : Bool → List T.Inst → Option (List T.Inst)
+when ok insts = cond ok (some insts) none
+
+-- A 32-bit constant into a register: `movw`, and `movt` when the top half is not zero.
+unfoldable pub constant_into : T.Reg → ℕ → List T.Inst
+constant_into d n =
+    cond (ltb (n % 4294967296) 65536) (T.movw d (n % 65536) ∷ [])
+      (T.movw d (n % 65536) ∷ T.movt d (n % 4294967296 / 65536) ∷ [])
+
+unfoldable pub thumb_width : Width → Option T.Width
+thumb_width bits8 = some T.byte
+thumb_width bits16 = some T.half
+thumb_width bits32 = some T.word
+thumb_width bits64 = none
+
+unfoldable pub append : List T.Inst → List T.Inst → List T.Inst
+append [] ys = ys
+append (x ∷ xs) ys = x ∷ append xs ys
+
+-- The register `b` plus a word offset: an offset below 4096 or above -256 fits in the instruction,
+-- and any other goes to `ip` first.
+unfoldable pub with_offset :
+    (b : Register) → (offset : ℕ) → (positive negative : T.Reg → ℕ → T.Inst) → (far : List T.Inst)
+    → List T.Inst
+with_offset b offset positive negative far =
+    cond (ltb (offset % 4294967296) 4096) (positive (reg b) (offset % 4294967296) ∷ [])
+      (cond (leb 4294967041 (offset % 4294967296))
+         (negative (reg b) (4294967296 - offset % 4294967296) ∷ [])
+         (append (constant_into T.r12 offset) far))
+
+unfoldable pub adjusts : AluOp → Bool
+adjusts add = true
+adjusts sub = true
+adjusts and = false
+adjusts or = false
+adjusts xor = false
+adjusts mul = false
+
+unfoldable pub alu_inst : AluOp → (d n m : T.Reg) → T.Inst
+alu_inst add d n m = T.dp_reg T.add_op false d n m
+alu_inst sub d n m = T.dp_reg T.sub_op false d n m
+alu_inst and d n m = T.dp_reg T.and_op false d n m
+alu_inst or d n m = T.dp_reg T.orr_op false d n m
+alu_inst xor d n m = T.dp_reg T.eor_op false d n m
+alu_inst mul d n m = T.mul d n m
+
+unfoldable pub condition : Condition → T.Cond
+condition eq = T.eq
+condition ne = T.ne
+condition ult = T.cc
+condition ule = T.ls
+condition ugt = T.hi
+condition uge = T.cs
+condition slt = T.lt
+condition sle = T.le
+condition sgt = T.gt
+condition sge = T.ge
+
+unfoldable pub opposite : Condition → T.Cond
+opposite eq = T.ne
+opposite ne = T.eq
+opposite ult = T.cs
+opposite ule = T.hi
+opposite ugt = T.ls
+opposite uge = T.cc
+opposite slt = T.ge
+opposite sle = T.gt
+opposite sgt = T.le
+opposite sge = T.lt
+
+-- What a call does before it goes: sp down a word, and the link to `next` in it.
+unfoldable pub push_link : (next : ℕ) → List T.Inst
+push_link next =
+    T.dp_imm T.sub_op false T.sp T.sp 4 ∷ T.movw T.r12 ((next + 1) % 65536)
+      ∷ T.movt T.r12 ((next + 1) % 4294967296 / 65536) ∷ T.store T.word T.r12 T.sp 0 ∷ []
+
+-- The distance from `from` to `to`, in bytes, as a 32-bit word.
+unfoldable pub distance : (from to : ℕ) → ℕ
+distance from to = (to + 4294967296 - from % 4294967296) % 4294967296
+
+-- `b.w` and `bl` reach 16 MiB either way, from the instruction's address plus 4, to an address
+-- below 2^32.
+unfoldable pub far_offset : (from to : ℕ) → Option ℕ
+far_offset from to =
+    cond (eqb (distance (from + 4) to % 2) 0 && ltb to 4294967296
+          && (ltb (distance (from + 4) to) 16777216 || leb 4278190080 (distance (from + 4) to)))
+      (some (distance (from + 4) to % 33554432 / 2)) none
+
+-- `b<c>.w` reaches 1 MiB either way, to an address below 2^32.
+unfoldable pub near_offset : (from to : ℕ) → Option ℕ
+near_offset from to =
+    cond (eqb (distance (from + 4) to % 2) 0 && ltb to 4294967296
+          && (ltb (distance (from + 4) to) 1048576 || leb 4293918720 (distance (from + 4) to)))
+      (some (distance (from + 4) to % 2097152 / 2)) none
+
+-- `movw ip, #lo; movt ip, #hi; orr ip, ip, #1; bx ip`: on to `target`, wherever it is.
+unfoldable pub long_jump : (target : ℕ) → List T.Inst
+long_jump target =
+    T.movw T.r12 (target % 65536) ∷ T.movt T.r12 (target % 4294967296 / 65536)
+      ∷ T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ []
+
+unfoldable pub then_one : Option T.Inst → Option (List T.Inst)
+then_one i = elim i [ none ↦ none | some x ↦ some (x ∷ []) ]
+
+-- `cmp a, b`, then to `target` if the condition holds: `b<c>.w` if it reaches, else `b<¬c>.w` over
+-- a `b.w`. A conditional branch over an instruction wraps its target, so the code must end below
+-- 2^32 for it to land after it.
+unfoldable pub branch_to : (at : ℕ) → Condition → (a b : Register) → (target : ℕ) → Option (List T.Inst)
+branch_to at c a b target =
+    elim (near_offset (at + 4) target) [
+      some k ↦ some (T.cmp_reg (reg a) (reg b) ∷ T.b_cond (condition c) k ∷ [])
+    | none ↦
+        elim (far_offset (at + 8) target) [
+          none ↦ none
+        | some k ↦ when (ltb (at + 12) 4294967296) (T.cmp_reg (reg a) (reg b) ∷ T.b_cond (opposite c) 2 ∷ T.b k ∷ []) ] ]
+
+unfoldable pub kind : ShiftOp → T.ShiftKind
+kind shl = T.lsl
+kind shr = T.lsr
+kind sar = T.asr
+
+unfoldable pub with_carry : PairOp → (dh dl sh sl : T.Reg) → List T.Inst
+with_carry add_pair dh dl sh sl = T.dp_reg T.add_op true dl dl sl ∷ T.dp_reg T.adc_op false dh dh sh ∷ []
+with_carry sub_pair dh dl sh sl = T.dp_reg T.sub_op true dl dl sl ∷ T.dp_reg T.sbc_op false dh dh sh ∷ []
+
+unfoldable pub pair_insts : PairOp → (dh dl sh sl : T.Reg) → (copy : Bool) → List T.Inst
+pair_insts op dh dl sh sl copy =
+    cond copy (T.mov_reg T.r12 sh ∷ with_carry op dh dl T.r12 sl) (with_carry op dh dl sh sl)
+
+unfoldable pub map_b : (ℕ → T.Inst) → Option ℕ → Option T.Inst
+map_b f k = elim k [ none ↦ none | some x ↦ some (f x) ]
+
+unfoldable pub expand : (at : ℕ) → Op → Option (List T.Inst)
+expand at (mov d s) =
+    cond (same d s) (some (T.nop ∷ [])) (some (T.mov_reg (reg d) (reg s) ∷ []))
+expand at (constant d n) = when (not (is_sp d)) (constant_into (reg d) n)
+-- `d := b + offset`. Arm lets `sp` be the destination only when it is the base too.
+expand at (address d b offset) =
+    when (not (is_sp d) || is_sp b)
+      (with_offset b offset (T.addw (reg d)) (T.subw (reg d)) (T.dp_reg T.add_op false (reg d) (reg b) T.r12 ∷ []))
+expand at (load width d b offset) =
+    elim (thumb_width width) [
+      none ↦ none
+    | some w ↦ when (not (is_sp d)) (with_offset b offset (T.load w (reg d)) (T.load_neg w (reg d))
+          (T.dp_reg T.add_op false T.r12 (reg b) T.r12 ∷ T.load w (reg d) T.r12 0 ∷ [])) ]
+expand at (store width b offset s) =
+    elim (thumb_width width) [
+      none ↦ none
+    | some w ↦ when (not (is_sp s)) (with_offset b offset (T.store w (reg s)) (T.store_neg w (reg s))
+          (T.dp_reg T.add_op false T.r12 (reg b) T.r12 ∷ T.store w (reg s) T.r12 0 ∷ [])) ]
+expand at (extend signed bits8 d) = when (not (is_sp d)) (T.extend signed T.byte (reg d) (reg d) ∷ [])
+expand at (extend signed bits16 d) = when (not (is_sp d)) (T.extend signed T.half (reg d) (reg d) ∷ [])
+expand at (extend signed bits32 d) = when (not (is_sp d)) (T.nop ∷ [])
+expand at (extend signed bits64 d) = none
+expand at (alu op d s) =
+    when (not (is_sp d || is_sp s)) (alu_inst op (reg d) (reg d) (reg s) ∷ [])
+-- `sp` moves by `add` or `sub` through `ip`: Arm's `add.w sp, sp, ip`.
+expand at (alu_imm op d n) =
+    when (not (is_sp d) || adjusts op) (append (constant_into T.r12 n) (alu_inst op (reg d) (reg d) T.r12 ∷ []))
+-- The low words first, with the flags, then the high words with the carry. A low destination that
+-- is a high source is copied to `ip` first.
+expand at (alu_pair op dh dl sh sl) =
+    when (not (is_sp dh || is_sp dl || is_sp sh || is_sp sl || same dh dl))
+      (pair_insts op (reg dh) (reg dl) (reg sh) (reg sl) (same dl sh))
+expand at (multiply_wide signed dh dl s) =
+    when (not (is_sp dh || is_sp dl || is_sp s || same dh dl))
+      (cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s) ∷ [])
+         (T.umull (reg dl) (reg dh) (reg dl) (reg s) ∷ []))
+-- By `s` mod 32: Arm shifts by the low byte, so `ip := s & 31` first.
+expand at (shift op d s) =
+    when (not (is_sp d || is_sp s))
+      (T.dp_imm T.and_op false T.r12 (reg s) 31 ∷ T.shift_reg (kind op) (reg d) (reg d) T.r12 ∷ [])
+expand at (shift_imm op d n) =
+    when (not (is_sp d))
+      (cond (eqb (n % 32) 0) (T.nop ∷ []) (T.shift_imm (kind op) (reg d) (reg d) (n % 32) ∷ []))
+expand at (divide udiv d s) = when (not (is_sp d || is_sp s)) (T.udiv (reg d) (reg d) (reg s) ∷ [])
+expand at (divide sdiv d s) = when (not (is_sp d || is_sp s)) (T.sdiv (reg d) (reg d) (reg s) ∷ [])
+expand at (divide urem d s) =
+    when (not (is_sp d || is_sp s))
+      (T.udiv T.r12 (reg d) (reg s) ∷ T.mls (reg d) T.r12 (reg s) (reg d) ∷ [])
+expand at (divide srem d s) =
+    when (not (is_sp d || is_sp s))
+      (T.sdiv T.r12 (reg d) (reg s) ∷ T.mls (reg d) T.r12 (reg s) (reg d) ∷ [])
+expand at (count clz d) = when (not (is_sp d)) (T.clz (reg d) (reg d) ∷ [])
+expand at (count ctz d) = when (not (is_sp d)) (T.rbit T.r12 (reg d) ∷ T.clz (reg d) T.r12 ∷ [])
+expand at (count popcount d) = none
+-- `d := 0`, over `d := 1` unless the condition holds. `mov` leaves the flags alone. As in
+-- `branch_to`, the code must end below 2^32.
+expand at (set c d a b) =
+    when (not (is_sp d || is_sp a || is_sp b) && ltb (at + 16) 4294967296)
+      (T.cmp_reg (reg a) (reg b) ∷ T.mov_imm (reg d) 0 ∷ T.b_cond (opposite c) 2 ∷ T.mov_imm (reg d) 1
+         ∷ [])
+expand at (select c d s a b) =
+    when (not (is_sp d || is_sp s || is_sp a || is_sp b) && ltb (at + 12) 4294967296)
+      (T.cmp_reg (reg a) (reg b) ∷ T.b_cond (opposite c) 2 ∷ T.mov_reg (reg d) (reg s) ∷ [])
+expand at (jump target) = then_one (map_b T.b (far_offset at target))
+expand at (branch_if c a b target) =
+    cond (is_sp a || is_sp b) none (branch_to at c a b target)
+-- `bx` needs the Thumb bit, so the address gets it in `ip` first.
+expand at (jump_register r) =
+    when (not (is_sp r)) (T.dp_imm T.orr_op false T.r12 (reg r) 1 ∷ T.bx T.r12 ∷ [])
+-- A call pushes its link, the address after it with the Thumb bit, and a return pops that into
+-- `ip` and goes there, with the Thumb bit set whatever the word, as `code_address` says. sp moves
+-- before the store and after the load, so the word is never below it. A target that `b.w` doesn't
+-- reach, such as code in SRAM called from flash, is put in `ip` and gone to as `call_register`
+-- goes.
+expand at (call target) =
+    elim (far_offset (at + 16) target) [
+      none ↦
+        when (eqb (target % 2) 0 && ltb target 4294967296)
+          (append (push_link (at + 30)) (long_jump target))
+    | some k ↦ some (append (push_link (at + 20)) (T.b k ∷ [])) ]
+expand at (call_register r) =
+    when (not (is_sp r))
+      (append (push_link (at + 22)) (T.dp_imm T.orr_op false T.r12 (reg r) 1 ∷ T.bx T.r12 ∷ []))
+expand at return =
+    some (T.load T.word T.r12 T.sp 0 ∷ T.dp_imm T.add_op false T.sp T.sp 4
+      ∷ T.dp_imm T.orr_op false T.r12 T.r12 1 ∷ T.bx T.r12 ∷ [])
+expand at trap = some (T.udf 0 ∷ [])
+expand at hint = some (T.yield ∷ [])
+expand at wfi = some (T.wfi ∷ [])
+
+unfoldable pub append_bytes : List ℕ → List ℕ → List ℕ
+append_bytes [] ys = ys
+append_bytes (x ∷ xs) ys = x ∷ append_bytes xs ys
+
+unfoldable pub concat_bytes : List T.Inst → List ℕ
+concat_bytes [] = []
+concat_bytes (i ∷ is) = append_bytes (encode i) (concat_bytes is)
+
+-- The bytes of an op's expansion at `at`.
+unfoldable pub expansion_bytes : (at : ℕ) → Op → Option (List ℕ)
+expansion_bytes at op = elim (expand at op) [ none ↦ none | some is ↦ some (concat_bytes is) ]

@@ -1,0 +1,176 @@
+-- What a context's compiled code is doing: the shared core's simulation of the context
+-- (`WholeAnyway`), at a point whose registers and memory are the context's. MIR may have steps of
+-- its own to make from there (`Running`). Once it has made them the code is at an instruction, at a
+-- routine's call, at the end of the context's first function, or at the panic routine (`Settled`).
+--
+-- The simulation is of the context as its own code left it. A handler may have changed the stack
+-- below `sp` since, which `Scene` knows, so nothing here speaks of the chip's memory.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalHandlers.Reaching use
+    Clobbers, ExecutesAnyway, IsShielded, ReachesAnyway, live_rights
+from RattleBaremetalHandlers.Sharing.Scene use Local, on_stack
+from RattleBaremetalHandlers.Whole use functions_compose_anyway
+from RattleBaremetalHandlers.Within use HasRoomOver, WholeAnyway
+from RattleBaremetalInterrupted.Build use Build, Facts, P
+from RattleBaremetalInterrupted.Scene use Activity
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit
+from RattleFunction.Operations use
+    IsAtomic, IsPanicking, IsRoutine, at_builtin, perform_atomic, resumed, routine_result_on
+from RattleFunction.Processor use Access, Cpu, Routine, Setting, atomic, panic
+from RattleFunction.Simulation use
+    InSync, IsAt, IsCall, IsReturn, State, Synchronizes, after_instruction, after_step
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThumbMachine.State use Registers
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- What the context knows of memory, by the simulation.
+abbrev pub local_of : (stack : Range) → State P → Local
+local_of stack now = record {
+  stack = stack;
+  sp = thumb_sp now.cpu.registers;
+  memory = now.memory;
+  touched = now.touched;
+  bytes = now.cpu.bytes;
+}
+
+-- The simulation is at `now` where the context is.
+pub record Stands (stack : Range) (now : State P) (thread : Thread) (own : Local)
+    (registers : Registers) : Type 0 where
+  pub same_thread : thread ≡ now.thread
+  pub same_local : own ≡ local_of stack now
+  pub alike : Alike now.cpu.registers registers
+
+mod _ (b : Build) (facts : Facts b) (stack : Range) (spare : ℕ) where
+  abbrev pub inner : Setting
+  inner = on_stack b.setting stack
+
+  -- The call that the context began with: `main`'s, or the handler's.
+  pub record Origin : Type 0 where
+    pub site : CallSite
+    pub start : State P
+    pub is_entry : IsEntry P inner site start
+    pub has_room : HasRoomOver P inner thumb_sp spare b.need site start
+
+  mod _ (origin : Origin) where
+    abbrev pub Exits : State P → Type 0
+    Exits = IsExit P inner origin.site origin.start
+
+    abbrev pub whole : WholeAnyway P inner thumb_sp spare origin.start Exits
+    whole =
+        functions_compose_anyway (facts.code stack spare b.need facts.covers) origin.site
+          origin.start origin.is_entry origin.has_room
+
+    -- The next point of the simulation after `from`.
+    abbrev pub Goal : (from : State P) → State P → Type 0
+    Goal from next = Exits next ⊎ (BothMoved P inner from next × whole.Invariant next)
+
+    abbrev pub Reaches : (from : State P) → State P → Type 0
+    Reaches from = ReachesAnyway P inner thumb_sp spare (Goal from)
+
+    pub record Running (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+      pub now : State P
+      pub from : State P
+      pub stands : Stands stack now thread own registers
+      pub reaches : Reaches from now
+
+    -- ## Where MIR stops
+    -- `ReachesAnyway.by_instruction` and `by_atomic`.
+    pub data Stop (from now : State P) : Type 0 where
+      at_instruction :
+          ((cpu : Cpu Registers)
+            → Clobbers P inner thumb_sp now.cpu cpu
+            → P.MayRun inner.image (live_rights P inner thumb_sp now) cpu)
+          → ((cpu after : Cpu Registers)
+              → Clobbers P inner thumb_sp now.cpu cpu
+              → P.Step inner.image (live_rights P inner thumb_sp now) cpu after
+              → IsShielded P inner thumb_sp spare (after_instruction P inner now after))
+          → ((cpu after left : Cpu Registers)
+              → Clobbers P inner thumb_sp now.cpu cpu
+              → P.Step inner.image (live_rights P inner thumb_sp now) cpu after
+              → Clobbers P inner thumb_sp after left
+              → Reaches from (after_instruction P inner now left))
+          → Stop from now
+      at_atomic : {access : Access}
+          → IsAtomic inner now.memory now.thread access
+          → InSync P inner now
+          → ((before : State P) (thread : Thread) (memory : Memory)
+              → Synchronizes P inner now before
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → ExecutesAnyway P inner thumb_sp
+                  (atomic access)
+                  before
+                  λ cpu. InSync P inner (record before { memory = memory; cpu = cpu }))
+          → ((before after : State P) (thread : Thread) (memory : Memory) (cpu left : Cpu Registers)
+              → Synchronizes P inner now before
+              → perform_atomic before.thread before.memory ≡ done (thread, memory)
+              → Clobbers P inner thumb_sp before.cpu cpu
+              → P.Step inner.image (atomic access) cpu left
+              → Synchronizes P inner
+                  (after_instruction P inner (after_step P inner before thread memory) left)
+                  after
+              → Reaches from after)
+          → Stop from now
+
+    -- The code is at an instruction of its own.
+    pub record Stopped (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+      pub now : State P
+      pub from : State P
+      pub stands : Stands stack now thread own registers
+      pub shielded : IsShielded P inner thumb_sp spare now
+      pub stop : Stop from now
+
+    -- `ReachesAnyway.by_routine`: the code has called a routine, which is at its first instruction.
+    pub record Calls (from now : State P) : Type 0 where
+      pub shielded : IsShielded P inner thumb_sp spare now
+      pub o : Builtin
+      pub next : BuiltinAnswer o → Computation
+      pub callers : List Caller
+      pub routine : Routine
+      pub arguments : List Value
+      pub is_at : now.thread ≡ at_builtin o next callers
+      pub is_routine : IsRoutine o routine arguments
+      pub is_call : IsCall P inner routine arguments now
+      pub continues : (answer : BuiltinAnswer o) (later : State P)
+          → IsReturn P inner routine arguments now (routine_result_on P.target o answer) later
+          → Reaches from
+              (record (after_step P inner now (resumed (next answer) callers) later.memory) {
+                cpu = later.cpu;
+                tables = later.tables;
+                touched = [];
+              })
+
+    pub record Calling (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+      pub now : State P
+      pub from : State P
+      pub stands : Stands stack now thread own registers
+      pub calls : Calls from now
+
+    -- The context's first function has returned.
+    pub record Exited (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+      pub now : State P
+      pub stands : Stands stack now thread own registers
+      pub exits : Exits now
+
+  pub record Panicked (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+    pub now : State P
+    pub stands : Stands stack now thread own registers
+    pub shielded : IsShielded P inner thumb_sp spare now
+    pub is_at : IsAt P inner panic now
+    pub is_panicking : IsPanicking now.thread
+
+  abbrev pub Settled : Origin → Activity
+  Settled origin thread own registers =
+      Stopped origin thread own registers
+      ⊎ Calling origin thread own registers
+      ⊎ Exited origin thread own registers
+      ⊎ Panicked thread own registers

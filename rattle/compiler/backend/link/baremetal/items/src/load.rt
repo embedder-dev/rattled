@@ -1,0 +1,135 @@
+//! Each function, as its crate has it or in its new version, with the layouts of its types.
+
+ghost { from Rattle.codegen.specs.Crate use Crate };
+ghost { from Rattle.codegen.types use unit-Named as Named };
+ghost { from Rattle.codegen.specs.Internal.Index use Every, functions_of };
+ghost { from Rattle.layout.specs.Internal.Memos use Includes };
+ghost { from Rattle.link_baremetal_items.specs.Lookup use Lists, found, lookup };
+ghost {
+  from Rattle.link_baremetal_items.specs.Program use IsLoadedFrom, as_item, declared, loaded_id
+};
+ghost { from Rattle.mir.specs.Types.Items.ItemFunction use Function };
+ghost { from RattleLemmas.Options use or_else };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLanguage.Limits use CompilationConfig as Limits };
+ghost { from std.List use List, map };
+
+use crate::by_id::{self, ById, Misfit};
+use base::ItemId;
+use cm_program::Item;
+use codegen::{Named, Unit};
+use layout::{Arch, ItemMap, Layouts};
+use mir::{Function, PackedFunction};
+
+/// A function of the program, and the layouts of its types.
+#[derive(Drop)]
+pub struct Loaded<'a> {
+    pub id: ItemId,
+    pub function: Function<'a>,
+    pub layouts: Layouts<'a>,
+}
+
+/// Why the items can't be loaded.
+#[derive(Clone, Copy, Debug)]
+pub enum Failure {
+    /// Two functions have this id.
+    SameId(ItemId),
+    /// No crate has a function with this id.
+    Missing(ItemId),
+    /// A type that this function names has no layout.
+    Types(ItemId),
+}
+
+/// The functions with these ids, in this order. `versions` has those that the specializer wrote, and
+/// `items` what the crates declare.
+#[partial]
+#[never_panics]
+pub fn load<'a>(
+    crates: &'a [Unit],
+    versions: &'a [Named<PackedFunction>],
+    items: &'a ItemMap,
+    ids: &[ItemId],
+) -> Result<Vec<Loaded<'a>>, Failure>
+    ensures ids { IfOk result λ it. map loaded_id it ≡ ids.now }
+    ensures loaded {
+        (limits : Limits)
+        → Includes (declared limits crates.now) items.now
+        → IfOk result (Every (IsLoadedFrom limits crates.now versions.now))
+    }
+{
+    let functions = match by_id::functions(crates) {
+        Ok(functions) => functions,
+        Err(Misfit(id)) => return Err(Failure::SameId(id)),
+    };
+    let news = match by_id::of_items(versions) {
+        Ok(news) => news,
+        Err(Misfit(id)) => return Err(Failure::SameId(id)),
+    };
+    let mut loaded = Vec::new();
+    for id in ids {
+        loaded.push(load_one(&functions, &news, items, *id)?);
+    }
+    Ok(loaded)
+}
+
+#[partial]
+#[never_panics]
+fn load_one<'a>(
+    functions: &ById<'a, PackedFunction>,
+    versions: &ById<'a, PackedFunction>,
+    items: &'a ItemMap,
+    id: ItemId,
+) -> Result<Loaded<'a>, Failure>
+    ensures id { IfOk result λ it. it.id ≡ id }
+    ensures loaded {
+        (limits : Limits) (crates : List Crate) (written : List (Named Function))
+        → Lists functions.now (functions_of crates)
+        → Lists versions.now written
+        → Includes (declared limits crates) items.now
+        → IfOk result (IsLoadedFrom limits crates written)
+    }
+{
+    let Some(packed) = find_in(functions, versions, id) else {
+        return Err(Failure::Missing(id));
+    };
+    let function = packed.get();
+    let mut source = items;
+    match Layouts::new_on(Arch::Thumbv8mMain, &function.generics, &mut source) {
+        Ok(layouts) => Ok(Loaded {
+            id,
+            function,
+            layouts,
+        }),
+        Err(_) => Err(Failure::Types(id)),
+    }
+}
+
+/// The new version, if there is one.
+#[never_panics]
+fn find_in<'a>(
+    functions: &ById<'a, PackedFunction>,
+    versions: &ById<'a, PackedFunction>,
+    id: ItemId,
+) -> Option<&'a PackedFunction>
+    ensures { found result ≡ or_else (lookup versions.now id) (lookup functions.now id) }
+{
+    match by_id::find(versions, id) {
+        Some(version) => Some(version),
+        None => by_id::find(functions, id),
+    }
+}
+
+/// The driver's items.
+pub fn items_of<'a>(loaded: &'a [Loaded<'a>]) -> Vec<Item<'a>>
+    ensures { result ≡ map as_item loaded.now }
+{
+    let mut items = Vec::new();
+    for one in loaded {
+        items.push(Item {
+            id: one.id,
+            function: &one.function,
+            layouts: &one.layouts,
+        });
+    }
+    items
+}

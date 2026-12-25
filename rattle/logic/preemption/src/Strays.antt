@@ -1,0 +1,220 @@
+-- The core takes no line without a handler if the claim says that a line which is enabled has one,
+-- and that the devices never raise the NMI.
+mod Strays {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Platform use device_events, device_view
+from RattleBaremetal.Proofs.Traces use step_holds
+from RattleDenotation.Platform use
+    Event, Exchange, calls_in, map_refused, replied, requested, spawn_refused
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, Frame, after_step, awaits_reply, current, entered, enters,
+    enters_unhandled, exits, is_active, may_take_in, pauses, pended, pends, reply_after, runs
+from RattleInterrupts.EveryCore use HandlesAll
+from RattleInterrupts.Nvic use
+    NvicConfig, is_enabled, is_line, level_of, pending_after, pending_from, preempts
+from RattleInterrupts.Preemptive use handler_calls
+from RattleInterrupts.Proofs.Faults use trace-after
+from RattleInterrupts.Proofs.Registers use
+    IsOrdered, WaitsForLine, has_enabled, in_order, still_ordered, waits_calls
+from RattleInterrupts.Registers use once_enabled
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Machine use State, running, trace_of
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattlePreemption.Cores {𝓁} use AllowedIn
+from RattlePreemption.Linked {𝓁} use HasNoStray
+from RattleSep.Conclusion use Guarantee, IsAllowed
+from RattleSep.Proofs.Claim use Implies, always_whole
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+seen_by_devices : (trace : List Event) → device_view (calls_in trace) ≡ device_view trace
+seen_by_devices [] = refl
+seen_by_devices (requested _ _ ∷ rest) = seen_by_devices rest
+seen_by_devices (replied _ it ∷ rest) = ap (device_events it ++◌) (seen_by_devices rest)
+seen_by_devices (map_refused _ ∷ rest) = seen_by_devices rest
+seen_by_devices (spawn_refused _ ∷ rest) = seen_by_devices rest
+
+pending_as_before : (config : NvicConfig) (pending : ℕ → Bool) (event : DeviceEvent) (line : ℕ)
+    → is_line config line ≡ false
+    → pending_after config pending event line ≡ pending line
+pending_as_before _ _ (device_write _ _ _) _ off = rw off refl
+pending_as_before _ _ (device_read _ _ _) _ _ = refl
+pending_as_before _ _ device_tick _ _ = refl
+pending_as_before _ _ (device_input _) _ _ = refl
+pending_as_before _ _ (device_output _) _ _ = refl
+
+still_pending : (config : NvicConfig) (pending : ℕ → Bool) (events : List DeviceEvent) (line : ℕ)
+    → is_line config line ≡ false
+    → pending_from config pending events line ≡ pending line
+still_pending _ _ [] _ _ = refl
+still_pending config pending (event ∷ rest) line off =
+    still_pending config (pending_after config pending event) rest line off
+    ∙ pending_as_before config pending event line off
+
+after_reply :
+    (chip : Chip) (core : Core) (me : ThreadId) (reply : Option Exchange) (after : State) (line : ℕ)
+    → is_line chip.nvic line ≡ false
+    → (after_step chip core me reply after).pending line ≡ core.pending line
+after_reply _ _ _ none _ _ _ = refl
+after_reply chip core _ (some it) _ line off =
+    still_pending chip.nvic core.pending (device_events it) line off
+
+-- A line that the core takes is pending, and is the NMI or enabled.
+taken_line : (pending active above is_nmi enabled masked waits : Bool)
+    → (pending && not active && above && (is_nmi || (enabled && not masked)) && not waits) ≡ true
+    → (is_nmi ≡ true → pending ≡ false)
+    → (enabled ≡ true) × (masked ≡ false)
+taken_line pending active above is_nmi enabled masked waits taken calm = (grind, grind)
+
+no_handler : (found : Option FunctionId)
+    → (elim found [
+      | some handler ↦ some (RattleInterrupts.Preemptive.handler_call handler)
+      | none ↦ none
+    ])
+      ≡ none
+    → found ≡ none
+no_handler none _ = refl
+no_handler (some _) clash = absurd (none-ne-some _ (sym clash))
+
+mod _ {κ μ} (g : Guarantee {𝓁}) (claim : Claim {κ, μ}) (implies : Implies g claim)
+    (program : Program) (chip : Chip) (handlers : (line : ℕ) → Option FunctionId)
+    (all : HandlesAll (once_enabled g.outside.registers claim) chip handlers) where
+  abbrev nmi : ℕ
+  nmi = chip.nvic.nmi
+
+  none_yet : (first : State) → trace_of first ≡ [] → IsOrdered 0 (trace_of first)
+  none_yet _ is_empty = subst (IsOrdered 0) (sym is_empty) (tt, λ never. absurd omega)
+
+  -- What the claim says so far.
+  pub holds_so_far : (trace : List Event)
+      → IsAllowed g trace
+      → WaitsForLine [] trace
+      → (once_enabled g.outside.registers claim).always (calls_in trace)
+  holds_so_far trace allowed waits =
+      let (kept, is_kept, holds) = always_whole g claim program implies trace allowed in
+      (kept,
+        in_order g.outside.registers [] (calls_in trace) kept (waits_calls [] trace waits) is_kept,
+        holds)
+
+  -- The NMI isn't pending, and no handler ran before a line was enabled.
+  abbrev pub IsCalm : Core → Type 0
+  IsCalm core = (core.pending nmi ≡ false) × IsOrdered (length core.active) (trace_of core.state)
+
+  waits_there : (core : Core) {threads : List Thread} {w : World}
+      → core.state ≡ running threads w
+      → IsCalm core
+      → IsOrdered (length core.active) w.trace
+  waits_there core is calm =
+      subst (λ state. IsOrdered (length core.active) (trace_of state)) is calm.1
+
+  never_raised : (core : Core)
+      → AllowedIn g core.state
+      → IsCalm core
+      → (threads : _) (w : World) → core.state ≡ running threads w
+      → chip.raises (device_view w.trace) nmi ≡ false
+  never_raised core allowed calm threads w is =
+      subst (λ events. chip.raises events nmi ≡ false) (seen_by_devices w.trace)
+        (all.no_nmi (calls_in w.trace)
+          (holds_so_far w.trace (subst (AllowedIn g) is allowed) (waits_there core is calm).0))
+
+  still_calm : (core next : Core)
+      → CoreStep program chip (handler_calls handlers) core next
+      → AllowedIn g core.state
+      → IsCalm core
+      → next.pending nmi ≡ false
+  still_calm _ _ (runs core _ w _ after _ _ _ _) _ calm =
+      after_reply chip core (length core.active) (reply_after w.trace after (length core.active))
+        after nmi all.nmi_apart
+      ∙ calm.0
+  still_calm _ _ (pends core threads w line is raised) allowed calm = by_line (eqb nmi line) refl
+    where
+      by_line : (is_nmi : Bool) → eqb nmi line ≡ is_nmi → (pended core line).pending nmi ≡ false
+      by_line false differs = rw differs calm.0
+      by_line true same =
+          let never = never_raised core allowed calm threads w is in
+          let it : chip.raises (device_view w.trace) nmi ≡ true =
+            subst (λ l. chip.raises (device_view w.trace) l ≡ true)
+              (sym ((eqb-eq-true_iff nmi line).0 same)) raised in
+          absurd (cc only (never, it))
+  still_calm _ _ (enters core threads w line handler _ _ _) _ calm = by_line (eqb nmi line) refl
+    where
+      by_line : (is_nmi : Bool)
+          → eqb nmi line ≡ is_nmi
+          → (entered chip core threads w line handler).pending nmi ≡ false
+      by_line false differs = rw differs calm.0
+      by_line true same = rw same refl
+  still_calm _ _ (enters_unhandled _ _ _ _ _ _ _) _ calm = calm.0
+  still_calm _ _ (exits _ _ _ _ _ _ _ _ _) _ calm = calm.0
+  still_calm _ _ (pauses _) _ calm = calm.0
+
+  it_is_on : (core : Core) (w : World) (line : ℕ)
+      → core.pending nmi ≡ false
+      → may_take_in chip w core line ≡ true
+      → (is_enabled chip.nvic (device_view w.trace) line ≡ true) × (is_masked w.trace ≡ false)
+  it_is_on core w line calm may =
+      let config = chip.nvic in
+      let devices = device_view w.trace in
+      taken_line (core.pending line) (is_active line core.active)
+        (preempts (level_of config devices line) (current core.active)) (eqb line nmi)
+        (is_enabled config devices line) (is_masked w.trace) (awaits_reply w.trace) may
+        λ same. subst (λ l. core.pending l ≡ false) (sym ((eqb-eq-true_iff line nmi).0 same)) calm
+
+  in_same_order : (core next : Core)
+      → CoreStep program chip (handler_calls handlers) core next
+      → IsCalm core
+      → IsOrdered (length next.active) (trace_of next.state)
+  in_same_order _ _ (runs core _ w _ after is _ _ step) calm =
+      let me = length core.active in
+      let was = waits_there core is calm in
+      by_reply (reply_after w.trace after me)
+        (step_holds (IsOrdered me) (still_ordered me) step was)
+    where
+      by_reply : (reply : Option Exchange)
+          → IsOrdered (length core.active) (trace_of after)
+          → let next = after_step chip core (length core.active) reply after in
+            IsOrdered (length next.active) (trace_of next.state)
+      by_reply none it = it
+      by_reply (some it) ordered =
+          subst (IsOrdered (length core.active))
+            (sym (trace-after chip core (length core.active) (some it) after)) ordered
+  in_same_order _ _ (pends _ _ _ _ _ _) calm = calm.1
+  in_same_order _ _ (enters core _ w line _ is may _) calm = ((waits_there core is calm).0,
+      λ _. has_enabled chip.nvic line (device_view w.trace) (it_is_on core w line calm.0 may).0)
+  in_same_order _ _ (enters_unhandled core _ _ _ is _ _) calm = waits_there core is calm
+  in_same_order _ _ (exits core _ _ _ _ _ _ is_active _) calm = (calm.1.0,
+      λ _. calm.1.1 (subst (λ (frames : List Frame). 0 < length frames) (sym is_active) omega))
+  in_same_order _ _ (pauses _) calm = calm.1
+
+  pub no_strays : HasNoStray g program chip (handler_calls handlers)
+  no_strays = record {
+    Reached = λ core. Lift {0, 𝓁} (IsCalm core);
+    begins = λ first is_empty. record { lower = (refl, none_yet first is_empty) };
+    goes_on = λ core next step allowed calm. record {
+      lower =
+          (still_calm core next step allowed calm.lower, in_same_order core next step calm.lower);
+    };
+    unmasked = λ core _ w line calm _ may. (it_is_on core w line calm.lower.0 may).1;
+    handled = λ core _ w line calm allowed is may none_there.
+        all.enabled (calls_in w.trace) line
+          (holds_so_far w.trace allowed (waits_there core is calm.lower).0)
+          (subst (λ events. is_enabled chip.nvic events line ≡ true) (sym (seen_by_devices w.trace))
+            (it_is_on core w line calm.lower.0 may).0)
+          (no_handler (handlers line) none_there);
+  }
+
+  pub waits_when_reached :
+      (core : Core) → no_strays.Reached core → WaitsForLine [] (trace_of core.state)
+  unfolding no_strays
+  waits_when_reached _ reached = reached.lower.1.0

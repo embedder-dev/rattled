@@ -1,0 +1,87 @@
+//! The overcurrent monitor: one step per ADC sample. Each requirement that a step meets is a
+//! named clause, so its goal is `returns-clause-srNNN`.
+
+#![total]
+
+use status::Window;
+use trip::{Cause, Config, Mode, Sample};
+
+ghost { from Rattle.trip.types use Clear, Disarmed, InvalidSample, OverCurrent, Running, Tripped };
+
+#[derive(Drop)]
+pub struct State {
+    pub config: Config,
+    pub mode: Mode,
+    pub cause: Cause,
+    pub window: Window,
+}
+
+/// What the shell does after a step: drive PWM or not, and send a status frame if there is one.
+#[derive(Drop)]
+pub struct Actions {
+    pub pwm_enable: bool,
+    pub frame: Option<[u8; 8]>,
+}
+
+impl State {
+    /// The state at start-up: disarmed, so PWM stays off until a reset is accepted (SR-040).
+    pub fn new(config: Config) -> State
+        ensures sr_040 { (result.mode ≡ Disarmed) × (result.cause ≡ Clear) }
+        ensures { result.config ≡ config }
+    {
+        State {
+            config,
+            mode: Mode::Disarmed,
+            cause: Cause::Clear,
+            window: Window::new(),
+        }
+    }
+}
+
+pub fn step(state: &mut State, sample: Sample) -> Actions
+    ensures sr_040 {
+        result.pwm_enable ≡ true
+        → specs.NoFault state.old.config sample × ((state.old.mode ≡ Running) ⊎ (sample.reset ≡ true))
+    }
+    ensures sr_042 {
+        specs.Valid sample
+        → specs.Over state.old.config sample
+        → (result.pwm_enable ≡ false) × (state.new.mode ≡ Tripped) × (state.new.cause ≡ OverCurrent)
+    }
+    ensures sr_043 {
+        state.old.mode ≡ Tripped
+        → ¬ specs.AcceptsReset state.old.config sample
+        → (result.pwm_enable ≡ false) × (state.new.mode ≡ Tripped)
+    }
+    ensures sr_044 {
+        ¬ specs.Valid sample
+        → (result.pwm_enable ≡ false) × (state.new.mode ≡ Tripped) × (state.new.cause ≡ InvalidSample)
+    }
+    ensures sr_045 { result.frame ≡ specs.frame_after state.old sample state.new.mode state.new.cause }
+    ensures { state.new.config ≡ state.old.config }
+{
+    let invalid = !sample.valid || sample.counts > trip::ADC_MAX;
+    let magnitude = trip::magnitude(sample.counts, state.config.offset);
+    if invalid {
+        state.mode = Mode::Tripped;
+        state.cause = Cause::InvalidSample;
+    } else if magnitude as u32 >= state.config.delta {
+        state.mode = Mode::Tripped;
+        state.cause = Cause::OverCurrent;
+    } else if sample.reset {
+        state.mode = Mode::Running;
+        state.cause = Cause::Clear;
+    }
+    let reading = if invalid { None } else { Some(magnitude) };
+    let frame = status::record(
+        &mut state.window,
+        reading,
+        state.config.gain,
+        trip::mode_code(state.mode),
+        trip::cause_code(state.cause),
+    );
+    Actions {
+        pwm_enable: trip::pwm_enabled(state.mode),
+        frame,
+    }
+}

@@ -4,6 +4,7 @@
 //! The layouts that have been worked out.
 
 ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.layout.specs.Arch use target_of };
 ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
 ghost { from Rattle.layout.specs.Internal.Arrays use array_extent, shape_of_elements };
 ghost { from Rattle.layout.specs.Internal.Composite use IsAligned, extents_in };
@@ -21,7 +22,7 @@ ghost { from Rattle.mir.types use ty-Ty as Ty };
 ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
 ghost { from RattleLanguage.Layout use is_vector };
 ghost { from RattleLanguage.Options use is_some };
-ghost { from RattleLanguage.Target use max_type_size, x86_64 };
+ghost { from RattleLanguage.Target use max_type_size };
 ghost { use RattleLanguage.Types };
 ghost {
   from RattleLanguage.Types use
@@ -35,6 +36,7 @@ ghost { from native.List use get_elem? as slice_get };
 ghost { from std.List use map };
 ghost { from std.Option use some };
 
+use crate::arch::Arch;
 use crate::composite::lay_out_variants;
 use crate::concrete::Concrete;
 use crate::error::Error;
@@ -43,7 +45,6 @@ use crate::shape::{Elements, Parts, Shape, Tag};
 use crate::spares::Spares;
 use crate::variant::Variant;
 use base::{Id, IdVec, ItemId};
-use limits::MAX_TYPE_BYTES;
 use mir::TypeDefinition;
 use std::marker::Model;
 use std::mem;
@@ -87,26 +88,32 @@ pub(crate) enum Contents {
 
 #[derive(Drop)]
 pub(crate) struct Memo {
+    /// What the layouts are for.
+    pub(crate) arch: Arch,
     entries: IdVec<Entry, Entry>,
     /// Where to look for each node's entry.
     positions: IdVec<Concrete, u32>,
 }
 
 impl Measured {
-    ghost { from Rattle.layout.specs.Internal.Lookups use scalar_at, scalar_extent };
+    ghost { from Rattle.layout.specs.Internal.Lookups use scalar_at, scalar_extent_on };
     ghost { from Rattle.layout.specs.Internal.Memos use HasLayout };
 
     #[inline]
-    pub(crate) fn scalar(ty: Concrete) -> Self
+    pub(crate) fn scalar(arch: Arch, ty: Concrete) -> Self
         requires { is_some (scalar_at ty) ≡ true }
         ensures height { result.height ≡ 1 }
         ensures extent {
-            (own : Ty) → scalar_at ty ≡ Some own → as_extent result.layout ≡ scalar_extent own
+            (own : Ty)
+            → scalar_at ty ≡ Some own
+            → as_extent result.layout ≡ scalar_extent_on (target_of arch) own
         }
-        ensures layout { (m : Meaning) → HasLayout m.program (value_of m ty) result }
+        ensures layout {
+            (m : Meaning) → m.arch ≡ arch → HasLayout m.program (value_of m ty) result
+        }
     {
         Measured {
-            layout: Layout::scalar(ty.as_scalar().unwrap()),
+            layout: Layout::scalar(arch, ty.as_scalar().unwrap()),
             height: 1,
         }
     }
@@ -155,6 +162,7 @@ impl Entry {
     ghost { from Rattle.layout.specs.Types.Memo use Memo };
 
     pub(crate) fn array(
+        arch: Arch,
         ty: Concrete,
         element: Concrete,
         inner: Measured,
@@ -165,6 +173,7 @@ impl Entry {
         ensures height { IfOk result λ entry. entry.measured.height ≡ suc inner.height }
         ensures entry {
             (m : Meaning) (depth : ℕ)
+            → m.arch ≡ arch
             → inner.height ≤ m.program.limits.max_type_depth
             → value_of m ty ≡ array_of (value_of m element) count
             → Measures m.program depth (value_of m element) (Ok inner)
@@ -180,7 +189,7 @@ impl Entry {
         ensures suits { IfOk result λ entry. Suits (Node.Array element count) entry.contents }
     {
         let each = inner.layout();
-        let layout = array_layout(each, count)?;
+        let layout = array_layout(arch, each, count)?;
         Ok(Entry {
             ty,
             measured: Measured::around(inner.height(), layout),
@@ -189,6 +198,7 @@ impl Entry {
     }
 
     pub(crate) fn simd(
+        arch: Arch,
         ty: Concrete,
         lane: Concrete,
         inner: Measured,
@@ -200,6 +210,7 @@ impl Entry {
         ensures height { IfOk result λ entry. entry.measured.height ≡ suc inner.height }
         ensures entry {
             (m : Meaning) (depth : ℕ)
+            → m.arch ≡ arch
             → inner.height ≤ m.program.limits.max_type_depth
             → value_of m ty ≡ simd_of (value_of m lane) count
             → Measures m.program depth (value_of m lane) (Ok inner)
@@ -216,7 +227,7 @@ impl Entry {
         ensures suits { IfOk result λ entry. Suits (Node.Simd lane count) entry.contents }
     {
         let each = inner.layout();
-        let array = array_layout(each, count)?;
+        let array = array_layout(arch, each, count)?;
         let layout = Layout {
             align: array.size,
             ..array
@@ -263,6 +274,7 @@ impl Entry {
     /// `height` is the greatest of its fields'.
     #[inline]
     pub(crate) fn instance(
+        arch: Arch,
         ty: Concrete,
         definition: &TypeDefinition<'_>,
         variants: IdVec<Variant, Variant>,
@@ -276,6 +288,7 @@ impl Entry {
         ensures height { IfOk result λ entry. entry.measured.height ≡ suc height }
         ensures entry {
             (m : Meaning) (depth id : ℕ) (arguments : GenericArgs)
+            → m.arch ≡ arch
             → height ≤ m.program.limits.max_type_depth
             → m.program.types id ≡ some (type_definition_of definition.now)
             → value_of m ty ≡ instance_of id arguments
@@ -294,7 +307,7 @@ impl Entry {
         }
         ensures placed { IfOk result (IsPlaced 0 ty) }
     {
-        let (layout, shape) = lay_out_variants(definition, variants, spare)?;
+        let (layout, shape) = lay_out_variants(arch, definition, variants, spare)?;
         Ok(Entry {
             ty,
             measured: Measured::around(height, layout),
@@ -315,13 +328,13 @@ impl Entry {
     }
 }
 
-fn array_layout(element: Layout, count: u64) -> Result<Layout, Error>
+fn array_layout(arch: Arch, element: Layout, count: u64) -> Result<Layout, Error>
     ensures {
         MatchResult result
           (λ own.
             (as_extent own ≡ array_extent (as_extent element) count)
-            × (own.size ≤ max_type_size x86_64))
-          (λ _. max_type_size x86_64 < count * element.size)
+            × (own.size ≤ max_type_size (target_of arch)))
+          (λ _. max_type_size (target_of arch) < count * element.size)
     }
 {
     if count == 0 {
@@ -335,7 +348,7 @@ fn array_layout(element: Layout, count: u64) -> Result<Layout, Error>
     let Some(size) = count.checked_mul(element.size) else {
         return Err(Error::TooLarge);
     };
-    if size > MAX_TYPE_BYTES {
+    if size > arch.max_type_size() {
         return Err(Error::TooLarge);
     }
     Ok(Layout { size, ..element })
@@ -359,17 +372,20 @@ impl Memo {
     ghost { from Rattle.layout.specs.Internal.Recalling use IsNew, Recalls };
     ghost { from Rattle.layout.specs.Types.MemoEntry use Entry };
 
-    pub(crate) fn with_capacity(capacity: usize) -> Self
-        ensures { result.entries ≡ [] }
+    pub(crate) fn with_capacity(arch: Arch, capacity: usize) -> Self
+        ensures entries { result.entries ≡ [] }
+        ensures arch { result.arch ≡ arch }
     {
         Memo {
+            arch,
             entries: IdVec::with_capacity(capacity),
             positions: IdVec::with_capacity(capacity.saturating_mul(8)),
         }
     }
 
     pub(crate) fn clear(&mut self, spares: &mut Spares)
-        ensures { self.new.entries ≡ [] }
+        ensures entries { self.new.entries ≡ [] }
+        ensures arch { self.new.arch ≡ self.old.arch }
     {
         for index in 0..self.entries.len() {
             let entry = self.entries.at_mut(Id::new(index));
@@ -402,7 +418,7 @@ impl Memo {
             return Some(Err(Error::TooDeep));
         }
         if ty.is_scalar() {
-            return Some(Ok(Measured::scalar(ty)));
+            return Some(Ok(Measured::scalar(self.arch, ty)));
         }
         Some(Ok(self.within(ty, depth)?))
     }
@@ -442,12 +458,13 @@ impl Memo {
     pub(crate) fn is_same(&self, other: &Self) -> bool
         ensures { IsTrue result → self.now ≡ other.now }
     {
-        self.entries == other.entries && self.positions == other.positions
+        self.arch == other.arch && self.entries == other.entries && self.positions == other.positions
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, entry: Entry)
         ensures entries { self.new.entries ≡ self.old.entries ++ [ entry ] }
+        ensures arch { self.new.arch ≡ self.old.arch }
         ensures found { entry_for self.new entry.ty ≡ Some entry }
         ensures stays { entry_for self.old entry.ty ≡ None → Stays self.old self.new }
         ensures adds { AddsBelow (suc entry.measured.height) self.old self.new }

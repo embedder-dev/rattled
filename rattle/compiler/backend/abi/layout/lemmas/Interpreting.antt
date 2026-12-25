@@ -5,6 +5,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
 from Rattle.layout.specs.Errors use IsDefinite
+from Rattle.layout.specs.Arch use target_of
 from Rattle.layout.specs.Handles use Meaning, value_of
 from Rattle.layout.specs.Internal.Lookups use entry_for, shape_in
 from Rattle.layout.specs.Internal.Memos use
@@ -56,8 +57,9 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 pub has_meanings : (items : FixedItems) (table : Table (Bor Item))
     → IsAcyclic table.nodes
     → HasMeanings (known_of items table)
-has_meanings _ table acyclic program is_x86_64 =
-    let it = has_meaning table.nodes acyclic program is_x86_64 λ _. a_const 0 in (it.0, it.1, it.2)
+has_meanings _ table acyclic program on_arch =
+    let it = has_meaning table.nodes acyclic program table.kept.memo.arch on_arch λ _. a_const 0 in
+    (it.0, it.1, it.2, it.4)
 
 -- ---- The meaning in which the items are all that is declared
 
@@ -74,9 +76,13 @@ pub own_meaning : (known : Known)
     → HasMeanings known
     → OwnMeaning known
 own_meaning known unshared distinct has =
-    let own = own_program known.items unshared distinct in
-    let (m, same, explains) = has own.program own.is_x86_64 in
-    record { meaning = m; fits = (rw same own.includes, explains); types = rw same own.types }
+    let own = own_program (target_of known.memo.arch) known.items unshared distinct in
+    let (m, same, explains, arch) = has own.program own.on_target in
+    record {
+      meaning = m;
+      fits = (rw same own.includes, explains, arch);
+      types = rw same own.types;
+    }
 
 mod _ (known : Known) (own : OwnMeaning known)
     (right : Each (IsRight own.meaning) known.memo.entries) (ty : Concrete)
@@ -180,12 +186,12 @@ still_shows _ _ _ keeps _ _ at = still_at keeps at
 
 mod _ {before after : Unshared} {P : Meaning → Type 0} (old new : Table (Bor Item))
     (step : Step unshared_source before after old.nodes new.nodes P) (items : FixedItems)
-    (same : before.map.now ≡ items) where
+    (same : before.map.now ≡ items) (arch : new.kept.memo.arch ≡ old.kept.memo.arch) where
   pub step_at :
       (m : Meaning) → IsMeaningOf m (known_of items new) → IsMeaningOf m (known_of items old) × P m
-  step_at m (has, explains) =
+  step_at m (has, explains, on) =
       let it = step.at m (subst (Includes m.program) (sym same ∙ step.precedes) has) explains in
-      ((has, it.0), it.1)
+      ((has, it.0, on ∙ arch), it.1)
 
   pub is_meant :
       OwnMeaning (known_of items new)
@@ -197,6 +203,7 @@ mod _ {before after : Unshared} {P : Meaning → Type 0} (old new : Table (Bor I
     meaning = own.meaning;
     is_in = subst (Includes own.meaning.program) (sym same ∙ step.precedes) own.fits.0;
     explains = own.fits.1;
+    on = own.fits.2 ∙ arch;
     valid = valid own.meaning (step_at own.meaning own.fits).0;
   }
 
@@ -232,5 +239,6 @@ learns_by_growth {P} {items} old new grows is same =
         shows = still_shows items old new grows.keeps;
         sizes = λ _ _ it. rw same it;
         shapes = λ _ _ it. rw same it;
-        at = λ m (has, explains). let it = grows.at m explains in ((has, it.0), it.1);
+        at = λ m (has, explains, on).
+            let it = grows.at m explains in ((has, it.0, on ∙ ap (λ memo. memo.arch) same), it.1);
       })

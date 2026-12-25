@@ -1,0 +1,505 @@
+-- A routine's run on the chip with exceptions, where a handler may come before any instruction.
+--
+-- A script (`RattleBaremetalH5.Script`) says what the routine does when nothing disturbs it. The
+-- chip's core drifts from that: a handler changes memory that isn't the routine's, and gives the
+-- registers back only as an instruction reads them (`Alike`). `Follows` holds of the undisturbed
+-- core `c`, and says what every step of the chip does from every state that a handler may have
+-- left there: a device raises a line, a handler starts, or the routine's own instruction runs, and
+-- the undisturbed core goes on beside it. It says nothing of what a handler does: whoever knows
+-- that shows that the chip is `Disturbed` from `c` once the handler has returned, and goes on.
+--
+-- One of the routine's instructions is its act: it sets PRIMASK or accesses a device, and the
+-- routine's answer is settled then. MIR's core takes its request and reply there. Every other
+-- instruction leaves PRIMASK, the pending lines and the accesses as they were.
+
+use ChipThumb.Chip.{State}
+use ChipThumb.Exceptions.{XState, XStep}
+use ChipThumb.Memory.{readable-of-writable, readable_mem, writable_mem}
+use ChipThumb.View.{all-mono}
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetalException.Alike use
+    Alike, alike-assign, alike-pc, alike-sp, alike-sym, alike-trans, alike-value, execute-alike
+from RattleBaremetalException.Interrupt use Resumed
+from RattleBaremetalException.Steps use does, goes, raised, taken
+from RattleBaremetalH5.Code use lies-same
+from RattleBaremetalH5.Lift use execute-frame
+from RattleBaremetalH5.Script use
+    Called, Lies, Raises, Script, ends, frame-memory, in_frame, in_lent, in_rest, ip-level,
+    lent-frame, loads, masks, pc-level, rest-frame, runs, stores
+from RattleBaremetalH5.Steps use load-encodable, store-encodable
+use RattleBaremetalPreempted.Access as Access
+from RattleBaremetalPreempted.Access use Intervenes, accessed, load-goes, store-goes
+from RattleFunction.Processor use Cpu
+from RattleThumb.Encode use decode, encode, entry_of
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable, lies_at, round_trip
+from RattleThumbMachine.Bytes use Small, execute-keeps-bytes
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+from Stm32h5Lean.Stm32h5.Config use Revision
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a handler may leave
+
+-- The chip's core `d`, where the undisturbed one is `c`: the registers read the same, and so do the
+-- bytes that no handler writes (`kept`). Between `low`, where the stack starts, and sp, an interrupt
+-- stacks its own frame, so nothing is said of the bytes there. A routine's last instructions pop
+-- the link, whose word is then below sp.
+pub record Disturbed (low : ℕ) (kept : ℕ → Bool) (c d : Cpu Registers) : Type 0 where
+  pub registers : Alike c.registers d.registers
+  pub bytes :
+      (a : ℕ) → kept a ≡ true → (a < low) ⊎ (value c.registers T.sp ≤ a) → d.bytes a ≡ c.bytes a
+
+-- A whole interrupt leaves what `Disturbed` says, whatever nested in it.
+pub resumed-disturbed :
+    {rev : Revision} (low : ℕ) (kept wrote : ℕ → Bool) (c : Cpu Registers) (s t : XState rev)
+    → ((a : ℕ) → kept a ≡ true → wrote a ≡ false)
+    → Disturbed low kept c s.core.cpu
+    → Resumed low wrote s t
+    → Disturbed low kept c t.core.cpu
+resumed-disturbed low kept wrote c s t apart near back = record {
+  registers = alike-trans near.registers (alike-sym back.alike);
+  bytes = λ a own out.
+      back.bytes a (subst (λ z. (a < low) ⊎ (z ≤ a)) (alike-sp near.registers) out) (apart a own)
+      ∙ near.bytes a own out;
+}
+
+-- What the routine's own instruction does to the chip's memory: it writes only the result's word,
+-- and leaves bytes.
+pub record Writes (before : Cpu Registers) (words : ℕ) (c d : Cpu Registers) : Type 0 where
+  pub elsewhere : (a : ℕ) → in_lent before words a ≡ false → d.bytes a ≡ c.bytes a
+  pub small : Small c.bytes → Small d.bytes
+
+-- ## The run
+
+-- sp is where the call left it, or above the link once that is popped.
+pub record Stands (before : Cpu Registers) (words : ℕ) (regs : Registers) : Type 0 where
+  pub above : value before.registers T.sp ≤ value regs T.sp
+  pub within : value regs T.sp ≤ value before.registers T.sp + 4
+
+-- What the act may be: with this answer, these accesses, and PRIMASK this after it.
+abbrev pub Acts : Type 1
+Acts = (answer : ℕ) → List DeviceEvent → (masked : Bool) → Type 0
+
+-- The routine's own instruction, from the undisturbed core `c` to `d`, and the chip from `s` to `t`.
+pub record Own {rev : Revision} (before : Cpu Registers) (words low : ℕ) (kept : ℕ → Bool)
+    (accesses : List DeviceEvent) (d : Cpu Registers) (s t : XState rev) : Type 0 where
+  pub beside : Disturbed low kept d t.core.cpu
+  pub writes : Writes before words s.core.cpu t.core.cpu
+  pub exc : t.exc ≡ accessed s.exc accesses
+
+mutual
+  pub data Follows (rev : Revision) (before : Cpu Registers) (size words low : ℕ) (kept : ℕ → Bool)
+      (May : Acts) (Done : ℕ → Cpu Registers → Type 0)
+      : (answer : Option ℕ) → Cpu Registers → Type 0 where
+    -- Back at the caller, with the act's answer.
+    back : {v : ℕ} {c : Cpu Registers}
+        → Done v c
+        → Follows rev before size words low kept May Done (some v) c
+    -- In the routine's code, before one of its instructions.
+    at_instruction : {answer : Option ℕ} {c : Cpu Registers}
+        → before.registers.pc ≤ c.registers.pc
+        → c.registers.pc < before.registers.pc + size
+        → Stands before words c.registers
+        → ((s : XState rev) (accesses : List DeviceEvent) (t : XState rev)
+            → Disturbed low kept c s.core.cpu
+            → XStep rev s accesses t
+            → Next rev before size words low kept May Done answer c s accesses t)
+        → Follows rev before size words low kept May Done answer c
+
+  -- What a step from `s` to `t` was.
+  pub data Next (rev : Revision) (before : Cpu Registers) (size words low : ℕ) (kept : ℕ → Bool)
+      (May : Acts) (Done : ℕ → Cpu Registers → Type 0)
+      : (answer : Option ℕ)
+        → Cpu Registers
+        → XState rev
+        → List DeviceEvent
+        → XState rev
+        → Type 0 where
+    intervenes :
+        {answer : Option ℕ} {c : Cpu Registers} {s t : XState rev} {accesses : List DeviceEvent}
+        → accesses ≡ []
+        → Intervenes s t
+        → Next rev before size words low kept May Done answer c s accesses t
+    -- One of the routine's instructions that isn't its act.
+    works :
+        {answer : Option ℕ} {c : Cpu Registers} {s t : XState rev} {accesses : List DeviceEvent}
+        (d : Cpu Registers)
+        → accesses ≡ []
+        → Own before words low kept accesses d s t
+        → d.registers.primask ≡ c.registers.primask
+        → Follows rev before size words low kept May Done answer d
+        → Next rev before size words low kept May Done answer c s accesses t
+    acts :
+        {c : Cpu Registers} {s t : XState rev} {accesses : List DeviceEvent} (v : ℕ)
+        (d : Cpu Registers)
+        → Own before words low kept accesses d s t
+        → May v accesses d.registers.primask
+        → Follows rev before size words low kept May Done (some v) d
+        → Next rev before size words low kept May Done none c s accesses t
+
+-- ## Each instruction, from where a handler may have left the chip
+
+-- The bytes that the routine relies on: its code and the call's frame.
+pub record Keeps (before : Cpu Registers) (size words low : ℕ) (kept : ℕ → Bool) : Type 0 where
+  pub code : (k : ℕ) → k < size → kept (before.registers.pc + k) ≡ true
+  pub frame : (a : ℕ) → in_frame before words a ≡ true → kept a ≡ true
+  -- The code is outside the stack, or above the frame.
+  pub code_apart :
+      (before.registers.pc + size ≤ low)
+      ⊎ (value before.registers T.sp + 4 * words ≤ before.registers.pc)
+
+stands-on : (before : Cpu Registers) (words : ℕ) (regs next : Registers)
+    → Stands before words regs
+    → Raises before words regs next
+    → Stands before words next
+stands-on before words regs next at on = record {
+  above = omega (at.above, on.up);
+  within = on.within;
+}
+
+stands-as : (before : Cpu Registers) (words : ℕ) (regs next : Registers)
+    → value next T.sp ≡ value regs T.sp
+    → Stands before words regs
+    → Stands before words next
+stands-as before words regs next same at = record {
+  above = omega (same, at.above);
+  within = omega (same, at.within);
+}
+
+mod _ {rev : Revision} {before : Cpu Registers} {size words low : ℕ} {kept : ℕ → Bool}
+    (called : Called before size words) (one : 1 ≤ words)
+    (keeps : Keeps before size words low kept) where
+  decoded : (c d : Cpu Registers) (i : Inst)
+      → Stands before words c.registers
+      → Disturbed low kept c d
+      → encodable i ≡ true
+      → Lies before size c (encode i)
+      → decode d.bytes d.registers.pc ≡ some (i, (entry_of i).size)
+  decoded c d i at_sp near ok code =
+      let at = c.registers.pc in
+      let there : lies_at d.bytes at (encode i) =
+        lies-same c.bytes d.bytes at (encode i)
+          (λ k lt.
+            near.bytes (at + k)
+              (subst (λ a. kept a ≡ true) {x = before.registers.pc + (at - before.registers.pc + k)}
+                {y = at + k} (omega code.low)
+                (keeps.code (at - before.registers.pc + k) (omega (code.low, code.high, lt))))
+              (elim keeps.code_apart [
+                | inl under ↦ inl (omega (under, code.high, lt))
+                | inr over ↦ inr (omega (one, over, code.low, at_sp.within))
+              ]))
+          code.lies in
+      ap (decode d.bytes) (sym near.registers.same_pc) ∙ round_trip i ok d.bytes at there
+
+  -- An instruction that touches only memory.
+  memory-goes : (c : Cpu Registers) (i : Inst) (e : Effect)
+      → Stands before words c.registers
+      → encodable i ≡ true
+      → Lies before size c (encode i)
+      → execute i (entry_of i).size c.registers c.bytes ≡ some e
+      → Raises before words c.registers e.registers
+      → all (in_rest before words c.registers) e.reads ≡ true
+      → all (in_lent before words) e.writes ≡ true
+      → (s : XState rev) (accesses : List DeviceEvent) (t : XState rev)
+      → Disturbed low kept c s.core.cpu
+      → XStep rev s accesses t
+      → (accesses ≡ []) × (Intervenes s t ⊎ Own before words low kept [] (after_effect e) s t)
+  memory-goes c i e at_sp ok code ran raises reads writes s accesses t near st =
+      let m = s.core.cpu in
+      let n = (entry_of i).size in
+      let same =
+        execute-alike (in_rest before words c.registers) c.bytes m.bytes
+          (λ a h. sym (
+            near.bytes a (keeps.frame a (rest-frame before words c.registers at_sp.above a h))
+              (inr (grind h))))
+          near.registers i n e ran reads in
+      let e' = same.0 in
+      let like = same.2 in
+      let writes' : all (in_lent before words) e'.writes ≡ true =
+        ap (all (in_lent before words)) like.writes ∙ writes in
+      let r =
+        goes s (i, n) e' (decoded c m i at_sp near ok code) same.1
+          (ap (all readable_mem) like.reads
+            ∙ all-mono (in_rest before words c.registers) readable_mem
+                (λ a h. readable-of-writable a (
+                  frame-memory before size words called a
+                    (rest-frame before words c.registers at_sp.above a h)))
+                e.reads reads)
+          (ap (all writable_mem) like.writes
+            ∙ all-mono (in_lent before words) writable_mem
+                (λ a h. frame-memory before size words called a (lent-frame before words one a h))
+                e.writes writes)
+          accesses t st in
+      (r.0,
+        elim (r.1) [
+          | raised line raises core exc ↦ inl (Access.raised line raises core exc)
+          | taken line en ↦ inl (Access.taken line en)
+          | does is exc ↦ inr (record {
+            beside = subst (Disturbed low kept (after_effect e)) (sym is) (record {
+              registers = like.registers;
+              bytes = λ a h out. elim (like.bytes a) [
+                | inl equal ↦ sym equal
+                | inr still ↦
+                    still.1
+                    ∙ near.bytes a h
+                        (elim out [ inl l ↦ inl l | inr hi ↦ inr (omega (hi, raises.up)) ])
+                    ∙ sym still.0
+              ];
+            });
+            writes = subst (Writes before words m) (sym is) (record {
+              elsewhere = λ a h.
+                  execute-frame (in_lent before words) i n m.registers m.bytes e' same.1 writes' a
+                    h;
+              small = execute-keeps-bytes i n m.registers m.bytes e' same.1;
+            });
+            exc = exc ∙ ap (λ xs. record s.exc { accesses = xs }) (sym (append-nil s.exc.accesses));
+          })
+        ])
+
+  -- A load through ip of a device, or of the NVIC.
+  load-own : (c : Cpu Registers) (w : T.Width)
+      → Stands before words c.registers
+      → Lies before size c (encode (T.load w T.r12 T.r12 0))
+      → readable_mem (value c.registers T.r12) ≡ false
+      → (s : XState rev) (accesses : List DeviceEvent) (t : XState rev)
+      → Disturbed low kept c s.core.cpu
+      → XStep rev s accesses t
+      → ((accesses ≡ []) × Intervenes s t)
+        ⊎ ((v : ℕ) × (v < 256 ^ E.width_size w)
+            × (accesses ≡ [ device_read (value c.registers T.r12) (E.width_size w) v ])
+            × Own before words low kept accesses
+                (record {
+                  registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v;
+                  bytes = c.bytes;
+                })
+                s t)
+  load-own c w at_sp code away s accesses t near st =
+      let m = s.core.cpu in
+      let ip : value c.registers T.r12 ≡ value m.registers T.r12 =
+        alike-value near.registers T.r12
+          unfold E.general_or_sp RattleThumb.Encode.reg_number in refl in
+      let found = decoded c m (T.load w T.r12 T.r12 0) at_sp near (load-encodable w) code in
+      elim (load-goes s w found (ap readable_mem (sym ip) ∙ away) accesses t st) [
+        | inl other ↦ inl other
+        | inr (v, fits, made, is, exc) ↦ inr (v, fits,
+            made ∙ ap (λ a. [ device_read a (E.width_size w) v ]) (sym ip),
+            record {
+              beside = subst (Disturbed low kept _) (sym is) (record {
+                registers =
+                    alike-assign
+                      (alike-pc near.registers _ _ (ap (λ p. p + 4) near.registers.same_pc)) T.r12 v
+                      v refl;
+                bytes = λ a h out. near.bytes a h (
+                    subst (λ z. (a < low) ⊎ (z ≤ a)) (ip-level c.registers (c.registers.pc + 4) v)
+                      out);
+              });
+              writes =
+                  subst (Writes before words m) (sym is)
+                    (record { elsewhere = λ _ _. refl; small = λ h. h });
+              exc = exc;
+            })
+      ]
+
+  -- A store of r0 through ip to a device, or to the NVIC.
+  store-own : (c : Cpu Registers) (w : T.Width)
+      → Stands before words c.registers
+      → Lies before size c (encode (T.store w T.r0 T.r12 0))
+      → readable_mem (value c.registers T.r12) ≡ false
+      → value c.registers T.r0 < 256 ^ E.width_size w
+      → (s : XState rev) (accesses : List DeviceEvent) (t : XState rev)
+      → Disturbed low kept c s.core.cpu
+      → XStep rev s accesses t
+      → ((accesses ≡ []) × Intervenes s t)
+        ⊎ ((accesses ≡ [ device_write
+                  (value c.registers T.r12)
+                  (E.width_size w)
+                  (value c.registers T.r0) ])
+            × Own before words low kept accesses
+                (record { registers = with_pc c.registers (c.registers.pc + 4); bytes = c.bytes })
+                s t)
+  store-own c w at_sp code away fits s accesses t near st =
+      let m = s.core.cpu in
+      let ip : value c.registers T.r12 ≡ value m.registers T.r12 =
+        alike-value near.registers T.r12
+          unfold E.general_or_sp RattleThumb.Encode.reg_number in refl in
+      let r0 : value c.registers T.r0 ≡ value m.registers T.r0 =
+        alike-value near.registers T.r0
+          unfold E.general_or_sp RattleThumb.Encode.reg_number in refl in
+      let found = decoded c m (T.store w T.r0 T.r12 0) at_sp near (store-encodable w) code in
+      elim (store-goes s w found (ap readable_mem (sym ip) ∙ away)
+        (subst (λ v. v < 256 ^ E.width_size w) r0 fits) accesses t st) [
+          | inl other ↦ inl other
+          | inr (made, is, exc) ↦ inr (made ∙ rw (ip, r0) refl,
+              record {
+                beside = subst (Disturbed low kept _) (sym is) (record {
+                  registers = alike-pc near.registers _ _ (ap (λ p. p + 4) near.registers.same_pc);
+                  bytes = λ a h out. near.bytes a h (
+                      subst (λ z. (a < low) ⊎ (z ≤ a)) (pc-level c.registers (c.registers.pc + 4))
+                        out);
+                });
+                writes =
+                    subst (Writes before words m) (sym is)
+                      (record { elsewhere = λ _ _. refl; small = λ h. h });
+                exc = exc;
+              })
+        ]
+
+  -- ## From the script
+
+  mod _ {sets : Option Bool} {Along Goal : List DeviceEvent → State rev → Type 0}
+      (inside : (made : List DeviceEvent) (s : State rev)
+        → Along made s
+        → (before.registers.pc ≤ s.cpu.registers.pc)
+          × (s.cpu.registers.pc < before.registers.pc + size)) where
+    abbrev pub Allowed : List DeviceEvent → Type 0
+    Allowed made = (s : State rev) × (Along made s ⊎ Goal made s)
+
+    allowed : {did : Bool} {made : List DeviceEvent} {s : State rev}
+        → Script before size words sets Along Goal did made s
+        → Allowed made
+    allowed {s = s} (ends goal) = (s, inr goal)
+    allowed {s = s} (runs _ _ _ _ _ _ _ _ _ along _) = (s, inl along)
+    allowed {s = s} (masks _ _ _ _ _ _ _ _ _ _ _ along _) = (s, inl along)
+    allowed {s = s} (loads _ _ _ along _) = (s, inl along)
+    allowed {s = s} (stores _ _ _ _ along _) = (s, inl along)
+
+    mod _ {May : Acts} {Done : ℕ → Cpu Registers → Type 0} where
+      -- Once the act is done, with its answer `v`.
+      follows-after : (v : ℕ) {made : List DeviceEvent} {s : State rev}
+          → ((t : State rev) → Goal made t → Done v t.cpu)
+          → Stands before words s.cpu.registers
+          → Script before size words sets Along Goal true made s
+          → Follows rev before size words low kept May Done (some v) s.cpu
+      follows-after v {s = s} done _ (ends goal) = back (done s goal)
+      follows-after v {made = made} {s = s} done at_sp
+            (runs i e ok code ran keeps_mask raises reads writes along go) =
+          let at = inside made s along in
+          at_instruction at.0 at.1 at_sp λ x accesses t near st.
+            let r =
+              memory-goes s.cpu i e at_sp ok code ran raises reads writes x accesses t near st in
+            elim (r.1) [
+              | inl other ↦ intervenes r.0 other
+              | inr own ↦
+                  works (after_effect e) r.0
+                    (subst (λ xs. Own before words low kept xs (after_effect e) x t) (sym r.0) own)
+                    keeps_mask
+                    (follows-after v done
+                      (stands-on before words s.cpu.registers e.registers at_sp raises)
+                      (go (record { cpu = after_effect e; dev = t.core.dev }) refl))
+            ]
+
+      -- What the act answers, and that the script's goal is then `Done`.
+      abbrev pub Answers : (made : List DeviceEvent) (masked : Bool) → Type 0
+      Answers made masked =
+          (v : ℕ) × May v made masked × ((t : State rev) → Goal made t → Done v t.cpu)
+
+      mod _ (masking : (to : Bool) → sets ≡ some to → Answers [] to)
+          (accessing : (e : DeviceEvent)
+            → Allowed [ e ]
+            → Answers [ e ] before.registers.primask) where
+        follow : {s : State rev}
+            → s.cpu.registers.primask ≡ before.registers.primask
+            → Stands before words s.cpu.registers
+            → Script before size words sets Along Goal false [] s
+            → Follows rev before size words low kept May Done none s.cpu
+        follow {s = s} mask at_sp (runs i e ok code ran keeps_mask raises reads writes along go) =
+            let at = inside [] s along in
+            at_instruction at.0 at.1 at_sp λ x accesses t near st.
+              let r =
+                memory-goes s.cpu i e at_sp ok code ran raises reads writes x accesses t near st in
+              elim (r.1) [
+                | inl other ↦ intervenes r.0 other
+                | inr own ↦
+                    works (after_effect e) r.0
+                      (subst (λ xs. Own before words low kept xs (after_effect e) x t) (sym r.0)
+                        own)
+                      keeps_mask
+                      (follow {s = record { cpu = after_effect e; dev = t.core.dev }}
+                        (keeps_mask ∙ mask)
+                        (stands-on before words s.cpu.registers e.registers at_sp raises)
+                        (go (record { cpu = after_effect e; dev = t.core.dev }) refl))
+              ]
+        follow {s = s} mask at_sp
+              (masks i e to ok code ran sets_to is_to raises reads writes along go) =
+            let at = inside [] s along in
+            at_instruction at.0 at.1 at_sp λ x accesses t near st.
+              let r =
+                memory-goes s.cpu i e at_sp ok code ran raises reads writes x accesses t near st in
+              elim (r.1) [
+                | inl other ↦ intervenes r.0 other
+                | inr own ↦
+                    let answer = masking to sets_to in
+                    acts answer.0 (after_effect e)
+                      (subst (λ xs. Own before words low kept xs (after_effect e) x t) (sym r.0)
+                        own)
+                      (subst (λ xs. May answer.0 xs e.registers.primask) (sym r.0)
+                        (subst (May answer.0 []) (sym is_to) answer.1))
+                      (follows-after answer.0 answer.2
+                        (stands-on before words s.cpu.registers e.registers at_sp raises)
+                        (go (record { cpu = after_effect e; dev = t.core.dev }) refl))
+              ]
+        follow {s = s} mask at_sp (loads w code away along go) =
+            let at = inside [] s along in
+            at_instruction at.0 at.1 at_sp λ x accesses t near st.
+              elim (load-own s.cpu w at_sp code away x accesses t near st) [
+                | inl (none_made, other) ↦ intervenes none_made other
+                | inr (u, fits, made, own) ↦
+                    let d : Cpu Registers = record {
+                      registers = assign (with_pc s.cpu.registers (s.cpu.registers.pc + 4)) T.r12 u;
+                      bytes = s.cpu.bytes;
+                    } in
+                    let rest = go u (record { cpu = d; dev = t.core.dev }) fits refl in
+                    let answer = accessing _ (allowed rest) in
+                    acts answer.0 d own
+                      (subst (λ xs. May answer.0 xs d.registers.primask) (sym made)
+                        (subst (May answer.0 _) (sym mask ∙ sym unfold assign with_pc in refl)
+                          answer.1))
+                      (follows-after answer.0 answer.2
+                        (stands-as before words s.cpu.registers d.registers
+                          (ip-level s.cpu.registers (s.cpu.registers.pc + 4) u) at_sp)
+                        rest)
+              ]
+        follow {s = s} mask at_sp (stores w code away fits along go) =
+            let at = inside [] s along in
+            at_instruction at.0 at.1 at_sp λ x accesses t near st.
+              elim (store-own s.cpu w at_sp code away fits x accesses t near st) [
+                | inl (none_made, other) ↦ intervenes none_made other
+                | inr (made, own) ↦
+                    let d : Cpu Registers = record {
+                      registers = with_pc s.cpu.registers (s.cpu.registers.pc + 4);
+                      bytes = s.cpu.bytes;
+                    } in
+                    let rest = go (record { cpu = d; dev = t.core.dev }) refl in
+                    let answer = accessing _ (allowed rest) in
+                    acts answer.0 d own
+                      (subst (λ xs. May answer.0 xs d.registers.primask) (sym made)
+                        (subst (May answer.0 _) (sym mask ∙ sym unfold with_pc in refl) answer.1))
+                      (follows-after answer.0 answer.2
+                        (stands-as before words s.cpu.registers d.registers
+                          (pc-level s.cpu.registers (s.cpu.registers.pc + 4)) at_sp)
+                        rest)
+              ]
+
+        -- From the call.
+        pub follows : {s : State rev}
+            → s.cpu ≡ before
+            → Script before size words sets Along Goal false [] s
+            → Follows rev before size words low kept May Done none before
+        follows {s = s} is script =
+            subst (Follows rev before size words low kept May Done none) is (
+              follow (ap (λ c. c.registers.primask) is)
+                (record {
+                  above = omega (ap (λ c. value c.registers T.sp) is);
+                  within = omega (ap (λ c. value c.registers T.sp) is);
+                })
+                script)

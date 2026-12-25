@@ -1,0 +1,114 @@
+from RattleGenerated.Prelude use ThisTarget
+mod specs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.contracts use future-Future-Members
+from Rattle.executor.types use First, Second, Task
+from RattleDescriptions.Calls use ThisCall, panic
+from RattleGenerated.Prelude use None, Option, Poll, Some
+from RattleOwnership.References use MutValue
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_or, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use Lift
+from std.Path use ◌≡◌
+
+-- The task that `next` looks at `k` places after the cursor, among `n` tasks.
+abbrev pub slot : (n cursor k : ℕ) → ℕ
+slot n cursor k = cond (ltb (cursor + k) n) (cursor + k) (cursor + k - n)
+
+-- How many places after the cursor `task` is.
+abbrev pub gap : (n cursor task : ℕ) → ℕ
+gap n cursor task = cond (leb cursor task) (task - cursor) (task + n - cursor)
+
+-- Where the cursor goes after `next` takes `task`.
+abbrev pub past : (n task : ℕ) → ℕ
+past n task = cond (ltb (suc task) n) (suc task) 0
+
+-- What `next` did: took a queued task off, or found none queued and changed nothing.
+abbrev pub Next : ℕ → List Bool → List Bool → Option ℕ → Type 0
+Next n old new None = ((task : ℕ) → task < n → get_or old task false ≡ false) × (new ≡ old)
+Next n old new (Some task) = (task < n) × (get_or old task false ≡ true) × (new ≡ set old task false)
+
+-- Where `next` looked. It took the first queued task from the cursor on, so every task between the
+-- cursor and it was not queued, and it moved the cursor just past that task.
+abbrev pub FirstFrom : ℕ → ℕ → List Bool → ℕ → Option ℕ → Type 0
+FirstFrom n cursor old moved None = moved ≡ cursor
+FirstFrom n cursor old moved (Some task) =
+    ((k : ℕ) → k < gap n cursor task → get_or old (slot n cursor k) false ≡ false) × (moved ≡ past n task)
+
+-- Whether a deadline has passed at `now`.
+abbrev pub due : ℕ → Option ℕ → Bool
+due now None = false
+due now (Some at) = leb at now
+
+-- What `expire` did to the tasks below `t`, as its loop sees it: each whose deadline had passed lost it
+-- and is queued, each other kept both, and every task from `t` on is as it was.
+abbrev pub ExpiredUpTo : ℕ → ℕ → List (Option ℕ) → List (Option ℕ) → List Bool → List Bool → Type 0
+ExpiredUpTo t now old new old_ready new_ready =
+    ((task : ℕ) → task < t → due now (get_or old task None) ≡ true
+      → (get_or new task None ≡ None) × (get_or new_ready task false ≡ true))
+    × ((task : ℕ) → task < t → due now (get_or old task None) ≡ false
+      → (get_or new task None ≡ get_or old task None) × (get_or new_ready task false ≡ get_or old_ready task false))
+    × ((task : ℕ) → t ≤ task
+      → (get_or new task None ≡ get_or old task None) × (get_or new_ready task false ≡ get_or old_ready task false))
+
+-- What `expire` did: each task whose deadline had passed lost it and is queued, and every other task
+-- kept its deadline and its place in the queue.
+abbrev pub Expired : ℕ → List (Option ℕ) → List (Option ℕ) → List Bool → List Bool → Type 0
+Expired now old new old_ready new_ready =
+    ((task : ℕ) → due now (get_or old task None) ≡ true
+      → (get_or new task None ≡ None) × (get_or new_ready task false ≡ true))
+    × ((task : ℕ) → due now (get_or old task None) ≡ false
+      → (get_or new task None ≡ get_or old task None) × (get_or new_ready task false ≡ get_or old_ready task false))
+
+-- ---- Tasks of two future types, and the run loop's invariant
+
+-- A task stays in its variant, and its future is where its polls took it.
+abbrev pub EitherReaches {𝓁} : {A B T : Type 0} → future-Future-Members {𝓁, 𝓁} A T
+    → future-Future-Members {𝓁, 𝓁} B T → Task A B → Task A B → Poll T → Type 𝓁
+EitherReaches first second (First a) (First a') result = first.reaches a a' result
+EitherReaches first second (First a) (Second b') result = Lift {0, 𝓁} ⊥
+EitherReaches first second (Second b) (First a') result = Lift {0, 𝓁} ⊥
+EitherReaches first second (Second b) (Second b') result = second.reaches b b' result
+
+mod _ {𝓁} {F T : Type 0} (reaches : F → F → Poll T → Type 𝓁) where
+  -- Each task is where its polls took it from its start.
+  abbrev pub AllReach : List F → List F → Type 𝓁
+  AllReach starts tasks =
+      (i : ℕ) (start now : F) → get_elem? starts i ≡ Some start → get_elem? tasks i ≡ Some now
+      → (result : Poll T) × reaches start now result
+
+  -- What the run loop keeps: each task is where its polls took it, pending unless it is done, and a
+  -- task that is queued or has a deadline is not done.
+  abbrev pub Tracked : List F → List F → List Bool → List Bool → List (Option ℕ) → Type 𝓁
+  Tracked starts tasks done ready deadlines =
+      ((i : ℕ) (start now : F) → get_elem? starts i ≡ Some start → get_elem? tasks i ≡ Some now
+        → ((result : Poll T) × reaches start now result)
+          × (get_or done i false ≡ false → reaches start now Poll.Pending))
+      × ((i : ℕ) → get_or ready i false ≡ true → get_or done i false ≡ false)
+      × ((i at : ℕ) → get_or deadlines i None ≡ Some at → get_or done i false ≡ false)
+
+mod _ {𝓁} {A B T : Type 0} (first : future-Future-Members {𝓁, 𝓁} A T)
+    (second : future-Future-Members {𝓁, 𝓁} B T) (this : ThisCall) where
+  -- A poll of a task that is pending ends.
+  abbrev pub PollEnds : Task A B → Type 𝓁
+  PollEnds (First start) =
+      (self : MutValue A) (context : _) → first.reaches start self.old Poll.Pending → first.poll-total_if this self context
+  PollEnds (Second start) =
+      (self : MutValue B) (context : _) → second.reaches start self.old Poll.Pending → second.poll-total_if this self context
+
+  abbrev pub PollPanics : Task A B → Type 𝓁
+  PollPanics (First start) =
+      (self : MutValue A) × (context : _) × first.reaches start self.old Poll.Pending × first.poll-allows this self context panic
+  PollPanics (Second start) =
+      (self : MutValue B) × (context : _) × second.reaches start self.old Poll.Pending × second.poll-allows this self context panic
+
+  abbrev pub EveryPollEnds : List (Task A B) → Type 𝓁
+  EveryPollEnds starts = (i : ℕ) (start : Task A B) → get_elem? starts i ≡ Some start → PollEnds start
+
+  abbrev pub SomePollPanics : List (Task A B) → Type 𝓁
+  SomePollPanics starts = (i : ℕ) × (start : Task A B) × get_elem? starts i ≡ Some start × PollPanics start

@@ -1,0 +1,183 @@
+-- What adequacy keeps for all threads together also survives what only the core does: a thread
+-- learns what others have seen, a thread is swapped for another, and one is born with no parent.
+mod Pools {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Ghost {𝓁} use each_below
+from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Views use no_accesses, ◌⊆◌
+from RattleLanguage.Types use Declarations
+from RattleMachine.History use View, learn
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Adequate.Books {𝓁} use Books, Good
+from RattleSep.Adequate.Machine use Thread
+from RattleSep.Adequate.Pool {𝓁} use Holding, Standing, is_at, pool_of, seat
+from RattleSep.Adequate.Seats {𝓁} use
+    be_born, get-snoc_new, get-snoc_old, length-snoc, put_one, start_objective, take_one
+from RattleSep.Adequate.Thread {𝓁} use Bodies
+from RattleSep.Ghost {𝓁} use each_mono
+from RattleSep.Proofs.Possible use is_true, still, updated
+from RattleSep.Proofs.Rule {𝓁} use everything_objective
+from RattleSep.Assertion {𝓁} use at_upd
+from RattleSep.State.Bytes {𝓁} use acquiring_grows, state_acquiring
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, applied, at_join, at_later, at_mono, at_objective, at_split, first, forget, from_view,
+    itself, mono, second, to_view, under, update_beside, ◌⨾◌
+from RattleSpecs.Proofs.SepRule {𝓁} use run_shift
+from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, ◌>>◌
+from RattleSpecs.Proofs.SepStateRoll {𝓁} use enrolled_objective
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
+from RattleTriples.Memory {𝓁} use Machine, enrolled, has_stake, thread_start, vacant
+from RattleTriples.Rule {𝓁} use Logic, shift
+from RattleTriples.State {𝓁} use heap_state, machine_state
+from RattleTriples.State.Bytes {𝓁} use Bounded, Coherent, bytes_state, contents_of
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub learned : ThreadId → View → World → World
+learned me V w = record w { history = learn me V w.history }
+
+-- Some thread has seen all of it.
+abbrev pub WasSeen : World → View → Type 0
+WasSeen w V = (t : ThreadId) × V ⊆ w.history.views t
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  state_learned : (w : World) (n : ℕ) (me : ThreadId) (V : View)
+      → Bounded V (length w.history.accesses)
+      → machine_state w n ⊢ machine_state (learned me V w) n
+  unfolding machine_state heap_state
+  state_learned w n me V bounded =
+      mono (mono (state_acquiring _ w.history me V λ _. bounded) itself) itself
+
+  is_coherent :
+      (w : World) (n : ℕ) → machine_state w n ⊢ truth (Coherent (contents_of w.memory) w.history)
+  unfolding machine_state heap_state bytes_state
+  is_coherent w n = first _ ⨾ first _ ⨾ for_each λ it. forget ⨾ give it
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃B : Bodies⦄ where
+  -- Each thread's assertion may change, and its view may grow.
+  pub restanding :
+      (X : Assertion) (before after : Holding) (old new : List Thread) (w v : World) (n : ℕ)
+      → length old ≡ length new
+      → machine_state w n ⊢ machine_state v n
+      → ((t : ThreadId) → w.history.views t ⊆ v.history.views t)
+      → ((t : ThreadId)
+          → t < length old
+          → is_at (before t) (get_elem? old t) ⊢ is_at (after t) (get_elem? new t))
+      → Standing X before n old w
+      → Standing X after n new v
+  restanding X before after old new w v n count state grows each = still (
+      mono (mono itself state) (
+        mono itself (
+          mono itself (
+            each_mono (length old) (seat before old w.history.views)
+              (seat after new v.history.views)
+              λ t inside. at_mono _ (each t inside) ⨾ at_later _ (grows t))
+          ⨾ along (λ k. pool_of k after new v) count)))
+
+  -- A thread is born beside the others. `Shared` comes from a thread that has a copy to spare.
+  pub born :
+      (X Shared : Assertion) (before after : Holding) (threads : List Thread) (new : Thread)
+      (w : World) (n t : ℕ)
+      → t < length threads
+      → is_at (before t) (get_elem? threads t)
+        ⊢ is_at (after t) (get_elem? threads t) ∗ (Shared at no_accesses)
+      → (Shared at no_accesses) ∗ thread_start (length threads) ∗ has_stake (length threads) vacant
+        ⊢ shift (enrolled (length threads) ∗ after (length threads) new)
+      → ((j : ThreadId) → ¬ (j ≡ t) → j < length threads → before j ≡ after j)
+      → Standing X before n threads w
+      → Standing X after n (threads ++ [ new ]) w
+  born X Shared before after threads new w n t inside spares begins kept good =
+      let unmix : (j : ThreadId)
+          → j < length threads
+          → (b : Bool) → eqb j t ≡ b
+          → cond b (seat after threads w.history.views j) (seat before threads w.history.views j)
+            ⊢ seat after threads w.history.views j =
+        λ j early. elim [
+          | true ↦ λ _. itself
+          | false ↦ λ e.
+              along (λ P. is_at P (get_elem? threads j) at w.history.views j)
+                (kept j
+                  (λ is. let same : eqb j t ≡ true = grind only is in absurd (cc only (e, same)))
+                  early)
+        ] in
+      let child = length threads in
+      let V = w.history.views child in
+      let now = seat before threads w.history.views in
+      let later = seat after (threads ++ [ new ]) w.history.views in
+      let other : false ≡ eqb child 0 = grind only inside in
+      let changed = seat after threads w.history.views in
+      let as_before : (j : ThreadId) → j < child → changed j ⊢ later j =
+        λ j early. at_mono _ (along (is_at (after j)) (get-snoc_old threads j new early)) in
+      let mixed = λ (j : ThreadId). cond (eqb j t) (changed j) (now j) in
+      let here : true ≡ eqb t t = grind in
+      let elsewhere : (j : ThreadId) → ¬ (j ≡ t) → false ≡ eqb j t = λ j differ. grind in
+      let unmixed : (j : ThreadId) → j < child → mixed j ⊢ changed j =
+        λ j early. unmix j early (eqb j t) refl in
+      let shared_out : each_below child now ⊢ each_below child changed ∗ (Shared at no_accesses) =
+        (by do
+          from [ "seats" ]
+          have [ "seats" ] [ "mine", "others" ] (take_one child t now inside)
+          have [ "mine" ] [ "mine", "shared" ] (
+              at_mono _ spares
+              ⨾ at_split _ _ _
+              ⨾ mono itself (from_view _ (at_objective Shared no_accesses)))
+          have [ "mine" ] [ "mine" ] (along (λ b. cond b (changed t) (now t)) here)
+          have [ "mine", "others" ] [ "seats" ] (
+              put_one child t now mixed inside
+                (λ j differ. along (λ b. cond b (changed j) (now j)) (elsewhere j differ))
+              ⨾ each_mono child mixed changed unmixed)
+          exact [ "seats", "shared" ] itself) in
+      updated _ (
+        still
+          (by do
+            from [ "state", "own", "unborn", "seats" ]
+            have [ "seats" ] [ "seats", "shared" ] shared_out
+            have [ "unborn" ] [ "child", "unborn" ]
+                (be_born child ⨾ mono (to_view V (start_objective child)) itself)
+            have [ "state" ] [ "state" ] (to_view V (everything_objective w n))
+            have [ "shared" ] [ "shared" ] (to_view V (at_objective Shared no_accesses))
+            have [ "state", "shared", "child" ] [ "both" ] (
+                mono itself (at_join _ _ _)
+                ⨾ at_join _ _ _
+                ⨾ at_mono _ (mono itself begins ⨾ (run_shift w n _).it)
+                ⨾ at_upd _ _)
+            exact [ "both", "unborn", "own", "seats" ] (
+                update_beside _ _
+                ⨾ under (
+                    by do
+                      from [ "both", "unborn", "own", "seats" ]
+                      have [ "both" ] [ "state", "receipt", "mine" ] (
+                          at_split _ _ _
+                          ⨾ mono (from_view _ (everything_objective w n)) (
+                              at_split _ _ _
+                              ⨾ mono
+                                  (from_view _ (enrolled_objective child)
+                                    ⨾ along (λ b. cond b emp (enrolled child)) other)
+                                  itself))
+                      have [ "unborn", "receipt" ] [ "unborn" ] (applied _)
+                      have [ "mine" ] [ "mine" ]
+                          (at_mono _ (along (is_at (after child)) (get-snoc_new threads new)))
+                      have [ "seats" ] [ "seats" ] (each_mono child changed later as_before)
+                      exact [ "state", "own", "unborn", "mine", "seats" ] (
+                          mono itself (
+                            mono itself (
+                              along (λ k. pool_of k after (threads ++ [ new ]) w)
+                                (length-snoc threads new)))))))
+          good)
+
+  mod _ (books : Books) (n : ℕ) (threads : List Thread) (w : World) where
+    pub good_coherent : Good books n threads w → ∥ Coherent (contents_of w.memory) w.history ∥₁
+    good_coherent = is_true _ (first _ ⨾ second _ ⨾ is_coherent w n)
+
+    pub good_learned : (me : ThreadId) (V : View)
+        → Bounded V (length w.history.accesses)
+        → Good books n threads w
+        → Good books n threads (learned me V w)
+    good_learned me V bounded =
+        restanding _ _ _ threads threads w (learned me V w) n refl (state_learned w n me V bounded)
+          (acquiring_grows me V w.history) λ _ _. itself

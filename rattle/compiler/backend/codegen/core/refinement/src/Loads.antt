@@ -1,0 +1,736 @@
+-- Assignments and stores through places: the code finds the place, then takes its address, reads
+-- it into a local's home, or writes an operand to it. The core's counterpart of baseline's
+-- `lemmas/Places/Loads.antt`, and of `address_of_computes` in its `Places/Walks.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleCoreMachine.Machine use counter_after, is_plain, memory_after, permits, registers_after
+from RattleCoreMachine.Ops use WordSize, address, r0, r3, r4, sp, word32, word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Accesses use AreMirs, after_load, after_store, mirs_are_apart
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, CanWrite, DescribedIn, Heap, HoldsIn, PublicIn, Shared, along, at_fault,
+    no_reserves, passed, past_reserves, the_context, the_declarations, the_runner, unless_fault,
+    world_at
+from RattleCoreRefinement.Aggregates.Laws use holds_of_decode, nans_are_unused
+from RattleCoreRefinement.Changes use local_is_own, of_in_part
+from RattleCoreRefinement.Codegen use Address, ReadAs, StoreScalar, Write, WriteAs, operand_repr
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Continuations use Position, aiming, at, goal_in
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleCoreRefinement.Copies use ReadsFirst, copying, effective
+from RattleCoreRefinement.Correct use CorrectStatement, Performs, simply
+from RattleCoreRefinement.Fitting use repr_size, value_moves
+from RattleCoreRefinement.Fragments use Is, Label
+from RattleCoreRefinement.Frame use
+    IsHoused, Repr, fixed_repr, home_size, local_repr, local_ty, long_repr, no_repr, scalar_repr,
+    unit_repr
+from RattleCoreRefinement.Holding use size_of_layout
+from RattleCoreRefinement.Homes use place_size
+from RattleCoreRefinement.Invariant use
+    CanHold, HasValue, IsFrame, IsScratch, Ready, Scope, arguments_top, home_address
+from RattleCoreRefinement.Locating use KnownAs, place_base, run_place
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-same, ready_loaded, stored_value, wrap-small
+from RattleCoreRefinement.Place use
+    IsKnown, Known, StorePlace, known_nothing, known_shape, place_address, place_known
+from RattleCoreRefinement.Preempting use known_of
+from RattleCoreRefinement.Representing use word_modulus
+from RattleCoreRefinement.Running use
+    Core, From, assume_valid, forget_instruction, forget_step, placement_of, run_is, take_step,
+    the_processor
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use run_store_scalar, stored, word_is_positive
+from RattleCoreRefinement.Transfers use
+    CanRead, moved_size, run_read, run_write_in, source_holds, update-other, update-same
+from RattleCoreRefinement.Typing use address_is_inside, by_option, own_layout
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Context use Action, concrete, gives, has_type, performs, with_layout
+from RattleDenotation.Denotation use Flow, choose_nans, finish_with, normally, run_action, write
+from RattleDenotation.Expressions use
+    Locals, holds_of, needed_align, read, store_action, update, with_place
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use Encodes, IsWellFormedOn
+from RattleFunction.Function use CallSite
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleInstances.Thread use chooses
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Place, constant as const, copy, local_types
+use RattleLanguage.Target as Target
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, has_nan, ptr, unit
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use fault, node, pure, root, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub r0_is_scratch : IsScratchRegister r0
+r0_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+r3_is_scratch : IsScratchRegister r3
+r3_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+found_lt : {A : Type 0} (list : List A) (n : ℕ) {a : A} → get_elem? list n ≡ some a → n < length list
+found_lt list n {a} found =
+    by_test (ltb n (length list)) (λ is_less. grind_qf only is_less)
+      λ is_not.
+        absurd (none-ne-some a (sym (get_elem?-eq-none list (grind_qf only is_not)) ∙ found))
+
+-- The target's address space is the core's word.
+pub space_is_modulus : (this : Activation)
+    → address_space (the_declarations this).target ≡ W.modulus this.host.plugin.word
+space_is_modulus this =
+    let w = this.host.plugin.word in
+    let pointer_is_word : Target.word_bytes (the_declarations this).target ≡ word_bytes w =
+      (fit_of this).pointer_is_word ∙ ap word_bytes this.has_word in
+    ap (λ k. 256 ^ k) pointer_is_word ∙ word_modulus w
+
+-- A pointer inside the address space fits the plan's word, and the core's words hold it
+-- unwrapped.
+pub pointer_fits : (this : Activation) (pointer : Pointer)
+    → pointer.address < address_space (the_declarations this).target
+    → (pointer.address < W.modulus this.plan.word)
+      × (W.wrap this.host.plugin.word pointer.address ≡ pointer.address)
+pointer_fits this pointer inside =
+    let fits : pointer.address < W.modulus this.host.plugin.word =
+      omega only (inside, space_is_modulus this) in
+    (subst (λ w. pointer.address < W.modulus w) (sym this.has_word) fits,
+      wrap-small this.host.plugin.word pointer.address fits)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- MIR writes the value to the local, and the code stores `r0` in its home.
+  pub store_result : (local : Local) (value : Value) {pc next : ℕ} {s : Core}
+      → CanHold this local value
+      → StoreScalar {p = this.host.plugin} this.plan local r0
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → Represents this.plan.word (PublicIn this h.shared) (s.view r0) value
+      → ((t : Core)
+          → Ready scope at_sp (update locals local value) h.shared t
+          → At aim tree h next t)
+      → At aim tree h pc s
+  store_result local value {s = s} can_hold code ready represents rest =
+      run_store_scalar labels local r0 can_hold.exists code ready (update locals local value)
+        (λ l v found differ. update-other locals local value l v found differ)
+        (λ v found.
+          subst (λ it. HasValue scope h.shared (stored {this = this} local r0 s).bytes local it)
+            (update-same locals local value v found)
+            (stored_value local r0 value can_hold code.fact ready represents))
+        λ new_ready. rest (stored {this = this} local r0 s) new_ready
+
+  -- The code puts the place's address in `r0`.
+  pub run_address_of : (place : Place) (pointer : Pointer) {pc next : ℕ} {t : Core}
+      → Is (address r0 (place_address {p = this.host.plugin} this.plan r3 place).base
+            (place_address {p = this.host.plugin} this.plan r3 place).offset)
+          (placement_of (the_runner this) labels) pc next
+      → effective this.host.plugin.word (place_address {p = this.host.plugin} this.plan r3 place)
+          t.view
+        ≡ W.wrap this.host.plugin.word pointer.address
+      → Ready scope at_sp locals h.shared t
+      → ((u : Core)
+          → u.view r0 ≡ W.wrap this.host.plugin.word pointer.address
+          → Ready scope at_sp locals h.shared u
+          → At aim tree h next u)
+      → At aim tree h pc t
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_address_of place pointer {next = next} {t = t} code is_at ready rest =
+      let w = this.host.plugin.word in
+      let word = effective w (place_address {p = this.host.plugin} this.plan r3 place) t.view in
+      record {
+        from = run_is code refl refl (
+            forget_instruction
+              (rest (loaded r0 word t) (put-same t.view r0 word ∙ is_at)
+                (ready_loaded r0 word r0_is_scratch ready)).from);
+      }
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  -- MIR writes the value in `r0` to the local, if its type allows, and the code stores it in the
+  -- local's home.
+  pub finishing :
+      (aim : Aim this) (here : Position labels this) (local : Local) (value : Value)
+      (locals : Locals) (h : Heap) (t : Core) (rest : Flow → Computation) {pc to : ℕ}
+      → StoreScalar {p = this.host.plugin} this.plan local r0 (at labels this) pc to
+      → Ready here.scope here.scope.bottom locals h.shared t
+      → (CanHold this local value
+          → Represents this.plan.word (PublicIn this h.shared) (t.view r0) value)
+      → ((changed : Locals) (after : Heap) (u : Core)
+          → Ready here.scope here.scope.bottom changed after.shared u
+          → At aim (rest (normally changed)) after to u)
+      → At aim
+          (finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest)
+          h pc t
+  finishing aim here local value locals h t rest code ready represents after =
+      unless_fault _ λ flow gives.
+        let (changed, is_write, is_flow) =
+          bind_found (write (the_context this) (local_types this.plan.f) locals local value) _
+            gives in
+        let (ty, has_ty, is_typed) =
+          bind_found (get_elem? (local_types this.plan.f) local) _ is_write in
+        let (typed, same) =
+          only_if_found (has_type (the_context this) value ty) (update locals local value)
+            is_typed in
+        let can_hold : CanHold this local value = record {
+          exists = found_lt (local_types this.plan.f) local has_ty;
+          is_typed = rw has_ty typed;
+        } in
+        along (ap rest (sym (some-injective _ _ is_flow))) (
+          store_result labels local value can_hold code ready (represents can_hold)
+            λ u stored_ready.
+              after changed h u
+                (subst (λ c. Ready here.scope here.scope.bottom c h.shared u) same stored_ready))
+
+  pub address_of_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (place : Place)
+      → AssignCode {p = this.host.plugin} this.plan local (Mir.address_of place) (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.address_of place))
+  address_of_performs aim here from to local place code locals h s rest ready after =
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      let find : Pointer → Concrete → Option Action = λ pointer _. gives (ptr pointer) in
+      let action = with_place (the_context this) locals place find in
+      along (bind_assoc _ _ rest) (
+        by_option action
+          (λ is_none.
+            along (ap (λ it. run_action it >>= next) is_none ∙ fault-bind next) at_fault)
+          λ a is_some.
+            along (ap (λ it. run_action it >>= next) is_some) (
+              run_place labels r3 place find a r3_is_scratch (λ same. cc only same)
+                (λ same. cc only same) code.first.first ready is_some
+                λ pointer ty t gives_a located.
+                  let gives_value : (run_action (some a) >>= next) ≡ next (ptr pointer) =
+                    ap (λ it. run_action (some it) >>= next) (sym (some-injective _ _ gives_a))
+                    ∙ pure-bind (ptr pointer) next in
+                  along gives_value
+                    (run_address_of labels place pointer code.first.rest located.address
+                      located.ready
+                      λ u is_address ready_u.
+                        finishing aim here local (ptr pointer) locals h u rest code.rest ready_u
+                          (λ can_hold.
+                            let inside =
+                              address_is_inside (the_context this) pointer
+                                (local_ty this.plan local) can_hold.is_typed in
+                            let (fits, unwrapped) = pointer_fits this pointer inside in
+                            let is_word = is_address ∙ unwrapped in
+                            (omega only (is_word, fits), is_word, located.is_public))
+                          after)))
+
+-- ## Stores
+
+-- MIR gives a value's NaNs the bits that the code has.
+pub choosing_nans :
+    {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (value : Option Value) (nans : ℕ) (next : ℕ → Computation)
+    → ((chosen : ℕ)
+        → (holds_of value has_nan ≡ true → nans ≡ chosen)
+        → At aim (next chosen) (passed h) pc s)
+    → At aim (choose_nans value >>= next) h pc s
+choosing_nans {this} {aim} {h} {pc} {s} value nans next rest = past_reserves (
+    by_test (holds_of value has_nan)
+      (λ has_some. rw has_some (record {
+        from =
+            subst⁻¹
+              (λ n.
+                From aim.goal
+                  (record (world_at this aim.frames (node fault) (passed h)) {
+                    thread = at_node n this.site.callers;
+                  })
+                  this.start.cpu.registers pc s)
+              (ap root (node-bind (choose ω pure) next) ∙ root-node _)
+              (take_step _ (chooses ω _ this.site.callers nans)
+                (forget_step (along (pure-bind nans next) (rest nans λ _. refl)).from));
+      }))
+      λ has_none.
+        rw has_none (
+          along (pure-bind 0 next) (rest 0 λ has_some. absurd (cc only (sym has_none ∙ has_some)))))
+
+pub choosing_zero :
+    {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (value : Option Value) (next : ℕ → Computation)
+    → At aim (next 0) (passed h) pc s
+    → At aim (choose_nans value >>= next) h pc s
+choosing_zero value next rest =
+    by_test (holds_of value has_nan)
+      (λ has_some.
+        choosing_nans value 0 next λ _ same. along (ap next (sym (same has_some))) rest)
+      λ has_none.
+        let same : (choose_nans value >>= next) ≡ next 0 = rw has_none (pure-bind 0 next) in
+        along same (past_reserves rest)
+
+mod _ (this : Activation) (shared : Shared) (ty : Concrete) (layout : Layout) (nans : ℕ)
+    (value : Value) (encoded : Bytes) (has_layout : layout_of (the_declarations this) ty ≡ some layout)
+    (encodes : layout.encode nans value ≡ some encoded) where
+  pub encoded_size : type_size (the_declarations this) (type_of value) ≡ layout.size
+  encoded_size =
+      let (own, has_own, has_size, _, _) =
+        own_layout (the_declarations this) ty layout nans value encoded has_layout encodes in
+      size_of_layout (the_declarations this) (type_of value) own has_own ∙ has_size
+
+  -- Bytes that hold the value, with the same NaNs if it has any, are MIR's encoding.
+  pub stands_for : (actual : ℕ → ℕ) (holds : HoldsIn this shared value actual)
+      → (has_nan value ≡ true → holds.nans ≡ nans)
+      → (i : ℕ) → i < layout.size
+      → Encodes (DescribedIn this) shared.memory (encoded i) (actual i)
+  stands_for actual holds same_nans i inside =
+      let declarations = the_declarations this in
+      let is_little = (fit_of this).is_little in
+      let (own, has_own, has_size, agrees, _) =
+        own_layout declarations ty layout nans value encoded has_layout encodes in
+      let is_own : holds.layout ≡ own = cc only (sym holds.has_layout ∙ has_own) in
+      let either : layout.encode holds.nans value ≡ layout.encode nans value =
+        by_test (has_nan value) (λ has_some. ap (λ n. layout.encode n value) (same_nans has_some))
+          λ has_none.
+            nans_are_unused declarations is_little ty layout holds.nans value has_layout has_none
+            ∙ sym (nans_are_unused declarations is_little ty layout nans value has_layout has_none) in
+      let same : holds.bytes ≡ encoded = cc only (
+        sym holds.encodes
+        ∙ ap (λ (it : Layout). it.encode holds.nans value) is_own
+        ∙ agrees holds.nans
+        ∙ either
+        ∙ encodes) in
+      subst (λ (it : Bytes). Encodes (DescribedIn this) shared.memory (it i) (actual i)) same
+        (holds.each i (omega only (inside, has_size, ap (λ (it : Layout). it.size) is_own)))
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared}
+    {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) (labels : Label → ℕ)
+    (to : Address) where
+  -- What the code writes for an operand is the value's size.
+  pub source_moves : (source : Operand) (value : Value) {pc next : ℕ}
+      → Write {p = this.host.plugin} this.plan to source (placement_of (the_runner this) labels) pc
+          next
+      → read (the_context this) locals source ≡ some value
+      → type_size (the_declarations this) (type_of value)
+        ≡ moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+  source_moves source value {pc} {next} code found =
+      let housed : ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr) =
+        λ is_none.
+          absurd (subst
+            (λ repr.
+              WriteAs {p = this.host.plugin} this.plan repr to source
+                (placement_of (the_runner this) labels) pc next)
+            is_none code) in
+      by_source source found housed
+    where
+      by_source : (source : Operand)
+          → read (the_context this) locals source ≡ some value
+          → ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr)
+          → type_size (the_declarations this) (type_of value)
+            ≡ moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+      by_source (copy local) found housed =
+          repr_size this (local_ty this.plan local) value
+            (frame.has_values local value found).can_hold.is_typed housed
+      by_source (const ty bits) found housed =
+          let (v, _, checked) =
+            bind_found (bind {B = Value} (concrete (the_context this) ty) _)
+              (λ it. only_if (has_type (the_context this) it ty) it) found in
+          let (typed, same) = only_if_found (has_type (the_context this) v ty) v checked in
+          repr_size this ty value (rw same at typed) housed
+
+-- A known place's type has a layout.
+known_layout : (this : Activation) (known : Known) (ty : Concrete)
+    → IsKnown known
+    → KnownAs this known ty
+    → (layout : Layout) × (layout_of (the_declarations this) ty ≡ some layout)
+known_layout this (known_shape id) ty _ describes =
+    let (layout, has_layout, _, _) = this.has_shapes.layout id ty describes in (layout, has_layout)
+known_layout _ known_nothing _ never _ = absurd never
+
+-- MIR's bytes end within the core's words.
+pub mirs_fit : {this : Activation} {memory : Memory} {bytes : ℕ → ℕ} {start size : ℕ}
+    → IsWellFormedOn this.host.plugin.target this.host.setting memory bytes
+    → AreMirs memory start size
+    → start < W.modulus this.host.plugin.word
+    → start + size ≤ W.modulus this.host.plugin.word
+mirs_fit {this} {start = start} {size = size} well_formed are_mirs below =
+    by_test (eqb size 0)
+      (λ is_empty.
+        let empty : size ≡ 0 = grind_qf only is_empty in
+        omega only (empty, below))
+      λ is_not.
+        let positive : 0 < size = grind_qf only is_not in
+        let last : ℕ = start + size - 1 in
+        let mapped =
+          well_formed.is_mapped last
+            (grind_qf only (are_mirs.each last (omega only positive) (omega only positive))) in
+        omega only (mapped.1, this.host.fits_word, positive)
+
+pub wrap_below : (w : WordSize) (n : ℕ) → W.wrap w n < W.modulus w
+unfolding W.wrap W.modulus
+wrap_below word32 n = omega
+wrap_below word64 n = omega
+
+-- A repr that moves any bytes has a home.
+home_positive : (w : WordSize) (repr : Repr) → (moved_size w repr ≡ 0) ⊎ (0 < home_size w repr)
+home_positive _ unit_repr = inl refl
+home_positive w (scalar_repr _) = inr (word_is_positive w)
+home_positive w (long_repr _) = inr (omega only (word_is_positive w))
+home_positive _ (fixed_repr zero _) = inl refl
+home_positive word32 (fixed_repr (suc _) _) = inr omega
+home_positive word64 (fixed_repr (suc _) _) = inr omega
+home_positive _ no_repr = inl refl
+
+-- A local's home is not MIR's bytes, which the code reads it from.
+apart_from_mirs :
+    {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared}
+    {bytes some_bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes)
+    (well_formed : IsWellFormedOn this.host.plugin.target this.host.setting shared.memory
+      some_bytes)
+    (local : Local) (start : ℕ)
+    → local < length (local_types this.plan.f)
+    → AreMirs shared.memory start (moved_size this.host.plugin.word (local_repr this.plan local))
+    → ReadsFirst (home_address this local) start
+        (moved_size this.host.plugin.word (local_repr this.plan local))
+apart_from_mirs {this} frame well_formed local start exists are_mirs =
+    let home = home_address this local in
+    let whole = place_size this local in
+    let size = moved_size this.host.plugin.word (local_repr this.plan local) in
+    let apart =
+      mirs_are_apart frame well_formed are_mirs home (home + whole) λ a low high.
+        inl (local_is_own frame local a exists (of_in_part (range home whole) a (low, high))).0 in
+    let repr = local_repr this.plan local in
+    let either : (size ≡ 0) ⊎ (0 < whole) =
+      elim (home_positive this.plan.word repr) [
+        | inl empty ↦ inl (subst (λ w. moved_size w repr ≡ 0) this.has_word empty)
+        | inr positive ↦ inr positive
+      ] in
+    by_test (leb home start) (λ is_below. inl (grind_qf only is_below))
+      λ is_above.
+        let above : start < home = grind_qf only is_above in
+        inr (elim either [
+          | inl empty ↦ omega only (empty, above)
+          | inr positive ↦ omega only (apart, above, positive)
+        ])
+
+-- MIR's bytes are not a local's home.
+home_apart :
+    {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared}
+    {bytes some_bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes)
+    (well_formed : IsWellFormedOn this.host.plugin.target this.host.setting shared.memory
+      some_bytes)
+    (local : Local) (start size : ℕ)
+    → local < length (local_types this.plan.f)
+    → size ≤ place_size this local
+    → AreMirs shared.memory start size
+    → ReadsFirst start (home_address this local) size
+home_apart {this} frame well_formed local start size exists covers are_mirs =
+    let home = home_address this local in
+    let whole = place_size this local in
+    let apart =
+      mirs_are_apart frame well_formed are_mirs home (home + whole) λ a low high.
+        inl (local_is_own frame local a exists (of_in_part (range home whole) a (low, high))).0 in
+    by_test (leb start home) (λ is_below. inl (grind_qf only is_below))
+      λ is_above.
+        let above : home < start = grind_qf only is_above in
+        inr (omega only (apart, above, covers))
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub store_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (place : Place) (source : Operand)
+      → StorePlace {p = this.host.plugin} this.plan place source (at labels this) from to
+      → Performs labels this aim here from to (Mir.store place source)
+  store_performs aim here from to place source code locals h s rest ready after =
+      let context = the_context this in
+      let next : Value → Computation = λ _. pure (normally locals) >>= rest in
+      let operand = read context locals source in
+      let storing : ℕ → Computation =
+        λ nans. run_action (store_action context locals place source nans) >>= next in
+      let target = place_address {p = this.host.plugin} this.plan r4 place in
+      let encoding : ℕ → Layout → Option Bytes = λ nans layout. bind operand (layout.encode nans) in
+      let store_next : ℕ → Pointer → Concrete → Option Action =
+        λ nans pointer ty. with_layout context ty λ layout.
+          bind (encoding nans layout) λ bytes.
+            performs
+              (on_memory (MemoryOp.store pointer layout.size (needed_align place layout.align) bytes))
+              λ _. some unit in
+      let faults : (now : Heap) (pc : ℕ) (t : Core) (action : Option Action)
+          → action ≡ none → At aim (run_action action >>= next) now pc t =
+        λ _ _ _ action is_none. along (ap (λ it. run_action it >>= next) is_none ∙ fault-bind next) at_fault in
+      along
+        (bind_assoc (choose_nans operand) _ rest
+          ∙ ap (λ k. choose_nans operand >>= k)
+              (fun_ext λ nans.
+                bind_assoc (run_action (store_action context locals place source nans)) _ rest))
+        (by_option (store_action context locals place source 0)
+          (λ is_none. choosing_zero operand storing (faults _ _ _ _ is_none))
+          λ a0 is_some.
+            run_place labels r4 place (store_next 0) a0 (λ e. cc only e, λ e. cc only e)
+              (λ e. cc only e) (λ e. cc only e) code.code.first ready is_some
+              λ pointer ty t _ located.
+                let (layout, has_layout) =
+                  known_layout this (place_known {p = this.host.plugin} this.plan place) ty code.fact
+                    located.known in
+                let finds : (nans : ℕ)
+                    → store_action context locals place source nans
+                      ≡ bind (encoding nans layout) (λ bytes.
+                          performs
+                            (on_memory
+                              (MemoryOp.store pointer layout.size (needed_align place layout.align)
+                                bytes))
+                            λ _. some unit) =
+                  λ nans. located.finds (store_next nans) ∙ rw has_layout refl in
+                by_option operand
+                  (λ has_none.
+                    choosing_nans operand 0 storing λ nans _.
+                      faults _ _ _ _ (finds nans ∙ rw has_none refl))
+                  λ value has_value.
+                    let pre =
+                      source_holds located.ready.frame labels target value source code.code.rest
+                        has_value in
+                    choosing_nans operand pre.nans storing λ nans same_nans.
+                      by_option (layout.encode nans value)
+                        (λ not_encoded. faults _ _ _ _ (finds nans ∙ rw (has_value, not_encoded) refl))
+                        λ encoded encodes.
+                          let align = needed_align place layout.align in
+                          let goes : store_action context locals place source nans
+                              ≡ performs (on_memory (MemoryOp.store pointer layout.size align encoded))
+                                  (λ _. some unit) =
+                            finds nans ∙ rw (has_value, encodes) refl in
+                          along (ap (λ it. run_action it >>= next) goes) (record {
+                            from = assume_valid λ valid.
+                                (after_store (passed h) t located.ready.frame
+                                  (known_of {this = this} valid) pointer located.is_public
+                                  layout.size align next encoded
+                                  λ memory touched stored.
+                                    let w = this.host.plugin.word in
+                                    let start = W.wrap w pointer.address in
+                                    let after_heap : Heap = record (passed h) {
+                                      shared.memory = memory;
+                                      touched = touched;
+                                      reserves = no_reserves;
+                                    } in
+                                    let moved =
+                                      moved_size w
+                                        (operand_repr {p = this.host.plugin} this.plan source) in
+                                    let is_size : type_size (the_declarations this) (type_of value)
+                                        ≡ layout.size =
+                                      encoded_size this h.shared ty layout nans value encoded
+                                        has_layout encodes in
+                                    let moves : type_size (the_declarations this) (type_of value)
+                                        ≡ moved =
+                                      source_moves located.ready.frame labels target source value
+                                        code.code.rest has_value in
+                                    let size_is : moved ≡ layout.size = sym moves ∙ is_size in
+                                    let are_mirs : AreMirs h.shared.memory start moved =
+                                      subst (AreMirs h.shared.memory start) (sym size_is)
+                                        stored.are_mirs in
+                                    run_write_in {h = after_heap} {shared = h.shared} labels target
+                                      start value (λ _ _. stored.keeps_private) source
+                                      code.code.rest located.ready has_value
+                                      (λ e. cc only (place_base this.plan r4 place, e))
+                                      located.address (omega only moves)
+                                      (subst (CanWrite this after_heap start) (sym size_is)
+                                        stored.can_write)
+                                      (mirs_fit {this = this} valid.well_formed are_mirs
+                                        (wrap_below w pointer.address))
+                                      (λ local is_local.
+                                        let found : locals local ≡ some value =
+                                          rw is_local at has_value in
+                                        let has =
+                                          located.ready.frame.has_values local value found in
+                                        rw is_local (
+                                          home_apart located.ready.frame valid.well_formed local
+                                            start _ has.can_hold.exists
+                                            (omega only (rw is_local at moves, has.fits))
+                                            (rw is_local at are_mirs)))
+                                      λ junk bytes outside _ same.
+                                        let held : HoldsIn this h.shared value
+                                            (λ i. bytes (start + i)) =
+                                          let sized =
+                                            size_of_layout (the_declarations this) (type_of value)
+                                              pre.layout pre.has_layout in
+                                          record {
+                                            layout = pre.layout;
+                                            nans = pre.nans;
+                                            bytes = pre.bytes;
+                                            has_layout = pre.has_layout;
+                                            encodes = pre.encodes;
+                                            each = λ i inside.
+                                                subst⁻¹
+                                                  (Encodes (DescribedIn this) h.shared.memory
+                                                    (pre.bytes i))
+                                                  (same i (omega only (inside, sized, moves)))
+                                                  (pre.each i inside);
+                                          } in
+                                        let stands : (i : ℕ)
+                                            → i < layout.size
+                                            → Encodes (DescribedIn this) h.shared.memory (encoded i)
+                                                (bytes (start + i)) =
+                                          stands_for this h.shared ty layout nans value encoded
+                                            has_layout encodes (λ i. bytes (start + i)) held
+                                            λ has_some.
+                                              same_nans (
+                                                ap (λ v. holds_of v has_nan) has_value
+                                                ∙ has_some) in
+                                        let elsewhere : (a : ℕ)
+                                            → (bytes a ≡ t.bytes a)
+                                              ⊎ ((start ≤ a) × (a < start + layout.size))
+                                              ⊎ (IsScratch here.scope a
+                                                  × (a < arguments_top this)) =
+                                          λ a.
+                                            by_test (ltb a start)
+                                              (λ is_below.
+                                                let below : a < start = grind_qf only is_below in
+                                                inl (outside a (inl below)))
+                                              λ not_below.
+                                                let from_start : start ≤ a =
+                                                  grind_qf only not_below in
+                                                by_test (ltb a (start + moved))
+                                                  (λ is_inside.
+                                                    let inside : a < start + moved =
+                                                      grind_qf only is_inside in
+                                                    inr (
+                                                      inl
+                                                        (from_start, omega only (inside, size_is))))
+                                                  λ is_above.
+                                                    let above : start + moved ≤ a =
+                                                      grind_qf only is_above in
+                                                    inl (outside a (inr above)) in
+                                        let ready_after : Ready here.scope here.scope.bottom locals
+                                            after_heap.shared (copying t junk bytes) =
+                                          ready_loaded {s = record { view = t.view; bytes = bytes }}
+                                            r0 junk r0_is_scratch
+                                            (record {
+                                              frame = stored.catches_up bytes stands elsewhere;
+                                              has_sp = located.ready.has_sp;
+                                              has_fp = located.ready.has_fp;
+                                            }) in
+                                        along (pure-bind (normally locals) rest) (
+                                          after locals after_heap (copying t junk bytes)
+                                            ready_after)).from;
+                          }))
+
+  -- MIR writes the value to the local, if its type allows.
+  pub finishing_by :
+      (aim : Aim this) (local : Local) (value : Value) (locals : Locals) (h : Heap) (t : Core)
+      (rest : Flow → Computation) {pc : ℕ}
+      → (CanHold this local value → At aim (rest (normally (update locals local value))) h pc t)
+      → At aim
+          (finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest)
+          h pc t
+  finishing_by aim local value locals h t rest {pc} then =
+      unless_fault _ λ flow gives.
+        let (changed, is_write, is_flow) =
+          bind_found (write (the_context this) (local_types this.plan.f) locals local value) _
+            gives in
+        let (ty, has_ty, is_typed) =
+          bind_found (get_elem? (local_types this.plan.f) local) _ is_write in
+        let (typed, same) =
+          only_if_found (has_type (the_context this) value ty) (update locals local value)
+            is_typed in
+        let can_hold : CanHold this local value = record {
+          exists = found_lt (local_types this.plan.f) local has_ty;
+          is_typed = rw has_ty typed;
+        } in
+        along (ap rest (sym (some-injective _ _ is_flow)))
+          (subst (λ c. At aim (rest (normally c)) h pc t) same (then can_hold))
+
+  pub load_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (place : Place)
+      → AssignCode {p = this.host.plugin} this.plan local (Mir.load place) (at labels this) from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.load place))
+  load_performs aim here from to local place code locals h s rest ready after =
+      let context = the_context this in
+      let next : Value → Computation =
+        λ v. finish_with context (local_types this.plan.f) locals local v >>= rest in
+      let target = place_address {p = this.host.plugin} this.plan r3 place in
+      let find : Pointer → Concrete → Option Action =
+        λ pointer ty. with_layout context ty λ layout.
+          performs (on_memory (MemoryOp.load pointer layout.size (needed_align place layout.align)))
+            layout.decode in
+      let action = with_place context locals place find in
+      along (bind_assoc _ _ rest) (
+        by_option action
+          (λ is_none. along (ap (λ it. run_action it >>= next) is_none ∙ fault-bind next) at_fault)
+          λ a is_some. along (ap (λ it. run_action it >>= next) is_some) (
+            run_place labels r3 place find a r3_is_scratch (λ e. cc only e) (λ e. cc only e)
+              code.code.first ready is_some
+              λ pointer ty t gives located.
+                let (layout, has_layout) =
+                  known_layout this (place_known {p = this.host.plugin} this.plan place) ty
+                    code.fact located.known in
+                let align = needed_align place layout.align in
+                let is_load : some a
+                    ≡ performs (on_memory (MemoryOp.load pointer layout.size align)) layout.decode =
+                  sym gives ∙ rw has_layout refl in
+                along (ap (λ it. run_action it >>= next) is_load) (record {
+                  from = assume_valid λ valid.
+                      (after_load h t located.ready.frame (known_of {this = this} valid) pointer
+                        located.is_public layout.size align next layout.decode
+                        λ loaded value touched decodes loaded_it can_read.
+                          let w = this.host.plugin.word in
+                          let start = W.wrap w pointer.address in
+                          let after_heap : Heap = record h {
+                            touched = touched;
+                            reserves = no_reserves;
+                          } in
+                          finishing_by aim local value locals after_heap t rest λ can_hold.
+                            let housed : IsHoused this.plan local =
+                              λ is_none.
+                                absurd (subst
+                                  (λ repr.
+                                    ReadAs {p = this.host.plugin} this.plan repr local target
+                                      (at labels this) code.code.middle to)
+                                  is_none code.code.rest) in
+                            let moved = moved_size w (local_repr this.plan local) in
+                            let moves : type_size (the_declarations this) (type_of value) ≡ moved =
+                              value_moves this local value can_hold housed in
+                            let (holds, is_size) =
+                              holds_of_decode (the_declarations this) (fit_of this).is_little
+                                (DescribedIn this) h.shared.memory ty layout loaded value
+                                (λ i. t.bytes (start + i)) has_layout decodes loaded_it.stands in
+                            let size_is : moved ≡ layout.size = sym moves ∙ is_size in
+                            let are_mirs : AreMirs h.shared.memory start moved =
+                              subst (AreMirs h.shared.memory start) (sym size_is)
+                                loaded_it.are_mirs in
+                            run_read {h = after_heap} labels local target start value
+                              code.code.rest located.ready
+                              (λ e. cc only (place_base this.plan r3 place, e))
+                              located.address can_hold (omega only moves) holds
+                              (subst (CanRead this after_heap (t.view sp) start) (sym size_is)
+                                can_read)
+                              (apart_from_mirs located.ready.frame valid.well_formed local start
+                                can_hold.exists are_mirs)
+                              (mirs_fit {this = this} valid.well_formed are_mirs
+                                (wrap_below w pointer.address))
+                              λ u ready_u. after (update locals local value) after_heap u ready_u).from;
+                  })))
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) where
+  pub store_correct : (place : Place) (source : Operand)
+      → CorrectStatement labels this Allowed origin (Mir.store place source)
+  store_correct place source here _ from to code _ =
+      simply labels this Allowed origin here from to (Mir.store place source)
+        (store_performs labels this (aiming this (goal_in labels this Allowed origin) here.frames) here
+          from to place source code)
+
+  pub load_correct : (local : Local) (place : Place)
+      → CorrectStatement labels this Allowed origin (Mir.assign local (Mir.load place))
+  load_correct local place here _ from to code _ =
+      simply labels this Allowed origin here from to (Mir.assign local (Mir.load place))
+        (load_performs labels this (aiming this (goal_in labels this Allowed origin) here.frames) here
+          from to local place code)
+
+  pub address_of_correct : (local : Local) (place : Place)
+      → CorrectStatement labels this Allowed origin (Mir.assign local (Mir.address_of place))
+  address_of_correct local place here _ from to code _ =
+      simply labels this Allowed origin here from to (Mir.assign local (Mir.address_of place))
+        (address_of_performs labels this (aiming this (goal_in labels this Allowed origin) here.frames)
+          here from to local place code)

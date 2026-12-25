@@ -1,0 +1,354 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The last step for a Thumb program. Its theorem holds on the host of every chip, whatever the chip's
+//! model, since no check that the link makes looks into the model.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.antt.specs.Project use definitions_of };
+ghost { from Rattle.antt.specs.Term use term_of };
+ghost { from Rattle.prover.specs.Internal.Quoted use KeepsDefinitions, backward, path_of };
+ghost {
+  from Rattle.prover.specs.Verdict use
+    IsProvedIn, IsStated, WasCheckedForChips, chip_statement, chip_statement_of, for_the_chip,
+    joined_statement
+};
+ghost { from RattleLemmas.Text use codes };
+
+use super::layer::{Layer, layers_of};
+use super::staged::{
+    self, Host, define_crates, is_verified, main_claim, program_path, quote_handlers, quote_limits,
+};
+use super::{add_interfaces, add_typing_with, find_too_deep, main_of, mir_of, owners, quoting};
+use crate::instances::{Added, find_added};
+use crate::layers::stack;
+use crate::layouts::explain_untyped;
+use crate::link::handlers::{self, Handler, registers_of};
+use crate::link::routines::Routines;
+use crate::link::slices::{add_slices, cut_to_slices};
+use crate::select::find_missing;
+use crate::target::{all_for_the_build, for_the_build};
+use crate::{Error, Prover, Theorem};
+use antt::{Module, StoredInterface, Term};
+use base::{ItemId, ItemPath, Name};
+use codegen::Unit;
+use limits::CompilationConfig;
+use quote::{cite, quote_id};
+use resolve::BuildTarget;
+
+const THUMB: BuildTarget = BuildTarget::ThumbV8mMainNone;
+
+/// MIR that antt has found to meet `main`'s contract on every chip, with these limits.
+#[derive(Drop)]
+pub struct ChipVerdict<level l> logic l {
+    crates: Vec<Unit>,
+    main: ItemId,
+    limits: CompilationConfig,
+    /// Each interrupt line that has a handler, with it, by line.
+    handlers: Vec<(u32, ItemId)>,
+    /// The module of the program's own proofs that takes the theorem to a chip.
+    chip_theorem: Option<Name>,
+    /// Those that aren't plain. With any, the theorem is about `main` with no interrupts.
+    not_plain: Vec<Name>,
+    /// Whether `main` claims to end, which nothing proves yet of a `main` that handlers interrupt.
+    has_total_main: bool,
+    axioms: Vec<String>,
+    pub ghost was_checked: {
+        ∥ (WasCheckedForChips {l}) crates main limits handlers chip_theorem axioms ∥₁
+    },
+}
+
+impl Prover {
+    /// As `check_program`, for a program built for `thumbv8m.main-none`. It may have no `asm fn`.
+    ///
+    /// `chip_theorem` names a module of the main crate's proofs. It has a `Statement` about limits, crates,
+    /// `main` and handlers, and `on_the_chip`, which takes the theorem about those to it. antt checks that
+    /// `on_the_chip` does so for this program, unless its theorem leaves some handlers out.
+    pub fn check_chip_program(
+        &self,
+        mut theorems: Vec<Theorem>,
+        proved: &[StoredInterface],
+        main_crate: &str,
+        limits: CompilationConfig,
+        chip_theorem: Option<&str>,
+    ) -> Result<ChipVerdict, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        owners::check_program(&theorems)?;
+        cut_to_slices(&mut theorems);
+        let handlers = handlers::table(&theorems)?;
+        let mut missing = find_missing(&theorems, main_crate);
+        missing.append(&mut find_too_deep(&theorems, limits));
+        let routines = Routines::of(&theorems);
+        for name in routines.names() {
+            missing.push(Error::RoutineOnChip(name));
+        }
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+
+        let stacked = stack(&theorems)?;
+        let added = find_added(&stacked).map_err(|error| vec![error])?;
+        let mut project = self.project();
+        add_interfaces(&mut project, proved);
+        add_slices(&mut project, &theorems, &added, &stacked);
+        add_typing_with(&mut project, &theorems, &routines, limits, THUMB);
+
+        let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
+        let layers = layers_of(&stacked);
+        quoting::add_all(&mut project, &layers);
+        let has_total_main = theorems.iter().any(|it| it.handlers.1);
+        let leaves_out = has_total_main || !not_plain(&handlers).is_empty();
+        let covered: &[Handler] = if leaves_out { &[] } else { &handlers };
+        let lines = handlers::lines_of(&handlers);
+        let joined = match chip_theorem {
+            Some(module) if !leaves_out || lines.is_empty() => Some(Name::new(module)),
+            _ => None,
+        };
+        let program = program_theorem(
+            &theorems, added, &stacked, &layers, main_crate, limits, covered, &lines, &joined,
+        );
+        project.add_module(program_path(), program);
+        let axioms = match self.check_generated(project) {
+            Ok(it) => it,
+            Err(errors) => {
+                let crates: Vec<&Theorem> = theorems.iter().collect();
+                return Err(explain_untyped(errors, &crates, limits));
+            }
+        };
+
+        Ok(ChipVerdict {
+            crates: mir_of(layers),
+            main: main_of(main_crate),
+            limits,
+            handlers: lines,
+            chip_theorem: joined,
+            not_plain: not_plain(&handlers),
+            has_total_main,
+            axioms,
+        })
+    }
+}
+
+impl ChipVerdict {
+    /// The crates' layers, in the order that the theorem lists them.
+    #[total]
+    pub fn into_crates(self) -> Vec<Unit>
+        ensures { result ≡ self.crates }
+    {
+        self.crates
+    }
+
+    #[total]
+    pub fn main(&self) -> ItemId
+        ensures { result ≡ self.now.main }
+    {
+        self.main
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
+    /// The interrupt handlers, each with its NVIC line, by line. Their MIR is among the crates'.
+    #[total]
+    pub fn handlers(&self) -> &[(u32, ItemId)]
+        ensures { result.now ≡ self.now.handlers }
+    {
+        self.handlers.as_slice()
+    }
+
+    /// Whether antt checked the program's own `on_the_chip` too.
+    #[total]
+    pub fn has_chip_theorem(&self) -> bool {
+        self.chip_theorem.is_some()
+    }
+
+    /// Whether the program has handlers, and `main`'s claim to end keeps the theorem from being about it
+    /// with its interrupts.
+    #[total]
+    pub fn has_uninterrupted_main(&self) -> bool {
+        self.has_total_main && !self.handlers.is_empty()
+    }
+
+    /// The handlers that keep the theorem from being about the program with its interrupts.
+    #[total]
+    pub fn not_plain(&self) -> &[Name] {
+        self.not_plain.as_slice()
+    }
+
+    /// Those of the logic that the proofs may use.
+    #[total]
+    pub fn axioms(&self) -> &[String] {
+        self.axioms.as_slice()
+    }
+}
+
+#[never_panics]
+fn not_plain(handlers: &[Handler]) -> Vec<Name> {
+    let mut paths = Vec::new();
+    for handler in handlers {
+        if !handler.is_plain {
+            paths.push(handler.path.clone());
+        }
+    }
+    paths
+}
+
+/// `theorem : IsVerifiedOnEveryChip limits code main (chip_claim main-claim)`, and with `covered` also
+/// `on_every_core : IsVerifiedOnEveryCore limits code main table (chip_claim main-claim)`, whose claim is
+/// `once_enabled registers` of that one if the handlers access any. If `joined`, the program's own proof
+/// takes the last of those to `on_the_chip`. `lines` has the same handlers as `covered`, if that has any.
+#[never_panics]
+fn program_theorem<level l>(
+    theorems: &[Theorem],
+    added: Vec<Added>,
+    stacked: &[&Theorem],
+    layers: &[Layer],
+    main_crate: &str,
+    limits: CompilationConfig,
+    covered: &[Handler],
+    lines: &[(u32, ItemId)],
+    joined: &Option<Name>,
+) -> Module
+    logic l
+    ensures stated {
+        (IsStated {l})
+          (definitions_of result)
+          ((chip_statement {l}) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
+    }
+    ensures joined {
+        (file : _)
+        → joined.now ≡ Some file
+        → (IsProvedIn {l})
+            (definitions_of result)
+            (codes "on_the_chip")
+            ((joined_statement {l}) file limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now lines.now)
+    }
+{
+    let mut program = Module::new();
+    program.take_level();
+    let host = Host {
+        limits,
+        has_routines: false,
+        has_imports: false,
+        on_chips: true,
+    };
+
+    let about = statement(Term::Innermost(0), main_crate, limits);
+    define_crates(&mut program, theorems, added);
+    let proof = is_verified(&mut program, stacked, main_crate, &host);
+    let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
+    let on_core = if covered.is_empty() {
+        None
+    } else {
+        let about = core_statement(Term::Innermost(0), main_crate, limits, covered);
+        let proof = staged::on_every_core(&mut program, stacked, main_crate, &host, covered);
+        Some(quoting::carry_again(Term::lambda("code", about), proof))
+    };
+    all_for_the_build(THUMB, &mut program);
+
+    let stated = statement(quoting::code(layers), main_crate, limits);
+    let (stated, proof) = (for_the_build(THUMB, stated), for_the_build(THUMB, carried));
+    program.define_opaque("theorem", stated, proof, None);
+
+    let last = if on_core.is_some() {
+        "on_every_core"
+    } else {
+        "theorem"
+    };
+    if let Some(proof) = on_core {
+        let stated = core_statement(quoting::code(layers), main_crate, limits, covered);
+        define_for_the_build(&mut program, "on_every_core", stated, proof);
+    }
+    if let Some(module) = joined {
+        let library = ItemPath::root("Rattle")
+            .child(main_crate)
+            .child("crate")
+            .child("proofs")
+            .child(module.as_str());
+        let stated = Term::global(&library, "Statement")
+            .apply(quote_limits(limits))
+            .apply(quoting::code(layers))
+            .apply(quote_id(main_of(main_crate)))
+            .apply(quote_handlers(lines));
+        let proof = Term::global(&library, "on_the_chip").apply(Term::global(
+            &program_path(),
+            last,
+        ));
+        define_for_the_build(&mut program, "on_the_chip", stated, proof);
+    }
+    program
+}
+
+#[never_panics]
+fn define_for_the_build<level l>(program: &mut Module, name: &str, stated: Term, proof: Term)
+    logic l
+    ensures keeps { (KeepsDefinitions {l}) (definitions_of program.old) (definitions_of program.new) }
+    ensures defines {
+        (IsProvedIn {l}) (definitions_of program.new) name.now ((for_the_chip {l}) (term_of stated))
+    }
+{
+    program.define_opaque(
+        name,
+        for_the_build(THUMB, stated),
+        for_the_build(THUMB, proof),
+        None,
+    );
+}
+
+/// The same for the program with its handlers, on every chip that they handle all of.
+#[never_panics]
+fn core_statement(
+    code: Term,
+    main_crate: &str,
+    limits: CompilationConfig,
+    handlers: &[Handler],
+) -> Term {
+    let registers = registers_of(handlers);
+    let chip_claim = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("ChipClaim");
+    let mut claim = Term::global(&chip_claim, "chip_claim").apply(main_claim(main_crate));
+    if !registers.is_empty() {
+        let once_enabled = cite("RattleInterrupts", "Registers", "once_enabled")
+            .apply(statements::quote_registers(&registers))
+            .apply(claim.apply(Term::Innermost(0)));
+        claim = Term::lambda("it", once_enabled);
+    }
+    Term::global(
+        &ItemPath::root("RattleInterrupts").child("EveryCore"),
+        "IsVerifiedOnEveryCore",
+    )
+    .apply(quote_limits(limits))
+    .apply(code)
+    .apply(quote_id(main_of(main_crate)))
+    .apply(quote_handlers(&handlers::lines_of(handlers)))
+    .apply(claim)
+}
+
+/// `main` reads no input on a chip, so its claim is about `main-claim` alone.
+#[never_panics]
+fn statement<level l>(code: Term, main_crate: &str, limits: CompilationConfig) -> Term
+    logic l
+    ensures { term_of result ≡ (chip_statement_of {l}) limits (term_of code) main_crate.now }
+{
+    let chip_claim = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("ChipClaim");
+    let contracts = ItemPath::root("Rattle")
+        .child(main_crate)
+        .child("contracts");
+    let claim = Term::global(&chip_claim, "chip_claim").apply(Term::global(
+        &contracts,
+        "main-claim",
+    ));
+    cite("RattleBaremetal", "Verified", "IsVerifiedOnEveryChip")
+        .apply(quote_limits(limits))
+        .apply(code)
+        .apply(quote_id(main_of(main_crate)))
+        .apply(claim)
+}

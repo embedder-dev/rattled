@@ -1,11 +1,12 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: generic over the target where the proof allows.
 
 -- How loads, stores and stack blocks keep `InFrame`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleFunction.Agreement use
-    Encodes, IsPublic, IsWellFormed, block_is, has_byte, is_own, is_private, is_real, is_visible,
+    Encodes, IsPublic, IsWellFormed, IsWellFormedOn, block_is, has_byte, is_own, is_private, is_real, is_visible,
     lies_on, own_part, shadow
 from RattleFunction.Operations use IsShared, MayFollow, perform_local
 from RattleFunction.Processor use Setting
@@ -13,7 +14,7 @@ from RattleFunction.Proofs.Blocks use
     Changes, PointsInto, any_at, append_changes, by_test, free_kills, load_reads, set_changes,
     store_writes, unknown_block, when_done
 from RattleFunction.Proofs.Frame use
-    Grows, InFrame, Slots, Start, after_change, block_found, callers_stay_private, change_agrees,
+    Grows, InFrame, Slots, Start, after_change, block_found, callers_stay_private_on, change_agrees,
     change_grows, or_else, own_at, own_found, own_view, slot_found, stack_is_low, whose_block,
     with_slot, with_slot_elsewhere, with_slot_here
 from RattleIeee.Compare use below
@@ -21,7 +22,7 @@ from RattleLanguage.Bytes use
     Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
 from RattleLanguage.MemoryOp use allocate_stack
 from RattleLanguage.Options use all, any, only_if, repeat
-from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Target use Target, address_space, x86_64
 from RattleLanguage.Value use BlockId, Pointer, Provenance, to_block, uninit
 from RattleMemory.Memory use
     Block, Memory, block_id, deallocate, has_address, is_clear_of, is_stack, load_bytes, new_block,
@@ -244,8 +245,8 @@ all_padded test (first ∷ rest) skipped passes each =
 mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
     {memory : Memory} {bytes : ℕ → ℕ} (frame : InFrame start Describes slots memory bytes) where
   -- MIR stores through a public pointer, and the code makes the same store, now or later.
-  pub frame_after_store : {some_bytes : ℕ → ℕ}
-      → IsWellFormed setting memory some_bytes
+  pub frame_after_store_on : {target : Target} {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn target setting memory some_bytes
       → (pointer : Pointer) (size align : ℕ) (new : Bytes) (after : Memory) (new_bytes : ℕ → ℕ)
       → IsShared memory pointer
       → 0 < size
@@ -259,7 +260,7 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
       → InFrame start Describes slots after new_bytes
         × Grows setting memory after
         × ((i : ℕ) → i < size → any (has_byte (pointer.address + i)) after ≡ true)
-  frame_after_store well_formed pointer size align new after new_bytes is_shared is_positive went
+  frame_after_store_on well_formed pointer size align new after new_bytes is_shared is_positive went
         inside outside =
       let (id, old, points, same) =
         store_writes memory pointer size align new after is_positive went in
@@ -294,7 +295,7 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
           ∙ ap (λ it. cond it erased old) (sym reached.0)) in
       (after_change frame slots new_bytes changes grows agree
           (λ address above was_private. untouched address λ has.
-            grind_qf only (callers_stay_private frame well_formed address above was_private,
+            grind_qf only (callers_stay_private_on frame well_formed address above was_private,
               any_at (has_byte address) memory id old points.1 has))
           (λ _ _. refl) (same_view ∙ ap (own_view setting) (sym points.1) ∙ frame.blocks id)
           (frame.are_new id),
@@ -302,6 +303,23 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
         λ i less.
           any_at (has_byte (pointer.address + i)) after id block changes.here
             (reached.1 (pointer.address + i) (grind_qf only less)))
+
+  pub frame_after_store : {some_bytes : ℕ → ℕ}
+      → IsWellFormed setting memory some_bytes
+      → (pointer : Pointer) (size align : ℕ) (new : Bytes) (after : Memory) (new_bytes : ℕ → ℕ)
+      → IsShared memory pointer
+      → 0 < size
+      → store_bytes memory pointer size align new ≡ done after
+      → ((address : ℕ)
+          → in_range (range pointer.address size) address ≡ true
+          → Encodes Describes memory (new (address - pointer.address)) (new_bytes address))
+      → ((address : ℕ)
+          → in_range (range pointer.address size) address ≡ false
+          → new_bytes address ≡ bytes address)
+      → InFrame start Describes slots after new_bytes
+        × Grows setting memory after
+        × ((i : ℕ) → i < size → any (has_byte (pointer.address + i)) after ≡ true)
+  frame_after_store = frame_after_store_on
 
   -- A block goes in a part of the frame, or of its shadow, that no slot has.
   pub frame_after_allocation : {some_bytes : ℕ → ℕ}

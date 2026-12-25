@@ -3,6 +3,8 @@
 
 """Libraries that are written in antt alone."""
 
+load(":limits.bzl", "for_the_host")
+
 AnttLibraryInfo = provider(
     doc = "An antt library.",
     fields = {
@@ -44,6 +46,7 @@ def _library_impl(ctx):
 
 _library = rule(
     implementation = _library_impl,
+    cfg = for_the_host,
     attrs = {
         "axioms": attr.string_list(),
         "deps": attr.label_list(providers = [AnttLibraryInfo]),
