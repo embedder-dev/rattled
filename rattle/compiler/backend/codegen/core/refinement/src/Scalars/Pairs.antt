@@ -1,0 +1,329 @@
+-- The words that the code for a two-word operator computes are those of MIR's result: the core's
+-- counterpart of baseline's `lemmas/Scalars/Pairs.antt` and `Wide/Sums.antt`, `Wide/Products.antt`.
+--
+-- A two-word number is `u64` or `i64` on 32-bit words, `u128` or `i128` on 64-bit ones. Its bits,
+-- below `2^2W`, are its high word times `2^W` plus its low word.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleCoreMachine.Ops use PairOp, WordSize, add, add_pair, and, mul, or, sub_pair, word32, word64, xor
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Integers use IsBitwise, and_is_bitwise, or_is_bitwise, xor_is_bitwise
+from RattleCoreRefinement.Ranges use
+    fits-bit_and, fits-bit_or, fits-bit_xor, fits-wrap, to_bits-add, to_bits-mul, to_bits-sub,
+    to_bits-wrap
+from RattleIntegers.Integer use ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Operators use binary_value, bitwise, int_binary, int_result
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use BinaryOp, IntTy, Mode, any_nan, bit_and as and_op, bit_or as or_op,
+    bit_xor as xor_op, saturating, strict, wrapping
+from RattleLanguage.Value use Value, eqb_IntTy, fits, int, to_bits, width
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, sym, ◌≡◌
+
+-- ## Two-word numbers
+
+-- A type whose numbers take two words.
+abbrev pub IsLongSized : WordSize → IntTy → Type 0
+IsLongSized w ty = 2 ^ width ty ≡ W.modulus w * W.modulus w
+
+-- The words hold the number's bits, low first.
+abbrev pub RepresentsLong : WordSize → (low high : ℕ) → Value → Type 0
+RepresentsLong w low high (int ty n) =
+    (fits ty n ≡ true) × (low ≡ to_bits ty n % W.modulus w)
+    × (high ≡ to_bits ty n / W.modulus w) × IsLongSized w ty
+RepresentsLong _ _ _ _ = ⊥
+
+-- Unless MIR's result is undefined, the words represent it.
+abbrev pub LongAgrees : WordSize → (low high : ℕ) → Option Value → Type 0
+LongAgrees _ _ _ none = Unit {0}
+LongAgrees w low high (some result) = RepresentsLong w low high result
+
+-- The operators that the core computes on two words.
+abbrev pub IsLongBinary : BinaryOp → Type 0
+IsLongBinary (BinaryOp.add wrapping) = Unit {0}
+IsLongBinary (BinaryOp.add strict) = Unit {0}
+IsLongBinary (BinaryOp.sub wrapping) = Unit {0}
+IsLongBinary (BinaryOp.sub strict) = Unit {0}
+IsLongBinary (BinaryOp.mul wrapping) = Unit {0}
+IsLongBinary (BinaryOp.mul strict) = Unit {0}
+IsLongBinary and_op = Unit {0}
+IsLongBinary or_op = Unit {0}
+IsLongBinary xor_op = Unit {0}
+IsLongBinary _ = ⊥
+
+-- ## The code's words
+
+-- `alu_pair` on two numbers' words.
+abbrev pub pair_low : WordSize → (op : PairOp) → (al ah bl bh : ℕ) → ℕ
+pair_low w op al ah bl bh = W.wrap w (W.alu_pair w op ah al bh bl)
+
+abbrev pub pair_high : WordSize → (op : PairOp) → (al ah bl bh : ℕ) → ℕ
+pair_high w op al ah bl bh = W.high w (W.alu_pair w op ah al bh bl)
+
+-- What `MultiplyLong` leaves in `r0` and `r1`.
+abbrev pub product_low : WordSize → (al ah bl bh : ℕ) → ℕ
+product_low w al ah bl bh = W.wrap w (W.multiply_wide w false al bl)
+
+abbrev pub product_high : WordSize → (al ah bl bh : ℕ) → ℕ
+product_high w al ah bl bh =
+    W.alu w add (W.alu w add (W.alu w mul ah bl) (W.alu w mul al bh))
+      (W.high w (W.multiply_wide w false al bl))
+
+abbrev pub long_low : WordSize → BinaryOp → (al ah bl bh : ℕ) → ℕ
+long_low w (BinaryOp.add _) al ah bl bh = pair_low w add_pair al ah bl bh
+long_low w (BinaryOp.sub _) al ah bl bh = pair_low w sub_pair al ah bl bh
+long_low w (BinaryOp.mul _) al ah bl bh = product_low w al ah bl bh
+long_low w and_op al _ bl _ = W.alu w and al bl
+long_low w or_op al _ bl _ = W.alu w or al bl
+long_low w xor_op al _ bl _ = W.alu w xor al bl
+long_low _ _ _ _ _ _ = 0
+
+abbrev pub long_high : WordSize → BinaryOp → (al ah bl bh : ℕ) → ℕ
+long_high w (BinaryOp.add _) al ah bl bh = pair_high w add_pair al ah bl bh
+long_high w (BinaryOp.sub _) al ah bl bh = pair_high w sub_pair al ah bl bh
+long_high w (BinaryOp.mul _) al ah bl bh = product_high w al ah bl bh
+long_high w and_op _ ah _ bh = W.alu w and ah bh
+long_high w or_op _ ah _ bh = W.alu w or ah bh
+long_high w xor_op _ ah _ bh = W.alu w xor ah bh
+long_high _ _ _ _ _ _ = 0
+
+-- ## On numbers below `2^2W`
+
+pub add_words : (w : WordSize) (x y : ℕ)
+    → x < W.modulus w * W.modulus w
+    → y < W.modulus w * W.modulus w
+    → (pair_low w add_pair (x % W.modulus w) (x / W.modulus w) (y % W.modulus w) (y / W.modulus w)
+        ≡ (x + y) % (W.modulus w * W.modulus w) % W.modulus w)
+      × (pair_high w add_pair (x % W.modulus w) (x / W.modulus w) (y % W.modulus w)
+          (y / W.modulus w)
+        ≡ (x + y) % (W.modulus w * W.modulus w) / W.modulus w)
+unfolding W.alu_pair W.pair W.wrap W.high W.modulus
+add_words word32 x y x_small y_small = (omega, omega)
+add_words word64 x y x_small y_small = (omega, omega)
+
+pub sub_words : (w : WordSize) (x y : ℕ)
+    → x < W.modulus w * W.modulus w
+    → y < W.modulus w * W.modulus w
+    → (pair_low w sub_pair (x % W.modulus w) (x / W.modulus w) (y % W.modulus w) (y / W.modulus w)
+        ≡ (x + (W.modulus w * W.modulus w - y)) % (W.modulus w * W.modulus w) % W.modulus w)
+      × (pair_high w sub_pair (x % W.modulus w) (x / W.modulus w) (y % W.modulus w)
+          (y / W.modulus w)
+        ≡ (x + (W.modulus w * W.modulus w - y)) % (W.modulus w * W.modulus w) / W.modulus w)
+unfolding W.alu_pair W.pair W.wrap W.high W.modulus
+sub_words word32 x y x_small y_small = (omega, omega)
+sub_words word64 x y x_small y_small = (omega, omega)
+
+pub mul_words : (w : WordSize) (x y : ℕ)
+    → x < W.modulus w * W.modulus w
+    → y < W.modulus w * W.modulus w
+    → (product_low w (x % W.modulus w) (x / W.modulus w) (y % W.modulus w) (y / W.modulus w)
+        ≡ x * y % (W.modulus w * W.modulus w) % W.modulus w)
+      × (product_high w (x % W.modulus w) (x / W.modulus w) (y % W.modulus w) (y / W.modulus w)
+        ≡ x * y % (W.modulus w * W.modulus w) / W.modulus w)
+unfolding W.multiply_wide W.alu W.wrap W.high W.modulus
+mul_words word32 x y x_small y_small =
+    let al = x % 4294967296 in
+    let ah = x / 4294967296 in
+    let bl = y % 4294967296 in
+    let bh = y / 4294967296 in
+    let x_is : x ≡ al + 4294967296 * ah = omega in
+    let y_is : y ≡ bl + 4294967296 * bh = omega in
+    let expanded : x * y ≡ al * bl + 4294967296 * (al * bh) + 4294967296 * (ah * bl)
+        + 18446744073709551616 * (ah * bh) =
+      rw (x_is, y_is) grind in
+    let al_is : W.wrap word32 al ≡ al = omega in
+    let bl_is : W.wrap word32 bl ≡ bl = omega in
+    rw (al_is, bl_is) (omega only expanded, omega only expanded)
+mul_words word64 x y x_small y_small =
+    let al = x % 18446744073709551616 in
+    let ah = x / 18446744073709551616 in
+    let bl = y % 18446744073709551616 in
+    let bh = y / 18446744073709551616 in
+    let x_is : x ≡ al + 18446744073709551616 * ah = omega in
+    let y_is : y ≡ bl + 18446744073709551616 * bh = omega in
+    let expanded : x * y ≡ al * bl + 18446744073709551616 * (al * bh) + 18446744073709551616 * (ah * bl)
+        + 340282366920938463463374607431768211456 * (ah * bh) =
+      rw (x_is, y_is) grind in
+    let al_is : W.wrap word64 al ≡ al = omega in
+    let bl_is : W.wrap word64 bl ≡ bl = omega in
+    rw (al_is, bl_is) (omega only expanded, omega only expanded)
+
+pub bitwise_words : {f : ℕ → ℕ → ℕ} (laws : IsBitwise f) (w : WordSize) (x y : ℕ)
+    → x < W.modulus w * W.modulus w
+    → y < W.modulus w * W.modulus w
+    → (f (W.wrap w (x % W.modulus w)) (W.wrap w (y % W.modulus w)) ≡ f x y % W.modulus w)
+      × (f (W.wrap w (x / W.modulus w)) (W.wrap w (y / W.modulus w)) ≡ f x y / W.modulus w)
+unfolding W.wrap W.modulus
+bitwise_words laws word32 x y x_small y_small =
+    let x_high : x / 4294967296 % 4294967296 ≡ x / 4294967296 = omega in
+    let y_high : y / 4294967296 % 4294967296 ≡ y / 4294967296 = omega in
+    let x_low : x % 4294967296 % 4294967296 ≡ x % 4294967296 = omega in
+    let y_low : y % 4294967296 % 4294967296 ≡ y % 4294967296 = omega in
+    (rw (x_low, y_low) (sym (laws.on_low 32 x y)), rw (x_high, y_high) (sym (laws.on_high 32 x y)))
+bitwise_words laws word64 x y x_small y_small =
+    let x_high : x / 18446744073709551616 % 18446744073709551616 ≡ x / 18446744073709551616 = omega in
+    let y_high : y / 18446744073709551616 % 18446744073709551616 ≡ y / 18446744073709551616 = omega in
+    let x_low : x % 18446744073709551616 % 18446744073709551616 ≡ x % 18446744073709551616 = omega in
+    let y_low : y % 18446744073709551616 % 18446744073709551616 ≡ y % 18446744073709551616 = omega in
+    (rw (x_low, y_low) (sym (laws.on_low 64 x y)), rw (x_high, y_high) (sym (laws.on_high 64 x y)))
+
+-- ## MIR's results
+
+pub long_bits : (w : WordSize) (ty : IntTy) (n : ℤ)
+    → IsLongSized w ty → to_bits ty n < W.modulus w * W.modulus w
+long_bits w ty n sized = rw (← sized) (to_bits-lt ty n)
+
+-- A result of these bits, exact or wrapped, has these words.
+pub result_agrees : (w : WordSize) (mode : Mode) (ty : IntTy) (n : ℤ) (low high : ℕ)
+    → (mode ≡ wrapping) ⊎ (mode ≡ strict)
+    → IsLongSized w ty
+    → low ≡ to_bits ty n % W.modulus w
+    → high ≡ to_bits ty n / W.modulus w
+    → LongAgrees w low high (int_result mode ty n)
+result_agrees w wrapping ty n low high _ sized is_low is_high =
+    (fits-wrap ty n, rw (to_bits-wrap ty n) is_low, rw (to_bits-wrap ty n) is_high, sized)
+result_agrees w strict ty n low high _ sized is_low is_high = by_fit (fits ty n) refl
+  where
+    by_fit : (does_fit : Bool) → fits ty n ≡ does_fit
+        → LongAgrees w low high (cond does_fit (some (int ty n)) none)
+    by_fit true does_fit = (does_fit, is_low, is_high, sized)
+    by_fit false _ = tt
+result_agrees w saturating _ _ _ _ is_mode _ _ _ = absurd (elim is_mode [ inl e ↦ cc only e | inr e ↦ cc only e ])
+result_agrees w any_nan _ _ _ _ is_mode _ _ _ = absurd (elim is_mode [ inl e ↦ cc only e | inr e ↦ cc only e ])
+
+pub add_mode : (mode : Mode) → IsLongBinary (BinaryOp.add mode) → (mode ≡ wrapping) ⊎ (mode ≡ strict)
+add_mode wrapping _ = inl refl
+add_mode strict _ = inr refl
+add_mode _ never = absurd never
+
+pub sub_mode : (mode : Mode) → IsLongBinary (BinaryOp.sub mode) → (mode ≡ wrapping) ⊎ (mode ≡ strict)
+sub_mode wrapping _ = inl refl
+sub_mode strict _ = inr refl
+sub_mode _ never = absurd never
+
+pub mul_mode : (mode : Mode) → IsLongBinary (BinaryOp.mul mode) → (mode ≡ wrapping) ⊎ (mode ≡ strict)
+mul_mode wrapping _ = inl refl
+mul_mode strict _ = inr refl
+mul_mode _ never = absurd never
+
+-- The bits of a bitwise result.
+pub bitwise_bits : {f : ℕ → ℕ → ℕ} (ty : IntTy) (n m : ℤ)
+    → f (to_bits ty n) (to_bits ty m) < 2 ^ width ty
+    → to_bits ty (bitwise f ty n m) ≡ f (to_bits ty n) (to_bits ty m)
+bitwise_bits ty n m small = to_bits-from_bits ty _ small
+
+mod _ (w : WordSize) (ty : IntTy) (n m : ℤ) (sized : IsLongSized w ty) where
+  abbrev al : ℕ
+  al = to_bits ty n % W.modulus w
+
+  abbrev ah : ℕ
+  ah = to_bits ty n / W.modulus w
+
+  abbrev bl : ℕ
+  bl = to_bits ty m % W.modulus w
+
+  abbrev bh : ℕ
+  bh = to_bits ty m / W.modulus w
+
+  bitwise_agrees : {f : ℕ → ℕ → ℕ} (laws : IsBitwise f) (fits_result : fits ty (bitwise f ty n m) ≡ true)
+      → f (to_bits ty n) (to_bits ty m) < 2 ^ width ty
+      → RepresentsLong w (f (W.wrap w al) (W.wrap w bl)) (f (W.wrap w ah) (W.wrap w bh))
+          (int ty (bitwise f ty n m))
+  bitwise_agrees {f} laws fits_result small =
+      let words =
+        bitwise_words laws w (to_bits ty n) (to_bits ty m) (long_bits w ty n sized)
+          (long_bits w ty m sized) in
+      let bits = bitwise_bits {f = f} ty n m small in
+      (fits_result, rw bits words.0, rw bits words.1, sized)
+
+  pub int_agrees : (operator : BinaryOp) → IsLongBinary operator
+      → LongAgrees w (long_low w operator al ah bl bh) (long_high w operator al ah bl bh)
+          (int_binary operator ty n m)
+  unfolding W.alu
+  int_agrees (BinaryOp.add mode) is_long =
+      let words =
+        add_words w (to_bits ty n) (to_bits ty m) (long_bits w ty n sized) (long_bits w ty m sized) in
+      let bits : to_bits ty (n +ℤ m) ≡ (to_bits ty n + to_bits ty m) % (W.modulus w * W.modulus w) =
+        rw (← sized) (to_bits-add ty n m) in
+      result_agrees w mode ty (n +ℤ m) _ _ (add_mode mode is_long) sized
+        (rw bits words.0)
+        (rw bits words.1)
+  int_agrees (BinaryOp.sub mode) is_long =
+      let words =
+        sub_words w (to_bits ty n) (to_bits ty m) (long_bits w ty n sized) (long_bits w ty m sized) in
+      let bits : to_bits ty (n -ℤ m)
+          ≡ (to_bits ty n + (W.modulus w * W.modulus w - to_bits ty m))
+            % (W.modulus w * W.modulus w) =
+        rw (← sized) (to_bits-sub ty n m) in
+      result_agrees w mode ty (n -ℤ m) _ _ (sub_mode mode is_long) sized
+        (rw bits words.0)
+        (rw bits words.1)
+  int_agrees (BinaryOp.mul mode) is_long =
+      let words =
+        mul_words w (to_bits ty n) (to_bits ty m) (long_bits w ty n sized) (long_bits w ty m sized) in
+      let bits : to_bits ty (n *ℤ m) ≡ to_bits ty n * to_bits ty m % (W.modulus w * W.modulus w) =
+        rw (← sized) (to_bits-mul ty n m) in
+      result_agrees w mode ty (n *ℤ m) _ _ (mul_mode mode is_long) sized
+        (rw bits words.0)
+        (rw bits words.1)
+  int_agrees and_op _ =
+      bitwise_agrees and_is_bitwise (fits-bit_and ty n m)
+        (omega (bit_and-le_left (to_bits ty n) (to_bits ty m), to_bits-lt ty n))
+  int_agrees or_op _ =
+      bitwise_agrees or_is_bitwise (fits-bit_or ty n m)
+        (bit_or-lt-two-pow (width ty) _ _ (to_bits-lt ty n) (to_bits-lt ty m))
+  int_agrees xor_op _ =
+      bitwise_agrees xor_is_bitwise (fits-bit_xor ty n m)
+        (bit_xor-lt-two-pow (width ty) _ _ (to_bits-lt ty n) (to_bits-lt ty m))
+  int_agrees _ never = absurd never
+
+pub not_shift : (operator : BinaryOp) → IsLongBinary operator → Mir.is_shift operator ≡ false
+not_shift (BinaryOp.add _) _ = refl
+not_shift (BinaryOp.sub _) _ = refl
+not_shift (BinaryOp.mul _) _ = refl
+not_shift and_op _ = refl
+not_shift or_op _ = refl
+not_shift xor_op _ = refl
+not_shift _ never = absurd never
+
+-- The code's words on two represented numbers represent MIR's result.
+pub long_agrees : (w : WordSize) (operator : BinaryOp) (a b : Value) (al ah bl bh : ℕ)
+    → IsLongBinary operator
+    → RepresentsLong w al ah a
+    → RepresentsLong w bl bh b
+    → LongAgrees w (long_low w operator al ah bl bh) (long_high w operator al ah bl bh)
+        (binary_value operator a b)
+long_agrees w operator (int ty n) (int other m) al ah bl bh is_long a_is b_is =
+    let Goal : (al ah bl bh : ℕ) → Type 0 = λ al ah bl bh.
+      LongAgrees w (long_low w operator al ah bl bh) (long_high w operator al ah bl bh)
+        (cond (Mir.is_shift operator || eqb_IntTy ty other) (int_binary operator ty n m) none) in
+    let at_words : Goal (to_bits ty n % W.modulus w) (to_bits ty n / W.modulus w)
+        (to_bits other m % W.modulus w) (to_bits other m / W.modulus w) =
+      rw (not_shift operator is_long) (by_type (eqb_IntTy ty other) refl) in
+    subst⁻¹ (λ x. Goal x ah bl bh) a_is.1 (
+      subst⁻¹ (λ x. Goal _ x bl bh) a_is.2 (
+        subst⁻¹ (λ x. Goal _ _ x bh) b_is.1 (subst⁻¹ (λ x. Goal _ _ _ x) b_is.2 at_words)))
+  where
+    by_type : (same : Bool) → eqb_IntTy ty other ≡ same
+        → LongAgrees w
+            (long_low w operator (to_bits ty n % W.modulus w) (to_bits ty n / W.modulus w)
+              (to_bits other m % W.modulus w) (to_bits other m / W.modulus w))
+            (long_high w operator (to_bits ty n % W.modulus w) (to_bits ty n / W.modulus w)
+              (to_bits other m % W.modulus w) (to_bits other m / W.modulus w))
+            (cond same (int_binary operator ty n m) none)
+    by_type true is_same =
+        let equal = eq_of_eqb_IntTy ty other is_same in
+        subst (λ it. LongAgrees w
+            (long_low w operator (to_bits ty n % W.modulus w) (to_bits ty n / W.modulus w)
+              (to_bits it m % W.modulus w) (to_bits it m / W.modulus w))
+            (long_high w operator (to_bits ty n % W.modulus w) (to_bits ty n / W.modulus w)
+              (to_bits it m % W.modulus w) (to_bits it m / W.modulus w))
+            (int_binary operator ty n m))
+          equal (int_agrees w ty n m a_is.3 operator is_long)
+    by_type false _ = tt
+long_agrees _ _ (int _ _) _ _ _ _ _ _ _ never = absurd never
+long_agrees _ _ _ _ _ _ _ _ _ never _ = absurd never

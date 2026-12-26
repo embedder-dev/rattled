@@ -1,0 +1,53 @@
+//! `.symtab`: each function, with the Thumb bit in its address as Arm's ELF ABI asks, and the
+//! mapping symbols that tell a disassembler where Thumb code (`$t`) and data (`$d`) start.
+
+use crate::Function;
+use crate::bytes::Out;
+use crate::elf::Elf;
+
+const STB_LOCAL: u8 = 0;
+const STB_GLOBAL: u8 = 1;
+const STT_NOTYPE: u8 = 0;
+const STT_FUNC: u8 = 2;
+
+pub struct Symbols {
+    pub table: Out,
+    pub names: Out,
+    /// Locals come first. This is where the others start.
+    pub first_global: u32,
+}
+
+impl Symbols {
+    /// `sections` has the index of each function's section.
+    pub fn new(elf: &Elf<'_>, functions: &[Function], sections: &[u32]) -> Symbols {
+        let mut symbols = Symbols { table: Out::default(), names: Out::copy_of(&[0]), first_global: 0 };
+        symbols.add(0, 0, 0, STB_LOCAL, STT_NOTYPE, 0);
+        for data in [".vector_table", ".rodata"] {
+            if let Some((index, address)) = elf.section(data) {
+                let name = symbols.names.string("$d") as u32;
+                symbols.add(name, address, 0, STB_LOCAL, STT_NOTYPE, index);
+            }
+        }
+        let thumb = symbols.names.string("$t") as u32;
+        for (function, section) in functions.iter().zip(sections) {
+            symbols.add(thumb, function.address, 0, STB_LOCAL, STT_NOTYPE, *section);
+        }
+
+        symbols.first_global = (symbols.table.len() / 16) as u32;
+        for (function, section) in functions.iter().zip(sections) {
+            let name = symbols.names.string(&function.name) as u32;
+            let size = function.ops.last().map_or(0, |op| op.end - function.address);
+            symbols.add(name, function.address | 1, size, STB_GLOBAL, STT_FUNC, *section);
+        }
+        symbols
+    }
+
+    fn add(&mut self, name: u32, value: u32, size: u32, binding: u8, kind: u8, section: u32) {
+        let out = &mut self.table;
+        out.number(4, name as u64);
+        out.number(4, value as u64);
+        out.number(4, size as u64);
+        out.raw(&[binding << 4 | kind, 0]);
+        out.number(2, section as u64);
+    }
+}

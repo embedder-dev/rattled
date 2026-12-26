@@ -1,0 +1,62 @@
+-- What the shared core proves of a function on bare metal, where nothing checks the stack: given
+-- room for what it needs on entry, it implements its MIR, and it calls only functions that it
+-- lists, each with room for what that callee needs. The stack grows down, so the room is what
+-- lies between the stack's start and the `frame_top` of the call.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBaremetalStack.Frames use Covers, Frames, contains
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit, routine_of
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use Reaches, State
+from RattleLanguage.Syntax use FunctionId
+from std.Bool use true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+mod _ (processor : Processor) (setting : Setting) (frames : Frames) (need : FunctionId → ℕ) where
+  -- The stack below the call's `frame_top`, down to the stack's start, holds what the callee needs.
+  abbrev pub HasRoom : CallSite → State processor → Type 0
+  HasRoom site now =
+      setting.stack.start + need site.callee.id
+      ≤ processor.frame_top setting (routine_of site) site.arguments now.cpu
+
+  -- A call of one of the caller's listed callees begins with room for it, and this holds if it
+  -- returns.
+  abbrev pub CallsWithin :
+      (caller : FunctionId) (Then : State processor → Type 0) → State processor → Type 0
+  CallsWithin caller Then start =
+      (site : CallSite) × IsEntry processor setting site start
+      × HasRoom site start
+      × (contains (frames.calls caller) site.callee.id ≡ true)
+      × ((after : State processor) → IsExit processor setting site start after → Then after)
+
+  -- `Simulation`, with every call made within the frames.
+  pub record SimulationWithin (caller : FunctionId) (start : State processor)
+      (Done : State processor → Type 0) : Type 1 where
+    pub Invariant : State processor → Type 0
+    pub at_start : Invariant start
+    pub is_kept : (now : State processor)
+        → Invariant now
+        → Reaches processor setting
+            (λ next.
+              Done next
+              ⊎ (BothMoved processor setting now next
+                  × (Invariant next ⊎ CallsWithin caller Invariant next)))
+            now
+
+  -- `Implements`, for a call that has room for what the function needs.
+  abbrev pub ImplementsWithin : FunctionId → Type 1
+  ImplementsWithin id =
+      (site : CallSite) (start : State processor)
+      → site.callee.id ≡ id
+      → IsEntry processor setting site start
+      → HasRoom site start
+      → SimulationWithin id start (IsExit processor setting site start)
+
+-- What the shared core proves on bare metal: every function is implemented, for any amounts that
+-- cover the frames that it reported.
+abbrev pub CoreImplements : (processor : Processor) (setting : Setting) (frames : Frames) → Type 1
+CoreImplements processor setting frames =
+    (need : FunctionId → ℕ)
+    → Covers frames need
+    → (f : FunctionId) → ImplementsWithin processor setting frames need f

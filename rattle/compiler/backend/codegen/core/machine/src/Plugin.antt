@@ -1,0 +1,75 @@
+-- What an instruction set gives the Core Machine: its processor without a calling convention, where
+-- the Core Machine's registers live in it, its instructions, and how it expands each op.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from RattleCoreMachine.Ops use Op, Register, WordSize
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Cpu, Encoding, Image, Processor, Rights, Routine, Setting
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- A processor without its calling convention and tables.
+pub record Chip : Type 1 where
+  pub Registers : Type 0
+  pub program_counter : Registers → ℕ
+  pub MayRun : Image → Rights → Cpu Registers → Type 0
+  pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+
+-- The rest of a processor. The core's convention gives it, through the plug-in's view.
+pub record Abi (Registers : Type 0) : Type 1 where
+  pub Tables : Type 0
+  pub cache : Program → Image → Cache Tables
+  pub Passes :
+      Setting → Tables → Encoding → (is_private : ℕ → Bool) → Routine
+      → (arguments : List Value) → Cpu Registers → Type 0
+  pub Returns :
+      Setting → Encoding → Routine
+      → (arguments : List Value) (start : Cpu Registers) (result : Value) → Cpu Registers → Type 0
+  pub frame_top : Setting → Routine → (arguments : List Value) (start : Cpu Registers) → ℕ
+  pub is_lent :
+      Setting → Routine → (arguments : List Value) (start : Cpu Registers) (address : ℕ) → Bool
+
+abbrev pub processor_of : Target → (chip : Chip) → Abi chip.Registers → Processor
+processor_of target chip abi = record {
+  Registers = chip.Registers;
+  program_counter = chip.program_counter;
+  MayRun = chip.MayRun;
+  Step = chip.Step;
+  Tables = abi.Tables;
+  cache = abi.cache;
+  Passes = abi.Passes;
+  Returns = abi.Returns;
+  frame_top = abi.frame_top;
+  is_lent = abi.is_lent;
+  target = target }
+
+pub record Plugin : Type 1 where
+  pub word : WordSize
+  pub target : Target
+  pub chip : Chip
+  -- The Core Machine's registers are a view of the processor's.
+  pub register : chip.Registers → Register → ℕ
+  pub Inst : Type 0
+  -- An instruction's bytes, in the order of their addresses.
+  pub encode : Inst → List ℕ
+  -- The instructions for an op placed at this address, if it can go there.
+  pub expand : (at : ℕ) → Op → Option (List Inst)
+  -- What every op leaves alone outside the view, such as the registers that a callee saves. The
+  -- flags and the plug-in's own scratch registers are not in it.
+  pub Keeps : (before after : chip.Registers) → Type 0
+  pub keeps_refl : (registers : chip.Registers) → Keeps registers registers
+  pub keeps_trans : {a b c : chip.Registers} → Keeps a b → Keeps b c → Keeps a c
+  -- An address in a register, as the place that a jump to it goes.
+  pub code_address : ℕ → ℕ
+  -- The word that a call leaves on the stack, for the return to go back to `next`.
+  pub link : ℕ → ℕ
+  pub links_back : (next : ℕ) → next % 2 ≡ 0 → code_address (link next) ≡ next
+
+-- The processor that the plug-in's instructions run on, with the core's convention.
+abbrev pub machine_of : (p : Plugin) → Abi p.chip.Registers → Processor
+machine_of p abi = processor_of p.target p.chip abi

@@ -1,0 +1,679 @@
+-- Every run of a core keeps what `Contexts` says of its innermost context. The machine keeps a
+-- thread for each context that has returned too, since the next handler at that depth needs what
+-- the last one left.
+mod Cores {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Views use ⊆_trans, ◌⊆◌
+from RattleBaremetal.Platform use same_name
+from RattleDenotation.Operations use Invocation, await_reply, on_world
+from RattleDenotation.Platform use Event, Exchange
+from RattleDenotation.Program use Program, enter
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, CoreSteps, Vectors, acquire, after_step, enters, enters_unhandled, exits,
+    first_core_step, join_all, may_take_in, no_core_steps, pauses, pends, reply_after, runs
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from RattleMachine.History use View
+use RattleMachine.Machine as Real
+from RattleMachine.Machine use
+    Outcome, StepBy, calls_platform, cleans_up, exhausts, halted, halts, is_asleep,
+    misuses_platform, moves, performs, running, spawn_fails, spawns, stopped, violates
+from RattleMachine.Thread use Thread, at_node, new_thread
+from RattleMachine.World use Sleeper, World
+from RattleMemory.Memory use ThreadId
+from RattlePreemption.Alone use
+    AllAlone, HasCount, IsAlone, StaysAlone, beside, get-append, keeps_count, new_is_alone,
+    stay_alone, step_beside
+from RattlePreemption.Contexts {𝓁} use
+    KeepsCount, SafeAt, Swapped, context_steps, handler_returns, handler_starts, one_more
+from RattlePreemption.Copies use
+    inner_step, map-append, map-get, map-length, map-set, mirror, returned_is_done
+from RattlePreemption.Masks use AwaitsOther, HandlerAwaitsOther, MasksMayHang, is_mask_call
+from RattlePreemption.Pools {𝓁} use WasSeen, good_coherent, good_learned, learned
+from RattlePreemption.Resting {𝓁} use HasReturned, Service
+from RattleReordering.Proofs.Trees ⊥ ⊥ use NeverAwaits
+use RattleSep.Adequate.Machine as Inner
+from RattleSep.Adequate.Machine use awake
+from RattleSep.Adequate.Pool {𝓁} use IsFor, guarantee, state_allowed
+from RattleSep.Adequate.Seats {𝓁} use get-set_other, get-set_same, length-snoc
+from RattleSep.Adequate.Thread {𝓁} use Bodies, Mode
+from RattleSep.Conclusion use Guarantee, IsAllowed as IsAllowedBy, IsPermitted, own_setback
+from RattleSep.Adequate.Books {𝓁} use Books, Good, Seat, get_ready, seat_fact
+from RattleSep.Adequate.Settled {𝓁} use idle_clear
+from RattleSep.Adequate.Plans {𝓁} use moved, step_of
+use RattleSep.Proofs.Claim as Claim
+from RattleSep.Proofs.Possible use is_true
+from RattleSep.State.Bytes {𝓁} use acquiring_grows
+from RattleSep.State.Threads {𝓁} use call_keeps, views_grow
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first, forget, ⊆_refl, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
+from RattleTrees.Node use choose, fault, op, ret
+from native.Decide use ℕ_discrete
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Logic
+from RattleTriples.State.Bytes {𝓁} use Bounded, Coherent, contents_of
+from RattleTriples.State.Trace {𝓁} use IsAllowed
+from RattleLanguage.Options use any
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, length-append, length-set, set, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+replaced : {A : Type 0} (threads more : List A) (k : ℕ) (new : A)
+    → k ≤ length threads
+    → k < length (threads ++ more)
+    → (take k threads ++ [ new ]) ++ drop (suc k) (threads ++ more) ≡ set (threads ++ more) k new
+replaced [] [] _ _ _ inside = absurd omega
+replaced [] (_ ∷ _) zero _ _ _ = refl
+replaced [] (_ ∷ _) (suc _) _ short _ = absurd omega
+replaced (_ ∷ _) _ zero _ _ _ = refl
+replaced (first ∷ rest) more (suc k) new short inside =
+    ap (λ all. first ∷ all) (replaced rest more k new omega omega)
+
+there_is_one :
+    {A : Type 0} (all : List A) (k : ℕ) → k < length all → (one : A) × (get_elem? all k ≡ some one)
+there_is_one [] _ inside = absurd omega
+there_is_one (first ∷ _) zero _ = (first, refl)
+there_is_one (_ ∷ rest) (suc k) inside = there_is_one rest k omega
+
+taken_length : {A : Type 0} (all : List A) (k : ℕ) → k ≤ length all → length (take k all) ≡ k
+taken_length _ zero _ = refl
+taken_length [] (suc _) short = absurd omega
+taken_length (_ ∷ rest) (suc k) short = ap suc (taken_length rest k omega)
+
+one_each : (P : ℕ → Thread → Type 0) (new : Thread)
+    → ((t : ℕ) → P t new)
+    → (t : ℕ) (thread : Thread) → get_elem? [ new ] t ≡ some thread
+    → P t thread
+one_each P _ is zero _ found = subst (P zero) (some-injective _ _ found) (is zero)
+one_each _ _ _ (suc _) thread found = absurd (none-ne-some thread found)
+
+taken_each : (P : ℕ → Thread → Type 0) (threads : List Thread) (k : ℕ) (new : Thread)
+    → ((t : ℕ) (thread : Thread) → get_elem? threads t ≡ some thread → P t thread)
+    → ((t : ℕ) → P t new)
+    → (t : ℕ) (thread : Thread) → get_elem? (take k threads ++ [ new ]) t ≡ some thread
+    → P t thread
+taken_each P _ zero new _ is t thread found = one_each P new is t thread found
+taken_each P [] (suc _) new _ is t thread found = one_each P new is t thread found
+taken_each _ (_ ∷ _) (suc _) _ all _ zero thread found = all zero thread found
+taken_each P (_ ∷ rest) (suc k) new all is (suc t) thread found =
+    taken_each (λ u. P (suc u)) rest k new (λ u. all (suc u)) (λ u. is (suc u)) t thread found
+
+-- ---- What a core's contexts have seen
+
+abbrev pub AllSeen : World → List View → Type 0
+AllSeen _ [] = Unit {0}
+AllSeen w (V ∷ rest) = WasSeen w V × AllSeen w rest
+
+abbrev Grows : World → World → Type 0
+Grows w v = (t : ThreadId) → w.history.views t ⊆ v.history.views t
+
+still_seen : (w v : World) (views : List View) → Grows w v → AllSeen w views → AllSeen v views
+still_seen _ _ [] _ _ = tt
+still_seen w v (_ ∷ rest) grows ((t, sub), others) =
+    ((t, ⊆_trans sub (grows t)), still_seen w v rest grows others)
+
+seen_both : (w : World) (a b : List View) → AllSeen w a → AllSeen w b → AllSeen w (a ++ b)
+seen_both _ [] _ _ all = all
+seen_both w (_ ∷ rest) b (one, others) all = (one, seen_both w rest b others all)
+
+seen_apart : (w : World) (a b : List View) → AllSeen w (a ++ b) → AllSeen w a × AllSeen w b
+seen_apart _ [] _ all = (tt, all)
+seen_apart w (_ ∷ rest) b (one, others) = let (x, y) = seen_apart w rest b others in ((one, x), y)
+
+joined_bounded : (w : World) (views : List View)
+    → Coherent (contents_of w.memory) w.history
+    → AllSeen w views
+    → Bounded (join_all views) (length w.history.accesses)
+joined_bounded _ [] _ _ _ never = absurd cc
+joined_bounded w (V ∷ rest) coherent ((t, sub), others) k has =
+    (elim (V k) as (λ b. V k ≡ b → b || join_all rest k ≡ true → k < length w.history.accesses) [
+      | true ↦ λ is _. coherent.views t k (sub.each k is)
+      | false ↦ λ _ later. joined_bounded w rest coherent others k later
+    ])
+      refl has
+
+abbrev GrewIn : World → Real.State → Type 0
+GrewIn w (running _ v) = Grows w v
+GrewIn _ (halted _ _) = Unit {0}
+
+step_grows :
+    {program : Program} {threads : List Thread} {w : World} {me : ThreadId} {thread : Thread}
+    {after : Real.State}
+    → StepBy program threads w me thread after
+    → IsAlone thread
+    → GrewIn w after
+step_grows (moves _) _ = λ _. ⊆_refl
+step_grows (halts _ _ _) _ = tt
+step_grows {program} {w = w} {me} (performs request _ _ choice answer after e) _ =
+    views_grow program.declarations.target me request choice w answer after e
+step_grows (violates _ _ _ _ _) _ = tt
+step_grows {program} {threads} {w} {me} (calls_platform name operands next callers junk it after e)
+      _ =
+    let waiting = at_node (op (inl (on_world (await_reply it))) next) callers in
+    elim it.row.exits
+      as (λ stops.
+        GrewIn w
+          (cond stops (halted stopped after.trace) (running (set threads me waiting) after))) [
+            | true ↦ tt
+            | false ↦
+                (call_keeps program.declarations.target me w (program.system_calls name) name
+                  operands junk it after e).1
+          ]
+step_grows (misuses_platform _ _ _ _ _ _) _ = tt
+step_grows (exhausts _ _) _ = tt
+step_grows (cleans_up _ _ _ _) _ = λ _. ⊆_refl
+step_grows (spawns _ _ _) (_, _, never) = absurd never
+step_grows (spawn_fails _ _ _) (_, _, never) = absurd never
+
+-- ---- What no step changes
+
+not_asleep : (w : World) (me : ThreadId) → w.sleepers ≡ [] → is_asleep w me ≡ false
+not_asleep w me awake_all = ap (any λ (it : Sleeper). eqb it.thread me) awake_all
+
+pub one_alone : (new : Thread) → IsAlone new → AllAlone [ new ]
+one_alone _ is zero thread found = subst IsAlone (some-injective _ _ found) is
+one_alone _ _ (suc _) thread found = absurd (none-ne-some thread found)
+
+still_calm : (me : ThreadId) (views : List View) (state : Real.State) (wanted : Bool)
+    → StaysAlone state
+    → StaysAlone (cond wanted (acquire me views state) state)
+still_calm _ _ _ false calm = calm
+still_calm _ [] _ true calm = calm
+still_calm _ (_ ∷ _) (running _ _) true calm = calm
+still_calm _ (_ ∷ _) (halted _ _) true _ = tt
+
+-- ---- The invariant
+
+-- What the claim says at a state from which the run goes on.
+abbrev pub AllowedIn : Guarantee {𝓁} → Real.State → Type 𝓁
+AllowedIn g (running _ w) = IsAllowedBy g w.trace
+AllowedIn _ (halted _ _) = Unit {𝓁}
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃B : Bodies⦄
+    {IsHandler : Invocation → Type 0} (S : Service IsHandler)
+    (aim : (me : ThreadId) (thread : Inner.Thread) → 0 < me → HasReturned thread → B.Goal me thread)
+    (only_then : (me : ThreadId) (thread : Inner.Thread)
+      → B.Goal me thread
+      → (0 < me) × HasReturned thread) where
+  -- `dead` are the contexts deeper than any the core still has, and `views` what others may learn.
+  pub record Lives (left depth : ℕ) (views : List View) (threads : List Thread) (w : World)
+      (dead : List Thread) : Type (𝓁 + 2) where
+    pub safe : SafeAt S aim depth left (Inner.live (map awake (threads ++ dead)) w)
+    pub innermost : depth < length threads
+    pub room : suc depth < length (threads ++ dead)
+    pub seen : AllSeen w views
+
+  abbrev pub KeptAt : (left depth : ℕ) → List View → Real.State → Type (𝓁 + 2)
+  KeptAt left depth views (running threads w) =
+      (dead : List Thread) × Lives left depth views threads w dead
+  KeptAt _ _ _ (halted how events) =
+      Lift {𝓁, 𝓁 + 2} (IsPermitted guarantee how events × IsAllowed events)
+
+  abbrev pub Kept : ℕ → Core → Type (𝓁 + 2)
+  Kept left core = KeptAt left (length core.active) (core.released ++ core.completed) core.state
+
+  allowed_there : (left depth : ℕ) (views : List View) (state : Real.State)
+      → KeptAt left depth views state
+      → ∥ AllowedIn guarantee state ∥₁
+  allowed_there left _ _ (running _ w) (_, here) =
+      is_true _ (first _ ⨾ state_allowed w left) here.safe.1
+  allowed_there _ _ _ (halted _ _) _ = ∣ tt ∣₁
+
+  -- A handler's thread runs only total code, which can't wait for a reply that may never come.
+  never_idles :
+      (left depth : ℕ) (books : Books) (threads : List Inner.Thread) (w : World)
+      (thread : Inner.Thread)
+      → get_elem? threads depth ≡ some thread
+      → ¬ (B.Goal depth thread)
+      → (books.seats depth).mode.strict ≡ true
+      → Good books left threads w
+      → Inner.is_idle M.outside thread ≡ true
+      → ∥ ⊥ ∥₁
+  never_idles left depth books threads w thread found unreached strict good idle =
+      ∥∥₁_elim
+        (get_ready threads w depth thread found unreached left
+          (λ later _. Lift {0, 𝓁 + 2} ((later.seats depth).mode.strict ≡ true))
+          (λ _ _ _ _ move h. record {
+            lower = elim (move.follows depth (index_in_bounds threads depth thread found)) [
+              | inl same ↦ subst (λ (s : Seat depth). s.mode.strict ≡ true) same h.lower
+              | inr more ↦ subst (λ (s : Seat depth). s.mode.strict ≡ true) more.1 h.lower
+            ];
+          })
+          books good (record { lower = strict }))
+        ∥∥₁_prop
+        λ (later, good, strict, ready, _).
+          let s = later.seats depth in
+          let step = step_of s.stands.plan ready in
+          seat_fact threads w depth thread found left later _
+            (step.1 thread
+              ⨾ idle_clear w left depth s.mode (moved s.stands.plan step.0).holds thread idle
+              ⨾ for_each λ lax.
+                forget ⨾ give let clash : true ≡ false = sym strict.lower ∙ lax in cc only clash)
+            good
+
+  other_there : (left depth : ℕ) (views : List View) (state : Real.State)
+      → MasksMayHang M.outside
+      → KeptAt left depth views state
+      → ∥ HandlerAwaitsOther depth state ∥₁
+  other_there left depth _ (running threads w) hang (dead, it) =
+      by_thread (get_elem? threads depth) refl
+    where
+      all : List Thread
+      all = threads ++ dead
+
+      by_node : (thread : Thread)
+          → 0 < depth
+          → get_elem? threads depth ≡ some thread
+          → ∥ AwaitsOther thread ∥₁
+      by_node (at_node (op (inl (on_world (await_reply call))) next) callers) child found =
+          let (books, good, tended) = it.safe in
+          let inside = index_in_bounds threads depth _ found in
+          let there = map-get all depth _ (get-append threads dead depth inside ∙ found) in
+          let mode =
+            (tended.serving_all depth child (index_in_bounds (map awake all) depth _ there)).mode in
+          by_name (is_mask_call call.request.name) refl λ masks.
+            never_idles left depth books (map awake all) w _ there
+              (λ goal. let (_, (_, is)) = only_then depth _ goal in cc only is)
+              (ap (λ (m : Mode). m.strict) (sym mode)) good (hang call.request masks)
+        where
+          by_name : (masks : Bool)
+              → is_mask_call call.request.name ≡ masks
+              → (is_mask_call call.request.name ≡ true → ∥ ⊥ ∥₁)
+              → ∥ is_mask_call call.request.name ≡ false ∥₁
+          by_name true is never = ∥∥₁_map (never is) λ never. absurd never
+          by_name false is _ = ∣ is ∣₁
+      by_node (at_node (op (inl _) _) _) _ _ = ∣ tt ∣₁
+      by_node (at_node (op (inr _) _) _) _ _ = ∣ tt ∣₁
+      by_node (at_node (ret _) _) _ _ = ∣ tt ∣₁
+      by_node (at_node fault _) _ _ = ∣ tt ∣₁
+      by_node (at_node (choose _ _) _) _ _ = ∣ tt ∣₁
+
+      by_thread : (found : Option Thread)
+          → get_elem? threads depth ≡ found
+          → ∥ HandlerAwaitsOther depth (running threads w) ∥₁
+      by_thread none is = ∣ (λ thread _ found. absurd (none-ne-some thread (sym is ∙ found))) ∣₁
+      by_thread (some thread) is = elim (ℕ_discrete depth 0) [
+        | yes none_more ↦ ∣ (λ _ child _. absurd omega) ∣₁
+        | no more ↦
+            ∥∥₁_map (by_node thread omega is)
+              λ other later _ found. subst AwaitsOther (some-injective _ _ (sym is ∙ found)) other
+      ]
+  other_there _ _ _ (halted _ _) _ _ = ∣ tt ∣₁
+
+  as_long : (threads : List Thread) → length threads ≡ length (map awake threads)
+  as_long threads = sym (map-length threads)
+
+  -- ---- Learning
+
+  learns :
+      (left depth : ℕ) (all : List View) (threads : List Thread) (w : World) (dead : List Thread)
+      (me : ThreadId) (views : List View)
+      → AllSeen w views
+      → Lives left depth all threads w dead
+      → ∥ Lives left depth all threads (learned me (join_all views) w) dead ∥₁
+  learns left depth all threads w dead me views seen it =
+      let inner = map awake (threads ++ dead) in
+      let (books, good, tended) = it.safe in
+      ∥∥₁_map (good_coherent books left inner w good) λ coherent. record {
+        safe = (books,
+            good_learned books left inner w me (join_all views)
+              (joined_bounded w views coherent seen) good,
+            tended);
+        innermost = it.innermost;
+        room = it.room;
+        seen =
+            still_seen w (learned me (join_all views) w) all
+              (acquiring_grows me (join_all views) w.history) it.seen;
+      }
+
+  -- What is known of the views may be put in another way.
+  relisted : (left depth : ℕ) (all new : List View) (w : World) (state : Real.State)
+      → GrewIn w state
+      → ((v : World) → Grows w v → AllSeen v all → AllSeen v new)
+      → KeptAt left depth all state
+      → KeptAt left depth new state
+  relisted left depth all new w (running threads v) grows change (dead, it) = (dead,
+      record {
+        safe = it.safe;
+        innermost = it.innermost;
+        room = it.room;
+        seen = change v grows it.seen;
+      })
+  relisted _ _ _ _ _ (halted _ _) _ _ it = it
+
+  acquired :
+      (left depth : ℕ) (all : List View) (me : ThreadId) (threads : List Thread) (w : World)
+      (views : List View) (wanted : Bool)
+      → (AllSeen w all → AllSeen w views)
+      → KeptAt left depth all (running threads w)
+      → let state = cond wanted (acquire me views (running threads w)) (running threads w) in
+        ∥ (KeptAt left depth all state × GrewIn w state) ∥₁
+  acquired _ _ _ _ _ _ _ false _ it = ∣ (it, λ _. ⊆_refl) ∣₁
+  acquired _ _ _ _ _ _ [] true _ it = ∣ (it, λ _. ⊆_refl) ∣₁
+  acquired left depth all me threads w (V ∷ rest) true part (dead, it) =
+      ∥∥₁_map (learns left depth all threads w dead me (V ∷ rest) (part it.seen) it)
+        λ later. ((dead, later), acquiring_grows me (join_all (V ∷ rest)) w.history)
+
+  still_halted :
+      (left depth : ℕ) (me : ThreadId) (views all : List View) (how : Outcome) (events : List Event)
+      (wanted : Bool)
+      → KeptAt left depth all (halted how events)
+      → KeptAt left depth all
+          (cond wanted (acquire me views (halted how events)) (halted how events))
+  still_halted _ _ _ _ _ _ _ false it = it
+  still_halted _ _ _ [] _ _ _ true it = it
+  still_halted _ _ _ (_ ∷ _) _ _ _ true it = it
+
+  -- ---- A handler starts, and returns
+
+  abbrev at_rest : Thread
+  at_rest = at_node (ret Value.unit) []
+
+  entering :
+      (left depth : ℕ) (views : List View) (threads : List Thread) (w : World) (dead : List Thread)
+      (i : Invocation)
+      → IsHandler i
+      → Lives left depth views threads w dead
+      → ∥ KeptAt left (suc depth) views (
+          running
+            (take (suc depth) threads ++ [ new_thread i ])
+            (learned (suc depth) (join_all views) w)) ∥₁
+  entering left depth views threads w dead i is_one it =
+      let me = suc depth in
+      let more = dead ++ [ at_rest ] in
+      let all = threads ++ more in
+      let regrouped : (threads ++ dead) ++ [ at_rest ] ≡ all =
+        append_assoc threads dead [ at_rest ] in
+      let longer : length all ≡ suc (length (threads ++ dead)) =
+        ap length (sym regrouped) ∙ sym (length-snoc (threads ++ dead) at_rest) in
+      let inside : me < length all = let a = it.room in omega only (a, longer) in
+      let wider : SafeAt S aim depth left (Inner.live (map awake all) w) =
+        subst (λ list. SafeAt S aim depth left (Inner.live list w))
+          (sym (map-append (threads ++ dead) [ at_rest ]) ∙ ap (map awake) regrouped)
+          (one_more S aim (map awake (threads ++ dead)) w depth left
+            (subst (λ k. me < k) (as_long (threads ++ dead)) it.room) it.safe) in
+      let (one, found) = there_is_one all me inside in
+      let there : me < length (map awake all) = subst (λ k. me < k) (as_long all) inside in
+      let new = Inner.new_thread i in
+      let swapped : Swapped S aim (map awake all) (set (map awake all) me new) me (awake one) new =
+        record {
+          was = map-get all me one found;
+          is = sym (get-set_same (map awake all) me new there);
+          others = λ t differ. get-set_other (map awake all) me t new differ;
+          count = sym (length-set (map awake all) me new);
+        } in
+      let kept = take me threads ++ [ new_thread i ] in
+      let gone = drop (suc me) all in
+      let same : kept ++ gone ≡ set all me (new_thread i) =
+        replaced threads more me (new_thread i) it.innermost inside in
+      ∥∥₁_elim (handler_starts S aim w depth i left is_one there swapped wider) ∥∥₁_prop λ safe.
+        ∥∥₁_map
+          (learns left me views kept w gone me views it.seen (record {
+            safe =
+                subst (λ list. SafeAt S aim me left (Inner.live list w))
+                  (sym (map-set all me (new_thread i)) ∙ ap (map awake) (sym same)) safe;
+            innermost =
+                let a = length-snoc (take me threads) (new_thread i) in
+                let b = taken_length threads me it.innermost in omega only (a, b);
+            room =
+                subst (λ k. suc me < k) (sym (ap length same ∙ length-set all me (new_thread i)))
+                  let a = it.room in omega only (a, longer);
+            seen = it.seen;
+          }))
+          λ later. (gone, later)
+
+  leaving :
+      (left depth : ℕ) (views new : List View) (threads : List Thread) (w : World)
+      (dead : List Thread) (value : Value)
+      → get_elem? threads (suc depth) ≡ some (at_node (ret value) [])
+      → (AllSeen w views → AllSeen w new)
+      → Lives left (suc depth) views threads w dead
+      → ∥ KeptAt left depth new (running threads w) ∥₁
+  leaving left depth views new threads w dead value found change it =
+      let me = suc depth in
+      let all = threads ++ dead in
+      let inside = it.innermost in
+      ∥∥₁_map
+        (handler_returns S aim (map awake all) w depth value
+          (map-get all me (at_node (ret value) []) (get-append threads dead me inside ∙ found)) left
+          it.safe)
+        λ safe. (dead,
+          record {
+            safe = safe;
+            innermost = let a = it.innermost in omega only a;
+            room = let a = it.room in omega only a;
+            seen = change it.seen;
+          })
+
+  -- ---- The innermost context steps
+
+  mod _ (program : Program) (chip : Chip) (vectors : Vectors) (word : IsFor program)
+      (enters_as : (i : Invocation) → B.tree i ≡ enter program i)
+      (alone : (i : Invocation) → NeverAwaits (enter program i)) where
+    counted : (threads dead : List Thread) (after : Real.State)
+        → HasCount (length threads) after
+        → KeepsCount S aim (length (map awake (threads ++ dead))) (mirror (beside dead after))
+    counted threads dead (running later _) same =
+        map-length (later ++ dead)
+        ∙ length-append later dead
+        ∙ ap (λ n. n + length dead) same
+        ∙ sym (length-append threads dead)
+        ∙ as_long (threads ++ dead)
+    counted _ _ (halted _ _) _ = tt
+
+    -- With `left` setbacks still to come after it.
+    abbrev before_it :
+        {threads : List Thread} {w : World} {me : ThreadId} {thread : Thread} {after : Real.State}
+        → StepBy program threads w me thread after
+        → ℕ
+        → ℕ
+    before_it step left = cond (own_setback M.outside step) (suc left) left
+
+    kept_after :
+        (left depth : ℕ) (views : List View) (threads dead : List Thread) (w : World)
+        (after : Real.State) (n : ℕ)
+        → Lives n depth views threads w dead
+        → HasCount (length threads) after
+        → GrewIn w after
+        → SafeAt S aim (depth) left (mirror (beside dead after))
+        → KeptAt left depth views after
+    kept_after left depth views threads dead w (running later v) n it same grows safe = (dead,
+        record {
+          safe = safe;
+          innermost = subst (λ k. depth < k) (sym same) it.innermost;
+          room =
+              subst (λ k. suc (depth) < k)
+                (length-append threads dead
+                  ∙ ap (λ k. k + length dead) (sym same)
+                  ∙ sym (length-append later dead))
+                it.room;
+          seen = still_seen w v views grows it.seen;
+        })
+    kept_after _ _ _ _ _ _ (halted _ _) _ _ _ _ safe = safe
+
+    stepped :
+        (left depth : ℕ) (views : List View) (threads : List Thread) (w : World) (thread : Thread)
+        (after : Real.State) (found : get_elem? threads (depth) ≡ some thread)
+        (step : StepBy program threads w (depth) thread after)
+        → StaysAlone (running threads w)
+        → KeptAt (before_it step left) depth views (running threads w)
+        → ∥ KeptAt left depth views after ∥₁
+    stepped left depth views threads w thread after found step (all, _, common) (dead, it) =
+        let me = depth in
+        let inside = index_in_bounds threads me thread found in
+        let calm = all me thread found in
+        let wider = step_beside inside M.outside dead step calm in
+        let inner = inner_step M.outside wider.0 calm in
+        ∥∥₁_map
+          (context_steps S aim program word enters_as
+            (map-get (threads ++ dead) me thread (get-append threads dead me inside ∙ found))
+            inner.0 left
+            (λ goal.
+              let (child, (value, is)) = only_then me (awake thread) goal in
+              returned_is_done step child common value is)
+            (counted threads dead after (keeps_count inside step calm))
+            (subst
+              (λ b.
+                SafeAt S aim me (cond b (suc left) left)
+                  (Inner.live (map awake (threads ++ dead)) w))
+              (sym (inner.1 ∙ wider.1)) it.safe))
+          (kept_after left depth views threads dead w after (before_it step left) it
+            (keeps_count inside step calm) (step_grows step calm))
+
+    after_reply :
+        (left : ℕ) (core : Core) (me : ThreadId) (reply : Option Exchange) (after : Real.State)
+        → KeptAt left (length core.active) (core.released ++ core.completed) after
+        → ∥ Kept left (after_step chip core me reply after) ∥₁
+    after_reply left core me none after it = ∣ it ∣₁
+    after_reply left core me (some reply) (halted how events) it =
+        ∣ still_halted left (length core.active) me core.completed
+          (cond (same_name reply.request.name "restore_interrupts")
+              (core.released ++ [ λ _. false ]) core.released
+            ++ core.completed)
+          how events (same_name reply.request.name "mask_interrupts") it ∣₁
+    after_reply left core me (some reply) (running threads w) it =
+        let depth = length core.active in
+        let masks = same_name reply.request.name "mask_interrupts" in
+        let restores = same_name reply.request.name "restore_interrupts" in
+        let all = core.released ++ core.completed in
+        let state =
+          cond masks (acquire me core.completed (running threads w)) (running threads w) in
+        let now = w.history.views me in
+        ∥∥₁_map
+          (acquired left depth all me threads w core.completed masks
+            (λ seen. (seen_apart w core.released core.completed seen).1) it)
+          λ (kept, grows).
+            relisted left depth all
+              (cond restores (core.released ++ [ now ]) core.released ++ core.completed) w state
+              grows
+              (λ v grew seen.
+                elim restores
+                  as (λ b.
+                    AllSeen v (cond b (core.released ++ [ now ]) core.released ++ core.completed)) [
+                      | true ↦
+                          let (released, completed) =
+                            seen_apart v core.released core.completed seen in
+                          seen_both v (core.released ++ [ now ]) core.completed
+                            (seen_both v core.released [ now ] released ((me, grew me), tt))
+                            completed
+                      | false ↦ seen
+                    ])
+              kept
+
+    calm_after : (core : Core) (me : ThreadId) (reply : Option Exchange) (after : Real.State)
+        → StaysAlone after
+        → StaysAlone (after_step chip core me reply after).state
+    calm_after _ _ none _ calm = calm
+    calm_after core me (some reply) after calm =
+        still_calm me core.completed after (same_name reply.request.name "mask_interrupts") calm
+
+    calm_step : {core next : Core}
+        → CoreStep program chip vectors core next
+        → StaysAlone core.state
+        → StaysAlone next.state
+    calm_step (runs core threads w thread after is found _ step) calm =
+        let (all, awake_all, common) = subst StaysAlone is calm in
+        calm_after core (length core.active) (reply_after w.trace after (length core.active)) after
+          (stay_alone alone all awake_all common found step)
+    calm_step (pends _ _ _ _ _ _) calm = calm
+    calm_step (enters core threads w line handler is _ _) calm =
+        let (all, awake_all, common) = subst StaysAlone is calm in
+        (taken_each (λ _. IsAlone) threads (suc (length core.active)) (new_thread handler) all
+            λ _. new_is_alone handler,
+          awake_all, common)
+    calm_step (enters_unhandled _ _ _ _ _ _ _) _ = tt
+    calm_step (exits _ _ _ _ _ _ _ _ _) calm = calm
+    calm_step (pauses _) calm = calm
+
+    -- `Reached` is what the caller knows of each core that the run gets to.
+    mod _ (hang : MasksMayHang M.outside) (Reached : Core → Type 𝓁)
+        (goes_on : (core next : Core)
+          → CoreStep program chip vectors core next
+          → AllowedIn guarantee core.state
+          → StaysAlone core.state
+          → HandlerAwaitsOther (length core.active) core.state
+          → Reached core
+          → Reached next)
+        (each_is_one : (line : ℕ) (handler : Invocation)
+          → vectors line ≡ some handler
+          → IsHandler handler)
+        (never_stray : (core : Core) (threads : List Thread) (w : World) (line : ℕ)
+          → Reached core
+          → IsAllowed w.trace
+          → core.state ≡ running threads w
+          → may_take_in chip w core line ≡ true
+          → ¬ (vectors line ≡ none)) where
+      core_step : {core next : Core}
+          → CoreStep program chip vectors core next
+          → StaysAlone core.state
+          → (left : ℕ) → (n : ℕ) × (Kept n core → Reached core → ∥ Kept left next ∥₁)
+      core_step (runs core threads w thread after is found _ step) calm left =
+          let depth = length core.active in
+          let views = core.released ++ core.completed in
+          let n = before_it step left in
+          (n,
+            λ it _.
+              ∥∥₁_elim
+                (stepped left depth views threads w thread after found step
+                  (subst StaysAlone is calm) (subst (KeptAt n depth views) is it))
+                ∥∥₁_prop (after_reply left core depth (reply_after w.trace after depth) after))
+      core_step (pends _ _ _ _ _ _) _ left = (left, λ it _. ∣ it ∣₁)
+      core_step (enters core threads w line handler is _ found) _ left =
+          let depth = length core.active in
+          let views = core.released ++ core.completed in
+          (left,
+            λ it _.
+              let (dead, here) = subst (KeptAt left depth views) is it in
+              entering left depth views threads w dead handler (each_is_one line handler found)
+                here)
+      core_step (enters_unhandled core threads w line is may none_there) _ left = (left,
+          λ it reached.
+            let depth = length core.active in
+            let views = core.released ++ core.completed in
+            let (dead, here) = subst (KeptAt left depth views) is it in
+            ∥∥₁_map (is_true _ (first _ ⨾ state_allowed w left) here.safe.1)
+              λ allowed. absurd (never_stray core threads w line reached allowed is may none_there))
+      core_step (exits core threads w frame rest value is active found) _ left =
+          let depth = length core.active in
+          let views = core.released ++ core.completed in
+          let now = w.history.views depth in
+          let new = core.released ++ (core.completed ++ [ now ]) in
+          let deeper : depth ≡ suc (length rest) = ap length active in
+          (left,
+            λ it _.
+              let (dead, here) = subst (KeptAt left depth views) is it in
+              ∥∥₁_map
+                (leaving left (length rest) views new threads w dead value
+                  (subst (λ d. get_elem? threads d ≡ some (at_node (ret value) [])) deeper found)
+                  (λ seen.
+                    let (released, completed) = seen_apart w core.released core.completed seen in
+                    seen_both w core.released (core.completed ++ [ now ]) released
+                      (seen_both w core.completed [ now ] completed ((depth, ⊆_refl), tt)))
+                  (subst (λ d. Lives left d views threads w dead) deeper here))
+                (subst (KeptAt left (length rest) new) (sym is)))
+      core_step (pauses _) _ left = (left, λ it _. ∣ it ∣₁)
+
+      pub every_run : {core last : Core}
+          → CoreSteps program chip vectors core last
+          → StaysAlone core.state
+          → (left : ℕ)
+          → (n : ℕ) × (Kept n core → Reached core → ∥ (Kept left last × Reached last) ∥₁)
+      every_run (no_core_steps _) _ left = (left, λ it reached. ∣ (it, reached) ∣₁)
+      every_run (first_core_step {a = core} step rest) calm left =
+          let (between, later) = every_run rest (calm_step step calm) left in
+          let (n, now) = core_step step calm between in
+          let views = core.released ++ core.completed in
+          (n,
+            λ it reached. ∥∥₁_elim (now it reached) ∥∥₁_prop λ after.
+              ∥∥₁_elim (allowed_there n (length core.active) views core.state it) ∥∥₁_prop
+                λ allowed.
+                  ∥∥₁_elim (other_there n (length core.active) views core.state hang it) ∥∥₁_prop
+                    λ other. later after (goes_on _ _ step allowed calm other reached))

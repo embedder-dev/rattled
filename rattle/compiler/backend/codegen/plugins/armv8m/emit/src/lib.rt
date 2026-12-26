@@ -1,0 +1,774 @@
+//! The Cortex-M plug-in's expansion, as code: `emit` appends the bytes of an op's Thumb-2
+//! instructions, which are the bytes of `RattleArmv8m.Expand.expand`'s, or says that the op has
+//! none there. An op's branch targets are addresses, which the linker has placed.
+
+#![total]
+
+use thumb_encode::{Cond, DpOp, Inst, Reg, ShiftKind};
+
+ghost {
+    from Rattle.armv8m_emit.specs use
+        register_of, width_of, alu_of, pair_of, shift_of, divide_of, count_of, condition_of, op_of, bytes_of, lands
+};
+ghost {
+    from Rattle.thumb_encode.specs use fits, inst_of, reg_of, cond_of, shift_of as kind_of, width_of as size_of
+};
+ghost { use RattleCoreMachine.Ops as O };
+ghost { use RattleThumb.Encode as E };
+ghost { use RattleThumb.Inst as T };
+ghost { use RattleArmv8m.Expand as X };
+ghost { from std.Option use none, some };
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Register {
+    R0, R1, R2, R3, R4, R5, Fp, Sp,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Width {
+    Bits8, Bits16, Bits32, Bits64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum AluOp {
+    Add, Sub, And, Or, Xor, Mul,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PairOp {
+    AddPair, SubPair,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ShiftOp {
+    Shl, Shr, Sar,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum DivideOp {
+    Udiv, Sdiv, Urem, Srem,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum CountOp {
+    Clz, Ctz, Popcount,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Condition {
+    Eq, Ne, Ult, Ule, Ugt, Uge, Slt, Sle, Sgt, Sge,
+}
+
+/// The Core Machine's ops, as in `RattleCoreMachine.Ops`, with each target an address.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Op {
+    Mov { d: Register, s: Register },
+    Constant { d: Register, n: u64 },
+    Address { d: Register, b: Register, offset: u64 },
+    Load { width: Width, d: Register, b: Register, offset: u64 },
+    Store { width: Width, b: Register, offset: u64, s: Register },
+    Extend { signed: bool, width: Width, d: Register },
+    Alu { op: AluOp, d: Register, s: Register },
+    AluImm { op: AluOp, d: Register, n: u64 },
+    AluPair { op: PairOp, dh: Register, dl: Register, sh: Register, sl: Register },
+    MultiplyWide { signed: bool, dh: Register, dl: Register, s: Register },
+    Shift { op: ShiftOp, d: Register, s: Register },
+    ShiftImm { op: ShiftOp, d: Register, n: u64 },
+    Divide { op: DivideOp, d: Register, s: Register },
+    Count { op: CountOp, d: Register },
+    Set { c: Condition, d: Register, a: Register, b: Register },
+    Select { c: Condition, d: Register, s: Register, a: Register, b: Register },
+    Jump { target: u64 },
+    BranchIf { c: Condition, a: Register, b: Register, target: u64 },
+    JumpRegister { r: Register },
+    Call { target: u64 },
+    CallRegister { r: Register },
+    Return,
+    Trap,
+    Hint,
+    Wfi,
+}
+
+/// An op and where its expansion went: from `start` up to `end`.
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub op: Op,
+    pub start: u64,
+    pub end: u64,
+}
+
+fn reg(r: Register) -> Reg
+    ensures { reg_of result ≡ X.reg (register_of r) }
+{
+    match r {
+        Register::R0 => Reg::R0, Register::R1 => Reg::R1, Register::R2 => Reg::R2,
+        Register::R3 => Reg::R3, Register::R4 => Reg::R4, Register::R5 => Reg::R5,
+        Register::Fp => Reg::R7, Register::Sp => Reg::Sp,
+    }
+}
+
+fn is_sp(r: Register) -> bool
+    ensures { result ≡ X.is_sp (register_of r) }
+{
+    match r {
+        Register::Sp => true,
+        _ => false,
+    }
+}
+
+fn same(a: Register, b: Register) -> bool
+    ensures { result ≡ X.same (register_of a) (register_of b) }
+{
+    thumb_encode::reg_number(reg(a)) == thumb_encode::reg_number(reg(b))
+}
+
+fn put(inst: Inst, out: &mut Vec<u8>)
+    requires { fits inst ≡ true }
+    ensures { out.new ≡ out.old ++ E.encode (inst_of inst) }
+{
+    thumb_encode::encode(&inst, out);
+}
+
+fn condition(c: Condition) -> Cond
+    ensures { cond_of result ≡ X.condition (condition_of c) }
+{
+    match c {
+        Condition::Eq => Cond::Eq, Condition::Ne => Cond::Ne, Condition::Ult => Cond::Cc,
+        Condition::Ule => Cond::Ls, Condition::Ugt => Cond::Hi, Condition::Uge => Cond::Cs,
+        Condition::Slt => Cond::Lt, Condition::Sle => Cond::Le, Condition::Sgt => Cond::Gt,
+        Condition::Sge => Cond::Ge,
+    }
+}
+
+fn opposite(c: Condition) -> Cond
+    ensures { cond_of result ≡ X.opposite (condition_of c) }
+{
+    match c {
+        Condition::Eq => Cond::Ne, Condition::Ne => Cond::Eq, Condition::Ult => Cond::Cs,
+        Condition::Ule => Cond::Hi, Condition::Ugt => Cond::Ls, Condition::Uge => Cond::Cc,
+        Condition::Slt => Cond::Ge, Condition::Sle => Cond::Gt, Condition::Sgt => Cond::Le,
+        Condition::Sge => Cond::Lt,
+    }
+}
+
+fn kind(op: ShiftOp) -> ShiftKind
+    ensures { kind_of result ≡ X.kind (shift_of op) }
+{
+    match op {
+        ShiftOp::Shl => ShiftKind::Lsl, ShiftOp::Shr => ShiftKind::Lsr, ShiftOp::Sar => ShiftKind::Asr,
+    }
+}
+
+fn alu_inst(op: AluOp, d: Reg, n: Reg, m: Reg) -> Inst
+    ensures { inst_of result ≡ X.alu_inst (alu_of op) (reg_of d) (reg_of n) (reg_of m) }
+    ensures fit { fits result ≡ true }
+{
+    match op {
+        AluOp::Add => Inst::DpReg { op: DpOp::Add, s: false, d, n, m },
+        AluOp::Sub => Inst::DpReg { op: DpOp::Sub, s: false, d, n, m },
+        AluOp::And => Inst::DpReg { op: DpOp::And, s: false, d, n, m },
+        AluOp::Or => Inst::DpReg { op: DpOp::Orr, s: false, d, n, m },
+        AluOp::Xor => Inst::DpReg { op: DpOp::Eor, s: false, d, n, m },
+        AluOp::Mul => Inst::Mul { d, n, m },
+    }
+}
+
+/// `movw`, and `movt` when the top half is not zero.
+fn constant_into(d: Reg, n: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ X.concat_bytes (X.constant_into (reg_of d) n) }
+{
+    put(Inst::Movw { d, imm16: (n % 65536) as u32 }, out);
+    let w = n % 4294967296;
+    if w >= 65536 {
+        put(Inst::Movt { d, imm16: (w / 65536) as u32 }, out);
+    }
+}
+
+/// `d := b + offset`, as `RattleArmv8m.Expand.with_offset` writes it.
+fn address_at(d: Reg, b: Register, offset: u64, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ X.concat_bytes (X.with_offset (register_of b) offset (T.addw (reg_of d)) (T.subw (reg_of d))
+            (T.dp_reg T.add_op false (reg_of d) (X.reg (register_of b)) T.r12 ∷ []))
+    }
+{
+    let o = offset % 4294967296;
+    if o < 4096 {
+        put(Inst::Addw { d, n: reg(b), imm12: o as u32 }, out);
+    } else if o >= 4294967041 {
+        put(Inst::Subw { d, n: reg(b), imm12: (4294967296 - o) as u32 }, out);
+    } else {
+        constant_into(Reg::R12, offset, out);
+        put(Inst::DpReg { op: DpOp::Add, s: false, d, n: reg(b), m: Reg::R12 }, out);
+    }
+}
+
+fn load_at(w: thumb_encode::Width, d: Reg, b: Register, offset: u64, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ X.concat_bytes (X.with_offset (register_of b) offset (T.load (size_of w) (reg_of d))
+            (T.load_neg (size_of w) (reg_of d))
+            (T.dp_reg T.add_op false T.r12 (X.reg (register_of b)) T.r12 ∷ T.load (size_of w) (reg_of d) T.r12 0 ∷ []))
+    }
+{
+    let o = offset % 4294967296;
+    if o < 4096 {
+        put(Inst::Load { width: w, t: d, n: reg(b), offset: o as u32 }, out);
+    } else if o >= 4294967041 {
+        put(Inst::LoadNeg { width: w, t: d, n: reg(b), offset: (4294967296 - o) as u32 }, out);
+    } else {
+        constant_into(Reg::R12, offset, out);
+        put(Inst::DpReg { op: DpOp::Add, s: false, d: Reg::R12, n: reg(b), m: Reg::R12 }, out);
+        put(Inst::Load { width: w, t: d, n: Reg::R12, offset: 0 }, out);
+    }
+}
+
+fn store_at(w: thumb_encode::Width, s: Reg, b: Register, offset: u64, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ X.concat_bytes (X.with_offset (register_of b) offset (T.store (size_of w) (reg_of s))
+            (T.store_neg (size_of w) (reg_of s))
+            (T.dp_reg T.add_op false T.r12 (X.reg (register_of b)) T.r12 ∷ T.store (size_of w) (reg_of s) T.r12 0 ∷ []))
+    }
+{
+    let o = offset % 4294967296;
+    if o < 4096 {
+        put(Inst::Store { width: w, t: s, n: reg(b), offset: o as u32 }, out);
+    } else if o >= 4294967041 {
+        put(Inst::StoreNeg { width: w, t: s, n: reg(b), offset: (4294967296 - o) as u32 }, out);
+    } else {
+        constant_into(Reg::R12, offset, out);
+        put(Inst::DpReg { op: DpOp::Add, s: false, d: Reg::R12, n: reg(b), m: Reg::R12 }, out);
+        put(Inst::Store { width: w, t: s, n: Reg::R12, offset: 0 }, out);
+    }
+}
+
+fn thumb_width(w: Width) -> Option<thumb_encode::Width>
+    ensures { X.thumb_width (width_of w) ≡ elim result [ None ↦ none | Some x ↦ some (size_of x) ] }
+{
+    match w {
+        Width::Bits8 => Some(thumb_encode::Width::Byte),
+        Width::Bits16 => Some(thumb_encode::Width::Half),
+        Width::Bits32 => Some(thumb_encode::Width::Word),
+        Width::Bits64 => None,
+    }
+}
+
+/// The distance from `from` to `to`, mod 2^32, as `RattleArmv8m.Expand.distance` says.
+fn distance(from: u64, to: u64) -> u64
+    requires { (from < 8589934592) × (to < 4294967296) }
+    ensures { result ≡ X.distance from to }
+    ensures small { result < 4294967296 }
+{
+    (to + 4294967296 - from % 4294967296) % 4294967296
+}
+
+/// The offset of a `b.w` or `bl` at `from` to `to`, if it reaches.
+fn far_offset(from: u64, to: u64) -> Option<u64>
+    requires { from < 4294967296 + 64 }
+    ensures { elim result [ None ↦ X.far_offset from to ≡ none | Some k ↦ (X.far_offset from to ≡ some k) × (k < 16777216) ] }
+{
+    if to >= 4294967296 {
+        return None;
+    }
+    let d = distance(from + 4, to);
+    if d % 2 == 0 && (d < 16777216 || d >= 4278190080) {
+        Some(d % 33554432 / 2)
+    } else {
+        None
+    }
+}
+
+/// The offset of a `b<c>.w` at `from` to `to`, if it reaches.
+fn near_offset(from: u64, to: u64) -> Option<u64>
+    requires { from < 4294967296 + 64 }
+    ensures { elim result [ None ↦ X.near_offset from to ≡ none | Some k ↦ (X.near_offset from to ≡ some k) × (k < 1048576) ] }
+{
+    if to >= 4294967296 {
+        return None;
+    }
+    let d = distance(from + 4, to);
+    if d % 2 == 0 && (d < 1048576 || d >= 4293918720) {
+        Some(d % 2097152 / 2)
+    } else {
+        None
+    }
+}
+
+/// What a call does before it goes: sp down a word, and the link to `next` in it.
+fn push_link(next: u64, out: &mut Vec<u8>)
+    requires { next < 4294967296 + 64 }
+    ensures { out.new ≡ out.old ++ X.concat_bytes (X.push_link next) }
+{
+    put(Inst::DpImm { op: DpOp::Sub, s: false, d: Reg::Sp, n: Reg::Sp, imm12: 4 }, out);
+    put(Inst::Movw { d: Reg::R12, imm16: ((next + 1) % 65536) as u32 }, out);
+    put(Inst::Movt { d: Reg::R12, imm16: ((next + 1) % 4294967296 / 65536) as u32 }, out);
+    put(Inst::Store { width: thumb_encode::Width::Word, t: Reg::R12, n: Reg::Sp, offset: 0 }, out);
+}
+
+/// `ip := target; ip := ip | 1; bx ip`, for a target that `b.w` doesn't reach.
+fn long_jump(target: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ X.concat_bytes (X.long_jump target) }
+{
+    put(Inst::Movw { d: Reg::R12, imm16: (target % 65536) as u32 }, out);
+    put(Inst::Movt { d: Reg::R12, imm16: (target % 4294967296 / 65536) as u32 }, out);
+    go_to(Reg::R12, out);
+}
+
+/// `ip := r | 1; bx ip`.
+fn go_to(r: Reg, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ X.concat_bytes (T.dp_imm T.orr_op false T.r12 (reg_of r) 1 ∷ T.bx T.r12 ∷ []) }
+{
+    put(Inst::DpImm { op: DpOp::Orr, s: false, d: Reg::R12, n: r, imm12: 1 }, out);
+    put(Inst::Bx { m: Reg::R12 }, out);
+}
+
+// Each op, as `RattleArmv8m.Expand.expand` writes it.
+
+fn mov(_at: u64, d: Register, s: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.mov (register_of d) (register_of s))))
+            result out.old out.new
+    }
+{
+    if same(d, s) {
+        put(Inst::Nop, out);
+    } else {
+        put(Inst::MovReg { d: reg(d), m: reg(s) }, out);
+    }
+    true
+}
+
+fn constant(_at: u64, d: Register, n: u64, out: &mut Vec<u8>) -> bool
+    ensures { lands (bytes_of (X.expand _at (O.constant (register_of d) n))) result out.old out.new }
+{
+    if is_sp(d) {
+        return false;
+    }
+    constant_into(reg(d), n, out);
+    true
+}
+
+fn address(_at: u64, d: Register, b: Register, offset: u64, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.address (register_of d) (register_of b) offset)))
+            result out.old out.new
+    }
+{
+    if is_sp(d) && !is_sp(b) {
+        return false;
+    }
+    address_at(reg(d), b, offset, out);
+    true
+}
+
+fn load(_at: u64, width: Width, d: Register, b: Register, offset: u64, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.load (width_of width) (register_of d) (register_of b) offset)))
+            result out.old out.new
+    }
+{
+    match thumb_width(width) {
+        None => false,
+        Some(w) => {
+            if is_sp(d) {
+                return false;
+            }
+            load_at(w, reg(d), b, offset, out);
+            true
+        }
+    }
+}
+
+fn store(_at: u64, width: Width, b: Register, offset: u64, s: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.store (width_of width) (register_of b) offset (register_of s))))
+            result out.old out.new
+    }
+{
+    match thumb_width(width) {
+        None => false,
+        Some(w) => {
+            if is_sp(s) {
+                return false;
+            }
+            store_at(w, reg(s), b, offset, out);
+            true
+        }
+    }
+}
+
+fn extend(_at: u64, signed: bool, width: Width, d: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.extend signed (width_of width) (register_of d))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) {
+        return false;
+    }
+    let r = reg(d);
+    match width {
+        Width::Bits8 => put(Inst::Extend { signed, width: thumb_encode::Width::Byte, d: r, m: r }, out),
+        Width::Bits16 => put(Inst::Extend { signed, width: thumb_encode::Width::Half, d: r, m: r }, out),
+        Width::Bits32 => put(Inst::Nop, out),
+        Width::Bits64 => return false,
+    }
+    true
+}
+
+fn alu(_at: u64, op: AluOp, d: Register, s: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.alu (alu_of op) (register_of d) (register_of s))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) || is_sp(s) {
+        return false;
+    }
+    put(alu_inst(op, reg(d), reg(d), reg(s)), out);
+    true
+}
+
+fn alu_imm(_at: u64, op: AluOp, d: Register, n: u64, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.alu_imm (alu_of op) (register_of d) n)))
+            result out.old out.new
+    }
+{
+    if is_sp(d) && !(op == AluOp::Add || op == AluOp::Sub) {
+        return false;
+    }
+    constant_into(Reg::R12, n, out);
+    put(alu_inst(op, reg(d), reg(d), Reg::R12), out);
+    true
+}
+
+fn alu_pair(
+    _at: u64, op: PairOp, dh: Register, dl: Register, sh: Register, sl: Register, out: &mut Vec<u8>,
+) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.alu_pair (pair_of op) (register_of dh) (register_of dl) (register_of sh) (register_of sl))))
+            result out.old out.new
+    }
+{
+    if is_sp(dh) || is_sp(dl) || is_sp(sh) || is_sp(sl) || same(dh, dl) {
+        return false;
+    }
+    let (h, l) = (reg(dh), reg(dl));
+    let high = if same(dl, sh) {
+        put(Inst::MovReg { d: Reg::R12, m: reg(sh) }, out);
+        Reg::R12
+    } else {
+        reg(sh)
+    };
+    let (low_op, high_op) = match op {
+        PairOp::AddPair => (DpOp::Add, DpOp::Adc),
+        PairOp::SubPair => (DpOp::Sub, DpOp::Sbc),
+    };
+    put(Inst::DpReg { op: low_op, s: true, d: l, n: l, m: reg(sl) }, out);
+    put(Inst::DpReg { op: high_op, s: false, d: h, n: h, m: high }, out);
+    true
+}
+
+fn multiply_wide(
+    _at: u64, signed: bool, dh: Register, dl: Register, s: Register, out: &mut Vec<u8>,
+) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.multiply_wide signed (register_of dh) (register_of dl) (register_of s))))
+            result out.old out.new
+    }
+{
+    if is_sp(dh) || is_sp(dl) || is_sp(s) || same(dh, dl) {
+        return false;
+    }
+    if signed {
+        put(Inst::Smull { lo: reg(dl), hi: reg(dh), n: reg(dl), m: reg(s) }, out);
+    } else {
+        put(Inst::Umull { lo: reg(dl), hi: reg(dh), n: reg(dl), m: reg(s) }, out);
+    }
+    true
+}
+
+fn shift(_at: u64, op: ShiftOp, d: Register, s: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.shift (shift_of op) (register_of d) (register_of s))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) || is_sp(s) {
+        return false;
+    }
+    put(Inst::DpImm { op: DpOp::And, s: false, d: Reg::R12, n: reg(s), imm12: 31 }, out);
+    put(Inst::ShiftReg { kind: kind(op), d: reg(d), n: reg(d), m: Reg::R12 }, out);
+    true
+}
+
+fn shift_imm(_at: u64, op: ShiftOp, d: Register, n: u64, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.shift_imm (shift_of op) (register_of d) n)))
+            result out.old out.new
+    }
+{
+    if is_sp(d) {
+        return false;
+    }
+    if n % 32 == 0 {
+        put(Inst::Nop, out);
+    } else {
+        put(Inst::ShiftImm { kind: kind(op), d: reg(d), m: reg(d), amount: (n % 32) as u32 }, out);
+    }
+    true
+}
+
+fn divide(_at: u64, op: DivideOp, d: Register, s: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.divide (divide_of op) (register_of d) (register_of s))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) || is_sp(s) {
+        return false;
+    }
+    let (rd, rs) = (reg(d), reg(s));
+    match op {
+        DivideOp::Udiv => put(Inst::Udiv { d: rd, n: rd, m: rs }, out),
+        DivideOp::Sdiv => put(Inst::Sdiv { d: rd, n: rd, m: rs }, out),
+        DivideOp::Urem => {
+            put(Inst::Udiv { d: Reg::R12, n: rd, m: rs }, out);
+            put(Inst::Mls { d: rd, n: Reg::R12, m: rs, a: rd }, out);
+        }
+        DivideOp::Srem => {
+            put(Inst::Sdiv { d: Reg::R12, n: rd, m: rs }, out);
+            put(Inst::Mls { d: rd, n: Reg::R12, m: rs, a: rd }, out);
+        }
+    }
+    true
+}
+
+fn count(_at: u64, op: CountOp, d: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at
+            (O.count (count_of op) (register_of d))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) {
+        return false;
+    }
+    let r = reg(d);
+    match op {
+        CountOp::Clz => put(Inst::Clz { d: r, m: r }, out),
+        CountOp::Ctz => {
+            put(Inst::Rbit { d: Reg::R12, m: r }, out);
+            put(Inst::Clz { d: r, m: Reg::R12 }, out);
+        }
+        CountOp::Popcount => return false,
+    }
+    true
+}
+
+fn set(at: u64, c: Condition, d: Register, a: Register, b: Register, out: &mut Vec<u8>) -> bool
+    requires { at < 4294967296 }
+    ensures {
+        lands (bytes_of (X.expand at
+            (O.set (condition_of c) (register_of d) (register_of a) (register_of b))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) || is_sp(a) || is_sp(b) || at + 16 >= 4294967296 {
+        return false;
+    }
+    put(Inst::CmpReg { n: reg(a), m: reg(b) }, out);
+    put(Inst::MovImm { d: reg(d), imm12: 0 }, out);
+    put(Inst::BCond { cond: opposite(c), offset: 2 }, out);
+    put(Inst::MovImm { d: reg(d), imm12: 1 }, out);
+    true
+}
+
+fn select(
+    at: u64, c: Condition, d: Register, s: Register, a: Register, b: Register, out: &mut Vec<u8>,
+) -> bool
+    requires { at < 4294967296 }
+    ensures {
+        lands (bytes_of (X.expand at
+            (O.select (condition_of c) (register_of d) (register_of s) (register_of a) (register_of b))))
+            result out.old out.new
+    }
+{
+    if is_sp(d) || is_sp(s) || is_sp(a) || is_sp(b) || at + 12 >= 4294967296 {
+        return false;
+    }
+    put(Inst::CmpReg { n: reg(a), m: reg(b) }, out);
+    put(Inst::BCond { cond: opposite(c), offset: 2 }, out);
+    put(Inst::MovReg { d: reg(d), m: reg(s) }, out);
+    true
+}
+
+fn jump(at: u64, target: u64, out: &mut Vec<u8>) -> bool
+    requires { at < 4294967296 }
+    ensures { lands (bytes_of (X.expand at (O.jump target))) result out.old out.new }
+{
+    match far_offset(at, target) {
+        None => false,
+        Some(k) => {
+            put(Inst::B { offset: k as u32 }, out);
+            true
+        }
+    }
+}
+
+fn branch_if(
+    at: u64, c: Condition, a: Register, b: Register, target: u64, out: &mut Vec<u8>,
+) -> bool
+    requires { at < 4294967296 }
+    ensures {
+        lands (bytes_of (X.expand at
+            (O.branch_if (condition_of c) (register_of a) (register_of b) target)))
+            result out.old out.new
+    }
+{
+    if is_sp(a) || is_sp(b) {
+        return false;
+    }
+    match near_offset(at + 4, target) {
+        Some(k) => {
+            put(Inst::CmpReg { n: reg(a), m: reg(b) }, out);
+            put(Inst::BCond { cond: condition(c), offset: k as u32 }, out);
+            true
+        }
+        None => match far_offset(at + 8, target) {
+            None => false,
+            Some(k) => {
+                if at + 12 >= 4294967296 {
+                    return false;
+                }
+                put(Inst::CmpReg { n: reg(a), m: reg(b) }, out);
+                put(Inst::BCond { cond: opposite(c), offset: 2 }, out);
+                put(Inst::B { offset: k as u32 }, out);
+                true
+            }
+        },
+    }
+}
+
+fn jump_register(_at: u64, r: Register, out: &mut Vec<u8>) -> bool
+    ensures {
+        lands (bytes_of (X.expand _at (O.jump_register (register_of r)))) result out.old out.new
+    }
+{
+    if is_sp(r) {
+        return false;
+    }
+    go_to(reg(r), out);
+    true
+}
+
+fn call(at: u64, target: u64, out: &mut Vec<u8>) -> bool
+    requires { at < 4294967296 }
+    ensures { lands (bytes_of (X.expand at (O.call target))) result out.old out.new }
+{
+    match far_offset(at + 16, target) {
+        None => {
+            if target % 2 != 0 || target >= 4294967296 {
+                return false;
+            }
+            push_link(at + 30, out);
+            long_jump(target, out);
+            true
+        }
+        Some(k) => {
+            push_link(at + 20, out);
+            put(Inst::B { offset: k as u32 }, out);
+            true
+        }
+    }
+}
+
+fn call_register(at: u64, r: Register, out: &mut Vec<u8>) -> bool
+    requires { at < 4294967296 }
+    ensures {
+        lands (bytes_of (X.expand at (O.call_register (register_of r)))) result out.old out.new
+    }
+{
+    if is_sp(r) {
+        return false;
+    }
+    push_link(at + 22, out);
+    go_to(reg(r), out);
+    true
+}
+
+fn ret(_at: u64, out: &mut Vec<u8>) -> bool
+    ensures { lands (bytes_of (X.expand _at (O.return))) result out.old out.new }
+{
+    put(Inst::Load { width: thumb_encode::Width::Word, t: Reg::R12, n: Reg::Sp, offset: 0 }, out);
+    put(Inst::DpImm { op: DpOp::Add, s: false, d: Reg::Sp, n: Reg::Sp, imm12: 4 }, out);
+    go_to(Reg::R12, out);
+    true
+}
+
+fn trap(_at: u64, out: &mut Vec<u8>) -> bool
+    ensures { lands (bytes_of (X.expand _at (O.trap))) result out.old out.new }
+{
+    put(Inst::Udf { imm16: 0 }, out);
+    true
+}
+
+fn hint(_at: u64, out: &mut Vec<u8>) -> bool
+    ensures { lands (bytes_of (X.expand _at (O.hint))) result out.old out.new }
+{
+    put(Inst::Yield, out);
+    true
+}
+
+fn wfi(_at: u64, out: &mut Vec<u8>) -> bool
+    ensures { lands (bytes_of (X.expand _at (O.wfi))) result out.old out.new }
+{
+    put(Inst::Wfi, out);
+    true
+}
+
+/// Appends the bytes of the op's instructions at `at`, as `RattleArmv8m.Expand.expansion_bytes`
+/// gives them, or returns false if the op has none there.
+pub fn emit(at: u64, op: &Op, out: &mut Vec<u8>) -> bool
+    requires { at < 4294967296 }
+    ensures { lands (X.expansion_bytes at (op_of op.now)) result out.old out.new }
+{
+    match *op {
+        Op::Mov { d, s } => mov(at, d, s, out),
+        Op::Constant { d, n } => constant(at, d, n, out),
+        Op::Address { d, b, offset } => address(at, d, b, offset, out),
+        Op::Load { width, d, b, offset } => load(at, width, d, b, offset, out),
+        Op::Store { width, b, offset, s } => store(at, width, b, offset, s, out),
+        Op::Extend { signed, width, d } => extend(at, signed, width, d, out),
+        Op::Alu { op, d, s } => alu(at, op, d, s, out),
+        Op::AluImm { op, d, n } => alu_imm(at, op, d, n, out),
+        Op::AluPair { op, dh, dl, sh, sl } => alu_pair(at, op, dh, dl, sh, sl, out),
+        Op::MultiplyWide { signed, dh, dl, s } => multiply_wide(at, signed, dh, dl, s, out),
+        Op::Shift { op, d, s } => shift(at, op, d, s, out),
+        Op::ShiftImm { op, d, n } => shift_imm(at, op, d, n, out),
+        Op::Divide { op, d, s } => divide(at, op, d, s, out),
+        Op::Count { op, d } => count(at, op, d, out),
+        Op::Set { c, d, a, b } => set(at, c, d, a, b, out),
+        Op::Select { c, d, s, a, b } => select(at, c, d, s, a, b, out),
+        Op::Jump { target } => jump(at, target, out),
+        Op::BranchIf { c, a, b, target } => branch_if(at, c, a, b, target, out),
+        Op::JumpRegister { r } => jump_register(at, r, out),
+        Op::Call { target } => call(at, target, out),
+        Op::CallRegister { r } => call_register(at, r, out),
+        Op::Return => ret(at, out),
+        Op::Trap => trap(at, out),
+        Op::Hint => hint(at, out),
+        Op::Wfi => wfi(at, out),
+    }
+}

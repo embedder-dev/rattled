@@ -1,0 +1,74 @@
+-- `device_read` and `device_write`, the two rows that the platform's table has for a chip's devices
+-- (`RattleBaremetal.Platform`): a load of 1, 2 or 4 bytes at an address, answered as a word, and a
+-- store of a value of that many bytes, answered with 0.
+--
+-- Each routine starts with sp at the link that the call pushed, its arguments in the words above it
+-- in order, and the word for its answer above those. `device_read` uses only ip. `device_write`
+-- needs a second register for the value, so it keeps r0 in its answer's word until it is done.
+-- Both return as the core's `return` does, and neither uses the stack below its link.
+
+from RattleBaremetalRoutines.Return use return_insts
+use RattleArmv8m.Expand as X
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from std.List use List, [], ◌∷◌
+
+-- ## The code
+
+-- The size picks one of three loads, each of which goes on to `done`.
+--
+--         ldr.w   ip, [sp, #8]        size
+--         cmp.w   ip, #1
+--         beq.w   byte
+--         cmp.w   ip, #2
+--         beq.w   half
+--         ldr.w   ip, [sp, #4]        address
+--         ldr.w   ip, [ip]
+--         b.w     done
+-- byte:   ldr.w   ip, [sp, #4]
+--         ldrb.w  ip, [ip]
+--         b.w     done
+-- half:   ldr.w   ip, [sp, #4]
+--         ldrh.w  ip, [ip]
+-- done:   str.w   ip, [sp, #12]       the answer, then the return
+unfoldable pub read_insts : List Inst
+read_insts =
+    X.append
+      (T.load T.word T.r12 T.sp 8 ∷ T.cmp_imm T.r12 1 ∷ T.b_cond T.eq 10 ∷ T.cmp_imm T.r12 2
+        ∷ T.b_cond T.eq 12
+        ∷ T.load T.word T.r12 T.sp 4 ∷ T.load T.word T.r12 T.r12 0 ∷ T.b 10
+        ∷ T.load T.word T.r12 T.sp 4 ∷ T.load T.byte T.r12 T.r12 0 ∷ T.b 4
+        ∷ T.load T.word T.r12 T.sp 4 ∷ T.load T.half T.r12 T.r12 0
+        ∷ T.store T.word T.r12 T.sp 12 ∷ [])
+      return_insts
+
+-- The same three ways, with r0 parked in the answer's word.
+--
+--         str.w   r0, [sp, #16]       park r0
+--         ldr.w   r0, [sp, #12]       value
+--         ldr.w   ip, [sp, #8]        size
+--         cmp.w   ip, #1
+--         beq.w   byte
+--         cmp.w   ip, #2
+--         beq.w   half
+--         ldr.w   ip, [sp, #4]        address
+--         str.w   r0, [ip]
+--         b.w     done
+-- byte:   ldr.w   ip, [sp, #4]
+--         strb.w  r0, [ip]
+--         b.w     done
+-- half:   ldr.w   ip, [sp, #4]
+--         strh.w  r0, [ip]
+-- done:   ldr.w   r0, [sp, #16]       r0 back
+--         movw    ip, #0
+--         str.w   ip, [sp, #16]       the answer, then the return
+unfoldable pub write_insts : List Inst
+write_insts =
+    X.append
+      (T.store T.word T.r0 T.sp 16 ∷ T.load T.word T.r0 T.sp 12 ∷ T.load T.word T.r12 T.sp 8
+        ∷ T.cmp_imm T.r12 1 ∷ T.b_cond T.eq 10 ∷ T.cmp_imm T.r12 2 ∷ T.b_cond T.eq 12
+        ∷ T.load T.word T.r12 T.sp 4 ∷ T.store T.word T.r0 T.r12 0 ∷ T.b 10
+        ∷ T.load T.word T.r12 T.sp 4 ∷ T.store T.byte T.r0 T.r12 0 ∷ T.b 4
+        ∷ T.load T.word T.r12 T.sp 4 ∷ T.store T.half T.r0 T.r12 0
+        ∷ T.load T.word T.r0 T.sp 16 ∷ T.movw T.r12 0 ∷ T.store T.word T.r12 T.sp 16 ∷ [])
+      return_insts

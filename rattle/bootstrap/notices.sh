@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Embedder, 2026: also works when a crate in antt's lock file has been yanked.
 
 # Copies the licenses and notices of everything in build/rattle and build/checked.tar.gz to build/notices,
 # which has to go wherever those go. It needs a network, but no build.
@@ -43,6 +44,8 @@ locked_crates() {
   sed -En '1,/^\[dependencies\]/d; /^\[/q; s|"[^"]*antt/crates|"'"$PWD"'/crates|; p' "$rattle/bootstrap/image/Cargo.toml" | depend_on
   cargo fetch --quiet --locked
   install -m 644 Cargo.lock "$work/fetch"
+  cargo metadata --quiet --offline --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
+    grep -o '"manifest_path":"[^"]*"' | cut -d'"' -f4 > "$work/locked"
   cargo tree --quiet --offline --manifest-path "$scratch" --target $musl --edges normal,no-proc-macro --no-dedupe --prefix none |
     sed -En 's/^(\S+) v(\S+)$/\1 \2/p' | grep .
 }
@@ -59,9 +62,12 @@ toolchain_crates() {
 # copy_crate NAME VERSION, and print its row. Cargo only unpacks the crate.
 copy_crate() {
   local manifest license files
-  echo "$1 = { version = \"=$2\", default-features = false }" | depend_on
-  manifest=$(cargo metadata --quiet --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
-    grep -o "[^\"]*/$1-$2/Cargo.toml")
+  # Cargo takes a yanked version only from a lock file, so a crate in antt's comes from there.
+  if ! manifest=$(grep -F "/$1-$2/Cargo.toml" "$work/locked"); then
+    echo "$1 = { version = \"=$2\", default-features = false }" | depend_on
+    manifest=$(cargo metadata --quiet --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
+      grep -o "[^\"]*/$1-$2/Cargo.toml")
+  fi
 
   license=$(sed -En 's/^license = "(.*)"/\1/p' "$manifest")
   [[ $license =~ ^(MIT|Apache-2\.0|LLVM-exception|Unlicense|0BSD|Zlib|OR|AND|WITH|[ ()/])+$ ]] ||

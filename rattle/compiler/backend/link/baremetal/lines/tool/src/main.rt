@@ -1,0 +1,41 @@
+//! `rattle_lines mir ...` takes the words that `rattle mir` takes, and writes which line each
+//! statement of that MIR came from, as `link_baremetal_lines` has it, instead of the MIR.
+//! `rattle_lines interface ...` is `rattle interface`, for the interfaces that `mir` reads: a compiler
+//! only reads those of its own version.
+//!
+//! Lowering keeps no positions, and it is proved, so this doesn't ask it for any. It checks the crate
+//! again, and walks each function's typed body, which has them, beside its MIR.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod matching;
+mod nodes;
+mod places;
+
+use cli::arguments::{Arguments, Step};
+use pool::Pool;
+use std::process::ExitCode;
+use std::thread::Builder;
+
+fn main() -> ExitCode {
+    // This thread takes a share of the pool's work, as `rattle`'s does.
+    match Builder::new().stack_size(limits::WORKER_STACK_BYTES).spawn(|| cli::finish(run())) {
+        Ok(thread) => thread.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => cli::finish(Err(String::from("error: can't start a thread"))),
+    }
+}
+
+fn run() -> Result<(), String> {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let arguments = Arguments::parse(&words)?;
+    let pool = Pool::new(arguments.threads.unwrap_or(1));
+    match arguments.step {
+        Step::Interface => return cli::compile(&arguments, &pool),
+        Step::Mir => {}
+        _ => return Err(String::from("error: `rattle_lines` only has the steps `interface` and `mir`")),
+    }
+    let mut session = cli::steps::open(&arguments, &pool)?;
+    let lines = places::lines_of(&mut session, &pool)?;
+    cli::disk::write(arguments.output, lines.to_text().as_bytes())
+}

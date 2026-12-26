@@ -1,0 +1,502 @@
+-- The steps of MIR's core (`CoreStep`), each from what the contexts are about to do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBaremetal.Platform use device_events, device_view, same_name
+from RattleBaremetalHandlers.Sharing.Knowing use Knows, knows_completed, knows_nothing_new
+from RattleBaremetalHandlers.Sharing.Scene use Global
+from RattleBaremetalHandlers.Sharing.Secrets use Known
+from RattleDenotation.Operations use
+    Invocation, Request, RequestAnswer, await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, Exchange, OpenCall, replied, requested
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleIntegers.Integer use ℤ
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, Frame, Vectors, acquire, after_step, entered, enters, enters_unhandled,
+    exited, exits, join_all, last_reply, may_take_in, pended, pends, replied_to, reply_after, runs
+from RattleInterrupts.Nvic use pending_from
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.History use Access, History, View, learn
+from RattleMachine.Machine use
+    State, StepBy, calls_platform, ending, faulted, halted, halts, is_asleep, misuses_platform,
+    moves, performs, running, stopped, violates
+from RattleMachine.Thread use Caller, Computation, Thread, ThreadStep, at_node, new_thread
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, undefined
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off, eqb_same
+from RattleThreads.Proofs.Steps.Moves use set_elsewhere, set_here
+from RattleTrees.Node use op, ret
+from RattleTrees.Tree use root
+from native.List use drop, drop_left, get_elem?, length, set, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+drop_all : {A : Type 0} (list : List A) → drop (length list) list ≡ []
+drop_all [] = refl
+drop_all (_ ∷ rest) = drop_all rest
+
+-- The first `n` and one more.
+taken_before : {A : Type 0} (n : ℕ) (list : List A) (new : A) (i : ℕ)
+    → i < n
+    → n ≤ length list
+    → get_elem? (take n list ++ [ new ]) i ≡ get_elem? list i
+taken_before zero _ _ _ less _ = absurd (omega only less)
+taken_before (suc _) [] _ _ _ most = absurd (omega only most)
+taken_before (suc _) (_ ∷ _) _ zero _ _ = refl
+taken_before (suc n) (_ ∷ rest) new (suc i) less most =
+    taken_before n rest new i (omega only less) (omega only most)
+
+taken_after : {A : Type 0} (n : ℕ) (list : List A) (new : A)
+    → n ≤ length list
+    → get_elem? (take n list ++ [ new ]) n ≡ some new
+taken_after zero _ _ _ = refl
+taken_after (suc _) [] _ most = absurd (omega only most)
+taken_after (suc n) (_ ∷ rest) new most = taken_after n rest new (omega only most)
+
+-- ## What a mask teaches
+
+-- With no handler returned, `acquire` leaves the history as it is.
+abbrev learned_from : ThreadId → List View → History → History
+learned_from _ [] history = history
+learned_from me (view ∷ rest) history = learn me (join_all (view ∷ rest)) history
+
+abbrev pub masked : ThreadId → Known → Known
+masked me known = record known { history = learned_from me known.completed known.history }
+
+pub knows_masked : (known : Known) (me : ThreadId) → Knows me known (masked me known)
+knows_masked known me = by_views known.completed refl
+  where
+    by_views : (views : List View)
+        → known.completed ≡ views
+        → Knows me known (record known { history = learned_from me views known.history })
+    by_views [] _ = knows_nothing_new known me
+    by_views (view ∷ rest) same =
+        subst
+          (λ list.
+            Knows me known (record known { history = learn me (join_all list) known.history }))
+          same (knows_completed known me)
+
+abbrev pub unmasked : ThreadId → Known → Known
+unmasked me known = record known { released = known.released ++ [ known.history.views me ] }
+
+-- ## MIR's core
+
+-- The core is running, with this memory and history, and these threads for its contexts.
+pub record OnCore (core : Core) (g : Global) (contexts : ThreadId → Thread) (trace : List Event)
+    : Type 0 where
+  pub threads : List Thread
+  pub world : World
+  pub state : core.state ≡ running threads world
+  pub finds : (id : ThreadId) → id ≤ length core.active → get_elem? threads id ≡ some (contexts id)
+  pub awake : world.sleepers ≡ []
+  pub memory : world.memory ≡ g.memory
+  pub history : world.history ≡ g.known.history
+  pub released : core.released ≡ g.known.released
+  pub completed : core.completed ≡ g.known.completed
+  pub same_trace : world.trace ≡ trace
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) where
+  -- The core may fault, so the program is not one that the claim is about.
+  abbrev pub MayFault : Core → Type 0
+  MayFault core =
+      (after : Core) × CoreStep program chip vectors core after
+      × (trace : List Event) × (after.state ≡ halted faulted trace)
+
+  -- The core may take a step that changes only its machine's state.
+  abbrev pub MayBecome : Core → Global → (ThreadId → Thread) → List Event → Type 0
+  MayBecome core g contexts trace =
+      (state : State) × CoreStep program chip vectors core (record core { state = state })
+      × OnCore (record core { state = state }) g contexts trace
+
+  mod _ {core : Core} {g : Global} {contexts : ThreadId → Thread} {trace : List Event}
+      (on : OnCore core g contexts trace) where
+    abbrev me : ThreadId
+    me = length core.active
+
+    abbrev pub target : Target
+    target = program.declarations.target
+
+    is_awake : is_asleep on.world me ≡ false
+    is_awake = rw on.awake refl
+
+    enough : suc me ≤ length on.threads
+    enough = index_in_bounds on.threads me (contexts me) (on.finds me omega)
+
+    -- A step of the innermost context that is no reply.
+    abbrev HasNoReply : World → Type 0
+    HasNoReply world = last_reply me (drop (length on.world.trace) world.trace) ≡ none
+
+    no_new_event : (world : World) → world.trace ≡ on.world.trace → HasNoReply world
+    no_new_event world same =
+        ap (last_reply me) (ap (drop (length on.world.trace)) same ∙ drop_all on.world.trace)
+
+    steps : (before : Thread) (after : State)
+        → contexts me ≡ before
+        → StepBy program on.threads on.world me before after
+        → CoreStep program chip vectors core
+            (after_step chip core me (reply_after on.world.trace after me) after)
+    steps before after is_at went =
+        runs core on.threads on.world before after on.state (on.finds me omega ∙ ap some is_at)
+          is_awake went
+
+    becomes : (before after : Thread) (world : World) (new : Global) (now : List Event)
+        → contexts me ≡ before
+        → StepBy program on.threads on.world me before (running (set on.threads me after) world)
+        → HasNoReply world
+        → world.sleepers ≡ []
+        → world.memory ≡ new.memory
+        → world.history ≡ new.known.history
+        → g.known.released ≡ new.known.released
+        → g.known.completed ≡ new.known.completed
+        → world.trace ≡ now
+        → MayBecome core new (assigned contexts me after) now
+    becomes before after world new now is_at went no_reply awake memory history released completed
+          same_trace =
+        (running (set on.threads me after) world,
+          subst
+            (λ reply.
+              CoreStep program chip vectors core
+                (after_step chip core me reply (running (set on.threads me after) world)))
+            no_reply (steps before (running (set on.threads me after) world) is_at went),
+          record {
+            threads = set on.threads me after;
+            world = world;
+            state = refl;
+            finds = λ id less.
+                by_equality id me
+                  (λ same.
+                    ap (get_elem? (set on.threads me after)) same
+                    ∙ set_here on.threads me (contexts me) after (on.finds me omega)
+                    ∙ ap some (sym (assigned_at contexts after same)))
+                  λ differs.
+                    set_elsewhere on.threads me id after differs
+                    ∙ on.finds id less
+                    ∙ ap some (sym (assigned_off contexts after differs));
+            awake = awake;
+            memory = memory;
+            history = history;
+            released = on.released ∙ released;
+            completed = on.completed ∙ completed;
+            same_trace = same_trace;
+          })
+
+    faults_by : (before : Thread) (seen : List Event)
+        → contexts me ≡ before
+        → StepBy program on.threads on.world me before (halted faulted seen)
+        → MayFault core
+    faults_by before seen is_at went = (record core { state = halted faulted seen },
+        steps before (halted faulted seen) is_at went, seen, refl)
+
+    -- ## A context's own steps
+
+    pub thinks : (after : Thread)
+        → ThreadStep program (contexts me) after
+        → MayBecome core g (assigned contexts me after) trace
+    thinks after step =
+        becomes (contexts me) after on.world g trace refl (moves step) (no_new_event on.world refl)
+          on.awake on.memory on.history refl refl on.same_trace
+
+    pub faults : ending me (contexts me) ≡ some faulted → MayFault core
+    faults is_fault = faults_by (contexts me) _ refl (halts (contexts me) faulted is_fault)
+
+    mod _ {request : Request} {next : RequestAnswer request → Computation} {callers : List Caller}
+        (is_at : contexts me ≡ at_node (op (inl (on_world request)) next) callers)
+        (choice : RequestChoice request) where
+      pub violated : perform target me request choice on.world ≡ undefined → MayFault core
+      violated never = faults_by _ _ is_at (violates request next callers choice never)
+
+      pub performed : (answer : RequestAnswer request) (world : World) (new : Global)
+          → perform target me request choice on.world ≡ done (answer, world)
+          → world.trace ≡ on.world.trace
+          → world.sleepers ≡ on.world.sleepers
+          → world.memory ≡ new.memory
+          → world.history ≡ new.known.history
+          → g.known.released ≡ new.known.released
+          → g.known.completed ≡ new.known.completed
+          → MayBecome core new (assigned contexts me (at_node (root (next answer)) callers)) trace
+      performed answer world new went same_trace same_sleepers memory history released completed =
+          becomes _ _ world new trace is_at (performs request next callers choice answer world went)
+            (no_new_event world same_trace) (same_sleepers ∙ on.awake) memory history released
+            completed (same_trace ∙ on.same_trace)
+
+    -- ## System calls
+
+    mod _ {name : String} {operands : List Value} {next : ℤ → Computation} {callers : List Caller}
+        (is_at : contexts me ≡ at_node (op (inl (system_call name operands)) next) callers)
+        (junk : ℕ → ℕ) where
+      pub misused :
+          start_call target me (program.system_calls name) name operands junk on.world ≡ undefined
+          → MayFault core
+      misused never = faults_by _ _ is_at (misuses_platform name operands next callers junk never)
+
+      -- A call that reads no memory.
+      pub called : (it : OpenCall)
+          → start_call target me (program.system_calls name) name operands junk on.world
+            ≡ done (it, record on.world { trace = on.world.trace ++ [ requested me it.request ] })
+          → it.row.exits ≡ false
+          → MayBecome core g
+              (assigned contexts me (at_node (op (inl (on_world (await_reply it))) next) callers))
+              (trace ++ [ requested me it.request ])
+      called it went stays =
+          let world = record on.world { trace = on.world.trace ++ [ requested me it.request ] } in
+          let waiting = at_node (op (inl (on_world (await_reply it))) next) callers in
+          becomes _ waiting world g (trace ++ [ requested me it.request ]) is_at
+            (subst
+              (λ exits.
+                StepBy program on.threads on.world me
+                  (at_node (op (inl (system_call name operands)) next) callers)
+                  (cond exits (halted stopped world.trace)
+                    (running (set on.threads me waiting) world)))
+              stays (calls_platform name operands next callers junk it world went))
+            (ap (last_reply me) (drop_left on.world.trace [ requested me it.request ])) on.awake
+            on.memory on.history refl refl
+            (ap (λ list. list ++ [ requested me it.request ]) on.same_trace)
+
+    -- The reply to a call that fills no buffer.
+    mod _ {call : OpenCall} {next : ℤ → Computation} {callers : List Caller}
+        (is_at : contexts me ≡ at_node (op (inl (on_world (await_reply call))) next) callers)
+        (received : List (List ℕ)) (result : ℤ) where
+      abbrev pub exchange : Exchange
+      exchange = record { request = call.request; received = received; result = result }
+
+      abbrev pub HasReplied : Type 0
+      HasReplied =
+          perform target me (await_reply call) (received, result) on.world
+          ≡ done (result, record on.world { trace = on.world.trace ++ [ replied me exchange ] })
+
+      -- What the core is after it.
+      abbrev pub MayReply : Known → Type 0
+      MayReply known =
+          (after : Core) × CoreStep program chip vectors core after
+          × (after.active ≡ core.active)
+          × (after.pending ≡ pending_from chip.nvic core.pending (device_events exchange))
+          × OnCore after (record g { known = known })
+              (assigned contexts me (at_node (root (next result)) callers))
+              (trace ++ [ replied me exchange ])
+
+      abbrev replied_world : World
+      replied_world = record on.world { trace = on.world.trace ++ [ replied me exchange ] }
+
+      abbrev replied_threads : List Thread
+      replied_threads = set on.threads me (at_node (root (next result)) callers)
+
+      abbrev replied_state : State
+      replied_state = running replied_threads replied_world
+
+      reply_is_last : reply_after on.world.trace replied_state me ≡ some exchange
+      reply_is_last =
+          ap (last_reply me) (drop_left on.world.trace [ replied me exchange ])
+          ∙ rw (eqb_same {a = me} refl) refl
+
+      replies :
+          HasReplied
+          → CoreStep program chip vectors core (replied_to chip core me exchange replied_state)
+      replies went =
+          subst
+            (λ reply.
+              CoreStep program chip vectors core (after_step chip core me reply replied_state))
+            reply_is_last
+            (steps _ replied_state is_at (
+              performs (await_reply call) next callers (received, result) result replied_world
+                went))
+
+      finds_replied : (id : ThreadId)
+          → id ≤ me
+          → get_elem? replied_threads id
+            ≡ some (assigned contexts me (at_node (root (next result)) callers) id)
+      finds_replied id less =
+          by_equality id me
+            (λ same.
+              ap (get_elem? replied_threads) same
+              ∙ set_here on.threads me (contexts me) _ (on.finds me omega)
+              ∙ ap some (sym (assigned_at contexts _ same)))
+            λ differs.
+              set_elsewhere on.threads me id _ differs
+              ∙ on.finds id less
+              ∙ ap some (sym (assigned_off contexts _ differs))
+
+      acquired : (views : List View)
+          → acquire me views replied_state
+            ≡ running replied_threads
+                (record replied_world { history = learned_from me views on.world.history })
+      acquired [] = refl
+      acquired (_ ∷ _) = refl
+
+      -- A device's access, say: nothing that contexts know of memory changes.
+      pub replied_plainly :
+          HasReplied
+          → same_name call.request.name "mask_interrupts" ≡ false
+          → same_name call.request.name "restore_interrupts" ≡ false
+          → MayReply g.known
+      replied_plainly went no_mask no_restore = (replied_to chip core me exchange replied_state,
+          replies went, refl, refl,
+          record {
+            threads = replied_threads;
+            world = replied_world;
+            state = rw no_mask refl;
+            finds = finds_replied;
+            awake = on.awake;
+            memory = on.memory;
+            history = on.history;
+            released = rw no_restore on.released;
+            completed = on.completed;
+            same_trace = ap (λ list. list ++ [ replied me exchange ]) on.same_trace;
+          })
+
+      pub replied_masked :
+          HasReplied
+          → same_name call.request.name "mask_interrupts" ≡ true
+          → same_name call.request.name "restore_interrupts" ≡ false
+          → MayReply (masked me g.known)
+      replied_masked went is_mask no_restore = (replied_to chip core me exchange replied_state,
+          replies went, refl, refl,
+          record {
+            threads = replied_threads;
+            world = record replied_world {
+              history = learned_from me core.completed on.world.history;
+            };
+            state = rw is_mask (acquired core.completed);
+            finds = finds_replied;
+            awake = on.awake;
+            memory = on.memory;
+            history = λ i. learned_from me (on.completed i) (on.history i);
+            released = rw no_restore on.released;
+            completed = on.completed;
+            same_trace = ap (λ list. list ++ [ replied me exchange ]) on.same_trace;
+          })
+
+      pub replied_restored :
+          HasReplied
+          → same_name call.request.name "mask_interrupts" ≡ false
+          → same_name call.request.name "restore_interrupts" ≡ true
+          → MayReply (unmasked me g.known)
+      replied_restored went no_mask is_restore = (replied_to chip core me exchange replied_state,
+          replies went, refl, refl,
+          record {
+            threads = replied_threads;
+            world = replied_world;
+            state = rw no_mask refl;
+            finds = finds_replied;
+            awake = on.awake;
+            memory = on.memory;
+            history = on.history;
+            released = rw is_restore λ i. on.released i ++ [ (on.history i).views me ];
+            completed = on.completed;
+            same_trace = ap (λ list. list ++ [ replied me exchange ]) on.same_trace;
+          })
+
+    -- ## Interrupts
+
+    -- A device asserts a line.
+    pub line_pends : (line : ℕ)
+        → chip.raises (device_view trace) line ≡ true
+        → CoreStep program chip vectors core (pended core line)
+          × OnCore (pended core line) g contexts trace
+    line_pends line raised =
+        (pends core on.threads on.world line on.state
+            ((λ i. chip.raises (device_view (on.same_trace i)) line) ∙ raised),
+          record {
+            threads = on.threads;
+            world = on.world;
+            state = on.state;
+            finds = on.finds;
+            awake = on.awake;
+            memory = on.memory;
+            history = on.history;
+            released = on.released;
+            completed = on.completed;
+            same_trace = on.same_trace;
+          })
+
+    mod _ (line : ℕ) (may : may_take_in chip on.world core line ≡ true) where
+      pub unhandled : vectors line ≡ none → MayFault core
+      unhandled no_handler = (record core { state = halted faulted on.world.trace },
+          enters_unhandled core on.threads on.world line on.state may no_handler, on.world.trace,
+          refl)
+
+      mod _ (handler : Invocation) (is_handler : vectors line ≡ some handler) where
+        abbrev pub entered_core : Core
+        entered_core = entered chip core on.threads on.world line handler
+
+        pub handler_enters : CoreStep program chip vectors core entered_core
+        handler_enters = enters core on.threads on.world line handler on.state may is_handler
+
+        pub on_entered : (stacks : ThreadId → Option Range)
+            → OnCore entered_core
+                (record g {
+                  known.history =
+                      learn
+                        (suc me)
+                        (join_all (g.known.released ++ g.known.completed))
+                        g.known.history;
+                  stacks = stacks;
+                })
+                (assigned contexts (suc me) (new_thread handler))
+                trace
+        on_entered _ = record {
+          threads = take (suc me) on.threads ++ [ new_thread handler ];
+          world = record on.world {
+            history = learn (suc me) (join_all (core.released ++ core.completed)) on.world.history;
+          };
+          state = refl;
+          finds = λ id less.
+              by_equality id (suc me)
+                (λ same.
+                  ap (get_elem? (take (suc me) on.threads ++ [ new_thread handler ])) same
+                  ∙ taken_after (suc me) on.threads (new_thread handler) enough
+                  ∙ ap some (sym (assigned_at contexts (new_thread handler) same)))
+                λ differs.
+                  taken_before (suc me) on.threads (new_thread handler) id
+                    (omega only (less, differs)) enough
+                  ∙ on.finds id (omega only (less, differs))
+                  ∙ ap some (sym (assigned_off contexts (new_thread handler) differs));
+          awake = on.awake;
+          memory = on.memory;
+          history = λ i. learn (suc me) (join_all (on.released i ++ on.completed i)) (on.history i);
+          released = on.released;
+          completed = on.completed;
+          same_trace = on.same_trace;
+        }
+
+    -- A handler returns.
+    mod _ {frame : Frame} {rest : List Frame} (nested : core.active ≡ frame ∷ rest) {value : Value}
+        (is_at : contexts me ≡ at_node (ret value) []) where
+      abbrev pub exited_core : Core
+      exited_core = exited core on.world rest
+
+      pub handler_exits : CoreStep program chip vectors core exited_core
+      handler_exits =
+          exits core on.threads on.world frame rest value on.state nested
+            (on.finds me omega ∙ ap some is_at)
+
+      pub on_exited : (held : ThreadId → List Access) (stacks : ThreadId → Option Range)
+          → OnCore exited_core
+              (record g {
+                known.completed = g.known.completed ++ [ g.known.history.views me ];
+                held = held;
+                stacks = stacks;
+              })
+              contexts trace
+      on_exited _ _ = record {
+        threads = on.threads;
+        world = on.world;
+        state = on.state;
+        finds = λ id less. on.finds id (omega only (less, ap length nested));
+        awake = on.awake;
+        memory = on.memory;
+        history = on.history;
+        released = on.released;
+        completed = λ i. on.completed i ++ [ (on.history i).views me ];
+        same_trace = on.same_trace;
+      }

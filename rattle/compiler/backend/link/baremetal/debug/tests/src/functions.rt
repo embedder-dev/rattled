@@ -1,0 +1,92 @@
+//! Functions as the core writes them and the Armv8-M plug-in places them, and an image to put them in.
+
+use link_baremetal::{Chip, Image, Parts, Region, lay_out};
+use link_baremetal_debug::{Debug, Effect, Function, Placed, Position};
+
+/// Where `.text` starts in `image`.
+pub const TEXT: u32 = 0x0800_0000 + 4 * (1 + VECTORS);
+const VECTORS: u32 = 16;
+
+pub fn image(text: usize) -> Image {
+    let chip = Chip {
+        flash: Region { start: 0x0800_0000, size: 0x20_0000 },
+        ram: Region { start: 0x2000_0000, size: 0x4_0000 },
+        vectors: VECTORS,
+    };
+    let parts = Parts {
+        vectors: vec![0xec; 4 * VECTORS as usize],
+        text: vec![0x7e; text],
+        rodata: vec![0x40; 9],
+        data: vec![0xda; 5],
+        bss: 12,
+        stack: 0x400,
+        entry: TEXT + 1,
+    };
+    lay_out(chip, parts).unwrap_or_else(|_| panic!("the program fits"))
+}
+
+/// The bytes of each op's expansion, and what it does to the frame.
+pub const PROLOGUE: [(u32, Effect); 4] =
+    [(8, Effect::Push(4)), (4, Effect::SaveFp(0)), (2, Effect::FpIsSp), (8, Effect::Push(24))];
+pub const LEAVE: [(u32, Effect); 4] =
+    [(2, Effect::SpIsFp), (4, Effect::RestoreFp), (8, Effect::Pop(4)), (14, Effect::Return)];
+
+/// A function with a prologue, `body` ops of 4 bytes each, a return, `more` ops, another return and
+/// a trap.
+pub fn function(name: &str, address: u32, body: u32, more: u32, line: u32) -> Function {
+    let mut ops = Vec::new();
+    let mut at = address;
+    let mut place = |size: u32, effect: Effect, position: Option<Position>| {
+        ops.push(Placed { start: at, end: at + size, effect, position });
+        at += size;
+    };
+    for (size, effect) in PROLOGUE {
+        place(size, effect, None);
+    }
+    for k in 0..body {
+        place(4, Effect::None, Some(Position { file: 0, line: line + 1 + k, column: 5 }));
+    }
+    for (size, effect) in LEAVE {
+        place(size, effect, None);
+    }
+    for _ in 0..more {
+        place(4, Effect::None, None);
+    }
+    for (size, effect) in LEAVE {
+        place(size, effect, None);
+    }
+    place(2, Effect::None, None);
+    Function {
+        name: String::from(name),
+        address,
+        position: Position { file: 0, line, column: 1 },
+        ops,
+        inlined: Vec::new(),
+        outermost: false,
+    }
+}
+
+pub fn end(function: &Function) -> u32 {
+    function.ops.last().map_or(function.address, |op| op.end)
+}
+
+/// Two functions, one after the other from the start of `.text`.
+pub fn program() -> Debug {
+    let first = function("app::main", TEXT, 3, 2, 10);
+    let second = function("app::leaf", end(&first), 1, 0, 20);
+    Debug {
+        directory: String::from("/src"),
+        files: vec![String::from("src/main.rt")],
+        functions: vec![first, second],
+        producer: String::from("rattle"),
+    }
+}
+
+/// A little-endian number.
+pub fn number(bytes: &[u8], start: usize, len: usize) -> u64 {
+    let mut value = 0u64;
+    for byte in bytes[start..start + len].iter().rev() {
+        value = value * 256 + *byte as u64;
+    }
+    value
+}

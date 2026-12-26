@@ -1,0 +1,191 @@
+-- The processor's steps from registers that agree. Where the simulation's processor may run an
+-- instruction, the chip, whose registers agree with its (`Alike`) and whose memory agrees on every
+-- byte that the instruction may read, may run it too, and the two still agree after it
+-- (`step-alike`). So each step of the chip there is the simulation's step, or a line pends, or a
+-- handler starts (`chip-alike`). The rights may be plain or an atomic access's.
+
+use ChipBridge.H5.{h5}
+use ChipThumb.Exceptions.{Entry, XState, XStep}
+use ChipThumb.View.{InMemory, all-mono}
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use both_true
+from RattleBaremetalException.Alike use Alike, Both, execute-alike
+from RattleBaremetalException.Steps use does, goes, raised, taken
+from RattleBaremetalH5.Lift use execute-frame
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use decode
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use after_effect, step-inst
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use
+    MayRun, all, any_inst, applied, code_bytes, fetch, permits, run_fetched, step, step_of
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use all_below, eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a step ran
+
+pub record RanBy (image : Image) (rights : Rights) (c c' : Cpu Registers) : Type 0 where
+  pub found : Inst × ℕ
+  pub fetched : fetch image c.registers.pc ≡ some found
+  pub effect : Effect
+  pub runs : execute found.0 found.1 c.registers c.bytes ≡ some effect
+  pub reads : all (may_read rights) effect.reads ≡ true
+  pub writes : all (may_write rights) effect.writes ≡ true
+  pub then : c' ≡ after_effect effect
+
+pub ran-by : (image : Image) (rights : Rights) (c c' : Cpu Registers)
+    → step image rights c ≡ some c'
+    → RanBy image rights c c'
+unfolding step_of run_fetched applied permits
+ran-by image rights c c' h = at_fetch (fetch image c.registers.pc) refl h
+  where
+    at_permits : (found : Inst × ℕ)
+        → fetch image c.registers.pc ≡ some found
+        → (e : Effect) → execute found.0 found.1 c.registers c.bytes ≡ some e
+        → (z : Bool) → permits rights e ≡ z
+        → cond z (some (after_effect e)) none ≡ some c'
+        → RanBy image rights c c'
+    at_permits found hf e he false hz h = absurd (none-ne-some c' h)
+    at_permits found hf e he true hz h =
+        let both = both_true (all (may_read rights) e.reads) (all (may_write rights) e.writes) hz in
+        record {
+          found = found;
+          fetched = hf;
+          effect = e;
+          runs = he;
+          reads = both.0;
+          writes = both.1;
+          then = sym (some-injective _ _ h);
+        }
+
+    at_execute : (found : Inst × ℕ)
+        → fetch image c.registers.pc ≡ some found
+        → (x : Option Effect) → execute found.0 found.1 c.registers c.bytes ≡ x
+        → applied rights x ≡ some c'
+        → RanBy image rights c c'
+    at_execute found hf none hx h = absurd (none-ne-some c' h)
+    at_execute found hf (some e) hx h = at_permits found hf e hx (permits rights e) refl h
+
+    at_fetch : (x : Option (Inst × ℕ))
+        → fetch image c.registers.pc ≡ x
+        → run_fetched any_inst rights c x ≡ some c'
+        → RanBy image rights c c'
+    at_fetch none hx h = absurd (none-ne-some c' h)
+    at_fetch (some found) hx h =
+        at_execute found hx (execute found.0 found.1 c.registers c.bytes) refl h
+
+-- What is fetched is what the image's bytes decode as.
+pub fetch-decodes : (image : Image) (at : ℕ) (found : Inst × ℕ)
+    → fetch image at ≡ some found
+    → decode (code_bytes image) at ≡ some found
+unfolding fetch
+fetch-decodes image at found h = go (decode (code_bytes image) at) refl h
+  where
+    inside : (g : Inst × ℕ) (z : Bool) → cond z (some g) none ≡ some found → g ≡ found
+    inside g true h = some-injective _ _ h
+    inside g false h = absurd (none-ne-some found h)
+
+    go : (x : Option (Inst × ℕ))
+        → decode (code_bytes image) at ≡ x
+        → (elim x [
+          | none ↦ none
+          | some g ↦ cond (all_below g.1 λ i. in_range image.code (at + i)) (some g) none
+        ])
+          ≡ some found
+        → decode (code_bytes image) at ≡ some found
+    go none hx h = absurd (none-ne-some found h)
+    go (some g) hx h = hx ∙ ap some (inside g _ h)
+
+-- ## Two processors
+
+-- After an instruction that `a` and `b` both ran, to `a'` and `b'`.
+pub record Together (rights : Rights) (a b a' b' : Cpu Registers) : Type 0 where
+  pub alike : Alike a'.registers b'.registers
+  -- Each byte is the same in both, or as it was in both.
+  pub bytes : Both a.bytes b.bytes a'.bytes b'.bytes
+  pub first_keeps : (x : ℕ) → may_write rights x ≡ false → a'.bytes x ≡ a.bytes x
+  pub second_keeps : (x : ℕ) → may_write rights x ≡ false → b'.bytes x ≡ b.bytes x
+
+pub step-alike : (image : Image) (rights : Rights) (a b a' : Cpu Registers)
+    → Alike a.registers b.registers
+    → ((x : ℕ) → may_read rights x ≡ true → a.bytes x ≡ b.bytes x)
+    → step image rights a ≡ some a'
+    → (b' : Cpu Registers) × (step image rights b ≡ some b') × Together rights a b a' b'
+unfolding permits
+step-alike image rights a b a' alike agree h =
+    let r = ran-by image rights a a' h in
+    let e =
+      execute-alike (may_read rights) a.bytes b.bytes agree alike r.found.0 r.found.1 r.effect
+        r.runs r.reads in
+    let reads : all (may_read rights) e.0.reads ≡ true = rw e.2.reads r.reads in
+    let writes : all (may_write rights) e.0.writes ≡ true = rw e.2.writes r.writes in
+    let keeps = execute-frame (may_write rights) r.found.0 r.found.1 in
+    (after_effect e.0,
+      step-inst image rights b r.found.0 r.found.1 e.0 refl
+        (ap (fetch image) (sym alike.same_pc) ∙ r.fetched) e.1 (rw (reads, writes) refl),
+      record {
+        alike = rw r.then e.2.registers;
+        bytes = rw r.then e.2.bytes;
+        first_keeps = λ x out.
+            ap (λ c. c.bytes x) r.then ∙ keeps a.registers a.bytes r.effect r.runs r.writes x out;
+        second_keeps = λ x out. keeps b.registers b.bytes e.0 e.1 writes x out;
+      })
+
+-- If the instruction may run from one, it may from the other.
+pub may-alike : (image : Image) (rights : Rights) (a b : Cpu Registers)
+    → Alike a.registers b.registers
+    → ((x : ℕ) → may_read rights x ≡ true → a.bytes x ≡ b.bytes x)
+    → MayRun image rights a
+    → MayRun image rights b
+may-alike image rights a b alike agree may =
+    let s = step-alike image rights a b may.0 alike agree may.1 in (s.0, s.1)
+
+-- ## The chip beside the simulation's processor
+
+-- One step of the chip from `s` beside the processor at `a`.
+pub data Beside {rev : Revision} (image : Image) (rights : Rights) (a : Cpu Registers)
+    (s t : XState rev) : Type 0 where
+  both_do : (a' : Cpu Registers)
+      → step image rights a ≡ some a'
+      → Together rights a s.core.cpu a' t.core.cpu
+      → t.exc ≡ s.exc
+      → Beside image rights a s t
+  chip_waits : (line : ℕ)
+      → (h5 rev).raises s.core.dev line ≡ true
+      → t.core ≡ s.core
+      → t.exc ≡ record s.exc { pending = λ other. cond (eqb other line) true (s.exc.pending other) }
+      → Beside image rights a s t
+  chip_enters : (line : ℕ) → Entry rev s line t → Beside image rights a s t
+
+pub chip-alike : {rev : Revision} (image : Image) (rights : Rights)
+    → InMemory (may_read rights) (may_write rights)
+    → (a : Cpu Registers) (s : XState rev) → Alike a.registers s.core.cpu.registers
+    → ((x : ℕ) → may_read rights x ≡ true → a.bytes x ≡ s.core.cpu.bytes x)
+    → decode (code_bytes image) s.core.cpu.registers.pc
+      ≡ decode s.core.cpu.bytes s.core.cpu.registers.pc
+    → MayRun image rights a
+    → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+    → (accesses ≡ []) × Beside image rights a s t
+chip-alike image rights in_memory a s alike agree same may accesses t st =
+    let c = s.core.cpu in
+    let b = step-alike image rights a c may.0 alike agree may.1 in
+    let r = ran-by image rights c b.0 b.1 in
+    let g =
+      goes s r.found r.effect (sym same ∙ fetch-decodes image c.registers.pc r.found r.fetched)
+        r.runs (all-mono (may_read rights) _ in_memory.reads r.effect.reads r.reads)
+        (all-mono (may_write rights) _ in_memory.writes r.effect.writes r.writes) accesses t st in
+    (g.0,
+      elim (g.1) [
+        | does is exc ↦
+            both_do may.0 may.1 (subst (Together rights a c may.0) (r.then ∙ sym is) b.2) exc
+        | raised line raises core exc ↦ chip_waits line raises core exc
+        | taken line en ↦ chip_enters line en
+      ])

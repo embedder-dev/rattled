@@ -1,0 +1,76 @@
+-- The text of a HEX file, and the records that the reading finds in it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleBaremetalLoading.Hex use digit, is_line_break, reverse_onto, scan
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The upper-case ASCII digit for a number below 16.
+unfoldable pub hex_digit : ℕ → ℕ
+hex_digit n = cond (ltb n 10) (48 + n) (55 + n)
+
+unfoldable pub hex_bytes : List ℕ → List ℕ
+hex_bytes [] = []
+hex_bytes (b ∷ bs) = hex_digit (b / 16) ∷ hex_digit (b % 16) ∷ hex_bytes bs
+
+-- A record's line: a colon, two digits a byte, CR LF.
+unfoldable pub line : List ℕ → List ℕ
+line bytes = 58 ∷ (hex_bytes bytes ++ (13 ∷ 10 ∷ []))
+
+unfoldable pub lines : List (List ℕ) → List ℕ
+lines [] = []
+lines (r ∷ rs) = line r ++ lines rs
+
+-- Every number in the list is a byte.
+unfoldable pub bytes_only : List ℕ → Type 0
+bytes_only [] = Unit {0}
+bytes_only (b ∷ bs) = (b < 256) × bytes_only bs
+
+pub digit-hex_digit : (n : ℕ) → n < 16 → digit (hex_digit n) ≡ some n
+unfolding digit hex_digit
+digit-hex_digit n small = grind
+
+pub hex_digit-is-no-break : (n : ℕ) → n < 16 → is_line_break (hex_digit n) ≡ false
+unfolding is_line_break hex_digit
+hex_digit-is-no-break n small = grind
+
+pub reverse_onto-append : (xs ys zs : List ℕ) → reverse_onto (reverse_onto xs ys) zs ≡ reverse_onto ys (xs ++ zs)
+unfolding reverse_onto
+reverse_onto-append [] ys zs = refl
+reverse_onto-append (x ∷ xs) ys zs = reverse_onto-append xs (x ∷ ys) zs
+
+pub reverse_onto-twice : (xs : List ℕ) → reverse_onto (reverse_onto xs []) [] ≡ xs
+unfolding reverse_onto
+reverse_onto-twice xs = reverse_onto-append xs [] [] ∙ append-nil xs
+
+-- Reading a record's digits, two to a byte.
+pub scan-bytes : (bs rest got : List ℕ) → bytes_only bs
+    → scan (hex_bytes bs ++ rest) true got none ≡ scan rest true (reverse_onto bs got) none
+unfolding hex_bytes reverse_onto bytes_only scan
+scan-bytes [] rest got small = refl
+scan-bytes (b ∷ bs) rest got small =
+    let high = digit-hex_digit (b / 16) omega in
+    let low = digit-hex_digit (b % 16) omega in
+    let high_break = hex_digit-is-no-break (b / 16) omega in
+    let low_break = hex_digit-is-no-break (b % 16) omega in
+    let whole : b / 16 * 16 + b % 16 ≡ b = omega in
+    let next = scan-bytes bs rest (b ∷ got) small.1 in
+    rw (high_break, high, low_break, low, whole) next
+
+unfoldable pub records_only : List (List ℕ) → Type 0
+records_only [] = Unit {0}
+records_only (r ∷ rs) = bytes_only r × records_only rs
+
+-- The reading finds each line's bytes.
+pub scan-lines : (rs : List (List ℕ)) → records_only rs → scan (lines rs) false [] none ≡ some rs
+unfolding lines line records_only scan is_line_break
+scan-lines [] small = refl
+scan-lines (r ∷ rs) small =
+    let shape : (hex_bytes r ++ (13 ∷ 10 ∷ [])) ++ lines rs ≡ hex_bytes r ++ (13 ∷ 10 ∷ lines rs) =
+        append_assoc (hex_bytes r) (13 ∷ 10 ∷ []) (lines rs) in
+    let digits = scan-bytes r (13 ∷ 10 ∷ lines rs) [] small.0 in
+    let later = scan-lines rs small.1 in
+    rw (shape, digits, later, reverse_onto-twice r) refl

@@ -1,0 +1,114 @@
+-- A step with the rights to read more bytes: it does the same, and it leaves memory holding bytes.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Bytes use Small, execute-keeps-bytes
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use MayRunOf, StepOf, all, applied, fetch, permits, run_fetched, step_of
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {may : Inst → Bool} (fewer more writable : (address : ℕ) → Bool)
+    (wider : (address : ℕ) → fewer address ≡ true → more address ≡ true) where
+  all-wider : (reads : List ℕ) → all fewer reads ≡ true → all more reads ≡ true
+  unfolding all
+  all-wider [] ok = refl
+  all-wider (a ∷ rest) ok =
+      let here = wider a (grind_qf only ok) in
+      let there = all-wider rest (grind_qf only ok) in
+      rw (here, there) refl
+
+  effect-wider : (e : Effect) (ok : Bool) (after : Cpu Registers)
+      → permits (plain fewer writable) e ≡ ok
+      → cond ok (some (record { registers = e.registers; bytes = e.bytes })) none ≡ some after
+      → applied (plain more writable) (some e) ≡ some after
+  unfolding applied permits
+  effect-wider e false after is it = absurd (none-ne-some _ it)
+  effect-wider e true after is it =
+      let reads = all-wider e.reads (grind_qf only is) in
+      let writes : all writable e.writes ≡ true = grind_qf only is in
+      rw (reads, writes) it
+
+  applied-wider : (o : Option Effect) (after : Cpu Registers)
+      → applied (plain fewer writable) o ≡ some after
+      → applied (plain more writable) o ≡ some after
+  unfolding applied
+  applied-wider none after it = absurd (none-ne-some _ it)
+  applied-wider (some e) after it =
+      effect-wider e (permits (plain fewer writable) e) after refl it
+
+  run-wider : (now : Cpu Registers) (found : Option (Inst × ℕ)) (after : Cpu Registers)
+      → run_fetched may (plain fewer writable) now found ≡ some after
+      → run_fetched may (plain more writable) now found ≡ some after
+  unfolding run_fetched
+  run-wider now none after it = absurd (none-ne-some _ it)
+  run-wider now (some found) after it =
+      by_may (may found.0) (execute found.0 found.1 now.registers now.bytes) it
+    where
+      by_may : (ok : Bool) (o : Option Effect)
+          → cond ok (applied (plain fewer writable) o) none ≡ some after
+          → cond ok (applied (plain more writable) o) none ≡ some after
+      by_may true o it = applied-wider o after it
+      by_may false o it = absurd (none-ne-some _ it)
+
+pub step-widens : {may : Inst → Bool} (image : Image) (fewer more writable : (address : ℕ) → Bool)
+    → ((address : ℕ) → fewer address ≡ true → more address ≡ true)
+    → (now after : Cpu Registers) → StepOf may image (plain fewer writable) now after
+    → StepOf may image (plain more writable) now after
+unfolding step_of
+step-widens image fewer more writable wider now after it =
+    run-wider fewer more writable wider now (fetch image now.registers.pc) after it
+
+-- A step with more to read is the one with less, if there is one.
+pub step-narrows : {may : Inst → Bool} (image : Image) (fewer more writable : (address : ℕ) → Bool)
+    → ((address : ℕ) → fewer address ≡ true → more address ≡ true)
+    → (now : Cpu Registers) → MayRunOf may image (plain fewer writable) now
+    → (after : Cpu Registers) → StepOf may image (plain more writable) now after
+    → StepOf may image (plain fewer writable) now after
+step-narrows image fewer more writable wider now may after stepped =
+    may.1 ∙ sym (step-widens image fewer more writable wider now may.0 may.1) ∙ stepped
+
+mod _ {may : Inst → Bool} (rights : Rights) (now after : Cpu Registers) (small : Small now.bytes) where
+  kept-effect : (e : Effect) (ok : Bool)
+      → Small e.bytes
+      → cond ok (some (record { registers = e.registers; bytes = e.bytes })) none ≡ some after
+      → Small after.bytes
+  kept-effect e false fine it = absurd (none-ne-some _ it)
+  kept-effect e true fine it = subst (λ c. Small c.bytes) (some-injective _ _ it) fine
+
+  kept-applied : (o : Option Effect)
+      → ((e : Effect) → o ≡ some e → Small e.bytes)
+      → applied rights o ≡ some after
+      → Small after.bytes
+  unfolding applied
+  kept-applied none fine it = absurd (none-ne-some _ it)
+  kept-applied (some e) fine it = kept-effect e (permits rights e) (fine e refl) it
+
+  kept-fetched : (found : Option (Inst × ℕ))
+      → run_fetched may rights now found ≡ some after
+      → Small after.bytes
+  unfolding run_fetched
+  kept-fetched none it = absurd (none-ne-some _ it)
+  kept-fetched (some found) it =
+      by_may (may found.0) it
+    where
+      by_may : (ok : Bool)
+          → cond ok (applied rights (execute found.0 found.1 now.registers now.bytes)) none
+            ≡ some after
+          → Small after.bytes
+      by_may true it =
+          kept-applied (execute found.0 found.1 now.registers now.bytes)
+            (λ e ran. execute-keeps-bytes found.0 found.1 now.registers now.bytes e ran small) it
+      by_may false it = absurd (none-ne-some _ it)
+
+pub step-keeps-bytes : {may : Inst → Bool} (image : Image) (rights : Rights) (now after : Cpu Registers)
+    → Small now.bytes
+    → StepOf may image rights now after
+    → Small after.bytes
+unfolding step_of
+step-keeps-bytes image rights now after small it =
+    kept-fetched rights now after small (fetch image now.registers.pc) it

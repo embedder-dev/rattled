@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the parts of `check` add up.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.cm_program_thumb.types use ops-StaticPlace as StaticPlace
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use as_static, code_of, selected, with_entry, without_id
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.link_baremetal_made.types use Statics
+from Rattle.link_baremetal_statics.specs.Bytes use AreToStatics, address_in
+from Rattle.link_baremetal_statics.specs.Checked use
+    Extends, HasBytesOf, HasFilled, range_of, starts_of
+from Rattle.link_baremetal_statics.specs.Lemmas.Writing use stored_alike
+from Rattle.link_baremetal_statics.specs.Placed use Each, IsApart, IsPlaced, statics_of
+from Rattle.link_baremetal_statics.types use Starts as Checked-Starts, place-Span as Span
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.object.types use contents-Pointer as Pointer, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.StaticDefinitions use with_pointers
+from Rattle.x64_refinement.specs.Internal.Statics use Reference
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Types use Declarations
+from native.List use get_or, length
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub maps_both :
+    {A B : Type 0} (f : A → B) (xs ys : List A) → map f (xs ++ ys) ≡ map f xs ++ map f ys
+maps_both _ [] _ = refl
+maps_both f (x ∷ xs) ys = ap (λ rest. f x ∷ rest) (maps_both f xs ys)
+
+pub each_last : {A : Type 0} (P : A → Type 0) (xs : List A) (last : A)
+    → Each P xs
+    → P last
+    → Each P (xs ++ [ last ])
+each_last _ [] _ _ holds = (holds, tt)
+each_last P (_ ∷ rest) last each holds = (each.0, each_last P rest last each.1 holds)
+
+mod _ (program : Declarations) (statics : Statics) (starts : Checked-Starts) where
+  pub extends_none : (spans : List Span) → Extends program statics starts spans [] spans
+  extends_none _ _ placed = placed
+
+  pub extends_both : (old middle new : List Span) (first second : List Static)
+      → Extends program statics starts old first middle
+      → Extends program statics starts middle second new
+      → Extends program statics starts old (first ++ second) new
+  extends_both _ _ _ first second one other later placed =
+      rw (append_assoc first second later) (one (second ++ later) (other later placed))
+
+  pub extends_one : (spans : List Span) (item : Static) (span : Span)
+      → IsPlaced program statics (starts_of starts) item (range_of span)
+      → Each (λ old. IsApart old (range_of span)) (map range_of spans)
+      → Extends program statics starts spans [ item ] (spans ++ [ span ])
+  extends_one spans item span is_placed is_apart later placed =
+      (range_of span, is_placed, is_apart, rw (maps_both range_of spans [ span ]) at placed)
+
+-- ## The crates' statics
+
+pub statics_last : (crates : List Crate) (last : Crate)
+    → statics_of (crates ++ [ last ])
+      ≡ statics_of crates ++ map without_id (selected as_static last.declarations)
+statics_last [] last = append-nil (map without_id (selected as_static last.declarations))
+statics_last (first ∷ rest) last =
+    ap (λ later. (code_of first).statics ++ later) (statics_last rest last)
+    ∙ sym (append_assoc (code_of first).statics (statics_of rest) _)
+
+entry_first : (id : ℕ) (found : Option Static) (rest : List (ℕ × Static)) (more : List Static)
+    → map without_id (with_entry id found rest) ++ more
+      ≡ map without_id (with_entry id found []) ++ (map without_id rest ++ more)
+entry_first _ none _ _ = refl
+entry_first _ (some _) _ _ = refl
+
+entry_rest : (id : ℕ) (found : Option Static) (rest : List (ℕ × Static))
+    → map without_id (with_entry id found rest)
+      ≡ map without_id (with_entry id found []) ++ map without_id rest
+entry_rest _ none _ = refl
+entry_rest _ (some _) _ = refl
+
+pub selected_last : (declarations : List (Named Declaration)) (last : Named Declaration)
+    → map without_id (selected as_static (declarations ++ [ last ]))
+      ≡ map without_id (selected as_static declarations)
+        ++ map without_id (selected as_static [ last ])
+selected_last [] _ = refl
+selected_last (first ∷ rest) last =
+    let own = as_static first.item in
+    entry_rest first.id own (selected as_static (rest ++ [ last ]))
+    ∙ ap (λ later. map without_id (with_entry first.id own []) ++ later) (selected_last rest last)
+    ∙ sym (
+        entry_first first.id own (selected as_static rest)
+          (map without_id (selected as_static [ last ])))
+
+-- ## Filling
+
+pub pointers_both : (first second : List Pointer) (references : List Reference)
+    → with_pointers (first ++ second) references
+      ≡ with_pointers second (with_pointers first references)
+pointers_both [] _ _ = refl
+pointers_both (it ∷ rest) second references = pointers_both rest second _
+
+is_stored_small : (place word i : ℕ) (bytes other : ℕ → ℕ)
+    → bytes i ≡ other i % 256
+    → stored 4 place word bytes i ≡ stored 4 place word other i % 256
+unfolding stored
+is_stored_small place word i bytes other same = grind only same
+
+mod _ (places : List StaticPlace) where
+  pub filled_none : (bytes : List ℕ) → HasFilled places [] bytes bytes
+  filled_none _ = record {
+    has_length = refl;
+    are_to_statics = λ _ are. are;
+    has_bytes = λ _ _ has. has;
+  }
+
+  pub filled_both : (first second : List Pointer) (old middle new : List ℕ)
+      → HasFilled places first old middle
+      → HasFilled places second middle new
+      → HasFilled places (first ++ second) old new
+  filled_both first second old middle new one other = record {
+    has_length = other.has_length ∙ one.has_length;
+    are_to_statics = λ references are.
+        subst⁻¹ AreToStatics (pointers_both first second references)
+          (other.are_to_statics _ (one.are_to_statics references are));
+    has_bytes = λ references under has.
+        subst⁻¹ (λ all. HasBytesOf places all under new) (pointers_both first second references)
+          (other.has_bytes _ under (one.has_bytes references under has));
+  }
+
+  pub filled_one : (offset id addend word : ℕ) (old new : List ℕ)
+      → word ≡ address_in places (Symbol.Static id) + addend
+      → length new ≡ length old
+      → ((i : ℕ) → i < length old → get_or new i 0 ≡ stored 4 offset word (λ j. get_or old j 0) i)
+      → HasFilled places
+          [ record { offset = offset; target = Symbol.Static id; addend = addend } ]
+          old new
+  filled_one offset id addend word old new is_word has_length has_new = record {
+    has_length = has_length;
+    are_to_statics = λ _ are. (tt, are);
+    has_bytes = λ references under has i inside.
+        let early : i < length old = omega only (inside, has_length) in
+        has_new i early
+        ∙ ap (λ n. stored 4 offset n (λ j. get_or old j 0) i) is_word
+        ∙ is_stored_small offset _ i (λ j. get_or old j 0) _ (has i early);
+  }

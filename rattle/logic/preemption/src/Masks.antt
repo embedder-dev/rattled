@@ -1,0 +1,254 @@
+-- No handler masks interrupts or unmasks them, so while one runs they stay unmasked: it starts
+-- only when they are, and what it preempted takes no step until it has returned.
+
+from Prim.Native.Nat use Ordering, ℕ, ◌<◌
+from Prim.Native.String use String, compare
+from RattleBaremetal.Interrupts use is_masked, masked_after, masked_from
+from RattleBaremetal.Platform use same_name
+from RattleDenotation.Operations use Request, RequestAnswer, await_reply, on_world, plain
+from RattleDenotation.Platform use
+    Event, Exchange, OpenCall, SystemRequest, map_refused, replied, requested
+from RattleDenotation.Program use Program
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, Vectors, acquire, after_step, enters, enters_unhandled, exits,
+    may_take_in, pauses, pends, reply_after, runs
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Target use is_device_access, is_report, signed_word
+from RattleLanguage.Value use fits
+from RattleMachine.History use View
+from RattleMachine.Machine use
+    State, StepBy, calls_platform, cleans_up, exhausts, halted, halts, misuses_platform, moves,
+    performs, running, spawn_fails, spawns, stopped, violates
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use RequestChoice, World, fill_buffers, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use assume, done
+from RattlePreemption.Alone use IsAlone, StaysAlone
+from RattleReordering.Proofs.Basics use Gives, anyway, its_trace
+from RattleReordering.Proofs.Retraced use exchange, performing, requesting, trace_after
+from RattleTriples.Outside use Outside
+from RattleReordering.Proofs.Trees ⊥ ⊥ use AtNode, NeverAwaits, at_root
+from RattleIntegers.Integer use ℤ
+from RattleTrees.Node use op
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- ---- What a handler never does
+
+abbrev pub is_mask_call : (name : String) → Bool
+is_mask_call name = same_name name "mask_interrupts" || same_name name "restore_interrupts"
+
+-- Total code waits for no call that may hang, so it makes none of these.
+abbrev pub MasksMayHang : Outside → Type 0
+MasksMayHang outside =
+    (request : SystemRequest) → is_mask_call request.name ≡ true → outside.may_hang request ≡ true
+
+is_equal : (order : Ordering)
+    → elim order as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+    → order ≡ Ordering.eq
+is_equal Ordering.eq _ = refl
+is_equal _ clash = absurd (cc only clash)
+
+is_no : (other name : String)
+    → is_mask_call other ≡ false
+    → is_mask_call name ≡ true
+    → same_name other name ≡ false
+is_no other name differs masks = by_kind (same_name other name) refl
+  where
+    by_kind : (same : Bool) → same_name other name ≡ same → same_name other name ≡ false
+    by_kind false is = is
+    by_kind true is =
+        let named = path_by_compare other name (is_equal (compare other name) is) in
+        let clash : true ≡ false =
+          sym masks ∙ subst (λ name. is_mask_call name ≡ false) named differs in
+        absurd (cc only clash)
+
+pub is_no_report : (name : String) → is_mask_call name ≡ true → is_report name ≡ false
+is_no_report name = is_no "report" name refl
+
+pub is_no_access : (name : String) → is_mask_call name ≡ true → is_device_access name ≡ false
+is_no_access name masks =
+    subst (λ (second : Bool).
+        (elim (compare "device_read" name) as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ second ])
+          ≡ false)
+      (sym (is_no "device_write" name refl masks)) (is_no "device_read" name refl masks)
+
+-- A thread that waits for a reply doesn't wait for a mask's.
+abbrev pub AwaitsOther : Thread → Type 0
+AwaitsOther (at_node (op (inl (on_world (await_reply it))) _) _) =
+    is_mask_call it.request.name ≡ false
+AwaitsOther _ = Unit {0}
+
+-- The innermost context doesn't, unless it is `main`.
+abbrev pub HandlerAwaitsOther : (depth : ℕ) → State → Type 0
+HandlerAwaitsOther depth (running threads _) =
+    (thread : Thread) → 0 < depth → get_elem? threads depth ≡ some thread → AwaitsOther thread
+HandlerAwaitsOther _ (halted _ _) = Unit {0}
+
+-- What holds of a core whose innermost context is thread `depth`.
+abbrev pub KeepsUnmasked : (depth : ℕ) → State → Type 0
+KeepsUnmasked depth (running _ w) = 0 < depth → is_masked w.trace ≡ false
+KeepsUnmasked _ (halted _ _) = Unit {0}
+
+-- ---- The mask, after one more event
+
+one_more : (masked : Bool) (trace : List Event) (last : Event)
+    → masked_from masked (trace ++ [ last ]) ≡ masked_from (masked_from masked trace) [ last ]
+one_more _ [] _ = refl
+one_more masked (replied _ it ∷ rest) last = one_more (masked_after masked it) rest last
+one_more masked (requested _ _ ∷ rest) last = one_more masked rest last
+one_more masked (map_refused _ ∷ rest) last = one_more masked rest last
+one_more masked (Event.spawn_refused _ ∷ rest) last = one_more masked rest last
+
+other_reply : (it : Exchange) (masked : Bool)
+    → is_mask_call it.request.name ≡ false
+    → masked_after masked it ≡ masked
+other_reply it masked other =
+    elim (same_name it.request.name "mask_interrupts")
+        as (λ a.
+          a || same_name it.request.name "restore_interrupts" ≡ false
+          → cond a true (
+              cond (same_name it.request.name "restore_interrupts")
+                (RattleBaremetal.Interrupts.restored masked it.request.arguments) masked)
+            ≡ masked) [ true ↦ λ never. absurd (cc only never) | false ↦ λ off. rw off refl ]
+      other
+
+abbrev SameMask : (old new : List Event) → Type 0
+SameMask old new = is_masked new ≡ is_masked old
+
+any_refusal : (request : Request) (answer : RequestAnswer request) (old : List Event)
+    → SameMask old (trace_after request old answer)
+any_refusal (plain (map_pages size)) none old = one_more false old (map_refused size)
+any_refusal _ _ _ = refl
+
+-- ---- A step
+
+mod _ {program : Program} {threads : List Thread} {w : World} {me : ThreadId} where
+  answered :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+      → perform program.declarations.target me request choice w ≡ done (answer, after)
+      → AwaitsOther (at_node (op (inl (on_world request)) next) callers)
+      → SameMask w.trace after.trace
+  answered (await_reply it) _ _ reply _ _ is other =
+      let target = program.declarations.target in
+      subst (Gives λ (now : ℤ × World). SameMask w.trace (now.1).trace) is (
+        anyway _ _ (fill_buffers target me it.filled reply.0 w) λ _.
+          anyway _ _
+            (assume
+              (fits (signed_word target) reply.1 && it.row.allows w.trace (exchange it reply)))
+            λ _.
+              one_more false w.trace (replied me (exchange it reply))
+              ∙ other_reply (exchange it reply) (is_masked w.trace) other)
+  answered request _ _ choice answer _ is _ =
+      subst (SameMask w.trace)
+        (its_trace is (trace_after request w.trace)
+          (performing program.declarations.target me w.trace request tt choice w))
+        (any_refusal request answer w.trace)
+
+  abbrev SameMaskIn : State → Type 0
+  SameMaskIn (running _ v) = SameMask w.trace v.trace
+  SameMaskIn (halted _ _) = Unit {0}
+
+  same_mask : {thread : Thread} {after : State}
+      → StepBy program threads w me thread after
+      → IsAlone thread
+      → AwaitsOther thread
+      → SameMaskIn after
+  same_mask (moves _) _ _ = refl
+  same_mask (halts _ _ _) _ _ = tt
+  same_mask (performs request next callers choice answer after e) _ other =
+      answered request next callers choice answer after e other
+  same_mask (violates _ _ _ _ _) _ _ = tt
+  same_mask (calls_platform name operands next callers junk it after e) _ _ =
+      let target = program.declarations.target in
+      elim it.row.exits
+        as (λ stops. SameMaskIn (
+          cond stops (halted stopped after.trace) (
+            running (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+              after))) [
+                | true ↦ tt
+                | false ↦
+                    subst (SameMask w.trace)
+                      (its_trace e (λ (call : OpenCall). w.trace ++ [ requested me call.request ])
+                        (requesting target me w.trace (program.system_calls name) name operands junk
+                          w))
+                      (one_more false w.trace (requested me it.request))
+              ]
+  same_mask (misuses_platform _ _ _ _ _ _) _ _ = tt
+  same_mask (exhausts _ _) _ _ = tt
+  same_mask (cleans_up _ _ _ _) _ _ = refl
+  same_mask (spawns _ _ _) (_, _, never) _ = absurd never
+  same_mask (spawn_fails _ _ _) (_, _, never) _ = absurd never
+
+  taken : {thread : Thread} {after : State}
+      → StepBy program threads w me thread after
+      → IsAlone thread
+      → (0 < me → AwaitsOther thread)
+      → KeepsUnmasked me (running threads w)
+      → KeepsUnmasked me after
+  taken {thread} {after} step is other calm =
+      elim after as (λ after. (0 < me → SameMaskIn after) → KeepsUnmasked me after) [
+        | running _ _ ↦ λ same child. same child ∙ calm child
+        | halted _ _ ↦ λ _. tt
+      ]
+        λ child. same_mask step is (other child)
+
+-- ---- The core
+
+still_kept : (depth : ℕ) (me : ThreadId) (views : List View) (state : State) (wanted : Bool)
+    → KeepsUnmasked depth state
+    → KeepsUnmasked depth (cond wanted (acquire me views state) state)
+still_kept _ _ _ _ false it = it
+still_kept _ _ [] _ true it = it
+still_kept _ _ (_ ∷ _) (running _ _) true it = it
+still_kept _ _ (_ ∷ _) (halted _ _) true _ = tt
+
+returning : (depth less : ℕ) (state : State)
+    → 0 < depth
+    → KeepsUnmasked depth state
+    → KeepsUnmasked less state
+returning _ _ (running _ _) deep calm = λ _. calm deep
+returning _ _ (halted _ _) _ _ = tt
+
+abbrev pub IsKept : Core → Type 0
+IsKept core = KeepsUnmasked (length core.active) core.state
+
+pub kept_by : {program : Program} {chip : Chip} {vectors : Vectors} {core next : Core}
+    → CoreStep program chip vectors core next
+    → StaysAlone core.state
+    → HandlerAwaitsOther (length core.active) core.state
+    → ((threads : List Thread) (w : World) (line : ℕ)
+        → core.state ≡ running threads w
+        → may_take_in chip w core line ≡ true
+        → is_masked w.trace ≡ false)
+    → IsKept core
+    → IsKept next
+kept_by {chip = chip} (runs core threads w thread after is found _ step) calm other _ it =
+    let depth = length core.active in
+    let (all, _, _) = subst StaysAlone is calm in
+    let later =
+      taken step (all depth thread found)
+        (λ child. subst (HandlerAwaitsOther depth) is other thread child found)
+        (subst (KeepsUnmasked depth) is it) in
+    after_reply core (reply_after w.trace after depth) after later
+  where
+    after_reply : (core : Core) (reply : Option Exchange) (after : State)
+        → KeepsUnmasked (length core.active) after
+        → IsKept (after_step chip core (length core.active) reply after)
+    after_reply _ none _ it = it
+    after_reply core (some reply) after it =
+        still_kept (length core.active) (length core.active) core.completed after
+          (same_name reply.request.name "mask_interrupts") it
+kept_by (pends _ _ _ _ _ _) _ _ _ it = it
+kept_by (enters _ threads w line _ is may _) _ _ unmasked _ = λ _. unmasked threads w line is may
+kept_by (enters_unhandled _ _ _ _ _ _ _) _ _ _ _ = tt
+kept_by (exits core threads w frame rest value is active found) _ _ _ it =
+    returning (length core.active) (length rest) core.state
+      (subst (λ frames. 0 < length frames) (sym active) omega) it
+kept_by (pauses _) _ _ _ it = it

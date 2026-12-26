@@ -1,0 +1,187 @@
+-- A base register plus an offset, the three ways `with_offset` writes it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb, leb-eq-true_iff, ltb-eq-true_iff
+from RattleArmv8m.Expand use constant_into, is_sp, reg, with_offset
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Straight use cond-shape, general-reg, general_or_sp-reg
+from RattleCoreMachine.Ops use Register, word32
+use RattleCoreMachine.Words as W
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.Encode use encode, entry_of, reg_number
+from RattleCoreMachine.Machine use count_bytes
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute, only
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from std.Bool use cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+unfoldable pub Offset : (b : Register) → (offset : ℕ) → (positive negative : T.Reg → ℕ → Inst) → List Inst → List Inst → Type 0
+Offset b offset positive negative far insts =
+    ((offset % 4294967296 < 4096) × (insts ≡ positive (reg b) (offset % 4294967296) ∷ []))
+    ⊎ (((4294967041 ≤ offset % 4294967296) × (4096 ≤ offset % 4294967296)
+          × (insts ≡ negative (reg b) (4294967296 - offset % 4294967296) ∷ []))
+       ⊎ ((4096 ≤ offset % 4294967296) × (offset % 4294967296 < 4294967041)
+          × (insts ≡ X.append (constant_into T.r12 offset) far)))
+
+pub offset-shape :
+    (b : Register) (offset : ℕ) (positive negative : T.Reg → ℕ → Inst) (far insts : List Inst)
+    → insts ≡ with_offset b offset positive negative far → Offset b offset positive negative far insts
+unfolding with_offset Offset
+offset-shape b offset positive negative far insts e =
+    elim (cond-shape (ltb (offset % 4294967296) 4096) (positive (reg b) (offset % 4294967296) ∷ [])
+            (cond (leb 4294967041 (offset % 4294967296))
+               (negative (reg b) (4294967296 - offset % 4294967296) ∷ [])
+               (X.append (constant_into T.r12 offset) far))) [
+      inl near ↦ inl ((ltb-eq-true_iff (offset % 4294967296) 4096).0 near.0, e ∙ near.1)
+    | inr other ↦
+        elim (cond-shape (leb 4294967041 (offset % 4294967296)) (negative (reg b) (4294967296 - offset % 4294967296) ∷ [])
+                (X.append (constant_into T.r12 offset) far)) [
+          inl back ↦
+            inr (inl ((leb-eq-true_iff 4294967041 (offset % 4294967296)).0 back.0, grind (other.0), e ∙ other.1 ∙ back.1))
+        | inr ahead ↦ inr (inr (grind (other.0), grind (ahead.0), e ∙ other.1 ∙ ahead.1)) ] ]
+
+-- `addw` and `subw` take sp as the base, and then may write sp; `add.w d, b, ip` likewise.
+pub base-ok :
+    (d b : Register) → (not (is_sp d) || is_sp b) ≡ true
+    → ((E.general (reg d) && E.general (reg b)) || (E.is_sp (reg b) && E.general_or_sp (reg d))) ≡ true
+unfolding is_sp reg reg_number E.general E.is_sp E.general_or_sp
+base-ok d b h = grind (h)
+
+pub base-ip-ok :
+    (d b : Register) → (not (is_sp d) || is_sp b) ≡ true
+    → ((E.general (reg d) && E.general (reg b) && E.general T.r12)
+       || (E.is_add_or_sub T.add_op && not false && E.is_sp (reg b) && E.general_or_sp (reg d) && E.general T.r12)) ≡ true
+unfolding is_sp reg reg_number E.general E.is_sp E.general_or_sp E.is_add_or_sub
+base-ip-ok d b h = grind (h)
+
+pub exec-addw :
+    (regs : Registers) (bytes : ℕ → ℕ) (d b : Register) (k : ℕ) → (not (is_sp d) || is_sp b) ≡ true
+    → execute (T.addw (reg d) (reg b) k) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (E.wrap (value regs (reg b) + k))) bytes
+unfolding execute
+exec-addw regs bytes d b k h = rw (base-ok d b h) refl
+
+pub exec-subw :
+    (regs : Registers) (bytes : ℕ → ℕ) (d b : Register) (k : ℕ) → (not (is_sp d) || is_sp b) ≡ true
+    → execute (T.subw (reg d) (reg b) k) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (E.wrap (value regs (reg b) + E.inverted k + 1))) bytes
+unfolding execute
+exec-subw regs bytes d b k h = rw (base-ok d b h) refl
+
+pub exec-add-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (d b : Register) → (not (is_sp d) || is_sp b) ≡ true
+    → execute (T.dp_reg T.add_op false (reg d) (reg b) T.r12) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (E.wrap (value regs (reg b) + value regs T.r12))) bytes
+unfolding execute E.data_processing E.add_with_carry E.bit E.wrap value
+exec-add-ip regs bytes d b h = rw (base-ip-ok d b h) (grind)
+
+pub addw-value : (v offset : ℕ) → v < 4294967296 → E.wrap (v + offset % 4294967296) ≡ W.wrap word32 (v + offset)
+unfolding E.wrap W.wrap W.modulus
+addw-value v offset small = omega
+
+pub subw-value :
+    (v offset : ℕ) → v < 4294967296 → 4096 ≤ offset % 4294967296
+    → E.wrap (v + E.inverted (4294967296 - offset % 4294967296) + 1) ≡ W.wrap word32 (v + offset)
+unfolding E.wrap E.inverted W.wrap W.modulus
+subw-value v offset small far = omega
+
+pub load-size : (w : T.Width) (d n : T.Reg) (k : ℕ) → count_bytes (encode (T.load w d n k)) ≡ 4
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.memory_entry
+load-size w d n k = refl
+
+-- ## Loads and stores
+
+pub read-below : (bytes : ℕ → ℕ) (a n : ℕ) → n ≤ 4 → W.read bytes a n < 4294967296
+unfolding W.read
+read-below bytes a zero h = omega
+read-below bytes a (suc zero) h = omega
+read-below bytes a (suc (suc zero)) h = omega
+read-below bytes a (suc (suc (suc zero))) h = omega
+read-below bytes a (suc (suc (suc (suc zero)))) h = omega
+read-below bytes a (suc (suc (suc (suc (suc n))))) h = absurd omega
+
+pub ip-base-ok :
+    (b : Register)
+    → ((E.general T.r12 && E.general (reg b) && E.general T.r12)
+       || (E.is_add_or_sub T.add_op && not false && E.is_sp (reg b) && E.general_or_sp T.r12 && E.general T.r12)) ≡ true
+unfolding is_sp reg reg_number E.general E.is_sp E.general_or_sp E.is_add_or_sub
+ip-base-ok b = grind
+
+pub exec-ip-base :
+    (regs : Registers) (bytes : ℕ → ℕ) (b : Register)
+    → execute (T.dp_reg T.add_op false T.r12 (reg b) T.r12) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) T.r12 (E.wrap (value regs (reg b) + value regs T.r12))) bytes
+unfolding execute E.data_processing E.add_with_carry E.bit E.wrap value
+exec-ip-base regs bytes b = rw (ip-base-ok b) (grind)
+
+unfoldable pub loaded : Registers → (bytes : ℕ → ℕ) → T.Width → (d : Register) → (address : ℕ) → Effect
+loaded regs bytes w d address =
+    record {
+      registers = assign (with_pc regs (regs.pc + 4)) (reg d) (E.read bytes address (E.width_size w));
+      bytes = bytes; reads = E.addresses address (E.width_size w); writes = [] }
+
+unfoldable pub stored : Registers → (bytes : ℕ → ℕ) → T.Width → (s : Register) → (address : ℕ) → Effect
+stored regs bytes w s address =
+    record {
+      registers = with_pc regs (regs.pc + 4);
+      bytes = E.write bytes address (E.width_size w) (value regs (reg s));
+      reads = []; writes = E.addresses address (E.width_size w) }
+
+pub exec-load :
+    (regs : Registers) (bytes : ℕ → ℕ) (w : T.Width) (d b : Register) (k : ℕ) → is_sp d ≡ false
+    → execute (T.load w (reg d) (reg b) k) 4 regs bytes ≡ some (loaded regs bytes w d (E.wrap (value regs (reg b) + k)))
+unfolding execute loaded
+exec-load regs bytes w d b k h = rw (general-reg d h, general_or_sp-reg b) refl
+
+pub exec-load-neg :
+    (regs : Registers) (bytes : ℕ → ℕ) (w : T.Width) (d b : Register) (k : ℕ) → is_sp d ≡ false
+    → execute (T.load_neg w (reg d) (reg b) k) 4 regs bytes
+      ≡ some (loaded regs bytes w d (E.wrap (value regs (reg b) + E.inverted k + 1)))
+unfolding execute loaded
+exec-load-neg regs bytes w d b k h = rw (general-reg d h, general_or_sp-reg b) refl
+
+pub exec-load-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (w : T.Width) (d : Register) → is_sp d ≡ false
+    → execute (T.load w (reg d) T.r12 0) 4 regs bytes ≡ some (loaded regs bytes w d (E.wrap (value regs T.r12 + 0)))
+unfolding execute loaded E.general_or_sp reg_number
+exec-load-ip regs bytes w d h = rw (general-reg d h) refl
+
+pub exec-store :
+    (regs : Registers) (bytes : ℕ → ℕ) (w : T.Width) (s b : Register) (k : ℕ) → is_sp s ≡ false
+    → execute (T.store w (reg s) (reg b) k) 4 regs bytes ≡ some (stored regs bytes w s (E.wrap (value regs (reg b) + k)))
+unfolding execute stored
+exec-store regs bytes w s b k h = rw (general-reg s h, general_or_sp-reg b) refl
+
+pub exec-store-neg :
+    (regs : Registers) (bytes : ℕ → ℕ) (w : T.Width) (s b : Register) (k : ℕ) → is_sp s ≡ false
+    → execute (T.store_neg w (reg s) (reg b) k) 4 regs bytes
+      ≡ some (stored regs bytes w s (E.wrap (value regs (reg b) + E.inverted k + 1)))
+unfolding execute stored
+exec-store-neg regs bytes w s b k h = rw (general-reg s h, general_or_sp-reg b) refl
+
+pub exec-store-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (w : T.Width) (s : Register) → is_sp s ≡ false
+    → execute (T.store w (reg s) T.r12 0) 4 regs bytes ≡ some (stored regs bytes w s (E.wrap (value regs T.r12 + 0)))
+unfolding execute stored E.general_or_sp reg_number
+exec-store-ip regs bytes w s h = rw (general-reg s h) refl
+
+pub wrap-zero : (y : ℕ) → y < 4294967296 → E.wrap (y + 0) ≡ y
+unfolding E.wrap
+wrap-zero y small = omega
+
+pub load-neg-size : (w : T.Width) (d n : T.Reg) (k : ℕ) → count_bytes (encode (T.load_neg w d n k)) ≡ 4
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.memory_entry
+load-neg-size w d n k = refl
+
+pub store-size : (w : T.Width) (d n : T.Reg) (k : ℕ) → count_bytes (encode (T.store w d n k)) ≡ 4
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.memory_entry
+store-size w d n k = refl
+
+pub store-neg-size : (w : T.Width) (d n : T.Reg) (k : ℕ) → count_bytes (encode (T.store_neg w d n k)) ≡ 4
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.memory_entry
+store-neg-size w d n k = refl

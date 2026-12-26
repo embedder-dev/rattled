@@ -1,0 +1,71 @@
+-- Q3 of the executor design for N tasks: a queued task is taken by one of the next N calls of `next`,
+-- whatever the wakes between them queue, so it waits for at most N - 1 polls of other tasks.
+from RattleGenerated.Prelude use ThisTarget
+mod Fair ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.executor.crate.proofs.Ready use gap-inj, gap-lt, gap-past, past-lt, slot-gap
+from Rattle.executor.specs use FirstFrom, Next, gap, past, slot
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_or, get_or-set-ne, set
+from std.Bool use Bool, false, true, false≢true
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- One call of `next` either takes the queued task `j`, or leaves it queued and the cursor nearer to it.
+pub nears : (n cursor moved j : ℕ) (old new : List Bool) (result : Option ℕ)
+    → cursor < n → j < n → get_or old j false ≡ true
+    → Next n old new result → FirstFrom n cursor old moved result
+    → (result ≡ Some j) ⊎ ((get_or new j false ≡ true) × (gap n moved j < gap n cursor j))
+nears n cursor moved j old new None c_lt j_lt queued next first =
+    absurd (false≢true (sym (next.0 j j_lt) ∙ queued))
+nears n cursor moved j old new (Some t) c_lt j_lt queued next first =
+    elim (ℕ_discrete t j) [
+      yes same ↦ inl (ap Some same)
+    | no other ↦
+        let still = ap (λ l. get_or l j false) next.2 ∙ get_or-set-ne old t j false false other ∙ queued in
+        let apart : gap n cursor t ≢ gap n cursor j = λ e. other (gap-inj n cursor t j c_lt next.0 j_lt e) in
+        let order : gap n cursor t < gap n cursor j =
+            elim (dec_lt (gap n cursor j) (gap n cursor t)) [
+              yes before ↦
+                let empty = ap (λ i. get_or old i false) (sym (slot-gap n cursor j c_lt j_lt))
+                  ∙ first.0 (gap n cursor j) before in
+                absurd (false≢true (sym empty ∙ queued))
+            | no not_before ↦ omega
+            ] in
+        inr (still, rw first.1 (gap-past n cursor t j c_lt next.0 j_lt order))
+    ]
+
+-- The cursor stays below n.
+pub stays : (n cursor moved : ℕ) (old new : List Bool) (result : Option ℕ)
+    → cursor < n → Next n old new result → FirstFrom n cursor old moved result → moved < n
+stays n cursor moved old new None c_lt next first = omega (first, c_lt)
+stays n cursor moved old new (Some t) c_lt next first = omega (first.1, past-lt n t next.0)
+
+-- A run of calls of `next`: call `i` starts from `cursor i` and the flags `before i`, gives `result i`,
+-- and leaves `after i`. Between two calls, wakes may queue tasks, but never take `j` off. If `j` is
+-- queued before call `s` and is `gap` places past the cursor, one of the next `gap + 1` calls takes it.
+mod _ (n j : ℕ) (cursor : ℕ → ℕ) (before after : ℕ → List Bool) (result : ℕ → Option ℕ)
+    (takes : (i : ℕ) → Next n (before i) (after i) (result i))
+    (looks : (i : ℕ) → FirstFrom n (cursor i) (before i) (cursor (suc i)) (result i))
+    (keeps : (i : ℕ) → get_or (after i) j false ≡ true → get_or (before (suc i)) j false ≡ true) where
+
+  pub taken_within : (fuel s : ℕ) → j < n → cursor s < n → get_or (before s) j false ≡ true
+      → gap n (cursor s) j < fuel
+      → (i : ℕ) × (s ≤ i) × (i < s + fuel) × (result i ≡ Some j)
+  taken_within zero s j_lt c_lt queued near = absurd omega
+  taken_within (suc fuel) s j_lt c_lt queued near =
+      elim (nears n (cursor s) (cursor (suc s)) j (before s) (after s) (result s) c_lt j_lt queued (takes s) (looks s)) [
+        inl now ↦ (s, omega, omega, now)
+      | inr later ↦
+          let next_lt = stays n (cursor s) (cursor (suc s)) (before s) (after s) (result s) c_lt (takes s) (looks s) in
+          let found = taken_within fuel (suc s) j_lt next_lt (keeps s later.0) (omega (later.1, near)) in
+          (found.0, omega (found.1), omega (found.2), found.3)
+      ]
+
+  -- Q3: a task queued before call `s` is taken by one of calls `s` to `s + n - 1`.
+  pub served_within_n : (s : ℕ) → j < n → cursor s < n → get_or (before s) j false ≡ true
+      → (i : ℕ) × (s ≤ i) × (i < s + n) × (result i ≡ Some j)
+  served_within_n s j_lt c_lt queued = taken_within n s j_lt c_lt queued (gap-lt n (cursor s) j c_lt j_lt)

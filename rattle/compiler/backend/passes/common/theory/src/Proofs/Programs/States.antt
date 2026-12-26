@@ -3,7 +3,7 @@
 
 -- The relation between the target's state and the source's, with what each has used.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use status_for
 from RattleBehavior.Budget use RuntimeConfig, Usage
 from RattleDenotation.Operations use Invocation
@@ -11,7 +11,7 @@ from RattleDenotation.Platform use Event
 from RattleInstances.Program use Program, bare, own_tree
 from RattleLanguage.Proofs.Options use index_in_bounds
 from RattleLanguage.Syntax use AbortKind
-from RattleMachine.History use History
+from RattleMachine.History use History, View, learn
 from RattleMachine.Machine use Outcome, State, aborted, halted, is_asleep, running
 from RattleMachine.Thread use Thread, new_thread
 from RattleMachine.World use World
@@ -33,12 +33,14 @@ from RattleMirOptimizer.Proofs.Programs.Leading use Rests, SameNode
 from RattleMirOptimizer.Proofs.Programs.Moods use Decides
 from RattleMirOptimizer.Proofs.Programs.Private use AreHeld, catches_up, with_both
 from RattleMirOptimizer.Proofs.Programs.Quiet use
-    Later, NeverFaults, Quiet, other_entry, own_entry, quiet_trans, safe_after_quiet, still
+    Alone, HasAccesses, IsSafeAlone, Later, NeverFaults, Quiet, not_yet, other_entry, own_entry,
+    quiet_trans, safe_after_quiet, safe_alone, still
 from RattleMirOptimizer.Proofs.Programs.Threads use
     Apart, Settled, Tracks, inside_call, tracks_itself
-from RattleMirOptimizer.Proofs.Programs.Unseen use IsRecalled, still_recalled
+from RattleMirOptimizer.Proofs.Programs.Unseen use
+    IsOld, IsRecalled, learns_aside, puts_aside, recalls_nothing, still_recalled
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length, set
+from native.List use get_elem?, length, set, take
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -53,20 +55,22 @@ abbrev pub with_secrets : (ℕ → Secrets) → (me : ℕ) → Secrets → ℕ �
 with_secrets secrets me new id = cond (eqb id me) new (secrets id)
 
 -- The source's memory and history, against the target's memory and each thread's secrets.
-pub record Shadow (known : Known) (secrets : ℕ → Secrets) (target source : Memory) (k : History)
-    : Type 0 where
+pub record Shadow (aside : View) (known : Known) (secrets : ℕ → Secrets) (target source : Memory)
+    (k : History) : Type 0 where
   pub same : SameButPrivate known target source
   pub tidy : Tidy known k
   pub within : (id : ℕ) → IsWithin (secrets id).known known
   pub held : (id : ℕ) → AreHeld known target source (secrets id)
   pub apart : (a b : ℕ) → ¬ (a ≡ b) → Apart (secrets a).own (secrets b).own
-  pub recalled : (id : ℕ) → IsRecalled id known (secrets id).known.stored source k
+  pub recalled : (id : ℕ) → IsRecalled aside id known (secrets id).known.stored source k
+  pub is_old : IsOld aside (length k.accesses)
 
 -- One thread's secrets have changed.
 pub shadow_after :
-    {known more : Known} {secrets : ℕ → Secrets} {target source target' source' : Memory}
-    {k k' : History} (me : ℕ) (new : Secrets)
-    → Shadow known secrets target source k
+    {aside : View} {known more : Known} {secrets : ℕ → Secrets}
+    {target source target' source' : Memory} {k k' : History} (me : ℕ) (new : Secrets)
+    → Shadow aside known secrets target source k
+    → length k.accesses ≤ length k'.accesses
     → SameButPrivate more target' source'
     → Tidy more k'
     → IsWithin known more
@@ -74,11 +78,11 @@ pub shadow_after :
     → ((id : ℕ)
         → ¬ (id ≡ me)
         → AreHeld more target' source' (secrets id) × Apart new.own (secrets id).own)
-    → IsRecalled me more new.known.stored source' k'
-    → ((id : ℕ) → ¬ (id ≡ me) → IsRecalled id more (secrets id).known.stored source' k')
-    → Shadow more (with_secrets secrets me new) target' source' k'
-shadow_after {more} {secrets} {target'} {source'} {k'} me new it same tidy within mine others
-      recalls recall =
+    → IsRecalled aside me more new.known.stored source' k'
+    → ((id : ℕ) → ¬ (id ≡ me) → IsRecalled aside id more (secrets id).known.stored source' k')
+    → Shadow aside more (with_secrets secrets me new) target' source' k'
+shadow_after {aside} {more} {secrets} {target'} {source'} {k'} me new it longer same tidy within
+      mine others recalls recall =
     record {
       same = same;
       tidy = tidy;
@@ -96,9 +100,11 @@ shadow_after {more} {secrets} {target'} {source'} {k'} me new it same tidy withi
               by_id b (λ (y : Secrets). Apart (secrets a).own y.own)
                 (λ _ id x y p q. (others a other).1 id y x q p) λ _. it.apart a b differs;
       recalled = λ id.
-          by_id id (λ (x : Secrets). IsRecalled id more x.known.stored source' k')
-            (λ is. subst (λ x. IsRecalled x more new.known.stored source' k') (sym is) recalls)
+          by_id id (λ (x : Secrets). IsRecalled aside id more x.known.stored source' k')
+            (λ is.
+              subst (λ x. IsRecalled aside x more new.known.stored source' k') (sym is) recalls)
             (recall id);
+      is_old = λ j late. it.is_old j (omega only (longer, late));
     }
   where
     by_id : (id : ℕ) (Q : Secrets → Type 0)
@@ -109,6 +115,47 @@ shadow_after {more} {secrets} {target'} {source'} {k'} me new it same tidy withi
       | inl is ↦ subst Q (own_entry id me new (secrets id) is) (first is)
       | inr differs ↦ subst Q (other_entry id me new (secrets id) differs) (second differs)
     ]
+
+-- Thread `me` recalls nothing, so what it has seen may be put aside.
+pub shadow_beside :
+    {aside : View} {known : Known} {secrets : ℕ → Secrets} {target source : Memory} {k : History}
+    (me : ℕ) (new : View)
+    → Shadow aside known secrets target source k
+    → (secrets me).known.stored ≡ none
+    → ((j : ℕ) → length k.accesses ≤ j → k.views me j ≡ false)
+    → ((j : ℕ) → aside j ≡ false → k.views me j ≡ false → new j ≡ false)
+    → Shadow new known secrets target source k
+shadow_beside {known} {secrets} {source} {k} me new it forgets bounded lacks = record {
+  same = it.same;
+  tidy = it.tidy;
+  within = it.within;
+  held = it.held;
+  apart = it.apart;
+  recalled = λ id. elim (same_or_not id me) [
+    | inl is ↦
+        subst (λ stored. IsRecalled new id known stored source k)
+          (sym (ap (λ other. (secrets other).known.stored) is ∙ forgets))
+          (recalls_nothing new id known source k)
+    | inr differs ↦ puts_aside new known lacks (λ same. differs (sym same)) (it.recalled id)
+  ];
+  is_old = λ j late. lacks j (it.is_old j late) (bounded j late);
+}
+
+pub shadow_learns :
+    {aside : View} {known : Known} {secrets : ℕ → Secrets} {target source : Memory} {k : History}
+    (me : ℕ) (view : View)
+    → Shadow aside known secrets target source k
+    → ((j : ℕ) → aside j ≡ false → view j ≡ false)
+    → Shadow aside known secrets target source (learn me view k)
+shadow_learns {known} me view it lacks = record {
+  same = it.same;
+  tidy = record { are_known = it.tidy.are_known; not_private = it.tidy.not_private };
+  within = it.within;
+  held = it.held;
+  apart = it.apart;
+  recalled = λ id. learns_aside me view known lacks (it.recalled id);
+  is_old = it.is_old;
+}
 
 mod _ (setting : ProgramSetting) (Excused : Type 0) (target : Program) where
   -- A source thread has caught up, unless `Behind` excuses it.
@@ -127,20 +174,47 @@ mod _ (setting : ProgramSetting) (Excused : Type 0) (target : Program) where
         → Settled setting Excused target (secrets id) t s ⊎ (Rests Excused t s × Unit {1})
     pub uses_less : UsesLess ut us
 
-  pub data Similar (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage)
+  pub data Beside (aside : View) (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage)
       : State → State → Type 1 where
     both_running :
         (ts ss : List Thread) (w : World) (m : Memory) (k : History) (known : Known)
         (secrets : ℕ → Secrets)
         → Matched secrets (Behind w) (is_asleep w) ts ss ut us
         → Agree e 0 w.history k
-        → Shadow known secrets w.memory m k
-        → Similar Behind e ut us (running ts w) (running ss (with_both w m k))
+        → Shadow aside known secrets w.memory m k
+        → Beside aside Behind e ut us (running ts w) (running ss (with_both w m k))
     both_halted : (outcome : Outcome) (trace : List Event)
-        → Similar Behind e ut us (halted outcome trace) (halted outcome trace)
+        → Beside aside Behind e ut us (halted outcome trace) (halted outcome trace)
     both_ran_out : (kind other : AbortKind) (trace : List Event)
         → status_for kind ≡ status_for other
-        → Similar Behind e ut us (halted (aborted kind) trace) (halted (aborted other) trace)
+        → Beside aside Behind e ut us (halted (aborted kind) trace) (halted (aborted other) trace)
+
+found_in_take : {A : Type 0} (count : ℕ) (list : List A) (i : ℕ) (a : A)
+    → get_elem? (take count list) i ≡ some a
+    → get_elem? list i ≡ some a
+found_in_take zero _ _ a never = absurd (none-ne-some a never)
+found_in_take (suc _) [] _ _ p = p
+found_in_take (suc _) (_ ∷ _) zero _ p = p
+found_in_take (suc count) (_ ∷ rest) (suc i) a p = found_in_take count rest i a p
+
+takes_as_many : {A B : Type 0} (count : ℕ) (a : List A) (b : List B)
+    → length a ≡ length b
+    → length (take count a) ≡ length (take count b)
+takes_as_many zero _ _ _ = refl
+takes_as_many (suc _) [] [] _ = refl
+takes_as_many (suc count) (_ ∷ a) (_ ∷ b) same = ap suc (takes_as_many count a b (omega only same))
+takes_as_many (suc _) [] (_ ∷ _) never = absurd (omega only never)
+takes_as_many (suc _) (_ ∷ _) [] never = absurd (omega only never)
+
+-- Nothing has been put aside.
+abbrev pub Similar :
+    ProgramSetting
+    → Type 0
+    → Program
+    → (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage) → State
+    → State
+    → Type 1
+Similar setting Excused target = Beside setting Excused target λ _. false
 
 mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} {ut us : Usage} where
   pub all_excused :
@@ -157,9 +231,9 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} {ut us : 
     uses_less = it.uses_less;
   }
 
-  pub excuse_all : {e : ℕ → ℕ} {a b : State}
-      → Similar setting Excused target IsAsleep e ut us a b
-      → Similar setting Excused target Anyone e ut us a b
+  pub excuse_all : {aside : View} {Behind : World → ℕ → Type 0} {e : ℕ → ℕ} {a b : State}
+      → Beside setting Excused target aside Behind e ut us a b
+      → Beside setting Excused target aside Anyone e ut us a b
   excuse_all (both_running ts ss w m k known secrets matched agree shadow) =
       both_running ts ss w m k known secrets (all_excused matched) agree shadow
   excuse_all (both_halted outcome trace) = both_halted outcome trace
@@ -174,6 +248,58 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} {ut us : 
     same_count = it.same_count;
     paired = it.paired;
     rested = λ id t s p q sleeps. it.rested id t s p q (fewer id sleeps);
+    uses_less = it.uses_less;
+  }
+
+  -- One settled thread may have other secrets.
+  pub changes_secrets :
+      {secrets : ℕ → Secrets} {Behind : ℕ → Type 0} {asleep : ℕ → Bool} {ts ss : List Thread}
+      (me : ℕ) (new : Secrets)
+      → ((t s : Thread)
+          → get_elem? ts me ≡ some t
+          → get_elem? ss me ≡ some s
+          → Settled setting Excused target new t s)
+      → Matched setting Excused target secrets Behind asleep ts ss ut us
+      → Matched setting Excused target (with_secrets secrets me new) Behind asleep ts ss ut us
+  changes_secrets {secrets} {Behind} {ts} {ss} me new settled it =
+      let mine =
+        λ (id : ℕ) (t s : Thread) (p : get_elem? ts id ≡ some t) (q : get_elem? ss id ≡ some s)
+            (same : id ≡ me).
+          subst (λ all. Settled setting Excused target all t s)
+            (own_entry id me new (secrets id) same)
+            (settled t s (ap (get_elem? ts) (sym same) ∙ p) (ap (get_elem? ss) (sym same) ∙ q)) in
+      record {
+        same_count = it.same_count;
+        paired = λ id t s p q. elim (same_or_not id me) [
+          | inl same ↦ inl (mine id t s p q same)
+          | inr differs ↦
+              subst
+                (λ all.
+                  Settled setting Excused target all t s
+                  ⊎ (Behind id × Tracks setting Excused all t s))
+                (other_entry id me new (secrets id) differs) (it.paired id t s p q)
+        ];
+        rested = λ id t s p q sleeps. elim (same_or_not id me) [
+          | inl same ↦ inl (mine id t s p q same)
+          | inr differs ↦
+              subst (λ all. Settled setting Excused target all t s ⊎ (Rests Excused t s × Unit {1}))
+                (other_entry id me new (secrets id) differs) (it.rested id t s p q sleeps)
+        ];
+        uses_less = it.uses_less;
+      }
+
+  -- The first threads alone are matched too.
+  pub first_matched :
+      {secrets : ℕ → Secrets} {Behind : ℕ → Type 0} {asleep : ℕ → Bool} {ts ss : List Thread}
+      (count : ℕ)
+      → Matched setting Excused target secrets Behind asleep ts ss ut us
+      → Matched setting Excused target secrets Behind asleep (take count ts) (take count ss) ut us
+  first_matched {ts} {ss} count it = record {
+    same_count = takes_as_many count ts ss it.same_count;
+    paired = λ id t s p q.
+        it.paired id t s (found_in_take count ts id t p) (found_in_take count ss id s q);
+    rested = λ id t s p q sleeps.
+        it.rested id t s (found_in_take count ts id t p) (found_in_take count ss id s q) sleeps;
     uses_less = it.uses_less;
   }
 
@@ -234,26 +360,44 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} {ut us : 
         uses_less = it.uses_less;
       }
 
+-- What a thread has seen, while the program runs.
+abbrev pub seen_by : State → ℕ → View
+seen_by (running _ w) id = w.history.views id
+seen_by (halted _ _) _ = λ _. false
+
 mod _ (setting : ProgramSetting) (Excused : Type 0) (target : Program)
     (config : RuntimeConfig) where
   -- The source goes on quietly.
-  pub record Reaches (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage) (a b : State)
-      : Type 1 where
+  pub record Reaching (aside : View) (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage)
+      (a b : State) : Type 1 where
     pub state : State
     pub used : Usage
     pub steps : Quiet setting.source config b us state used
     pub numbering : ℕ → ℕ
     pub later : Later e numbering
-    pub similar : Similar setting Excused target Behind numbering ut used a state
+    pub similar : Beside setting Excused target aside Behind numbering ut used a state
+
+  abbrev pub Reaches :
+      (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage) → State → State → Type 1
+  Reaches = Reaching λ _. false
+
+  -- Only thread `me` steps, and the accesses that the source has made keep their numbers.
+  pub record Settles (aside : View) (Behind : World → ℕ → Type 0) (e : ℕ → ℕ) (ut us : Usage)
+      (me : ℕ) (a b : State) : Type 1 where
+    pub reached : Reaching aside Behind e ut us a b
+    pub alone : Alone setting.source me b reached.state
+    pub keeps : (count : ℕ)
+        → HasAccesses count b
+        → HasAccesses count reached.state × ((i : ℕ) → e i < count → reached.numbering i ≡ e i)
 
 mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} (config : RuntimeConfig)
     (is_tame : IsTame setting.source.foreign)
     (confined : CallsAreConfined (own_tree setting.source))
     (hides : ProgramHides (for_calls setting) (bare target))
     (decides : Decides setting Excused target) where
-  already : (Behind : World → ℕ → Type 0) {e : ℕ → ℕ} {ut us : Usage} {a b : State}
-      → Similar setting Excused target Behind e ut us a b
-      → Reaches setting Excused target config Behind e ut us a b
+  already : {aside : View} (Behind : World → ℕ → Type 0) {e : ℕ → ℕ} {ut us : Usage} {a b : State}
+      → Beside setting Excused target aside Behind e ut us a b
+      → Reaching setting Excused target config aside Behind e ut us a b
   already _ {e} {us} {b} similar = record {
     state = b;
     used = us;
@@ -263,24 +407,38 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} (config :
     similar = similar;
   }
 
+  stays :
+      {aside : View} (me : ℕ) (Behind : World → ℕ → Type 0) {e : ℕ → ℕ} {ut us : Usage}
+      {a b : State}
+      → Beside setting Excused target aside Behind e ut us a b
+      → Settles setting Excused target config aside Behind e ut us me a b
+  unfolding already
+  stays _ Behind {b} similar = record {
+    reached = already Behind similar;
+    alone = not_yet b;
+    keeps = λ _ has. (has, λ _ _. refl);
+  }
+
   -- Afterwards thread `me` needs no excuse, unless it is asleep.
-  settle_one :
-      (me : ℕ) (Before After : World → ℕ → Type 0) {e : ℕ → ℕ} {ut us : Usage} {a b : State}
+  pub settle_one :
+      {aside : View} (me : ℕ) (Before After : World → ℕ → Type 0) {e : ℕ → ℕ} {ut us : Usage}
+      {a b : State}
       → ((w : World) (id : ℕ) → ¬ (id ≡ me) → Before w id → After w id)
       → ((w : World) → is_asleep w me ≡ true → After w me)
-      → Similar setting Excused target Before e ut us a b
-      → NeverFaults setting.begins setting.source b
-      → Reaches setting Excused target config After e ut us a b
-  settle_one _ _ After _ _ (both_halted outcome trace) _ = already After (both_halted outcome trace)
-  settle_one _ _ After _ _ (both_ran_out kind other trace same) _ =
-      already After (both_ran_out kind other trace same)
-  settle_one me _ After {e} {ut} {us} kept excused
+      → Beside setting Excused target aside Before e ut us a b
+      → IsSafeAlone setting.begins setting.source me b
+      → Settles setting Excused target config aside After e ut us me a b
+  settle_one me _ After _ _ (both_halted outcome trace) _ =
+      stays me After (both_halted outcome trace)
+  settle_one me _ After _ _ (both_ran_out kind other trace same) _ =
+      stays me After (both_ran_out kind other trace same)
+  settle_one {aside} me _ After {e} {ut} {us} kept excused
         (both_running ts ss w m k known secrets matched agree shadow) safe =
       by_test _ refl
     where
       Goal : Type 1
       Goal =
-          Reaches setting Excused target config After e ut us (running ts w)
+          Settles setting Excused target config aside After e ut us me (running ts w)
             (running ss (with_both w m k))
 
       unless_behind :
@@ -289,7 +447,7 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} (config :
             → get_elem? ss me ≡ some s
             → Settled setting Excused target (secrets me) t s ⊎ After w me)
           → Goal
-      unless_behind own = already After (
+      unless_behind own = stays me After (
           both_running ts ss w m k known secrets
             (record {
               same_count = matched.same_count;
@@ -322,7 +480,7 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} (config :
           → Goal
       by_moving t _ has_t has_s awake it =
           let caught =
-            (catches_up setting.source config (λ all. Settled setting Excused target all t) me
+            (catches_up setting.source config (λ all. Settled setting Excused target all t) me aside
               (leads_on setting Excused target is_tame confined hides decides it) known w.memory ss
               (with_both w m k) us
               (record {
@@ -340,73 +498,79 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} (config :
                 (p : (secrets id).own b ≡ some held).
               no_entry ((secrets me).own b)
                 λ other q. shadow.apart id me differs b held other p q in
-          let (e', later, agreed) = caught.adds.keeps e w.history agree in
+          let (e', later, agreed, fixed) = caught.adds.keeps e w.history agree in
           record {
-            state = _;
-            used = caught.used;
-            steps = caught.steps;
-            numbering = e';
-            later = later;
-            similar =
-                both_running ts (set ss me caught.thread) w caught.memory caught.history known
-                  (with_secrets secrets me caught.secrets)
-                  (record {
-                    same_count = matched.same_count ∙ sym (set_keeps_length ss me caught.thread);
-                    paired = λ id t' s' p q. elim (found_in_set ss me id caught.thread s' q) [
-                      | inl (same, is) ↦
-                          let also =
-                            some-injective t t' (sym has_t ∙ ap (get_elem? ts) (sym same) ∙ p) in
-                          inl (
-                            coe 0 1
-                              (i.
-                                Settled setting Excused target
-                                  (own_entry id me caught.secrets (secrets id) same i) (also i)
-                                  (is i))
-                              caught.holds)
-                      | inr (differs, r) ↦ elim (matched.paired id t' s' p r) [
-                        | inl settled ↦ inl (
-                            coe 0 1
-                              (i. Settled setting Excused target (kept_secrets id differs i) t' s')
-                              settled)
-                        | inr (excuse, behind) ↦ inr (kept w id differs excuse,
-                            coe 0 1 (i. Tracks setting Excused (kept_secrets id differs i) t' s')
-                              behind)
-                      ]
-                    ];
-                    rested = λ id t' s' p q sleeps.
-                        elim (found_in_set ss me id caught.thread s' q) [
-                          | inl (same, _) ↦
-                              absurd (false≢true (sym awake ∙ ap (is_asleep w) (sym same) ∙ sleeps))
-                          | inr (differs, r) ↦ elim (matched.rested id t' s' p r sleeps) [
-                            | inl settled ↦ inl (
-                                coe 0 1
-                                  (i.
-                                    Settled setting Excused target (kept_secrets id differs i) t'
-                                      s')
-                                  settled)
-                            | inr rests ↦ inr rests
-                          ]
-                        ];
-                    uses_less = record {
-                      asked = λ resource.
-                          omega only
-                            (matched.uses_less.asked resource, caught.grows.asked resource);
-                    };
-                  })
-                  agreed
-                  (shadow_after me caught.secrets shadow caught.guards.same caught.guards.tidy
-                    (λ _ p. p) (caught.guards.within, caught.guards.held)
-                    (λ id differs.
-                      (λ b held p. ((shadow.held id b held p).0,
-                          caught.spares b held.source (not_mine id differs b held p)
-                            (shadow.held id b held p).1,
-                          (shadow.held id b held p).2),
-                        λ b x y p q.
-                          none-ne-some x (sym (caught.no_new b (not_mine id differs b y q)) ∙ p)))
-                    caught.guards.recalled
-                    λ id differs.
-                      still_recalled known known (λ _ p. p) caught.spares_stores differs
-                        (shadow.recalled id));
+            reached = record {
+              state = _;
+              used = caught.used;
+              steps = caught.steps;
+              numbering = e';
+              later = later;
+              similar =
+                  both_running ts (set ss me caught.thread) w caught.memory caught.history known
+                    (with_secrets secrets me caught.secrets)
+                    (record {
+                      same_count = matched.same_count ∙ sym (set_keeps_length ss me caught.thread);
+                      paired = λ id t' s' p q. elim (found_in_set ss me id caught.thread s' q) [
+                        | inl (same, is) ↦
+                            let also =
+                              some-injective t t' (sym has_t ∙ ap (get_elem? ts) (sym same) ∙ p) in
+                            inl (
+                              coe 0 1
+                                (i.
+                                  Settled setting Excused target
+                                    (own_entry id me caught.secrets (secrets id) same i) (also i)
+                                    (is i))
+                                caught.holds)
+                        | inr (differs, r) ↦ elim (matched.paired id t' s' p r) [
+                          | inl settled ↦ inl (
+                              coe 0 1
+                                (i.
+                                  Settled setting Excused target (kept_secrets id differs i) t' s')
+                                settled)
+                          | inr (excuse, behind) ↦ inr (kept w id differs excuse,
+                              coe 0 1 (i. Tracks setting Excused (kept_secrets id differs i) t' s')
+                                behind)
+                        ]
+                      ];
+                      rested = λ id t' s' p q sleeps.
+                          elim (found_in_set ss me id caught.thread s' q) [
+                            | inl (same, _) ↦ absurd (false≢true
+                                  (sym awake ∙ ap (is_asleep w) (sym same) ∙ sleeps))
+                            | inr (differs, r) ↦ elim (matched.rested id t' s' p r sleeps) [
+                              | inl settled ↦ inl (
+                                  coe 0 1
+                                    (i.
+                                      Settled setting Excused target (kept_secrets id differs i) t'
+                                        s')
+                                    settled)
+                              | inr rests ↦ inr rests
+                            ]
+                          ];
+                      uses_less = record {
+                        asked = λ resource.
+                            omega only
+                              (matched.uses_less.asked resource, caught.grows.asked resource);
+                      };
+                    })
+                    agreed
+                    (shadow_after me caught.secrets shadow caught.adds.longer caught.guards.same
+                      caught.guards.tidy (λ _ p. p) (caught.guards.within, caught.guards.held)
+                      (λ id differs.
+                        (λ b held p. ((shadow.held id b held p).0,
+                            caught.spares b held.source (not_mine id differs b held p)
+                              (shadow.held id b held p).1,
+                            (shadow.held id b held p).2),
+                          λ b x y p q.
+                            none-ne-some x (sym (caught.no_new b (not_mine id differs b y q)) ∙ p)))
+                      caught.guards.recalled
+                      λ id differs.
+                        still_recalled aside known known (λ _ p. p) caught.spares_stores differs
+                          (shadow.recalled id));
+            };
+            alone = caught.alone;
+            keeps = λ count has. (omega only (has, caught.adds.longer),
+                λ i early. fixed i (omega only (has, early)));
           }
 
       by_test : (can_move : Bool) → (ltb me (length ts) && not (is_asleep w me)) ≡ can_move → Goal
@@ -431,15 +595,15 @@ mod _ {setting : ProgramSetting} {Excused : Type 0} {target : Program} (config :
       → NeverFaults setting.begins setting.source b
       → Reaches setting Excused target config (λ w id. id ≤ count → IsAsleep w id) e ut us a b
   settle_first zero similar safe =
-      settle_one 0 Anyone _ (λ _ _ differs _ p. absurd (differs (omega only p))) (λ _ p _. p)
-        similar safe
+      (settle_one 0 Anyone _ (λ _ _ differs _ p. absurd (differs (omega only p))) (λ _ p _. p)
+        similar (safe_alone safe)).reached
   settle_first (suc count) similar safe =
       let first = settle_first count similar safe in
       let second =
-        settle_one (suc count) (λ w id. id ≤ count → IsAsleep w id)
+        (settle_one (suc count) (λ w id. id ≤ count → IsAsleep w id)
           (λ w id. id ≤ suc count → IsAsleep w id)
           (λ _ _ differs h p. h (grind_qf only (differs, p))) (λ _ p _. p) first.similar
-          (safe_after_quiet first.steps safe) in
+          (safe_alone (safe_after_quiet first.steps safe))).reached in
       record {
         state = second.state;
         used = second.used;

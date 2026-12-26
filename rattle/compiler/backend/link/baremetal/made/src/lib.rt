@@ -1,0 +1,217 @@
+//! The image of a program whose code is in flash, from its items: the core's driver compiles them,
+//! `.text` is laid out with the settings and the statics' places that the build settled on, the
+//! interrupt handlers' veneers and the hook follow the code, and `lay_out` places the parts.
+//! The settings are checked against the image, so that what the start code names is where the
+//! image has it.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.link_baremetal_made.specs.Assembles use Assembles, TargetsKnown, PlacesFit, StartAscends, is_known_target, is_pointable };
+ghost { from Rattle.cm_program_thumb.specs use entry_at };
+ghost { from native.List use length };
+ghost { from std.Bool use true };
+
+mod lines;
+pub mod veneer;
+
+pub use crate::lines::{Line, MASK_CALL, PER_LINE};
+
+use crate::lines::{place, spare, vectors, veneers};
+use base::ItemId;
+use cm_backend::Word;
+use cm_backend::listing::Op;
+use cm_backend::Compiled;
+use cm_program::stack::{index_of, Entry};
+use cm_program::{compile_program, Item, Program};
+use cm_program_thumb::ops::{entry_address, StaticPlace};
+use cm_program_thumb::text::{address_of, lay_text, Text};
+use link_baremetal::{lay_out, Chip, Image, Parts};
+use link_baremetal_start::{Settings, PANIC};
+
+/// The hook, until programs name one: `wfi` and a branch back to it, after all the code.
+pub const HOOK: [u8; 4] = [0x30, 0xbf, 0xfd, 0xe7];
+
+/// The program's code, its `.text`, the lines that have a handler, the stack that `main` leaves for
+/// them and for the start code, the image, and where the hook is.
+#[derive(Drop)]
+pub struct Assembled {
+    pub program: Program,
+    pub text: Text,
+    pub lines: Vec<Line>,
+    pub spare: u64,
+    pub image: Image,
+    pub hook: u64,
+}
+
+/// The statics' parts of the image, as the build placed them.
+#[derive(Drop)]
+pub struct Statics {
+    pub places: Vec<StaticPlace>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub bss: u32,
+}
+
+/// Whether each call in the functions' listings names a function that `entries` lists, and each
+/// pointer that they make to a function is an address that a call can go to.
+fn targets_known(functions: &[Compiled], entries: &[Entry], starts: &[u64]) -> bool
+    ensures { result ≡ true → TargetsKnown functions.now entries.now starts.now }
+{
+    let mut i = 0;
+    while i < functions.len() {
+        let ops = functions[i].listing.ops();
+        let mut k = 0;
+        while k < ops.len() {
+            if !known_target(&ops[k], entries, starts) {
+                return false;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn known_target(op: &Op, entries: &[Entry], starts: &[u64]) -> bool
+    ensures { result ≡ is_known_target entries.now starts.now op.now }
+{
+    match op {
+        Op::Call(callee, _) => index_of(entries, callee.to_bits()).is_some(),
+        Op::FunctionAddress(_, id) => pointable(entry_address(id.to_bits(), entries, starts)),
+        _ => true,
+    }
+}
+
+/// Whether a pointer can hold a function's start: it is even, below 2^32 and not 0.
+fn pointable(start: u64) -> bool
+    ensures { result ≡ is_pointable start }
+{
+    0 < start && start % 2 == 0 && start < 4294967296
+}
+
+/// Whether each static's place is an address below 2^32.
+fn places_fit(places: &[StaticPlace]) -> bool
+    ensures { result ≡ true → PlacesFit places.now }
+{
+    let mut j = 0;
+    while j < places.len() {
+        if places[j].address >= 4294967296 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether the start code's ops are at ascending addresses.
+fn ascends(at: &[u64]) -> bool
+    ensures { result ≡ true → StartAscends at.now }
+{
+    let mut k = 0;
+    while k < 30 {
+        if k + 1 >= at.len() || at[k + 1] <= at[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether `settings` are what the start code needs for `text` as `image` places it.
+fn agrees(settings: &Settings, text: &Text, image: &Image, program: &Program, main: ItemId, hook: u64) -> bool
+    ensures {
+        result ≡ true
+        → (settings.now.stack_top ≡ image.now.stack_top)
+          × (settings.now.load ≡ image.now.load)
+          × (settings.now.data_start ≡ image.now.«data»)
+          × (settings.now.data_end ≡ image.now.«data» + length image.now.parts.«data»)
+          × (settings.now.bss ≡ image.now.bss)
+          × (settings.now.bss_end ≡ image.now.bss + image.now.parts.bss)
+          × (settings.now.main ≡ entry_at program.now.entries text.now.program.starts main)
+          × (settings.now.hook ≡ hook)
+          × (settings.now.mask ≡ text.now.code)
+    }
+{
+    settings.stack_top == image.stack_top as u64
+        && settings.load == image.load as u64
+        && settings.data_start == image.data as u64
+        && settings.data_end == image.data as u64 + image.parts.data.len() as u64
+        && settings.bss == image.bss as u64
+        && settings.bss_end == image.bss as u64 + image.parts.bss as u64
+        && settings.main == address_of(text, &program.entries, main.to_bits())
+        && settings.hook == hook
+        && settings.mask == text.code
+}
+
+/// The image for `items`, whose first is `main`'s, for `chip`, with at most `stack` bytes for the
+/// stack, the start code's `settings` and the statics where `statics` has them. `handlers` has each
+/// interrupt line that has a handler, with the handler. The stack gets what `main` needs, what every
+/// handler takes, and 8 bytes more, for the start code's call of `mask_interrupts` after a panic.
+/// `None` if the driver or the stack check refuses the program, a call or a function pointer names
+/// a function that isn't listed, a static's place is past 2^32, the start code's ops don't ascend,
+/// an op has no expansion where it goes, a line can't have its handler (`place`), the parts don't
+/// fit, or the settings aren't the image's.
+pub fn assemble<level l>(
+    word: Word,
+    items: &[Item<'_>],
+    main: ItemId,
+    handlers: &[(u32, ItemId)],
+    chip: Chip,
+    settings: &Settings,
+    statics: &Statics,
+    stack: u32,
+) -> Option<Assembled>
+where
+    l >= 1,
+    logic l
+    ensures {
+        elim result [
+          None ↦ Unit {1}
+        | Some it ↦ Assembles word items.now main handlers.now chip settings.now statics.now stack it ]
+    }
+{
+    let program = compile_program(word, items, main, stack as u64).ok()?;
+    if program.bound.need < 4 {
+        return None;
+    }
+    if !places_fit(&statics.places) {
+        return None;
+    }
+    let base = chip.flash.start as u64 + 4 + 4 * chip.vectors as u64;
+    let text = lay_text(base, settings, None, &program.functions, &program.entries, &statics.places)?;
+    if !ascends(&text.start.at)
+        || !targets_known(&program.functions, &program.entries, &text.program.starts)
+    {
+        return None;
+    }
+    let mut bytes = text.bytes();
+    let first = base + bytes.len() as u64;
+    let lines = place(handlers, first, chip.vectors, &text, &program.entries)?;
+    let spare = spare(&lines, word, &program.entries, stack as u64)?;
+    if program.bound.need > stack as u64 - spare {
+        return None;
+    }
+    bytes.extend_from_slice(&veneers(&lines));
+    let hook = base + bytes.len() as u64;
+    bytes.extend_from_slice(&HOOK);
+    let panic = text.start.at[PANIC];
+    if base % 2 != 0 || panic % 2 != 0 || base >= 4294967295 || panic >= 4294967295 {
+        return None;
+    }
+    let parts = Parts {
+        vectors: vectors(chip.vectors, (base + 1) as u32, (panic + 1) as u32, &lines),
+        text: bytes,
+        rodata: statics.rodata.clone(),
+        data: statics.data.clone(),
+        bss: statics.bss,
+        stack: (program.bound.need + spare) as u32,
+        entry: (base + 1) as u32,
+    };
+    let image = lay_out(chip, parts).ok()?;
+    if !agrees(settings, &text, &image, &program, main, hook) {
+        return None;
+    }
+    Some(Assembled { program, text, lines, spare, image, hook })
+}

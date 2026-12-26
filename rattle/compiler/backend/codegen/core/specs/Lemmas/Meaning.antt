@@ -1,0 +1,100 @@
+-- A shape's number gives back its id, and the shapes of a `Layouts` agree with its answers.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cm_backend.specs.Lemmas.Pairs use first-pair, second-pair
+from Rattle.cm_backend.specs.Meaning use
+    code_of, id_of, kept_at, kept_code, owner_at, owner_code, shapes_of, written
+from Rattle.cm_backend.specs.Pairs use pair
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use
+    answers_of, entry_at, home_of, id_at, id_for, id_of_entry, id_of_handle, id_of_type
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId as LayoutId
+from Rattle.layout.specs.Internal.Lookups use handle_for_on, kind_in, scalar_at
+from Rattle.layout.specs.Internal.Functions use arch_of
+from Rattle.layout.specs.Types.MemoEntry use Entry
+from Rattle.layout.types use concrete-Concrete as Handle, error-Error as Error, layout-Layout as Layout, layouts-Home as Kept, layouts-Kind as Kind
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Format as Format, ty-IntTy as IntTy, ty-Ty as Ty
+from RattleLanguage.Syntax use Ty as Written
+from RattleLanguage.Types use Concrete
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLemmas.Options use and_then
+from std.Option use Option, map as option_map, none, none as None, some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub written-ty_of : (ty : Ty) → written (ty_of ty) ≡ some ty
+written-ty_of (Ty.Int IntTy.U8) = refl
+written-ty_of (Ty.Float Format.Binary32) = refl
+written-ty_of (Ty.MaybeNan Format.Binary32) = refl
+written-ty_of _ = refl
+
+owner_at-code : (owner : Option ℕ) → owner_at (owner_code owner) ≡ owner
+owner_at-code none = refl
+owner_at-code (some _) = refl
+
+pub kept_at-code : (kept : Kept) → kept_at (kept_code kept) ≡ kept
+kept_at-code kept =
+    rw (first-pair (owner_code kept.owner) kept.ty.index,
+      second-pair (owner_code kept.owner) kept.ty.index, owner_at-code kept.owner) refl
+
+by_kind : (kept : Kept) (layout : Layout) (kind : Option Kind) (id : LayoutId)
+    → option_map {B = LayoutId} (λ it. record { home = kept; kind = it; layout = layout }) kind
+      ≡ Some id
+    → id.home ≡ kept
+by_kind _ _ None _ found = absurd (cc only found)
+by_kind _ _ (Some _) _ found = cc only found
+
+mod _ (layouts : Layouts) where
+  by_entry : (kept : Kept) (entry : Option Entry) (id : LayoutId)
+      → and_then (id_of_entry layouts kept) entry ≡ Some id
+      → id.home ≡ kept
+  by_entry _ None _ found = absurd (cc only found)
+  by_entry kept (Some entry) id found =
+      by_kind kept entry.measured.layout (kind_in entry.contents) id found
+
+  by_scalar : (kept : Kept) (id : LayoutId) (scalar : Option Ty)
+      → scalar_at kept.ty ≡ scalar
+      → id_at layouts kept ≡ Some id
+      → id.home ≡ kept
+  unfolding id_at
+  by_scalar _ _ (Some _) is_scalar found = cc only (rw is_scalar at found)
+  by_scalar kept id None is_scalar found = by_entry kept (entry_at layouts kept) id (rw is_scalar at found)
+
+  -- An id is found at its own home.
+  pub id_at-home : (kept : Kept) (id : LayoutId) → id_at layouts kept ≡ Some id → id.home ≡ kept
+  id_at-home kept id found = by_scalar kept id (scalar_at kept.ty) refl found
+
+  pub id_of-code : (id : LayoutId) → id_at layouts id.home ≡ Some id → id_of layouts (code_of id) ≡ some id
+  unfolding id_of
+  id_of-code id found = ap (id_at layouts) (kept_at-code id.home) ∙ found
+
+  -- An id that some home gives is at its own home.
+  pub is_at : (id : LayoutId) (kept : Option Kept)
+      → and_then (id_at layouts) kept ≡ Some id
+      → id_at layouts id.home ≡ Some id
+  is_at _ None found = absurd (cc only found)
+  is_at id (Some kept) found = ap (id_at layouts) (id_at-home kept id found) ∙ found
+
+  by_handle : (id : LayoutId) (handle : Result Handle Error)
+      → id_of_handle layouts handle ≡ Some id
+      → id_at layouts id.home ≡ Some id
+  unfolding id_for
+  by_handle id (Ok handle) found =
+      is_at id (home_of layouts (record { owner = None; ty = handle })) found
+  by_handle _ (Err _) found = absurd (cc only found)
+
+  -- The answer for a type is at its home.
+  pub shape-at : (ty : Ty) (id : LayoutId)
+      → (answers_of layouts).shape ty ≡ Some id
+      → id_at layouts id.home ≡ Some id
+  unfolding id_of_type id_for
+  shape-at ty id found = by_handle id (handle_for_on (arch_of layouts) layouts.environment ty) found
+
+  -- A type's shape number, and the id that it gives back.
+  pub shape-ty_of : (concrete : Written → Option Concrete) (ty : Ty) (id : LayoutId)
+      → (answers_of layouts).shape ty ≡ Some id
+      → ((shapes_of layouts concrete).shape (ty_of ty) ≡ some (code_of id))
+        × (id_of layouts (code_of id) ≡ some id)
+  shape-ty_of concrete ty id found =
+      (rw (written-ty_of ty, found) refl, id_of-code id (shape-at ty id found))

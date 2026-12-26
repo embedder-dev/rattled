@@ -1,0 +1,161 @@
+-- How the memory operations that one thread makes by itself change memory: a block's contents,
+-- whether it is live and whether it is exposed may change, and a new stack block may come at the
+-- end, apart from every live one. Nothing else does.
+
+from Prim.Native.Nat use ℕ
+from RattleLanguage.MemoryOp use
+    MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, free_thread_local, load,
+    map_pages, store, unmap_pages
+from RattleFunction.Agreement use lies_on
+from RattleFunction.Operations use IsLocal
+from RattleFunction.Processor use Setting
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, access, find_block, holds_static, is_clear_of, load_bytes,
+    mark_exposed, new_block, perform_memory, pointer_into, stack, store_bytes, write_block,
+    block_id, deallocate, is_stack
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
+from RattleLanguage.Bytes use Bytes, Range, end_of, overwrite, range
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from native.Bool use eqb, ltb
+from Prim.Native.Nat use ◌%◌
+from std.List use [], ◌++◌, ◌∷◌
+from RattleLanguage.Options use all
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+
+pub data Keeps (Fits : Range → Type 0) (before : Memory) : Memory → Type 0 where
+  same : Keeps Fits before before
+  edits : (id : BlockId) (old new : Block)
+      → get_elem? before id ≡ some old
+      → new.kind ≡ old.kind → new.addresses ≡ old.addresses → new.holes ≡ old.holes
+      → new.writable ≡ old.writable → (new.live ≡ true → old.live ≡ true)
+      → Keeps Fits before (set before id new)
+  adds : (address size : ℕ)
+      → Fits (range address size)
+      → all (is_clear_of (range address size)) before ≡ true
+      → Keeps Fits before (before ++ [ new_block stack (range address size) λ _. uninit ])
+
+pub access-finds : (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → IfDone (access memory pointer size) λ found. get_elem? memory found.0 ≡ some found.1
+access-finds memory pointer size = grind_qf
+
+pub keeps-load :
+    {Fits : Range → Type 0} (target : Target) (memory : Memory) (pointer : Pointer) (size align : ℕ)
+    → IfDone (perform_memory target (load pointer size align) tt memory) λ r. Keeps Fits memory r.1
+keeps-load target memory pointer size align =
+    if_done-bind _ (load_bytes memory pointer size align) (λ bytes. done (bytes, memory)) λ _ _. same
+
+pub keeps-find_static :
+    {Fits : Range → Type 0} (target : Target) (memory : Memory) (item : _)
+    → IfDone (perform_memory target (find_static item) tt memory) λ r. Keeps Fits memory r.1
+keeps-find_static target memory item =
+    if_done-bind _ (required (find_block (holds_static item) 0 memory))
+      (λ found. done (pointer_into found.0 found.1.addresses.start, memory)) λ _ _. same
+
+pub keeps-store_bytes :
+    {Fits : Range → Type 0} (memory : Memory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    → IfDone (store_bytes memory pointer size align bytes) (Keeps Fits memory)
+keeps-store_bytes {Fits = Fits} memory pointer size align bytes =
+    if_done-bind (Keeps Fits memory) (require (eqb (pointer.address % align) 0))
+      (λ _. cond (eqb size 0) (done memory) (access memory pointer size >>= write_block memory pointer size bytes))
+      λ _ _.
+        elim (eqb size 0) as (λ c. IfDone (cond c (done memory)
+            (access memory pointer size >>= write_block memory pointer size bytes)) (Keeps Fits memory)) [
+          | true ↦ same
+          | false ↦
+              if_done-bind (Keeps Fits memory) (access memory pointer size) (write_block memory pointer size bytes)
+                λ found is_found.
+                  let at : get_elem? memory found.0 ≡ some found.1 =
+                      subst (λ r. IfDone r λ f. get_elem? memory f.0 ≡ some f.1) is_found
+                        (access-finds memory pointer size) in
+                  if_done-bind (Keeps Fits memory) (require found.1.writable)
+                    (λ _. done (set memory found.0 (record found.1 {
+                        contents = overwrite (range pointer.address size) bytes found.1.contents })))
+                    λ _ _. edits found.0 found.1 _ at refl refl refl refl (λ l. l)
+        ]
+
+pub keeps-store :
+    {Fits : Range → Type 0} (target : Target) (memory : Memory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    → IfDone (perform_memory target (store pointer size align bytes) tt memory) λ r. Keeps Fits memory r.1
+keeps-store {Fits = Fits} target memory pointer size align bytes =
+    if_done-bind _ (store_bytes memory pointer size align bytes) (λ changed. done (tt, changed))
+      λ changed is_changed.
+        subst (λ r. IfDone r (Keeps Fits memory)) is_changed (keeps-store_bytes memory pointer size align bytes)
+
+pub assume-holds : (b : Bool) (x : Unit {0}) → assume b ≡ done x → b ≡ true
+assume-holds true x is = refl
+assume-holds false x is = absurd (grind_qf is)
+
+pub keeps-free :
+    {Fits : Range → Type 0} (target : Target) (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → IfDone (perform_memory target (free_stack pointer size) tt memory) λ r. Keeps Fits memory r.1
+keeps-free {Fits = Fits} target memory pointer size =
+    if_done-bind _ (deallocate memory pointer size is_stack) (λ changed. done (tt, changed))
+      λ changed is_changed.
+        subst (λ r. IfDone r (Keeps Fits memory)) is_changed (
+          if_done-bind (Keeps Fits memory) (access memory pointer size)
+            (λ found. require (eqb size found.1.addresses.size && is_stack found.1.kind)
+              >> done (set memory found.0 (record found.1 { live = false })))
+            λ found is_found.
+              let at : get_elem? memory found.0 ≡ some found.1 =
+                  subst (λ r. IfDone r λ f. get_elem? memory f.0 ≡ some f.1) is_found
+                    (access-finds memory pointer size) in
+              if_done-bind (Keeps Fits memory) (require (eqb size found.1.addresses.size && is_stack found.1.kind))
+                (λ _. done (set memory found.0 (record found.1 { live = false })))
+                λ _ _. edits found.0 found.1 _ at refl refl refl refl (λ l. absurd (grind_qf l)))
+
+pub keeps-expose :
+    {Fits : Range → Type 0} (target : Target) (memory : Memory) (pointer : Pointer)
+    → IfDone (perform_memory target (expose pointer) tt memory) λ r. Keeps Fits memory r.1
+keeps-expose {Fits = Fits} target memory pointer =
+    elim (block_id pointer) as (λ b. Keeps Fits memory (mark_exposed b memory)) [
+      | none ↦ same
+      | some id ↦
+          elim (get_elem? memory id) as (λ f. get_elem? memory id ≡ f
+              → Keeps Fits memory (elim f [ | some block ↦ set memory id (record block { exposed = true })
+                                       | none ↦ memory ])) [
+            | some block ↦ λ at. edits id block _ at refl refl refl refl (λ l. l)
+            | none ↦ λ _. same
+          ] refl
+    ]
+
+pub keeps-allocate :
+    {Fits : Range → Type 0} (target : Target) (memory : Memory) (address size align : ℕ)
+    → Fits (range address size)
+    → IfDone (perform_memory target (allocate_stack size align) address memory) λ r. Keeps Fits memory r.1
+keeps-allocate {Fits = Fits} target memory address size align fits =
+    let new = new_block stack (range address size) λ _. uninit in
+    let K = λ (r : Pointer × Memory). Keeps Fits memory r.1 in
+    let last : Result (Pointer × Memory) = done (pointer_into (length memory) address, memory ++ [ new ]) in
+    if_done-bind K (assume (ltb 0 address && eqb (address % align) 0))
+      (λ _. assume (ltb (end_of (range address size)) (address_space target))
+        >>= λ _. assume (all (is_clear_of (range address size)) memory) >> last)
+      λ _ _.
+        if_done-bind K (assume (ltb (end_of (range address size)) (address_space target)))
+          (λ _. assume (all (is_clear_of (range address size)) memory) >> last)
+          λ _ _.
+            if_done-bind K (assume (all (is_clear_of (range address size)) memory)) (λ _. last)
+              λ x clear. adds address size fits (assume-holds _ x clear)
+
+-- The operations that `IsLocal` allows.
+pub keeps-local :
+    (setting : Setting) (target : Target) (memory : Memory) (o : MemoryOp) (choice : MemoryChoice o)
+    → IsLocal setting memory o choice
+    → IfDone (perform_memory target o choice memory)
+        λ r. Keeps (λ part. lies_on setting.stack part ≡ true) memory r.1
+keeps-local setting target memory (load pointer size align) choice _ = keeps-load target memory pointer size align
+keeps-local setting target memory (store pointer size align bytes) choice _ =
+    keeps-store target memory pointer size align bytes
+keeps-local setting target memory (allocate_stack size align) address on_stack =
+    keeps-allocate target memory address size align on_stack
+keeps-local setting target memory (free_stack pointer size) choice _ = keeps-free target memory pointer size
+keeps-local setting target memory (expose pointer) choice _ = keeps-expose target memory pointer
+keeps-local setting target memory (find_static item) choice _ = keeps-find_static target memory item
+keeps-local setting target memory (free_thread_local pointer size) choice never = absurd never
+keeps-local setting target memory (map_pages size) choice never = absurd never
+keeps-local setting target memory (unmap_pages pointer size) choice never = absurd never
+keeps-local setting target memory (find_exposed address) choice never = absurd never

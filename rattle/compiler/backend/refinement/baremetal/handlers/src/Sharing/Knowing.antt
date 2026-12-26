@@ -1,0 +1,317 @@
+-- What contexts learn without touching memory: at a fence, as interrupts are masked and unmasked,
+-- and as a handler starts and returns.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBaremetalHandlers.Picture use Misses
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Quiet use quiet_effect
+from RattleBaremetalHandlers.Sharing.Renewal use
+    Settled, core_let_go, new_picture, released, settled_let_go, shared_afresh
+from RattleBaremetalHandlers.Sharing.Scene use Core, Global, Local, Shared, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use
+    IsPublic, Known, Origin, Source, Steps, had, held_before, keeps_after, of_completed, of_context,
+    of_fence, of_message, of_released, tells, told, view_at, view_from
+from RattleFunction.Agreement use Agree
+from RattleFunction.Processor use Setting
+from RattleInterrupts.Core use join_all
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Location, View, after_fence, learn
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use
+    assigned_at, assigned_off, either_true, learned, learns_nothing, not_both
+from native.List use get_elem?
+from std.Bool use false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Views in lists
+
+pub joined_has : (views : List View) (number : ℕ)
+    → join_all views number ≡ true
+    → (index : ℕ) × (view_at (get_elem? views index) number ≡ true)
+joined_has [] _ never = absurd (false≢true never)
+joined_has (first ∷ rest) number sees = elim (either_true (first number) _ sees) [
+  | inl here ↦ (0, here)
+  | inr later ↦ let found = joined_has rest number later in (suc found.0, found.1)
+]
+
+pub appended_has : (views : List View) (new : View) (index number : ℕ)
+    → view_at (get_elem? (views ++ [ new ]) index) number ≡ true
+    → (view_at (get_elem? views index) number ≡ true) ⊎ (new number ≡ true)
+appended_has [] _ zero _ sees = inr sees
+appended_has [] _ (suc _) _ never = absurd (false≢true never)
+appended_has (_ ∷ _) _ zero _ sees = inl sees
+appended_has (_ ∷ rest) new (suc index) number sees = appended_has rest new index number sees
+
+-- ## What a step may tell
+
+-- The view has only what is known in public.
+abbrev pub IsTold : Known → View → Type 0
+IsTold known view =
+    (number : ℕ)
+    → view number ≡ true
+    → (from : Source) × IsPublic from × (view_from known from number ≡ true)
+
+pub released_are_told : (known : Known) → IsTold known (join_all known.released)
+released_are_told known number sees =
+    let found = joined_has known.released number sees in (of_released found.0, tt, found.1)
+
+pub completed_are_told : (known : Known) → IsTold known (join_all known.completed)
+completed_are_told known number sees =
+    let found = joined_has known.completed number sees in (of_completed found.0, tt, found.1)
+
+mod _ (known : Known) (me : ThreadId) (MayTell : Type 0) where
+  pub steps_learned : (id : ThreadId) (view : View)
+      → IsTold known view
+      → Steps known (record known { history = learn id view known.history }) me MayTell
+  steps_learned id view is_told = record {
+    grows = λ _ _ found. found;
+    longer = λ _ less. less;
+    origins = λ source number. by_source source number;
+  }
+    where
+      by_source : (source : Source) (number : ℕ)
+          → view_from (record known { history = learn id view known.history }) source number ≡ true
+          → Origin known
+              (record known { history = learn id view known.history })
+              me MayTell source number
+      by_source (of_context other) number sees =
+          elim (learned id view known.history other number sees) [
+            | inl before ↦ had before
+            | inr (_, new) ↦ let it = is_told number new in told it.0 it.1 it.2
+          ]
+      by_source of_fence _ sees = had sees
+      by_source (of_released _) _ sees = had sees
+      by_source (of_completed _) _ sees = had sees
+      by_source (of_message _ _) _ sees = had sees
+
+mod _ (known : Known) (me : ThreadId) where
+  abbrev TellsAll : Known → Type 0
+  TellsAll after = Steps known after me (Unit {0})
+
+  pub steps_nothing : TellsAll known
+  steps_nothing = record {
+    grows = λ _ _ found. found;
+    longer = λ _ less. less;
+    origins = λ _ _ sees. had sees;
+  }
+
+  pub steps_fenced : TellsAll (record known { history = after_fence me known.history })
+  steps_fenced = record {
+    grows = λ _ _ found. found;
+    longer = λ _ less. less;
+    origins = λ source number. by_source source number;
+  }
+    where
+      by_source : (source : Source) (number : ℕ)
+          → view_from (record known { history = after_fence me known.history }) source number ≡ true
+          → Origin known
+              (record known { history = after_fence me known.history })
+              me
+              (Unit {0})
+              source number
+      by_source (of_context other) number sees =
+          elim (learned me known.history.fenced known.history other number sees) [
+            | inl before ↦ had before
+            | inr (_, new) ↦ told of_fence tt new
+          ]
+      by_source of_fence number sees = elim (either_true (known.history.views me number) _ sees) [
+        | inl own ↦ tells tt own
+        | inr before ↦ had before
+      ]
+      by_source (of_released _) _ sees = had sees
+      by_source (of_completed _) _ sees = had sees
+      by_source (of_message _ _) _ sees = had sees
+
+  pub steps_unmasked :
+      TellsAll (record known { released = known.released ++ [ known.history.views me ] })
+  steps_unmasked = record {
+    grows = λ _ _ found. found;
+    longer = λ _ less. less;
+    origins = λ source number. by_source source number;
+  }
+    where
+      by_source : (source : Source) (number : ℕ)
+          → view_from
+              (record known { released = known.released ++ [ known.history.views me ] })
+              source number
+            ≡ true
+          → Origin known
+              (record known { released = known.released ++ [ known.history.views me ] })
+              me
+              (Unit {0})
+              source number
+      by_source (of_context _) _ sees = had sees
+      by_source of_fence _ sees = had sees
+      by_source (of_released index) number sees =
+          elim (appended_has known.released (known.history.views me) index number sees) [
+            | inl before ↦ had before
+            | inr own ↦ tells tt own
+          ]
+      by_source (of_completed _) _ sees = had sees
+      by_source (of_message _ _) _ sees = had sees
+
+  pub steps_returned :
+      TellsAll (record known { completed = known.completed ++ [ known.history.views me ] })
+  steps_returned = record {
+    grows = λ _ _ found. found;
+    longer = λ _ less. less;
+    origins = λ source number. by_source source number;
+  }
+    where
+      by_source : (source : Source) (number : ℕ)
+          → view_from
+              (record known { completed = known.completed ++ [ known.history.views me ] })
+              source number
+            ≡ true
+          → Origin known
+              (record known { completed = known.completed ++ [ known.history.views me ] })
+              me
+              (Unit {0})
+              source number
+      by_source (of_context _) _ sees = had sees
+      by_source of_fence _ sees = had sees
+      by_source (of_completed index) number sees =
+          elim (appended_has known.completed (known.history.views me) index number sees) [
+            | inl before ↦ had before
+            | inr own ↦ tells tt own
+          ]
+      by_source (of_released _) _ sees = had sees
+      by_source (of_message _ _) _ sees = had sees
+
+-- ## The laws
+
+-- What a context learns, others don't, and nobody makes an access.
+pub record Knows (me : ThreadId) (known after : Known) : Type 0 where
+  pub steps : Steps known after me (Unit {0})
+  pub same_first : (location : Location)
+      → get_elem? (after.history.messages location) 0
+        ≡ get_elem? (known.history.messages location) 0
+  pub misses : (other : ThreadId) (block : BlockId) (address : ℕ)
+      → ¬ (other ≡ me)
+      → Misses known.history other block address
+      → Misses after.history other block address
+
+pub knows_nothing_new : (known : Known) (me : ThreadId) → Knows me known known
+knows_nothing_new known me = record {
+  steps = steps_nothing known me;
+  same_first = λ _. refl;
+  misses = λ _ _ _ _ missed. missed;
+}
+
+mod _ (known : Known) (me : ThreadId) where
+  learning_misses : (view : View) (other : ThreadId) (block : BlockId) (address : ℕ)
+      → ¬ (other ≡ me)
+      → Misses known.history other block address
+      → Misses (learn me view known.history) other block address
+  learning_misses view other _ _ differs (number, it, found, writes, covering, unseen) = (number,
+      it, found, writes, covering,
+      learns_nothing me view known.history other number differs ∙ unseen)
+
+  pub knows_fence : Knows me known (record known { history = after_fence me known.history })
+  knows_fence = record {
+    steps = steps_fenced known me;
+    same_first = λ _. refl;
+    misses = learning_misses known.history.fenced;
+  }
+
+  -- Masking interrupts.
+  pub knows_completed :
+      Knows me known (record known { history = learn me (join_all known.completed) known.history })
+  knows_completed = record {
+    steps =
+        steps_learned known me (Unit {0}) me (join_all known.completed) (completed_are_told known);
+    same_first = λ _. refl;
+    misses = learning_misses (join_all known.completed);
+  }
+
+  -- Unmasking them.
+  pub knows_released :
+      Knows me known (record known { released = known.released ++ [ known.history.views me ] })
+  knows_released = record {
+    steps = steps_unmasked known me;
+    same_first = λ _. refl;
+    misses = λ _ _ _ _ missed. missed;
+  }
+
+  -- A handler's return.
+  pub knows_return :
+      Knows me known (record known { completed = known.completed ++ [ known.history.views me ] })
+  knows_return = record {
+    steps = steps_returned known me;
+    same_first = λ _. refl;
+    misses = λ _ _ _ _ missed. missed;
+  }
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  pub core_knows : {g : Global} {me : ThreadId} {after : Known}
+      → Core target setting Describes g
+      → g.held me ≡ []
+      → Knows me g.known after
+      → Core target setting Describes (record g { known = after })
+  core_knows {g} core nothing knows = record {
+    layout = core.layout;
+    encodes = core.encodes;
+    has_bytes = core.has_bytes;
+    has_image = core.has_image;
+    keeps = keeps_after core.keeps knows.steps λ _ index _ found. held_before index found λ same _.
+        not_both refl (
+          ap (λ list. get_elem? list index) (sym nothing)
+          ∙ ap (λ one. get_elem? (g.held one) index) (sym same)
+          ∙ found);
+    latest = λ location first found.
+        core.latest location first (sym (knows.same_first location) ∙ found);
+    held_writable = core.held_writable;
+    apart = core.apart;
+    unborn = core.unborn;
+  }
+
+  pub settled_knows : {g : Global} {me : ThreadId} {own : Local} (after : Known)
+      → Settled target setting Describes g me own
+      → Settled target setting Describes (record g { known = after }) me own
+  settled_knows _ settled = record {
+    has_stack = settled.has_stack;
+    holds_nothing = settled.holds_nothing;
+    formed = settled.formed;
+    laid_out = settled.laid_out;
+    has_bytes = settled.has_bytes;
+    has_image = settled.has_image;
+    places = settled.places;
+    views = settled.views;
+    same_private = settled.same_private;
+    shielded = settled.shielded;
+  }
+
+  -- A context synchronizes at a fence, or in a routine: whatever it learns, or tells.
+  mod _ {g : Global} {locals : Locals target setting Describes} {me : ThreadId} {own : Local}
+      (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+      (agrees : Agree Describes own.memory own.bytes)
+      (shielded : IsShieldedAt (on_stack setting own.stack) own.memory own.sp) {after : Known}
+      (knows : Knows me g.known after) where
+    abbrev pub synchronized : Global
+    synchronized = record (released g me) { known = after }
+
+    pub synchronized_core : Core target setting Describes synchronized
+    synchronized_core =
+        core_knows (core_let_go target setting Describes shared is_own_local agrees shielded)
+          (assigned_at g.held [] refl) knows
+
+    pub synchronized_settled : Settled target setting Describes synchronized me own
+    synchronized_settled =
+        settled_knows after
+          (settled_let_go target setting Describes shared is_own_local agrees shielded)
+
+    pub shared_synchronized : Shared target setting Describes synchronized me (
+        assigned locals me
+          (some (new_picture target setting Describes synchronized_core synchronized_settled)))
+    shared_synchronized =
+        shared_afresh target setting Describes synchronized_core synchronized_settled shared
+          is_own_local
+          (quiet_effect target setting Describes after (assigned g.held me [])
+            (shared.present me own is_own_local).has_stack
+            (λ _ differs. assigned_off g.held [] differs) knows.misses)

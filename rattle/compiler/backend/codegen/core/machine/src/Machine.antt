@@ -1,0 +1,305 @@
+-- The Core Machine as a processor. It runs on the instruction set's own image: the code for an op at
+-- an address is the bytes of its expansion there, and one step of the Core Machine runs all of it.
+--
+-- It runs the ops of a listing. Expansions can share bytes (a `constant` that needs one instruction
+-- starts like one that needs two), so the bytes alone don't say which op is at an address.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌
+from native.Bool use all_below, eqb, leb
+from RattleCoreMachine.Ops use
+    Op, Register, address, alu, alu_imm, alu_pair, branch_if, call, call_register, constant,
+    count, divide, extend, fp, hint, jump, jump_register, load, mov, multiply_wide, r0, r1, r2, r3, r4,
+    r5, return, same_register, select, set, shift, shift_imm, sp, store, trap, wfi, width_bytes,
+    word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Abi, Plugin, processor_of
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleLanguage.Bytes use in_range
+from RattleFunction.Processor use Cpu, Image, Processor, Rights, atomic, plain
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+-- The op that the core put at each address.
+abbrev pub Listing : Type 0
+Listing = ℕ → Option Op
+
+abbrev pub View : Type 0
+View = Register → ℕ
+
+unfoldable pub put : View → Register → ℕ → View
+put v d x r = cond (same_register r d) x (v r)
+
+unfoldable pub view : (p : Plugin) → p.chip.Registers → View
+view p registers r = p.register registers r
+
+unfoldable pub program_counter : (p : Plugin) → Cpu p.chip.Registers → ℕ
+program_counter p cpu = p.chip.program_counter cpu.registers
+
+unfoldable pub append : List ℕ → List ℕ → List ℕ
+append [] ys = ys
+append (x ∷ xs) ys = x ∷ append xs ys
+
+unfoldable pub bytes_of : (p : Plugin) → List p.Inst → List ℕ
+bytes_of p [] = []
+bytes_of p (i ∷ is) = append (p.encode i) (bytes_of p is)
+
+unfoldable pub count_bytes : List ℕ → ℕ
+count_bytes [] = 0
+count_bytes (_ ∷ bs) = suc (count_bytes bs)
+
+-- The image holds these bytes from `at` on.
+unfoldable pub Holds : (bytes : ℕ → Option ℕ) → (at : ℕ) → List ℕ → Type 0
+Holds bytes at [] = Unit {0}
+Holds bytes at (b ∷ bs) = (bytes at ≡ some b) × Holds bytes (suc at) bs
+
+-- The code at `at` is the expansion of `op`, in the image's code, and the code after it starts at
+-- `next`.
+abbrev pub At : (p : Plugin) → Image → (at : ℕ) → Op → (next : ℕ) → Type 0
+At p image at op next =
+    (insts : List p.Inst)
+      × (p.expand at op ≡ some insts)
+      × Holds image.bytes at (bytes_of p insts)
+      × (next ≡ at + count_bytes (bytes_of p insts))
+      × (all_below (count_bytes (bytes_of p insts)) (λ i. in_range image.code (at + i)) ≡ true)
+
+-- The stack's top once a call has pushed a word, and once a return has popped one.
+unfoldable pub pushed : (p : Plugin) → View → ℕ
+pushed p v = W.wrap p.word (v sp + W.modulus p.word - word_bytes p.word)
+
+unfoldable pub popped : (p : Plugin) → View → ℕ
+popped p v = W.wrap p.word (v sp + word_bytes p.word)
+
+-- The Core Machine's registers after an op.
+unfoldable pub registers_after : (p : Plugin) → Op → View → (bytes : ℕ → ℕ) → View
+registers_after p (mov d s) v bytes = put v d (v s)
+registers_after p (constant d n) v bytes = put v d (W.wrap p.word n)
+registers_after p (address d b offset) v bytes = put v d (W.wrap p.word (v b + offset))
+registers_after p (load width d b offset) v bytes =
+    put v d (W.read bytes (W.wrap p.word (v b + offset)) (width_bytes width))
+registers_after p (store width b offset s) v bytes = v
+registers_after p (extend signed width d) v bytes = put v d (W.extend p.word signed width (v d))
+registers_after p (alu op d s) v bytes = put v d (W.alu p.word op (v d) (v s))
+registers_after p (alu_imm op d n) v bytes = put v d (W.alu p.word op (v d) n)
+registers_after p (alu_pair op dh dl sh sl) v bytes =
+    put (put v dl (W.wrap p.word (W.alu_pair p.word op (v dh) (v dl) (v sh) (v sl)))) dh
+      (W.high p.word (W.alu_pair p.word op (v dh) (v dl) (v sh) (v sl)))
+registers_after p (multiply_wide signed dh dl s) v bytes =
+    put (put v dl (W.wrap p.word (W.multiply_wide p.word signed (v dl) (v s)))) dh
+      (W.high p.word (W.multiply_wide p.word signed (v dl) (v s)))
+registers_after p (shift op d s) v bytes = put v d (W.shift p.word op (v d) (v s))
+registers_after p (shift_imm op d n) v bytes = put v d (W.shift p.word op (v d) n)
+registers_after p (divide op d s) v bytes = put v d (W.divide p.word op (v d) (v s))
+registers_after p (count op d) v bytes = put v d (W.count p.word op (v d))
+registers_after p (set c d a b) v bytes = put v d (cond (W.compare p.word c (v a) (v b)) 1 0)
+registers_after p (select c d s a b) v bytes = put v d (cond (W.compare p.word c (v a) (v b)) (v s) (v d))
+registers_after p (jump target) v bytes = v
+registers_after p (branch_if c a b target) v bytes = v
+registers_after p (jump_register r) v bytes = v
+registers_after p (call target) v bytes = put v sp (pushed p v)
+registers_after p (call_register r) v bytes = put v sp (pushed p v)
+registers_after p return v bytes = put v sp (popped p v)
+registers_after p trap v bytes = v
+registers_after p hint v bytes = v
+registers_after p wfi v bytes = v
+
+-- Memory after an op, when the code after it starts at `next`.
+unfoldable pub memory_after : (p : Plugin) → Op → View → (bytes : ℕ → ℕ) → (next : ℕ) → ℕ → ℕ
+memory_after p (store width b offset s) v bytes next =
+    W.write bytes (W.wrap p.word (v b + offset)) (width_bytes width) (v s)
+memory_after p (call target) v bytes next =
+    W.write bytes (pushed p v) (word_bytes p.word) (p.link next)
+memory_after p (call_register r) v bytes next =
+    W.write bytes (pushed p v) (word_bytes p.word) (p.link next)
+memory_after p (mov d s) v bytes next = bytes
+memory_after p (constant d n) v bytes next = bytes
+memory_after p (address d b offset) v bytes next = bytes
+memory_after p (load width d b offset) v bytes next = bytes
+memory_after p (extend signed width d) v bytes next = bytes
+memory_after p (alu op d s) v bytes next = bytes
+memory_after p (alu_imm op d n) v bytes next = bytes
+memory_after p (alu_pair op dh dl sh sl) v bytes next = bytes
+memory_after p (multiply_wide signed dh dl s) v bytes next = bytes
+memory_after p (shift op d s) v bytes next = bytes
+memory_after p (shift_imm op d n) v bytes next = bytes
+memory_after p (divide op d s) v bytes next = bytes
+memory_after p (count op d) v bytes next = bytes
+memory_after p (set c d a b) v bytes next = bytes
+memory_after p (select c d s a b) v bytes next = bytes
+memory_after p (jump target) v bytes next = bytes
+memory_after p (branch_if c a b target) v bytes next = bytes
+memory_after p (jump_register r) v bytes next = bytes
+memory_after p return v bytes next = bytes
+memory_after p trap v bytes next = bytes
+memory_after p hint v bytes next = bytes
+memory_after p wfi v bytes next = bytes
+
+unfoldable pub counter_after : (p : Plugin) → Op → View → (bytes : ℕ → ℕ) → (next : ℕ) → ℕ
+counter_after p (jump target) v bytes next = target
+counter_after p (branch_if c a b target) v bytes next =
+    cond (W.compare p.word c (v a) (v b)) target next
+counter_after p (jump_register r) v bytes next = p.code_address (v r)
+counter_after p (call target) v bytes next = target
+counter_after p (call_register r) v bytes next = p.code_address (v r)
+counter_after p return v bytes next = p.code_address (W.read bytes (v sp) (word_bytes p.word))
+counter_after p (mov d s) v bytes next = next
+counter_after p (constant d n) v bytes next = next
+counter_after p (address d b offset) v bytes next = next
+counter_after p (load width d b offset) v bytes next = next
+counter_after p (store width b offset s) v bytes next = next
+counter_after p (extend signed width d) v bytes next = next
+counter_after p (alu op d s) v bytes next = next
+counter_after p (alu_imm op d n) v bytes next = next
+counter_after p (alu_pair op dh dl sh sl) v bytes next = next
+counter_after p (multiply_wide signed dh dl s) v bytes next = next
+counter_after p (shift op d s) v bytes next = next
+counter_after p (shift_imm op d n) v bytes next = next
+counter_after p (divide op d s) v bytes next = next
+counter_after p (count op d) v bytes next = next
+counter_after p (set c d a b) v bytes next = next
+counter_after p (select c d s a b) v bytes next = next
+counter_after p trap v bytes next = next
+counter_after p hint v bytes next = next
+counter_after p wfi v bytes next = next
+
+-- What the op at the program counter does, when the code after it starts at `next`: the view,
+-- memory and the program counter are what the op makes them, and the plug-in's `Keeps` holds.
+abbrev pub Performs :
+    (p : Plugin) → (next : ℕ) → Op → (before after : Cpu p.chip.Registers) → Type 0
+Performs p next op before after =
+    ((r : Register)
+       → view p after.registers r
+         ≡ registers_after p op (view p before.registers) before.bytes r)
+      × ((a : ℕ) → after.bytes a ≡ memory_after p op (view p before.registers) before.bytes next a)
+      × (program_counter p after ≡ counter_after p op (view p before.registers) before.bytes next)
+      × p.Keeps before.registers after.registers
+
+unfoldable pub readable_all : (readable : ℕ → Bool) → (start size : ℕ) → Bool
+readable_all readable start size = all_below size (λ i. readable (start + i))
+
+unfoldable pub is_plain : Rights → Bool
+is_plain rights = elim rights [ plain _ _ ↦ true | atomic _ ↦ false ]
+
+-- A value that sp may hold: a whole number of words. On some chips the low bits of sp are always 0.
+abbrev pub lands : (p : Plugin) → Register → ℕ → Bool → Bool
+lands p d x ok = cond (same_register d sp) (ok && eqb (x % word_bytes p.word) 0) ok
+
+pub lands-false : (p : Plugin) (d : Register) (x : ℕ) → lands p d x false ≡ false
+lands-false p r0 x = refl
+lands-false p r1 x = refl
+lands-false p r2 x = refl
+lands-false p r3 x = refl
+lands-false p r4 x = refl
+lands-false p r5 x = refl
+lands-false p fp x = refl
+lands-false p sp x = refl
+
+-- The bytes from `start` stop below the top of the address space, so none wraps round to 0.
+abbrev pub fits_below : (p : Plugin) → (start size : ℕ) → Bool
+fits_below p start size = leb (start + size) (W.modulus p.word)
+
+-- What an op needs: plain rights over the bytes that it reads or writes, below the top of the
+-- address space for a load or a store, a call's word and a return's included, and a divisor that
+-- the divide allows. What it writes to sp is a whole number of words, it never loads sp, and a call
+-- has room below sp for its word. A trap never may run: it stops the program.
+--
+-- A load or a store with no offset may also be an atomic access, if the access covers its bytes: a
+-- plug-in runs it as one instruction (`Isa.simulates_atomic`). No other op takes atomic rights.
+unfoldable pub permits : (p : Plugin) → Rights → Op → View → Bool
+permits p rights (load width d b offset) v =
+    elim rights [
+      plain readable writable ↦
+        not (same_register d sp)
+          && fits_below p (W.wrap p.word (v b + offset)) (width_bytes width)
+          && readable_all readable (W.wrap p.word (v b + offset)) (width_bytes width)
+    | atomic access ↦
+        eqb offset 0
+          && not (same_register d sp)
+          && fits_below p (W.wrap p.word (v b + offset)) (width_bytes width)
+          && readable_all (may_read (atomic access)) (W.wrap p.word (v b + offset))
+              (width_bytes width) ]
+permits p rights (store width b offset s) v =
+    elim rights [
+      plain readable writable ↦
+        fits_below p (W.wrap p.word (v b + offset)) (width_bytes width)
+          && readable_all writable (W.wrap p.word (v b + offset)) (width_bytes width)
+    | atomic access ↦
+        eqb offset 0
+          && fits_below p (W.wrap p.word (v b + offset)) (width_bytes width)
+          && readable_all (may_write (atomic access)) (W.wrap p.word (v b + offset))
+              (width_bytes width) ]
+permits p rights (call target) v =
+    elim rights [
+      plain readable writable ↦
+        leb (word_bytes p.word) (v sp) && readable_all writable (pushed p v) (word_bytes p.word)
+    | atomic _ ↦ false ]
+permits p rights (call_register r) v =
+    elim rights [
+      plain readable writable ↦
+        leb (word_bytes p.word) (v sp) && readable_all writable (pushed p v) (word_bytes p.word)
+    | atomic _ ↦ false ]
+permits p rights return v =
+    elim rights [
+      plain readable writable ↦ readable_all readable (v sp) (word_bytes p.word)
+    | atomic _ ↦ false ]
+permits p rights (divide op d s) v =
+    lands p d (W.divide p.word op (v d) (v s))
+      (elim rights [ plain _ _ ↦ W.divides p.word op (v d) (v s) | atomic _ ↦ false ])
+permits p rights trap v = false
+permits p rights (mov d s) v = lands p d (v s) (is_plain rights)
+permits p rights (constant d n) v = lands p d (W.wrap p.word n) (is_plain rights)
+permits p rights (address d b offset) v =
+    lands p d (W.wrap p.word (v b + offset)) (is_plain rights)
+permits p rights (extend signed width d) v =
+    lands p d (W.extend p.word signed width (v d)) (is_plain rights)
+permits p rights (alu op d s) v = lands p d (W.alu p.word op (v d) (v s)) (is_plain rights)
+permits p rights (alu_imm op d n) v = lands p d (W.alu p.word op (v d) n) (is_plain rights)
+permits p rights (alu_pair op dh dl sh sl) v =
+    lands p dh (W.high p.word (W.alu_pair p.word op (v dh) (v dl) (v sh) (v sl)))
+      (lands p dl (W.wrap p.word (W.alu_pair p.word op (v dh) (v dl) (v sh) (v sl)))
+        (is_plain rights))
+permits p rights (multiply_wide signed dh dl s) v =
+    lands p dh (W.high p.word (W.multiply_wide p.word signed (v dl) (v s)))
+      (lands p dl (W.wrap p.word (W.multiply_wide p.word signed (v dl) (v s))) (is_plain rights))
+permits p rights (shift op d s) v = lands p d (W.shift p.word op (v d) (v s)) (is_plain rights)
+permits p rights (shift_imm op d n) v = lands p d (W.shift p.word op (v d) n) (is_plain rights)
+permits p rights (count op d) v = lands p d (W.count p.word op (v d)) (is_plain rights)
+permits p rights (set c d a b) v =
+    lands p d (cond (W.compare p.word c (v a) (v b)) 1 0) (is_plain rights)
+permits p rights (select c d s a b) v =
+    lands p d (cond (W.compare p.word c (v a) (v b)) (v s) (v d)) (is_plain rights)
+permits p rights (jump target) v = is_plain rights
+permits p rights (branch_if c a b target) v = is_plain rights
+permits p rights (jump_register r) v = is_plain rights
+permits p rights hint v = is_plain rights
+permits p rights wfi v = is_plain rights
+
+abbrev pub Allowed : (p : Plugin) → Rights → Op → Cpu p.chip.Registers → Type 0
+Allowed p rights op cpu = permits p rights op (view p cpu.registers) ≡ true
+
+-- The listing has an op at the program counter, and its expansion is there.
+abbrev pub Listed :
+    (p : Plugin) → Listing → Image → Cpu p.chip.Registers → Op → (next : ℕ) → Type 0
+Listed p listing image cpu op next =
+    (listing (program_counter p cpu) ≡ some op) × At p image (program_counter p cpu) op next
+
+abbrev pub MayRun : (p : Plugin) → Listing → Image → Rights → Cpu p.chip.Registers → Type 0
+MayRun p listing image rights cpu =
+    (op : Op) × (next : ℕ) × Listed p listing image cpu op next × Allowed p rights op cpu
+
+abbrev pub Step :
+    (p : Plugin) → Listing → Image → Rights → (before after : Cpu p.chip.Registers) → Type 0
+Step p listing image rights before after =
+    (op : Op) × (next : ℕ) × Listed p listing image before op next
+      × Performs p next op before after
+
+-- The Core Machine over a plug-in, running a listing, with the core's convention.
+abbrev pub cm : (p : Plugin) → Listing → Abi p.chip.Registers → Processor
+cm p listing abi = processor_of p.target
+    (record {
+      Registers = p.chip.Registers;
+      program_counter = p.chip.program_counter;
+      MayRun = MayRun p listing;
+      Step = Step p listing })
+    abi

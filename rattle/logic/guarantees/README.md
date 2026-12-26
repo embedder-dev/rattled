@@ -13,7 +13,7 @@ A proved program comes with one statement, `IsVerified`: its crates pass MIR's t
 - **A claim can rule out a panic,** but not running out of stack.
 - **A panic shows its text by one system call, `report`,** which each platform defines. The type checker demands a panic right after it, so that is part of `IsVerified`, and not of `IsCorrect`. A claim that may panic doesn't see reports, and if it is total it assumes that they return (`apart_from_reports`). Any other claim sees every call.
 - **A claim may have a limit,** which says which system calls a run may request, and whether it may abort for lack of heap. An allocation that reports failure may still fail.
-- **A total claim says that the process ends,** provided that the run is fair. Any system call may block forever. The claim states its other assumptions: which calls return, and which happen only finitely often. The compiler's claims assume only that a report returns, and only if they may panic.
+- **A total claim says that the process ends,** provided that the run is fair. Any system call may block forever. The claim states its other assumptions: which calls return, and which happen only finitely often. The compiler's claims assume that a read or write of a chip's register returns (`usual_assumptions`), and that a report does if they may panic. Linux has no such registers, so for a program there only the report counts.
 - **It also says that every thread returns,** even if `main`'s return didn't stop the others, unless the claim says that it detaches. So no threads deadlock. If the claim assumes that a call returns, no proof checks that the program doesn't make it wait for itself.
 
 ## Reading order
@@ -32,7 +32,7 @@ Those are trusted, as are the table of system calls that a program is linked wit
 ## Limits
 
 - **A program that always runs out of heap or stack meets any `ensures`,** with no panic, and terminates, unless its limit bans the heap's abort and that is how it fails. One whose allocator gives up without asking for memory is an example. So is endless recursion if each call keeps a local in memory, since the addresses run out. The same goes for a program that uses a type that is too large, or nested more than `max_type_depth` deep, or enters a function that has a local of such a type, even in a branch that it doesn't take. Generic code can build such a type at run time, so the type checker can't refuse it. The statement names the build's `CompilationConfig`, and a smaller depth makes it say less.
-- **The compiler's total claims assume nothing of any system call but `report`.** So a program that makes another isn't total.
+- **The compiler's total claims assume nothing of any system call but `report` and a chip's `device_read` and `device_write`.** So a program that makes another isn't total. `mask_interrupts` and `restore_interrupts` are among the others.
 - A start is shown to exist only for some inputs. Those that don't fit in memory beside the statics have no run, and nothing is claimed of those that the loader rules out, which on Linux take 2 GiB or more.
 - No static of the program may point to one of the loader's.
 - Only the table says which calls stop the program. If it listed one that takes a number and kills the process, that would pass as an exit.

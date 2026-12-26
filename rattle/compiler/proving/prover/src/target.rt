@@ -4,7 +4,7 @@
 //! Contracts and goals take the target as an instance. What is checked for just the build's target gives that one.
 
 ghost { from Rattle.antt.specs.Term use term_of };
-ghost { from Rattle.prover.specs.Verdict use for_the_build };
+ghost { from Rattle.prover.specs.Verdict use cite_target, for_the_build };
 
 use crate::contracts::owed::is_declaration;
 use crate::headers::crate_attribute;
@@ -12,6 +12,7 @@ use crate::{Crate, Error};
 use antt::{Location, Module, Signature, SubtermsMut, Term};
 use base::{ItemPath, Name};
 use quote::cite;
+use resolve::BuildTarget;
 use std::collections::BTreeSet;
 use std::mem::replace;
 
@@ -21,28 +22,47 @@ const IN_SOURCE: &str =
 const IN_A_FILE: &str =
     "this needs the target, so start the file with these lines, keeping its own levels. NAME is the last name of its module, such as `specs` for specs/Lib.antt or `invariants` for proofs/Invariants.antt:\n    from RattleGenerated.Prelude use ThisTarget\n    mod NAME ⦃this_target : ThisTarget⦄ where";
 
-/// Every target that a crate can list so far has 64 bits, and the link checks that.
+/// Whether the crate lists its targets and each has 64 bits, as the link checks.
 #[never_panics]
-pub fn are_listed(source: &Crate<'_>) -> bool {
-    matches!(source.file(0), Some(root) if crate_attribute(root.parsed().file(), "targets").is_some())
+pub fn are_listed(source: &Crate<'_>, targets: &[BuildTarget]) -> bool {
+    if !matches!(source.file(0), Some(root) if crate_attribute(root.parsed().file(), "targets").is_some()) {
+        return false;
+    }
+    for target in targets {
+        if !target.has_wide_pointers() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The semantics' target that the build is for.
+#[never_panics]
+pub fn cite_target<level l>(target: BuildTarget) -> Term
+    logic l
+    ensures { term_of result ≡ (cite_target {l}) target }
+{
+    match target {
+        BuildTarget::X64Linux => cite("RattleLanguage", "Target", "x86_64"),
+        BuildTarget::ThumbV8mMainNone => cite("RattleLanguage", "Target", "thumbv8m_main"),
+    }
 }
 
 /// The term may have no `Term::Local`, since this adds a binder around it.
 #[never_panics]
-pub fn for_the_build<level l>(term: Term) -> Term
+pub fn for_the_build<level l>(target: BuildTarget, term: Term) -> Term
     logic l
-    ensures { term_of result ≡ (for_the_build {l}) (term_of term) }
+    ensures { term_of result ≡ (for_the_build {l}) target (term_of term) }
 {
-    let target = cite("RattleLanguage", "Target", "x86_64");
-    let instance = cite("RattleGlue", "Linking", "targeting").apply(target);
+    let instance = cite("RattleGlue", "Linking", "targeting").apply(cite_target(target));
     Term::LetInstance(Box::new(instance), Box::new(term))
 }
 
 #[never_panics]
-pub fn all_for_the_build(module: &mut Module) {
+pub fn all_for_the_build(target: BuildTarget, module: &mut Module) {
     for mut it in module.take_definitions() {
-        it.ty = for_the_build(replace(&mut it.ty, Term::Number(0)));
-        it.body = for_the_build(replace(&mut it.body, Term::Number(0)));
+        it.ty = for_the_build(target, replace(&mut it.ty, Term::Number(0)));
+        it.body = for_the_build(target, replace(&mut it.body, Term::Number(0)));
         module.add(it);
     }
 }

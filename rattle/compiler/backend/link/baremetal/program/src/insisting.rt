@@ -1,0 +1,76 @@
+//! The specializer, run on the crates with marks. It is run as `link_baremetal_specialized` does for
+//! the image, but nothing checks what it wrote, and it can be told what to inline.
+//!
+//! Marks make a function longer, and a callee that is only just small enough would stay a call. So
+//! a function that the image never calls, because all its calls were inlined, insists on it here.
+
+use base::ItemId;
+use codegen::{Named, Unit};
+use layout::Arch;
+use limits::CompilationConfig;
+use mir::PackedFunction;
+use specializer::{Declared, Defined, Hint, Library, Policy, Session, Shelf};
+use std::collections::HashSet;
+
+/// `None` if an instance is too large to write.
+pub fn specialized(
+    crates: &[Unit],
+    roots: &[ItemId],
+    limits: CompilationConfig,
+    fuel: u32,
+    insists: &dyn Fn(&Named<PackedFunction>) -> bool,
+) -> Option<Vec<Named<PackedFunction>>> {
+    let shelf = shelf_of(crates, insists);
+    let library = Library::new_on(&shelf, Vec::new(), limits, Arch::Thumbv8mMain);
+    let mut session = Session::new(ItemId::root("the whole program"), &library, Policy::new(fuel));
+    let (mut versions, mut seen, mut next) = (Vec::new(), HashSet::new(), roots.to_vec());
+    loop {
+        let version = if let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(function) = library.function(id) else {
+                continue;
+            };
+            let Ok(mut written) = session.function(id) else {
+                if let Some(body) = function.body {
+                    pruning::add_function(body.get(), &mut next);
+                }
+                continue;
+            };
+            Named::new(id, function.name.clone(), written.pack())
+        } else {
+            let Some(instance) = session.next_instance() else {
+                return Some(versions);
+            };
+            let name = session.origins()?.generic.name.clone();
+            let Ok(mut written) = session.write() else {
+                return None;
+            };
+            Named::new(instance.id, name, written.pack())
+        };
+        pruning::add_function(version.item().get(), &mut next);
+        versions.push(version);
+    }
+}
+
+fn shelf_of<'a>(crates: &'a [Unit], insists: &dyn Fn(&Named<PackedFunction>) -> bool) -> Shelf<'a> {
+    let mut shelf = Shelf::new();
+    for unit in crates {
+        for named in unit.functions() {
+            let body = named.item();
+            let defined = Defined {
+                name: named.name(),
+                header: None,
+                body: Some(body),
+                hint: if insists(named) { Hint::Always } else { Hint::Unmarked },
+                is_generic: body.get().generics.parameter_count > 0,
+            };
+            shelf.define(named.id(), defined);
+        }
+        for named in unit.declarations() {
+            shelf.declare(named.id(), Declared { name: named.name(), declaration: named.item() });
+        }
+    }
+    shelf
+}

@@ -19,7 +19,7 @@ from RattleChecker.Async.Hidden {𝓁} use
 from RattleChecker.Async.Rules {𝓁} use saved_state
 from RattleChecker.Async.States {𝓁} use
     Hiding, Stop, Suspension, fcaptured, fstopped, fwaiting_at_any, may_send
-from RattleChecker.Contracts {𝓁} use Callees, IsGiven, words_law
+from RattleChecker.Contracts {𝓁} use Callees, IsGiven, narrow_words_law, words_law
 from RattleChecker.Function {𝓁} use parameters_rule
 from RattleChecker.Generics.Openings {𝓁} use CallLaws
 from RattleChecker.Goals {𝓁} use Claims, Cut
@@ -191,14 +191,16 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
         → Derivation (typing_of e) (context_at Z (record now { variables = [] })) g
         → Derivation Z.typing (context_at Z now) g
 
-  mod _ (listed : List CalleeInfo) (is_wide : Bool) (result : Kind) (ghost : Option Starring)
-      (Returns : Ends → Model → Type 𝓁) (caller : Caller) (at_end : Formula) where
+  mod _ (listed : List CalleeInfo) (is_wide is_narrow : Bool) (result : Kind)
+      (ghost : Option Starring) (Returns : Ends → Model → Type 𝓁) (caller : Caller)
+      (at_end : Formula) where
     abbrev plain_scene : Callees e → Handwork (givens e) → Scene
     plain_scene =
         task_scene e f
           (record d.tables {
             callees = listed;
             has_wide_words = is_wide;
+            has_narrow_words = is_narrow;
             result = result;
             starring = ghost;
           })
@@ -229,19 +231,18 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
           };
         }
 
-  mod _ (listed : List CalleeInfo) (is_wide : Bool) (result : Kind) (ghost : Option Starring)
-      (Returns : Ends → Model → Type 𝓁) (caller : Caller) (at_end : Formula) (arguments : Model)
-      (Y : Callees e → Handwork (givens e) → Scene)
+  mod _ (listed : List CalleeInfo) (is_wide is_narrow : Bool) (result : Kind)
+      (ghost : Option Starring) (Returns : Ends → Model → Type 𝓁) (caller : Caller)
+      (at_end : Formula) (arguments : Model) (Y : Callees e → Handwork (givens e) → Scene)
       (it : SceneCertificate e f
         (λ callees hands.
           calling_as
             (Y callees hands)
-            (plain_scene listed is_wide result ghost Returns caller at_end callees hands))
+            (plain_scene listed is_wide is_narrow result ghost Returns caller at_end callees hands))
         (task_for e f arguments)) where
     abbrev its_scene : Scene
-    its_scene =
-        calling_as (Y it.callees it.hands)
-          (plain_scene listed is_wide result ghost Returns caller at_end it.callees it.hands)
+    its_scene = calling_as (Y it.callees it.hands) (
+        plain_scene listed is_wide is_narrow result ghost Returns caller at_end it.callees it.hands)
 
     abbrev ReturnsSafely : Type (𝓁 + 2)
     ReturnsSafely =
@@ -271,6 +272,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
       target = refl;
       constants = refl;
       words = words_law its_scene.tables it.pointer_size;
+      narrow_words = narrow_words_law its_scene.tables it.pointer_size;
       callees = thread.calls.callees;
       panics = thread.calls.panics;
       hands = thread.calls.hands;
@@ -450,8 +452,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
 
     -- The body's own `return` is always `Ready`.
     returning_ready :
-        ReturnsSafely d.tables.callees d.tables.has_wide_words d.tables.result d.tables.starring
-          in_poll.claims.Ensures
+        ReturnsSafely d.tables.callees d.tables.has_wide_words d.tables.has_narrow_words
+          d.tables.result d.tables.starring in_poll.claims.Ensures
           (poll_caller e f)
           (fin_state (state_at (own_memory e f)) d.tables.frame.finished)
           poll_task.arguments Y it.scene
@@ -482,8 +484,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
     abbrev this_poll : TaskCall in_poll
     this_poll =
         let (((has_locals, _), _), _) = poll_passes in
-        its_call d.tables.callees d.tables.has_wide_words d.tables.result d.tables.starring
-          in_poll.claims.Ensures (poll_caller e f)
+        its_call d.tables.callees d.tables.has_wide_words d.tables.has_narrow_words d.tables.result
+          d.tables.starring in_poll.claims.Ensures (poll_caller e f)
           (fin_state (state_at (own_memory e f)) d.tables.frame.finished) poll_task.arguments Y
           it.scene refl thread.0 returning_ready has_locals
 
@@ -668,7 +670,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
       let Z = poll_scene e f it.scene.callees it.scene.hands in
       let P = d.tables in
       let laws =
-        plain_laws P.callees P.has_wide_words P.result P.starring Z.claims.Ensures (poll_caller e f)
+        plain_laws P.callees P.has_wide_words P.has_narrow_words P.result P.starring
+          Z.claims.Ensures (poll_caller e f)
           (fin_state (state_at (own_memory e f)) P.frame.finished) (polled_arguments e f) it.scene
           refl in
       let has_none : none ≡ P.starring = λ i. (it.takes (λ _. 0) i).5 in
@@ -696,7 +699,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
     drop_passes = not_refused 0 (check_drop d (measured_at f drop_task.arguments)) it.accepted
 
     returning_canceled :
-        ReturnsSafely d.drop_callees false in_drop.tables.result none in_drop.claims.Ensures
+        ReturnsSafely d.drop_callees false false in_drop.tables.result none in_drop.claims.Ensures
           (drop_caller e f)
           (fany_state (own_memory e f))
           drop_task.arguments
@@ -716,10 +719,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Sub
         let (((has_locals, _), _), _) = drop_passes in
         let result = in_drop.tables.result in
         let at_end = fany_state (own_memory e f) in
-        its_call d.drop_callees false result none in_drop.claims.Ensures (drop_caller e f) at_end
-          drop_task.arguments (drop_scene e f) it.scene refl
-          (plain_laws d.drop_callees false result none in_drop.claims.Ensures (drop_caller e f)
-            at_end drop_task.arguments it.scene refl)
+        its_call d.drop_callees false false result none in_drop.claims.Ensures (drop_caller e f)
+          at_end drop_task.arguments (drop_scene e f) it.scene refl
+          (plain_laws d.drop_callees false false result none in_drop.claims.Ensures
+            (drop_caller e f) at_end drop_task.arguments it.scene refl)
           returning_canceled has_locals
 
     with_no_account : (k : ℕ) (owned : Formula)

@@ -1,0 +1,135 @@
+//! The executor's first step (docs/hal/executor-design.md): two tasks of different types, pinned
+//! from the startup allocator, and a ready set that picks the next task round-robin. A task that
+//! is pending is queued again at once, as if it woke itself, until the executor has wakers.
+
+#![total]
+
+use alloc::boxed::Box;
+use alloc::pin::PinBox;
+use bump::PerThread;
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+
+ghost {
+    from native.List use set
+};
+
+#[global_allocator]
+static HEAP: PerThread = PerThread;
+
+/// Which tasks are queued. `next` looks from `cursor` on, so a queued task waits for at most one
+/// poll of each other task.
+#[derive(Drop)]
+struct ReadySet {
+    ready: [bool; 2],
+    cursor: usize,
+}
+
+impl ReadySet {
+    fn wake(&mut self, task: usize)
+        requires { task < 2 }
+        ensures { self.new.ready ≡ set self.old.ready task true }
+        ensures { self.new.cursor ≡ self.old.cursor }
+    {
+        self.ready[task] = true;
+    }
+
+    fn next(&mut self) -> Option<usize>
+        requires { self.old.cursor < 2 }
+        ensures { self.new.cursor < 2 }
+        ensures { specs.Next self.old.ready self.new.ready result }
+        ensures { specs.FirstFrom self.old.cursor self.old.ready self.new.cursor result }
+    {
+        let mut k = 0;
+        while k < 2 {
+            let task = (self.cursor + k) % 2;
+            if self.ready[task] {
+                self.ready[task] = false;
+                self.cursor = (task + 1) % 2;
+                return Some(task);
+            }
+            k += 1;
+        }
+        None
+    }
+}
+
+/// Polls the two tasks in the ready set's order, at most `polls` times in all, and then cancels
+/// them. A task that is pending is queued again. Gives how many tasks finished.
+fn run<A: Future<Output = ()> + Drop, B: Future<Output = ()> + Drop>(
+    mut polls: u32,
+    mut a: PinBox<A>,
+    mut b: PinBox<B>,
+) -> u8
+    requires { A-Future.reaches a a Poll.Pending }
+    requires { B-Future.reaches b b Poll.Pending }
+    ensures { result ≤ 2 }
+    total_if { specs.EveryCallEnds A-Future A-Drop this-call a × specs.EveryCallEnds B-Future B-Drop this-call b }
+    panics_only_if { specs.SomeCallPanics A-Future A-Drop this-call a ⊎ specs.SomeCallPanics B-Future B-Drop this-call b }
+{
+    let mut queue = ReadySet { ready: [true, true], cursor: 0 };
+    let mut a_state = Poll::Pending;
+    let mut b_state = Poll::Pending;
+    let mut context = Context::from_waker(Waker::noop());
+
+    while polls > 0 {
+        polls -= 1;
+        match queue.next() {
+            None => break,
+            Some(0) => {
+                a_state = A::poll(a.as_mut(), &mut context);
+                if let Poll::Pending = a_state {
+                    queue.wake(0);
+                }
+            }
+            Some(_) => {
+                b_state = B::poll(b.as_mut(), &mut context);
+                if let Poll::Pending = b_state {
+                    queue.wake(1);
+                }
+            }
+        }
+    }
+
+    let mut finished = 0;
+    if let Poll::Ready(()) = a_state {
+        finished += 1;
+    }
+    if let Poll::Ready(()) = b_state {
+        finished += 1;
+    }
+    finished
+}
+
+/// Is pending once, and then ready.
+#[derive(Drop)]
+struct Pause {
+    is_over: bool,
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+async fn once() {
+    Pause { is_over: false }.await;
+}
+
+async fn twice() {
+    Pause { is_over: false }.await;
+    Pause { is_over: false }.await;
+}
+
+fn main() -> u8 {
+    if run(8, Box::pin(once()), Box::pin(twice())) == 2 { 42 } else { 1 }
+}

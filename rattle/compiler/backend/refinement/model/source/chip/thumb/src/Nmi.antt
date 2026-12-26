@@ -1,0 +1,129 @@
+-- On silicon revisions X and W, the model that a program on the chip with exceptions is proved
+-- against never raises the NMI, after any accesses (`ChipBridge.Nmi`).
+use ChipBridge.Drift.{Among}
+use ChipBridge.Nmi.{ClearCloud, Unfailing, among-append, cloud-after, cloud-quiet, cloud-reset}
+use ChipThumb.Model.{model}
+use ChipThumb.Nvic.{h5_nvic, xmodel}
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Machine use access_after, possible, run_from, step, with_left, with_right
+from RattleInterrupts.Nvic use any_raises, nvic_machine, raises_of_machine
+from Stm32h5Lean.Stm32h5.Config use Revision, Revision-w-con, Revision-x-con
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, ◌≡◌
+
+abbrev AllClear : (rev : Revision) → List (xmodel rev).State → Type 0
+AllClear rev xs = (x : (xmodel rev).State) → Among x xs → ClearCloud rev x.0
+
+among-with_right :
+    {A B : Type 0} {y : A × B} (t : B) (xs : List A) → Among y (with_right t xs) → Among y.0 xs
+among-with_right t [] h = absurd h
+among-with_right t (x ∷ xs) (inl e) = inl (ap (λ y. y.0) e)
+among-with_right t (x ∷ xs) (inr h) = inr (among-with_right t xs h)
+
+among-with_left :
+    {A B : Type 0} {y : A × B} (s : A) (ys : List B) → Among y (with_left s ys) → s ≡ y.0
+among-with_left s [] h = absurd h
+among-with_left s (y ∷ ys) (inl e) = ap (λ y. y.0) e
+among-with_left s (y ∷ ys) (inr h) = among-with_left s ys h
+
+after-clear : (rev : Revision)
+    → Unfailing rev
+    → (x y : (xmodel rev).State) (e : DeviceEvent) → ClearCloud rev x.0
+    → Among y ((xmodel rev).after x e)
+    → ClearCloud rev y.0
+after-clear rev good x y e clear = goes e
+  where
+    first :
+        (e : DeviceEvent) → Among y (with_right x.1 ((model rev).after x.0 e)) → ClearCloud rev y.0
+    first e h = cloud-after rev good x.0 y.0 e clear (among-with_right x.1 _ h)
+
+    second : (ys : List (Unit {0})) → Among y (with_left x.0 ys) → ClearCloud rev y.0
+    second ys h = subst (ClearCloud rev) (among-with_left x.0 ys h) clear
+
+    access : (a z : ℕ) (e : DeviceEvent)
+        → Among y (access_after (model rev) (nvic_machine h5_nvic) x a z e)
+        → ClearCloud rev y.0
+    access a z e h = by_owner ((model rev).owns a z) ((nvic_machine h5_nvic).owns a z) h
+      where
+        by_owner : (mine theirs : Bool)
+            → Among y (
+                cond mine
+                  (with_right x.1 ((model rev).after x.0 e))
+                  (cond theirs (with_left x.0 ((nvic_machine h5_nvic).after x.1 e)) []))
+            → ClearCloud rev y.0
+        by_owner true _ h = first e h
+        by_owner false true h = second _ h
+        by_owner false false h = absurd h
+
+    either : (e : DeviceEvent)
+        → Among y (
+            with_right x.1 ((model rev).after x.0 e)
+            ++ with_left x.0 ((nvic_machine h5_nvic).after x.1 e))
+        → ClearCloud rev y.0
+    either e h =
+        elim (among-append (with_right x.1 ((model rev).after x.0 e))
+          (with_left x.0 ((nvic_machine h5_nvic).after x.1 e)) h) [
+            | inl a ↦ first e a
+            | inr b ↦ second _ b
+          ]
+
+    goes : (e : DeviceEvent) → Among y ((xmodel rev).after x e) → ClearCloud rev y.0
+    goes (device_read a z v) h = access a z (device_read a z v) h
+    goes (device_write a z v) h = access a z (device_write a z v) h
+    goes device_tick h = either device_tick h
+    goes (device_input c) h = either (device_input c) h
+    goes (device_output c) h = either (device_output c) h
+
+step-clear : (rev : Revision)
+    → Unfailing rev
+    → (xs : List (xmodel rev).State) (e : DeviceEvent) → AllClear rev xs
+    → AllClear rev (step (xmodel rev) xs e)
+step-clear rev good [] e clear y h = absurd h
+step-clear rev good (x ∷ xs) e clear y h =
+    elim (among-append ((xmodel rev).after x e) (step (xmodel rev) xs e) h) [
+      | inl a ↦ after-clear rev good x y e (clear x (inl refl)) a
+      | inr b ↦ step-clear rev good xs e (λ x h. clear x (inr h)) y b
+    ]
+
+run-clear : (rev : Revision)
+    → Unfailing rev
+    → (xs : List (xmodel rev).State) (events : List DeviceEvent) → AllClear rev xs
+    → AllClear rev (run_from (xmodel rev) xs events)
+run-clear rev good xs [] clear = clear
+run-clear rev good xs (e ∷ events) clear =
+    run-clear rev good (step (xmodel rev) xs e) events (step-clear rev good xs e clear)
+
+neither : {a b : Bool} → a ≡ false → b ≡ false → (a || b) ≡ false
+neither none none' = rw (none, none') refl
+
+quiet : (rev : Revision)
+    → Unfailing rev
+    → (xs : List (xmodel rev).State) → AllClear rev xs
+    → any_raises (xmodel rev) xs h5_nvic.nmi ≡ false
+quiet rev good [] clear = refl
+quiet rev good (x ∷ xs) clear =
+    neither (neither (cloud-quiet rev good x.0 (clear x (inl refl))) refl)
+      (quiet rev good xs λ x h. clear x (inr h))
+
+reset-clear : (rev : Revision) → AllClear rev (xmodel rev).reset
+reset-clear rev x (inl e) = subst (λ y. ClearCloud rev y.0) e (cloud-reset rev)
+reset-clear rev x (inr none) = absurd none
+
+pub never_nmi : (rev : Revision)
+    → Unfailing rev
+    → (events : List DeviceEvent) → raises_of_machine (xmodel rev) events h5_nvic.nmi ≡ false
+never_nmi rev good events =
+    quiet rev good (possible (xmodel rev) events)
+      (run-clear rev good (xmodel rev).reset events (reset-clear rev))
+
+pub never_nmi_on_x : (events : List DeviceEvent)
+    → raises_of_machine (xmodel Revision-x-con) events h5_nvic.nmi ≡ false
+never_nmi_on_x = never_nmi Revision-x-con refl
+
+pub never_nmi_on_w : (events : List DeviceEvent)
+    → raises_of_machine (xmodel Revision-w-con) events h5_nvic.nmi ≡ false
+never_nmi_on_w = never_nmi Revision-w-con refl

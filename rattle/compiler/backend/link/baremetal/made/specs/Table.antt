@@ -1,0 +1,190 @@
+-- What `assemble`'s contract gives of the lines that have a handler, as the chip theorem asks it
+-- (`table`): each line's vector, its veneer and where that branches to, and the stack that `main`
+-- leaves for them. `handled` says that the lines are the ones that the caller listed.
+
+use ChipThumb.Exceptions.{vector_address}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.specs.Stack use index_of
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.cm_program_thumb.specs use entry_at
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Assembles use Assembles, base_of, code_part
+from Rattle.link_baremetal_made.specs.Code use
+    below-stack, code-ends, hook-below, table-length, vectors-flashed, veneers-flashed
+from Rattle.link_baremetal_made.specs.Lemmas.Lines use get-inside
+from Rattle.link_baremetal_made.specs.Lines use
+    IsLine, on_line, pair_of, table as vector_table, taken, vector_in, vector_of, veneers_of
+from Rattle.link_baremetal_made.specs.Linked use ChipFits, le-byte, table-word
+from Rattle.link_baremetal_made.specs.Made use function_entry, line_from, made_of
+from Rattle.link_baremetal_made.types use Assembled, Statics, lines-Line as Line
+from Rattle.link_baremetal_start.types use Settings
+from RattleArmv8m.Simulate use far-target
+from RattleBaremetalBuilt.Lines use
+    Every, Placed, Table, holds_at, needs, veneer-length, veneer_bytes
+from RattleBaremetalBuilt.Parts use handler_of
+from RattleBaremetalMade.Made use Made, line_of
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use with_id
+from RattleLanguage.Syntax use FunctionId
+from RattleMemory.Memory use Memory
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+holds-of : (flash : ℕ → Option ℕ) (at : ℕ) (xs : List ℕ)
+    → ((i : ℕ) → i < length xs → flash (at + i) ≡ get_elem? xs i)
+    → holds_at flash at xs
+holds-of flash at [] _ = tt
+holds-of flash at (x ∷ xs) each = (rw (let here : at + 0 ≡ at = omega in here) at (each 0 omega),
+    holds-of flash (suc at) xs λ i below.
+      rw (let step : at + suc i ≡ suc at + i = omega in step) at (each (suc i) (omega below)))
+
+get-left : (xs ys : List ℕ) (i : ℕ) → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get-left [] _ _ below = absurd (omega below)
+get-left (_ ∷ _) _ zero _ = refl
+get-left (_ ∷ xs) ys (suc i) below = get-left xs ys i (omega below)
+
+get-right : (xs ys : List ℕ) (i k : ℕ) → i ≡ length xs + k → get_elem? (xs ++ ys) i ≡ get_elem? ys k
+get-right [] ys i k is = ap (get_elem? ys) (omega is)
+get-right (_ ∷ _) _ zero _ is = absurd (omega is)
+get-right (_ ∷ xs) ys (suc i) k is = get-right xs ys i k (omega is)
+
+-- The `j`th veneer is the 32 bytes from `32 * j`.
+veneer-within : (lines : List Line) (j : ℕ) (l : Line)
+    → get_elem? lines j ≡ some l
+    → 32 * j + 32 ≤ length (veneers_of lines)
+unfolding veneers_of
+veneer-within [] _ _ found = absurd (none-ne-some _ found)
+veneer-within (x ∷ rest) zero l found =
+    omega only
+      (length-append (veneer_bytes x.at x.offset) (veneers_of rest), veneer-length x.at x.offset)
+veneer-within (x ∷ rest) (suc j) l found =
+    omega only (length-append (veneer_bytes x.at x.offset) (veneers_of rest),
+      veneer-length x.at x.offset, veneer-within rest j l found)
+
+veneer-there : (lines : List Line) (j : ℕ) (l : Line) (i : ℕ)
+    → get_elem? lines j ≡ some l
+    → i < 32
+    → get_elem? (veneers_of lines) (32 * j + i) ≡ get_elem? (veneer_bytes l.at l.offset) i
+unfolding veneers_of
+veneer-there [] _ _ _ found _ = absurd (none-ne-some _ found)
+veneer-there (x ∷ rest) zero l i found small =
+    let start : 32 * 0 + i ≡ i = omega in
+    rw start (
+      get-left (veneer_bytes x.at x.offset) (veneers_of rest) i
+        (omega only (veneer-length x.at x.offset, small))
+      ∙ ap (λ (y : Line). get_elem? (veneer_bytes y.at y.offset) i) (some-injective _ _ found))
+veneer-there (x ∷ rest) (suc j) l i found small =
+    get-right (veneer_bytes x.at x.offset) (veneers_of rest) (32 * suc j + i) (32 * j + i)
+      (omega only (veneer-length x.at x.offset))
+    ∙ veneer-there rest j l i found small
+
+-- A line's word in the vector table.
+vector-is : (reset other : ℕ) (lines : List Line) (line : ℕ)
+    → vector_of reset other lines (15 + line) ≡ vector_in other (on_line lines line)
+unfolding vector_of
+vector-is reset other lines line =
+    let past : eqb (15 + line) 0 ≡ false = grind in
+    let after : ltb (15 + line) 15 ≡ false = grind in
+    let index : 15 + line - 15 ≡ line = omega in rw (past, after, index) refl
+
+vector-at : (line : ℕ) → line < 131 → vector_address line ≡ 134217728 + 4 + 4 * (15 + line)
+vector-at line small = let usual : eqb line 65536 ≡ false = grind in rw usual omega
+
+mod _ (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ)) (chip : Chip)
+    (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled) (program : Program)
+    (memory : Memory) (a : Assembles word items main handlers chip settings statics stack it)
+    (fit : ChipFits chip) (below_ram : chip.flash.start + chip.flash.size ≤ chip.ram.start) where
+  abbrev m : Made
+  m = made_of word chip settings statics it program main memory
+
+  abbrev starts : List ℕ
+  starts = it.text.program.starts
+
+  abbrev first : ℕ
+  first = base_of chip + length (code_part it)
+
+  placed : (j : ℕ) (l : Line) → get_elem? it.lines j ≡ some l → Placed m (line_from l)
+  placed j l found =
+      let is = a.are_lines.each j l found in
+      let within = veneer-within it.lines j l found in
+      let ends : l.at + 32 ≤ it.hook =
+        omega only (is.at_is, within, a.hook, length-append (code_part it) (veneers_of it.lines)) in
+      let small : l.line < 131 = omega only (is.in_table, fit.vectors_end) in
+      let in_vectors : 4 * (15 + l.line) + 3 < length it.image.parts.vectors =
+        omega only (ap length a.vectors_is ∙ table-length chip.vectors _, is.in_table) in
+      record {
+        veneer = holds-of m.flash l.at (veneer_bytes l.at l.offset) λ i below.
+            let little : i < 32 = omega only (below, veneer-length l.at l.offset) in
+            let at : first + (32 * j + i) ≡ l.at + i = omega only is.at_is in
+            rw at at (
+              veneers-flashed word items main handlers chip settings statics stack it a (32 * j + i)
+                (omega only (within, little)))
+            ∙ veneer-there it.lines j l i found little;
+        vector = λ k tiny.
+            let at : vector_address l.line + k ≡ it.image.flash + 4 + (4 * (15 + l.line) + k) =
+              omega only (vector-at l.line small, a.at_flash, fit.flash_at) in
+            ap m.flash at
+            ∙ vectors-flashed word items main handlers chip settings statics stack it a
+                (4 * (15 + l.line) + k) (omega only (in_vectors, tiny))
+            ∙ ap (λ v. get_elem? v (4 * (15 + l.line) + k)) a.vectors_is
+            ∙ table-word chip.vectors _ (15 + l.line) k (omega only is.in_table) tiny
+            ∙ le-byte _ k tiny
+            ∙ ap (λ v. some (v / 2 ^ (8 * k) % 256))
+                (vector-is _ _ it.lines l.line ∙ ap (vector_in _) is.alone);
+        in_table = small;
+        off_stack = inl (
+            omega only (ends,
+              hook-below word items main handlers chip settings statics stack it a program memory
+                below_ram,
+              below-stack word items main handlers chip settings statics stack it a program memory
+                below_ram));
+        even = is.even;
+        below = omega only is.small;
+        near = is.near;
+        reaches = far-target (l.at + 20) l.entry l.offset is.reaches;
+        enters = rw is.known.1 (ap some (sym (is.entry_is ∙ rw is.known.1 refl)));
+        before_hook = omega only (ends, a.hook_at);
+      }
+
+  every : (xs : List Line)
+      → ((j : ℕ) (l : Line) → get_elem? xs j ≡ some l → Placed m (line_from l))
+      → Every m (Placed m) (map line_from xs)
+  every [] _ = tt
+  every (x ∷ rest) each = (each 0 x refl, every rest λ j l found. each (suc j) l found)
+
+  needs-taken : (xs : List Line) → needs m (map line_from xs) ≡ taken m.need xs
+  unfolding taken
+  needs-taken [] = refl
+  needs-taken (x ∷ rest) = omega only (needs-taken rest)
+
+  pub table : Table m
+  table = record {
+    lines = every it.lines placed;
+    spare = omega only (needs-taken it.lines, a.spare_is);
+  }
+
+-- The image has a handler for the lines that the program lists, and no others.
+pub handled : (lines : List Line) (handlers : List (ℕ × ℕ))
+    → map pair_of lines ≡ handlers
+    → (line : ℕ) → handler_of (line_of (map line_from lines) line) ≡ with_id handlers line
+unfolding line_of
+handled lines handlers are line = go lines ∙ ap (λ (them : List (ℕ × ℕ)). with_id them line) are
+  where
+    go : (xs : List Line)
+        → handler_of (line_of (map line_from xs) line) ≡ with_id (map pair_of xs) line
+    go [] = refl
+    go (x ∷ rest) = by_line (go rest) (eqb x.line line) refl
+      where
+        by_line :
+            handler_of (line_of (map line_from rest) line) ≡ with_id (map pair_of rest) line
+            → (own : Bool) → eqb x.line line ≡ own
+            → handler_of (line_of (map line_from (x ∷ rest)) line)
+              ≡ with_id (map pair_of (x ∷ rest)) line
+        by_line _ true own = rw own refl
+        by_line later false other = rw other later

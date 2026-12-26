@@ -1,0 +1,132 @@
+-- Endless runs of the core, which of them are fair, and termination (D10). Bounded arrival takes
+-- the place of the machine's `IsFair` (`RattleMachine.Fairness`): one core has no threads to be
+-- fair to, but its handlers could take every turn from `main`. So a run is assumed to have no
+-- storm of interrupts: while `main` takes no step, each line starts its handler finitely often.
+-- That is an assumption on the devices and the world outside, as a claim's `Assumptions` are on
+-- system calls. A handler that never returns still breaks termination, since it is then the only
+-- entry of its line, so a claim of termination needs total handlers, as it needs a total `main`.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, StartsOnCore, Vectors, enters, enters_unhandled, exits, may_take, runs
+from RattleLanguage.Options use all, is_some
+from RattleMachine.Fairness use MayHang, passed_over
+from RattleMachine.History use Message
+from RattleMachine.Machine use halted, is_asleep, performs, running
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) where
+  pub record CoreRun : Type 0 where
+    pub state : (time : ℕ) → Core
+    pub step : (time : ℕ) → CoreStep program chip vectors (state time) (state (suc time))
+
+  -- The context that takes a step of its own, as it was before.
+  abbrev pub mover : {before after : Core}
+      → CoreStep program chip vectors before after
+      → Option (ThreadId × Thread)
+  mover (runs core _ _ thread _ _ _ _ _) = some (length core.active, thread)
+  mover _ = none
+
+  -- The line whose handler starts.
+  abbrev pub entry : {before after : Core} → CoreStep program chip vectors before after → Option ℕ
+  entry (enters _ _ _ line _ _ _ _) = some line
+  entry (enters_unhandled _ _ _ line _ _ _) = some line
+  entry _ = none
+
+  -- The core does something: a context steps, a handler starts or one returns.
+  abbrev pub moves : {before after : Core} → CoreStep program chip vectors before after → Bool
+  moves (runs _ _ _ _ _ _ _ _ _) = true
+  moves (enters _ _ _ _ _ _ _ _) = true
+  moves (enters_unhandled _ _ _ _ _ _ _) = true
+  moves (exits _ _ _ _ _ _ _ _ _) = true
+  moves _ = false
+
+  abbrev pub missed_writes :
+      {before after : Core} → CoreStep program chip vectors before after → List Message
+  missed_writes (runs _ _ world _ _ _ _ _ (performs request _ _ choice _ _ _)) =
+      passed_over world request choice
+  missed_writes _ = []
+
+  abbrev pub main_moves : {before after : Core} → CoreStep program chip vectors before after → Bool
+  main_moves step = elim (mover step) [ some it ↦ eqb it.0 0 | none ↦ false ]
+
+  abbrev pub enters_line :
+      (line : ℕ) {before after : Core} → CoreStep program chip vectors before after → Bool
+  enters_line line step = elim (entry step) [ some it ↦ eqb it line | none ↦ false ]
+
+-- The innermost context could take a step, unless it waits in a call that may hang.
+abbrev pub is_runnable : MayHang → Core → Bool
+is_runnable may_hang core = elim core.state [
+  | running threads world ↦ elim (get_elem? threads (length core.active)) [
+    | some thread ↦ not (is_asleep world (length core.active) || may_hang thread)
+    | none ↦ false
+  ]
+  | halted _ _ ↦ false
+]
+
+abbrev pub access_count : Core → ℕ
+access_count core = elim core.state [
+  | running _ world ↦ length world.history.accesses
+  | halted _ _ ↦ 0
+]
+
+mod _ {program : Program} {chip : Chip} {vectors : Vectors}
+    (run : CoreRun program chip vectors) where
+  pub record IsFairOnCore (may_hang : MayHang) : Type 0 where
+    -- The core doesn't stay idle while its innermost context could step.
+    pub to_contexts : (now : ℕ)
+        → (later : ℕ) × now ≤ later
+          × (is_runnable may_hang (run.state later) ≡ true
+              → moves program chip vectors (run.step later) ≡ true)
+    -- A line that may preempt doesn't stay so without some handler starting.
+    pub to_lines : (line now : ℕ)
+        → (later : ℕ) × now ≤ later
+          × (may_take chip (run.state later) line ≡ true
+              → is_some (entry program chip vectors (run.step later)) ≡ true)
+    -- From some time on, no write that has been made by now is passed over.
+    pub to_writes : (now : ℕ)
+        → (settled : ℕ) × ((time : ℕ)
+            → settled ≤ time
+            → all
+                (λ (write : Message). leb (access_count (run.state now)) write.access)
+                (missed_writes program chip vectors (run.step time))
+              ≡ true)
+
+  -- `main` takes no step from `now` on.
+  abbrev pub Stalls : (now : ℕ) → Type 0
+  Stalls now = (time : ℕ) → now ≤ time → main_moves program chip vectors (run.step time) ≡ false
+
+  abbrev pub ArrivesFinitely : (line now : ℕ) → Type 0
+  ArrivesFinitely line now =
+      (since : ℕ) × now ≤ since
+      × ((time : ℕ) → since ≤ time → enters_line program chip vectors line (run.step time) ≡ false)
+
+  -- Per line, as the chip's devices give each its own condition; the run's is their conjunction.
+  abbrev pub BoundedArrival : Type 0
+  BoundedArrival = (line now : ℕ) → Stalls now → ArrivesFinitely line now
+
+  abbrev pub NeverHaltsOnCore : Type 0
+  NeverHaltsOnCore =
+      (time : ℕ)
+      → (threads : List Thread) × (world : World) × ((run.state time).state ≡ running threads world)
+
+-- No run that starts as `main` and meets the assumption goes on forever.
+abbrev pub TerminatesOnCore :
+    (program : Program) (chip : Chip) (vectors : Vectors) (main : Invocation)
+    (Assumed : CoreRun program chip vectors → Type 0)
+    → Type 0
+TerminatesOnCore program chip vectors main Assumed =
+    (run : CoreRun program chip vectors)
+    → StartsOnCore program chip vectors main (run.state 0)
+    → Assumed run
+    → ¬ (NeverHaltsOnCore run)

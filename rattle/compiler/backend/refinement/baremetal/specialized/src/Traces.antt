@@ -1,0 +1,246 @@
+-- When one whole program hides another's calls, each of its traces is one of the other's.
+--
+-- The optimizer's theorem (`Proofs/Programs/Theorem.antt`) is about whole fair runs, or runs that
+-- end. The chip theorem asks about each trace that a program may have so far, so this follows the
+-- same simulation up to any state. Its stages are that file's own. Where the target has returned or
+-- panicked, so has the source.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBaremetalClaim.Claim use HasEnded, has_panicked
+from RattleBehavior.Behavior use Status, overflowed, panicked
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleDenotation.Operations use Invocation
+from RattleInstances.Behavior use IsSafe, as_loaded
+from RattleInstances.Fairness use missed_writes, mover
+from RattleInstances.Machine use Starts, Step, Steps, first_step
+from RattleInstances.Program use Program, bare, initial_memory, own_tree
+from RattleLanguage.Syntax use
+    heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
+from RattleMachine.History use View, empty_history
+from RattleMachine.Machine use State, faulted, running, start, trace_of
+from RattleMachine.Thread use new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Proofs.BlockIds.Foreign use tame_ignores_ids
+from RattleMirOptimizer.Proofs.Declaring use Change, ProgramSetting, after_change, for_calls
+from RattleMirOptimizer.Proofs.Hiding.Confined use CallsAreConfined, calls_are_confined
+from RattleMirOptimizer.Proofs.Hiding.Fixed use fixed_operation
+from RattleMirOptimizer.Proofs.Hiding.Later use at_first
+from RattleMirOptimizer.Proofs.Hiding.Memories use SameButPrivate
+from RattleMirOptimizer.Proofs.Hiding.Relation use Known, ProgramHides, no_secrets, recalling
+from RattleMirOptimizer.Proofs.Programs.Basics use IsAsleep
+from RattleMirOptimizer.Proofs.Programs.Catching use first_call
+from RattleMirOptimizer.Proofs.Programs.Histories use same_empty
+from RattleMirOptimizer.Proofs.Programs.Leading use calls_its_own, to_its_fault
+from RattleMirOptimizer.Proofs.Programs.Looks use same_trace
+from RattleMirOptimizer.Proofs.Programs.Moods use Decides
+from RattleMirOptimizer.Proofs.Programs.Quiet use
+    IsSafeAlone, NeverFaults, catches_up, safe_after, safe_after_quiet, safe_alone
+from RattleMirOptimizer.Proofs.Programs.Runs use quiet_then, running_of, shown_is_no_fault, ≤_itself
+from RattleMirOptimizer.Proofs.Programs.States use
+    Beside, Reaches, Similar, both_halted, both_ran_out, both_running, settle
+from RattleMirOptimizer.Proofs.Programs.Statics use answers_as_expected
+from RattleMirOptimizer.Proofs.Programs.Steps use Reply, reply
+from RattleMirOptimizer.Proofs.Programs.Threads use Settled
+from RattleMirOptimizer.Proofs.Programs.Unseen use recalls_nothing
+from RattleMirOptimizer.Proofs.Refinement.Expected use IfTold
+from RattleMirOptimizer.Proofs.Refinement.Relation use IsDoomed
+from RattleTrees.Tree use pure, root
+from std.Bool use false, false≢true
+from std.HLevel use ⊥_prop
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+panicked≢overflowed : panicked ≡ overflowed → ⊥
+panicked≢overflowed p = subst (λ (it : Status). elim it [ panicked ↦ Unit {0} | _ ↦ ⊥ ]) p tt
+
+-- Only a run out of room may show as another in the source, and a panic is none.
+pub ended_too :
+    {setting : ProgramSetting} {Excused : Type 0} {target : Program} {Behind : World → ℕ → Type 0}
+    {aside : View} {numbering : ℕ → ℕ} {ut us : Usage} {a b : State}
+    → Beside setting Excused target aside Behind numbering ut us a b
+    → HasEnded a
+    → HasEnded b
+ended_too (both_running _ _ _ _ _ _ _ _ _ _) ended = elim ended [ ]
+ended_too (both_halted _ _) ended = ended
+ended_too (both_ran_out _ user_abort trace _) _ = has_panicked trace
+ended_too (both_ran_out _ stack_overflow _ same) (has_panicked _) =
+    absurd (panicked≢overflowed same)
+ended_too (both_ran_out _ heap_overflow _ same) (has_panicked _) = absurd (panicked≢overflowed same)
+ended_too (both_ran_out _ type_overflow _ same) (has_panicked _) = absurd (panicked≢overflowed same)
+ended_too (both_ran_out _ table_overflow _ same) (has_panicked _) =
+    absurd (panicked≢overflowed same)
+
+mod _ (setting : ProgramSetting) (Excused : Type 0) (change : Change) (config : RuntimeConfig)
+    (is_tame : IsTame setting.source.foreign)
+    (ignore_ids : CallsIgnoreIds setting.source.system_calls)
+    (hides : ProgramHides (for_calls setting) (bare (after_change setting.source change)))
+    (decides : Decides setting Excused (after_change setting.source change)) (main : Invocation)
+    (no_ids : HasNoIds main) where
+  abbrev pub target : Program
+  target = after_change setting.source change
+
+  pub confined : CallsAreConfined (own_tree setting.source)
+  confined =
+      calls_are_confined (bare setting.source) (tame_ignores_ids (bare setting.source) is_tame)
+
+  record Stage (a : State) (ut : Usage) : Type 1 where
+    state : State
+    used : Usage
+    numbering : ℕ → ℕ
+    similar : Similar setting Excused target IsAsleep numbering ut used a state
+    safe : NeverFaults setting.begins setting.source state
+
+  abbrev pub first_used : Usage
+  first_used _ = 0
+
+  -- Both are about to call `main`.
+  pub at_start : (a : State) (memory : Result Memory)
+      → ((it : Memory) → memory ≡ done it → (known : Known) × SameButPrivate known it it)
+      → start main memory ≡ some a
+      → IsSafeAlone setting.begins setting.source 0 a
+      → Similar setting Excused target IsAsleep (λ i. i) first_used first_used a a
+  at_start a impossible _ never = absurd (none-ne-some a never)
+  at_start a undefined _ is =
+      subst
+        (λ it.
+          IsSafeAlone setting.begins setting.source 0 it
+          → Similar setting Excused target IsAsleep (λ i. i) first_used first_used it it)
+        (some-injective _ a is) λ _. both_halted _ _
+  at_start a (done memory) public is =
+      let (known, same) = public memory refl in
+      let fresh = recalling none known in
+      subst
+        (λ it.
+          IsSafeAlone setting.begins setting.source 0 it
+          → Similar setting Excused target IsAsleep (λ i. i) first_used first_used it it)
+        (some-injective _ a is)
+        λ safe.
+          both_running _ _ w memory empty_history known (λ _. no_secrets fresh)
+            (record {
+              same_count = refl;
+              paired = elim [
+                | zero ↦ λ t s p q. inl (
+                    coe 0 1
+                      (i.
+                        Settled setting Excused target (no_secrets fresh)
+                          (some-injective (new_thread main) t p i)
+                          (some-injective (new_thread main) s q i))
+                      (first_call setting Excused target is_tame confined hides decides fresh main
+                        (fixed_operation fresh (inr main) λ f _ _. (ap inr (no_ids f), tt))
+                        (not_doomed safe (hides.same_calls main))))
+                | suc _ ↦ λ t _ never _. absurd (none-ne-some t never)
+              ];
+              rested = λ _ _ _ _ _ never. absurd (false≢true never);
+              uses_less = record { asked = λ resource. ≤_itself (first_used resource) };
+            })
+            (record {
+              embeds = record { past = λ _ never. absurd (omega only never); future = λ _ _. refl };
+              same = record {
+                views = λ _. same_empty;
+                messages = λ _. tt;
+                fenced = same_empty;
+                woken = λ _. same_empty;
+              };
+              enough = ≤_itself 0;
+            })
+            (record {
+              same = same;
+              tidy = record { are_known = λ _. tt; not_private = λ _ _. refl };
+              within = λ _ _ p. p;
+              held = λ _ _ contents never. absurd (none-ne-some contents never);
+              apart = λ _ _ _ _ x _ never _. none-ne-some x never;
+              recalled = λ id. recalls_nothing (λ _. false) id known memory empty_history;
+              is_old = λ _ _. refl;
+            })
+    where
+      w : World
+      w = record { memory = memory; history = empty_history; sleepers = []; trace = [] }
+
+      not_doomed : {B : Type 1}
+          → IsSafeAlone setting.begins setting.source 0 (running [ new_thread main ] w)
+          → IsDoomed (root (own_tree setting.source main)) ⊎ B
+          → B
+      not_doomed _ (inr it) = it
+      not_doomed safe (inl doomed) =
+          absurd
+            (catches_up setting.source config (λ _. ⊥ × Unit {1}) 0
+              (calls_its_own setting.source main pure [] (to_its_fault doomed _))
+              [ new_thread main ] w first_used refl refl safe).1.holds.0
+
+  abbrev reply_to : {a b : State} {ut : Usage} (step : Step target a b) (it : Stage a ut)
+      → Reply setting Excused change config it.numbering ut it.used
+          (mover step)
+          (missed_writes step)
+          b it.state
+  reply_to step it = reply setting Excused change config ignore_ids step it.similar it.safe
+
+  abbrev after_reply : {a b : State} {ut : Usage} (step : Step target a b) (it : Stage a ut)
+      → Reaches setting Excused target config IsAsleep it.numbering
+          (usage_after config (mover step) ut)
+          (usage_after config (mover (reply_to step it).step) it.used)
+          b
+          (reply_to step it).state
+  after_reply {b} step it =
+      settle config is_tame confined hides decides b (reply_to step it).similar
+        (safe_after (reply_to step it).step it.safe)
+
+  abbrev next_stage : {a b : State} {ut : Usage} (step : Step target a b)
+      → Stage a ut
+      → Stage b (usage_after config (mover step) ut)
+  next_stage step before =
+      let it = after_reply step before in
+      record {
+        state = it.state;
+        used = it.used;
+        numbering = it.numbering;
+        similar = it.similar;
+        safe = safe_after_quiet it.steps (safe_after (reply_to step before).step before.safe);
+      }
+
+  -- The source gets to a state with the same trace, which has ended if the target's has.
+  same_run : {a b : State}
+      → Steps target a b
+      → {ut : Usage} (it : Stage a ut)
+      → (c : State) × Steps setting.source it.state c
+        × (trace_of c ≡ trace_of b)
+        × (HasEnded b → HasEnded c)
+  same_run (Steps.no_steps _) it =
+      (it.state, Steps.no_steps _, sym (same_trace it.similar), ended_too it.similar)
+  same_run (first_step step more) it =
+      let (c, steps, same, ended) = same_run more (next_stage step it) in
+      (c, first_step (reply_to step it).step (quiet_then (after_reply step it).steps steps), same,
+        ended)
+
+  mod _ (safe : IsSafe (running_of setting.source main config)) where
+    abbrev first_stage : (a : State) (starts : Starts (as_loaded config target) main a)
+        → IfTold setting.begins (λ it. it ≡ starts.0.of_static)
+        → Stage a first_used
+    first_stage a starts told =
+        let never : NeverFaults setting.begins setting.source a = record {
+          never = λ trace steps.
+              ∥∥₁_elim (safe faulted trace (a, starts, steps)) ⊥_prop λ it. shown_is_no_fault it.2;
+          expected = answers_as_expected setting.begins setting.source config main a starts told;
+        } in
+        record {
+          state = a;
+          used = first_used;
+          numbering = λ i. i;
+          similar =
+              at_start a (initial_memory (as_loaded config target) starts.0)
+                (at_first (bare (as_loaded config target)) starts.0) starts.1 (safe_alone never);
+          safe = never;
+        }
+
+    pub run_of_source : {a b : State} (starts : Starts (as_loaded config target) main a)
+        → IfTold setting.begins (λ it. it ≡ starts.0.of_static)
+        → Steps target a b
+        → (c : State) × Steps setting.source a c
+          × (trace_of c ≡ trace_of b)
+          × (HasEnded b → HasEnded c)
+    run_of_source {a} starts told steps = same_run steps (first_stage a starts told)

@@ -1,0 +1,169 @@
+-- The statements whose code branches or traps: `abort` and `cond`. The core's counterpart of
+-- baseline's `runs_abort` and `cond_correct` (`Lemmas/Control/Statements.antt`).
+
+from Prim.Native.Nat use ℕ
+from RattleCoreMachine.Machine use counter_after, is_plain, memory_after, permits, registers_after
+from RattleCoreMachine.Ops use Condition, Register, WordSize, eq, r0, r1, word32, word64
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, PublicIn, along, at_address, the_context, the_runner, unless_fault
+from RattleCoreRefinement.Codegen use LoadWord
+from RattleCoreRefinement.Continuations use aiming, at_root, body_tree, goal_in
+from RattleCoreRefinement.Correct use CorrectBody, CorrectStatement, body_then, skips_body
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Invariant use Ready, Scope
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-other, put-same, ready_loaded, run_load_scalar, scratch_is_not_sp
+from RattleCoreRefinement.Running use
+    Core, forget_instruction, has_trapped, placement_of, run_is, same_address, the_processor
+from RattleCoreRefinement.Statement use BranchTo, trap_for
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Context use as_bool
+from RattleDenotation.Expressions use Locals, read
+from RattleFunction.Function use CallSite
+from RattleFunction.Processor use overflow, panic
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    AbortKind, Body, Operand, heap_overflow, stack_overflow, table_overflow, type_overflow,
+    user_abort
+from RattleLanguage.Value use Value, bool
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub r0_is_scratch : IsScratchRegister r0
+r0_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+pub r1_is_scratch : IsScratchRegister r1
+r1_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+-- A word that represents a `bool` is zero just when the `bool` is false.
+pub is_zero : (w : WordSize) (word : ℕ) (b : Bool)
+    → word ≡ cond b 1 0
+    → W.compare w eq word (W.wrap w (W.wrap w 0)) ≡ not b
+unfolding W.compare W.wrap W.modulus
+is_zero word32 _ true is_word = rw is_word refl
+is_zero word32 _ false is_word = rw is_word refl
+is_zero word64 _ true is_word = rw is_word refl
+is_zero word64 _ false is_word = rw is_word refl
+
+pub as_bool-some : (value : Value) (b : Bool) → as_bool value ≡ some b → value ≡ bool b
+as_bool-some (bool c) b is_bool = cc only is_bool
+as_bool-some _ _ never = absurd (cc only never)
+
+-- The routine that a trap goes to is the one that `has_trapped` expects.
+pub trap_routine : (kind : AbortKind)
+    → trap_for kind ≡ elim kind [ user_abort ↦ panic | _ ↦ overflow ]
+trap_routine user_abort = refl
+trap_routine stack_overflow = refl
+trap_routine heap_overflow = refl
+trap_routine type_overflow = refl
+trap_routine table_overflow = refl
+
+mod _ {this : Activation} {aim : Aim this} {tree : Computation} {h : Heap} {labels : Label → ℕ}
+    {pc end : ℕ} {s : Core} where
+  -- A branch goes to the label when the test holds, and on to `end` when it doesn't.
+  pub go_branch : (condition : Condition) (a b : Register) (label : Label)
+      → BranchTo condition a b label (placement_of (the_runner this) labels) pc end
+      → (W.compare this.host.plugin.word condition (s.view a) (s.view b) ≡ true
+          → At aim tree h (labels label) s)
+      → (W.compare this.host.plugin.word condition (s.view a) (s.view b) ≡ false
+          → At aim tree h end s)
+      → At aim tree h pc s
+  unfolding permits registers_after memory_after counter_after is_plain
+  go_branch condition a b label code taken passes = record {
+    from = run_is code refl refl (
+        forget_instruction (
+          by_test (W.compare this.host.plugin.word condition (s.view a) (s.view b))
+            (λ holds. same_address (rw holds refl) (taken holds).from)
+            λ fails. same_address (rw fails refl) (passes fails).from));
+  }
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} where
+  pub run_load_word : (labels : Label → ℕ) (r : Register) (word : ℕ) {pc next : ℕ} {s : Core}
+      → IsScratchRegister r
+      → LoadWord {p = this.host.plugin} r word (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → (Ready scope at_sp locals h.shared
+            (loaded r (W.wrap this.host.plugin.word (W.wrap this.host.plugin.word word)) s)
+          → At aim tree h next
+              (loaded r (W.wrap this.host.plugin.word (W.wrap this.host.plugin.word word)) s))
+      → At aim tree h pc s
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_load_word labels r word scratch code ready rest = record {
+    from =
+        run_is code (rw (scratch_is_not_sp r scratch) refl) (rw (scratch_is_not_sp r scratch) refl)
+          (forget_instruction (rest (ready_loaded r _ scratch ready)).from);
+  }
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) where
+  -- The code jumps to the runtime's routine, where the program stops as MIR does.
+  pub abort_correct : (kind : AbortKind)
+      → CorrectStatement labels this Allowed origin (Mir.abort kind)
+  unfolding permits registers_after memory_after counter_after is_plain
+  abort_correct kind _ _ _ _ (address, is_entry, code) _ s rest _ _ _ h _ =
+      along (node-bind _ rest) (
+        at_root _
+          (run_is code refl refl (has_trapped kind refl (rw (← trap_routine kind) is_entry))))
+
+  -- The code tests the condition's word against zero, and branches over the first body.
+  pub cond_correct : (condition : Operand) (on_true on_false : Body)
+      → CorrectBody labels this Allowed origin on_true
+      → CorrectBody labels this Allowed origin on_false
+      → CorrectStatement labels this Allowed origin (Mir.cond condition on_true on_false)
+  cond_correct condition on_true on_false true_correct false_correct here nesting _ to labeled fits
+        s rest after continues locals h ready =
+      along (bind_assoc _ _ rest) (
+        unless_fault _ λ b gives.
+          let w = this.host.plugin.word in
+          let code = labeled.code.code in
+          let (value, is_read, is_bool) =
+            bind_found (read (the_context this) locals condition) as_bool gives in
+          let is_value = as_bool-some value b is_bool in
+          run_load_scalar labels r0 condition value r0_is_scratch code.first ready is_read
+            λ word represents loaded_ready.
+              run_load_word labels r1 0 r1_is_scratch code.rest.first loaded_ready λ still.
+                let t = loaded r1 (W.wrap w (W.wrap w 0)) (loaded r0 word s) in
+                let tests : W.compare w eq (t.view r0) (t.view r1) ≡ not b =
+                  rw (put-other _ r1 _ r0 (λ same. cc only same), put-same _ r0 word,
+                      put-same _ r1 (W.wrap w (W.wrap w 0)))
+                    (is_zero w word b
+                      (subst (λ v. Represents this.plan.word (PublicIn this h.shared) word v)
+                        is_value represents)) in
+                go_branch eq r0 r1 labeled.label code.rest.rest.first
+                  (λ holds. at_address (rw (sym tests ∙ holds) refl) (branch b t still))
+                  λ fails. at_address (rw (sym tests ∙ fails) refl) (branch b t still))
+    where
+      branch : (b : Bool) (t : Core)
+          → Ready here.scope here.scope.bottom locals h.shared t
+          → At
+              (aiming this (goal_in labels this Allowed origin) here.frames)
+              (cond b (body_tree labels this on_true locals)
+                  (body_tree labels this on_false locals)
+                >>= rest)
+              h
+              (cond (not b) (labels labeled.label) labeled.code.code.rest.rest.middle)
+              t
+      branch true t =
+          let after_true = labeled.code.code.rest.rest.rest in
+          body_then labels this Allowed origin on_true true_correct here nesting _ _ to
+            after_true.first
+            (skips_body labels this labeled.label labeled.code.label nesting on_false _ to
+              after_true.rest)
+            fits t rest after continues locals h
+      branch false t =
+          let other = labeled.code.code.rest.rest.rest.rest.rest in
+          λ still. at_address (other.first.is_empty ∙ sym other.first.is_here) (
+            body_then labels this Allowed origin on_false false_correct here nesting _ _ to
+              other.rest.first (inl other.rest.rest.is_empty) fits t rest after continues
+              locals h still)

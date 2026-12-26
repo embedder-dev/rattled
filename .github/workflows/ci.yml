@@ -1,0 +1,320 @@
+name: CI
+
+# One workflow for the whole repository. A pull request runs only the areas that its diff reaches
+# (ci/areas); main and manual runs run them all. "CI passed" is the one check that branch rules
+# require, so a skipped area never blocks a merge. See docs/ci.md.
+#
+# Repository settings that this reads (docs/ci.md says how to set them up):
+#   vars.LIGHT_RUNNER            runner label for quick jobs (default ubuntu-24.04)
+#   vars.HEAVY_RUNNER            runner label for Rattle jobs. Unset, they're skipped
+#   secrets.CACHE_READER_KEY     service account key that may read the shared cache
+#   secrets.CACHE_PR_KEY         key that may also write bazel-pr/, each pull request's own cache (optional)
+#   secrets.CACHE_WRITER_KEY     key that may also write it, as a secret of the cache-writer environment (main only: pushes and manual runs)
+on:
+  pull_request:
+    # labeled, so that adding rebuild-compiler runs CI again
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_bootstrap:
+        description: Bootstrap the compiler from AnTT, instead of rebuilding it from main's last one
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Find changed areas
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    outputs:
+      rattle: ${{ steps.areas.outputs.rattle }}
+      chip-model: ${{ steps.areas.outputs.chip-model }}
+      validation: ${{ steps.areas.outputs.validation }}
+      reqproof: ${{ steps.areas.outputs.reqproof }}
+      poc: ${{ steps.areas.outputs.poc }}
+      heavy: ${{ steps.heavy.outputs.heavy }}
+      # Pushes to main and manual runs on main use the cache writer and publish compilers.
+      on-main: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          # A pull request checks out its merge commit, whose first parent is the base branch.
+          fetch-depth: 2
+      - id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ $EVENT == pull_request ]]; then
+            git diff --name-only HEAD^1 HEAD | ci/changes.sh | tee -a "$GITHUB_OUTPUT"
+          else
+            ci/changes.sh --all < /dev/null | tee -a "$GITHUB_OUTPUT"
+          fi
+      - id: heavy
+        env:
+          HEAVY_RUNNER: ${{ vars.HEAVY_RUNNER }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != '' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [[ -z $HEAVY_RUNNER ]]; then
+            echo "::warning title=Rattle jobs skipped::vars.HEAVY_RUNNER is not set, so CI doesn't build or test Rattle. See docs/ci.md."
+            echo "heavy=false" >> "$GITHUB_OUTPUT"
+          elif [[ $FORK == true ]]; then
+            echo "::notice::Pull requests from forks don't run the Rattle jobs."
+            echo "heavy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "heavy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  repo:
+    name: Repository checks
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: ci/check-repo.sh
+
+  compiler:
+    name: Rattle compiler
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true' && (needs.changes.outputs.rattle == 'true' || needs.changes.outputs.poc == 'true')
+    runs-on: ${{ vars.HEAVY_RUNNER }}
+    # Only main may write the shared store. The environment's branch rule keeps its key from every other ref.
+    environment: ${{ needs.changes.outputs.on-main == 'true' && 'cache-writer' || '' }}
+    # A full bootstrap takes four to six hours on 12 cores.
+    timeout-minutes: 480
+    outputs:
+      source: ${{ steps.compiler.outputs.source }}
+      # The key that the compiler is stored under, unless it isn't stored (a pull request's own rebuild).
+      compiler: ${{ steps.compiler.outputs.compiler }}
+      key: ${{ steps.key.outputs.key }}
+      logic: ${{ steps.key.outputs.logic }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/cache-credentials
+        with:
+          key: ${{ needs.changes.outputs.on-main == 'true' && secrets.CACHE_WRITER_KEY || secrets.CACHE_READER_KEY }}
+          writer: ${{ needs.changes.outputs.on-main == 'true' }}
+      - id: compiler
+        env:
+          MODE: ${{ needs.changes.outputs.on-main == 'true' && 'main' || 'pr' }}
+          FULL_BOOTSTRAP: ${{ inputs.full_bootstrap == true }}
+          REBUILD_COMPILER: ${{ contains(github.event.pull_request.labels.*.name, 'rebuild-compiler') }}
+        run: ci/compiler.sh "$MODE"
+      - id: key
+        env:
+          SOURCE: ${{ steps.compiler.outputs.source }}
+        run: |
+          key=$(bazel/compiler-key.sh)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "logic=$(bazel/compiler-key.sh --logic)" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Compiler::$SOURCE, key $key"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rattle-compiler
+          path: rattle/build/rattle
+          retention-days: 3
+          if-no-files-found: error
+
+  release-compiler:
+    name: Compiler release
+    needs: [changes, compiler]
+    # Main's compiler, as a draft release, for containers that can reach GitHub but not the store.
+    # Also when main fetched it from the store, so a compiler that an older run built gets one too.
+    if: needs.changes.outputs.on-main == 'true' && needs.compiler.result == 'success'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rattle-compiler
+          path: compiler
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEY: ${{ needs.compiler.outputs.key }}
+          LOGIC: ${{ needs.compiler.outputs.logic }}
+          SOURCE: ${{ needs.compiler.outputs.source }}
+        run: ci/release-compiler.sh compiler/rattle
+
+  cache-wait:
+    name: Wait for main's cache
+    needs: [changes, compiler]
+    # A pull request whose compiler main is still checking every proof with waits for main's results,
+    # rather than checking them all a second time beside it. Main itself never waits.
+    if: needs.compiler.result == 'success'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 260
+    steps:
+      - if: needs.changes.outputs.on-main != 'true' && needs.compiler.outputs.compiler != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - if: needs.changes.outputs.on-main != 'true' && needs.compiler.outputs.compiler != ''
+        uses: ./.github/actions/cache-credentials
+        with:
+          key: ${{ secrets.CACHE_READER_KEY }}
+      - if: needs.changes.outputs.on-main != 'true' && needs.compiler.outputs.compiler != ''
+        env:
+          COMPILER: ${{ needs.compiler.outputs.compiler }}
+        run: |
+          if [[ -z ${GOOGLE_APPLICATION_CREDENTIALS:-} ]]; then
+            echo "No cache key, so there's no cache to wait for"
+          else
+            bazel/compiler-store.sh wait "$COMPILER" 240
+          fi
+
+  rattle:
+    name: Rattle tests and compiler proofs
+    needs: [changes, compiler, cache-wait]
+    if: needs.changes.outputs.rattle == 'true' && needs.compiler.result == 'success'
+    runs-on: ${{ vars.HEAVY_RUNNER }}
+    environment: ${{ needs.changes.outputs.on-main == 'true' && 'cache-writer' || '' }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rattle-compiler
+          path: rattle/build
+      - run: chmod +x rattle/build/rattle
+      - uses: ./.github/actions/setup-bazel
+      # A pull request's job signs in with the key of its own cache, which may also read main's.
+      - uses: ./.github/actions/cache-credentials
+        with:
+          key: ${{ needs.changes.outputs.on-main == 'true' && secrets.CACHE_WRITER_KEY || secrets.CACHE_PR_KEY || secrets.CACHE_READER_KEY }}
+          writer: ${{ needs.changes.outputs.on-main == 'true' }}
+      - if: github.event_name == 'pull_request'
+        uses: ./.github/actions/pr-cache
+        with:
+          pr: ${{ github.event.pull_request.number }}
+          enabled: ${{ secrets.CACHE_PR_KEY != '' }}
+      # Pull requests that use this compiler wait for this job, and then take its results.
+      - if: needs.changes.outputs.on-main == 'true' && needs.compiler.outputs.compiler != ''
+        env:
+          COMPILER: ${{ needs.compiler.outputs.compiler }}
+        run: bazel/compiler-store.sh filling "$COMPILER"
+      - run: |
+          read -ra flags <<< "$BAZEL_CACHE_FLAGS"
+          ci/rattle-tests.sh "${flags[@]}"
+      - if: success() && needs.changes.outputs.on-main == 'true' && needs.compiler.outputs.compiler != ''
+        env:
+          COMPILER: ${{ needs.compiler.outputs.compiler }}
+        run: bazel/compiler-store.sh warm "$COMPILER"
+      - if: (failure() || cancelled()) && needs.changes.outputs.on-main == 'true' && needs.compiler.outputs.compiler != ''
+        env:
+          COMPILER: ${{ needs.compiler.outputs.compiler }}
+        run: bazel/compiler-store.sh unfill "$COMPILER"
+
+  chip-model:
+    name: Chip models
+    needs: changes
+    if: needs.changes.outputs.chip-model == 'true'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('chip-model/**/lean-toolchain') }}
+      - run: ci/stream.sh chip-model
+
+  validation:
+    name: Validation
+    needs: changes
+    if: needs.changes.outputs.validation == 'true'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: ci/stream.sh validation
+
+  reqproof:
+    name: reqproof
+    needs: changes
+    if: needs.changes.outputs.reqproof == 'true'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: ci/stream.sh reqproof
+
+  poc:
+    name: Showcase
+    needs: [changes, compiler, cache-wait]
+    if: needs.changes.outputs.poc == 'true' && needs.compiler.result == 'success'
+    runs-on: ${{ vars.HEAVY_RUNNER }}
+    environment: ${{ needs.changes.outputs.on-main == 'true' && 'cache-writer' || '' }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rattle-compiler
+          path: rattle/build
+      - run: chmod +x rattle/build/rattle
+      - uses: ./.github/actions/setup-bazel
+      - uses: ./.github/actions/cache-credentials
+        with:
+          key: ${{ needs.changes.outputs.on-main == 'true' && secrets.CACHE_WRITER_KEY || secrets.CACHE_PR_KEY || secrets.CACHE_READER_KEY }}
+          writer: ${{ needs.changes.outputs.on-main == 'true' }}
+      - if: github.event_name == 'pull_request'
+        uses: ./.github/actions/pr-cache
+        with:
+          pr: ${{ github.event.pull_request.number }}
+          enabled: ${{ secrets.CACHE_PR_KEY != '' }}
+      - run: ci/stream.sh poc
+        env:
+          EVIDENCE_OUT: ${{ runner.temp }}/evidence
+      - if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: evidence-report
+          path: ${{ runner.temp }}/evidence
+          retention-days: 30
+          if-no-files-found: ignore
+
+  passed:
+    name: CI passed
+    needs: [changes, repo, compiler, release-compiler, cache-wait, rattle, chip-model, validation, reqproof, poc]
+    if: always()
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(", ")')
+          if [[ -n $bad ]]; then
+            echo "::error::These jobs did not pass: $bad"
+            exit 1
+          fi

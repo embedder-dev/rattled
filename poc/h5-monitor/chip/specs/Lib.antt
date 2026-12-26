@@ -1,0 +1,634 @@
+-- What the replay firmware claims of its device accesses: each one is allowed by what the accesses
+-- before it did. `Bus` is what those accesses tell: which clocks they turned on, the last value read
+-- from a register that is about to be changed, how USART3 has been set up, and whether TDR is free.
+-- The claim is about the program's own accesses alone, so it says nothing of the chip's state; the
+-- chip model's lemmas turn it into "no access faults".
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌<◌, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Io use Does, devices_of
+from RattleBaremetal.Platform use device_events
+from RattleDenotation.Platform use Exchange, SystemRequest
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use to_bits
+from native.Bits use bit_not
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.Nat use mod-lt, zero-lt-suc
+from std.Bool use Bool, cond, false, false≢true, not, true, and_assoc, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil, append_assoc
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+pub from RattleBaremetal.Device use device_read, device_write
+pub from RattleBaremetal.Io use Does
+pub from Rattle.device.specs use Own
+from Rattle.device.specs use request, devices_of-++
+
+-- ---- The registers
+
+abbrev pub ahb2enr : ℕ
+ahb2enr = 1140984972
+
+abbrev pub apb1lenr : ℕ
+apb1lenr = 1140984988
+
+abbrev pub gpiod_moder : ℕ
+gpiod_moder = 1107430400
+
+abbrev pub gpiod_afrh : ℕ
+gpiod_afrh = 1107430436
+
+abbrev pub usart3_cr1 : ℕ
+usart3_cr1 = 1073760256
+
+abbrev pub usart3_brr : ℕ
+usart3_brr = 1073760268
+
+abbrev pub usart3_isr : ℕ
+usart3_isr = 1073760284
+
+abbrev pub usart3_rdr : ℕ
+usart3_rdr = 1073760292
+
+abbrev pub usart3_tdr : ℕ
+usart3_tdr = 1073760296
+
+abbrev pub idcode : ℕ
+idcode = 1140998144
+
+abbrev pub apb2enr : ℕ
+apb2enr = 1140984996
+
+-- PC13, the user button: MODER, PUPDR and IDR of GPIOC.
+abbrev pub gpioc_moder : ℕ
+gpioc_moder = 1107429376
+
+abbrev pub gpioc_pupdr : ℕ
+gpioc_pupdr = 1107429388
+
+abbrev pub gpioc_idr : ℕ
+gpioc_idr = 1107429392
+
+-- PC6, TIM8's channel 1: GPIOC's AFRL.
+abbrev pub gpioc_afrl : ℕ
+gpioc_afrl = 1107429408
+
+-- PD14, the latency marker: GPIOD's BSRR.
+abbrev pub gpiod_bsrr : ℕ
+gpiod_bsrr = 1107430424
+
+abbrev pub tim8_cr1 : ℕ
+tim8_cr1 = 1073820672
+
+abbrev pub tim8_sr : ℕ
+tim8_sr = 1073820688
+
+abbrev pub tim8_egr : ℕ
+tim8_egr = 1073820692
+
+abbrev pub tim8_ccmr1 : ℕ
+tim8_ccmr1 = 1073820696
+
+abbrev pub tim8_ccer : ℕ
+tim8_ccer = 1073820704
+
+abbrev pub tim8_psc : ℕ
+tim8_psc = 1073820712
+
+abbrev pub tim8_arr : ℕ
+tim8_arr = 1073820716
+
+abbrev pub tim8_ccr1 : ℕ
+tim8_ccr1 = 1073820724
+
+abbrev pub tim8_bdtr : ℕ
+tim8_bdtr = 1073820740
+
+abbrev pub adc_isr : ℕ
+adc_isr = 1107460096
+
+abbrev pub adc_cr : ℕ
+adc_cr = 1107460104
+
+abbrev pub adc_sqr1 : ℕ
+adc_sqr1 = 1107460144
+
+abbrev pub adc_dr : ℕ
+adc_dr = 1107460160
+
+-- DAC1's CR, DHR12R2 and MCR: its channel 2 holds PA5, the ADC's input, at a level of its own.
+abbrev pub dac_cr : ℕ
+dac_cr = 1107461120
+
+abbrev pub dac_dhr12r2 : ℕ
+dac_dhr12r2 = 1107461140
+
+abbrev pub dac_mcr : ℕ
+dac_mcr = 1107461180
+
+-- ADC12's common CCR, where CKMODE picks the ADC's clock.
+abbrev pub adc_ccr : ℕ
+adc_ccr = 1107460872
+
+-- The clock tree: FLASH's ACR, and RCC's CR, CFGR1, PLL1CFGR and PLL1DIVR.
+abbrev pub flash_acr : ℕ
+flash_acr = 1073881088
+
+abbrev pub rcc_cr : ℕ
+rcc_cr = 1140984832
+
+abbrev pub rcc_cfgr1 : ℕ
+rcc_cfgr1 = 1140984860
+
+abbrev pub pll1cfgr : ℕ
+pll1cfgr = 1140984872
+
+abbrev pub pll1divr : ℕ
+pll1divr = 1140984884
+
+-- GPIOC, GPIOD, ADC12 and DAC12 in AHB2ENR.
+abbrev pub clocks : ℕ
+clocks = 3084
+
+-- `value` with the `width` bits from `lsb` set to `x`, as the registers' writers compute it.
+abbrev pub with_field : ℕ → ℕ → ℕ → ℕ → ℕ
+with_field value lsb width x = bit_or (bit_and value (bit_not 32 ((2 ^ width - 1) * 2 ^ lsb))) (x * 2 ^ lsb)
+
+-- ---- What the accesses so far tell
+
+pub record Bus : Type 0 where
+  -- GPIOD's and USART3's clocks are on.
+  pub gpiod : Bool
+  pub usart : Bool
+  -- The value just read from a register that the next write changes, if no write came since.
+  pub ahb2 : Option ℕ
+  pub apb1 : Option ℕ
+  pub afrh : Option ℕ
+  pub moder : Option ℕ
+  -- PD8's and PD9's alternate function is 7, USART3's.
+  pub af8 : Bool
+  pub af9 : Bool
+  -- USART3's BRR has been set, and then CR1, which turns it on.
+  pub brr : Bool
+  pub cr1 : Bool
+  -- An ISR read saw TXE since the last write of TDR.
+  pub txe : Bool
+  -- GPIOC's, ADC12's, DAC12's and TIM8's clocks are on.
+  pub gpioc : Bool
+  pub adc : Bool
+  pub dac : Bool
+  pub tim8 : Bool
+  pub apb2 : Option ℕ
+  pub afrl_c : Option ℕ
+  pub moder_c : Option ℕ
+  pub pupdr_c : Option ℕ
+  -- PC6's alternate function is 3, TIM8's channel 1.
+  pub af_pc6 : Bool
+  -- DAC1's channel 2 is unbuffered, the mode it needs before it is turned on.
+  pub dac_mode : Bool
+  -- The clock tree: an ACR read showed LATENCY's bit 2 (4 wait states or more), PLL1's setup and dividers have been written,
+  -- the last values read from RCC's CR and CFGR1, PLL1 turned on, and a CR read since showed it
+  -- locked.
+  pub acr4 : Bool
+  pub pll_cfg : Bool
+  pub pll_div : Bool
+  pub cr : Option ℕ
+  pub cfgr1 : Option ℕ
+  pub pll_on : Bool
+  pub pll_rdy : Bool
+  -- How far ADC1 has come: 0 at reset, 1 out of deep power-down, 2 with its regulator on, 3
+  -- calibrating, 4 calibrated, 5 enabling, 6 ready, 7 converting, 8 converted with DR unread.
+  pub phase : ℕ
+
+abbrev pub at_reset : Bus
+at_reset = record {
+  gpiod = false; usart = false; ahb2 = none; apb1 = none; afrh = none; moder = none;
+  af8 = false; af9 = false; brr = false; cr1 = false; txe = false;
+  gpioc = false; adc = false; dac = false; tim8 = false;
+  apb2 = none; afrl_c = none; moder_c = none; pupdr_c = none;
+  af_pc6 = false; dac_mode = false;
+  acr4 = false; pll_cfg = false; pll_div = false; cr = none; cfgr1 = none; pll_on = false; pll_rdy = false;
+  phase = 0;
+}
+
+-- The value is `change` of the one just read.
+abbrev pub changes : Option ℕ → (ℕ → ℕ) → ℕ → Bool
+changes none _ _ = false
+changes (some was) change value = eqb value (change was)
+
+abbrev pub may_read : Bus → ℕ → Bool
+may_read bus address =
+    cond (eqb address ahb2enr) true
+    (cond (eqb address apb1lenr) true
+    (cond (eqb address idcode) true
+    (cond (eqb address gpiod_afrh) bus.gpiod
+    (cond (eqb address gpiod_moder) bus.gpiod
+    (cond (eqb address usart3_isr) bus.usart
+    (cond (eqb address usart3_rdr) bus.usart
+    (cond (eqb address apb2enr) true
+    (cond (eqb address gpioc_moder) bus.gpioc
+    (cond (eqb address gpioc_pupdr) bus.gpioc
+    (cond (eqb address gpioc_idr) bus.gpioc
+    (cond (eqb address gpioc_afrl) bus.gpioc
+    (cond (eqb address tim8_sr) bus.tim8
+    (cond (eqb address adc_isr) bus.adc
+    (cond (eqb address adc_cr) bus.adc
+    (cond (eqb address adc_dr) bus.adc
+    (cond (eqb address flash_acr) true
+    (cond (eqb address rcc_cr) true
+    (cond (eqb address rcc_cfgr1) true false))))))))))))))))))
+
+-- TIM8's writes: the showcase's PWM, set up as `stm32h5_drivers::tim1` sets up TIM1, and its output on and off.
+abbrev pub timer : ℕ → ℕ → Bool
+timer address value =
+    cond (eqb address tim8_psc) (ltb value 65536)
+    (cond (eqb address tim8_arr) (ltb value 65536)
+    (cond (eqb address tim8_ccr1) (ltb value 65536)
+    (cond (eqb address tim8_ccmr1) (eqb value 104 || eqb value 72)
+    (cond (eqb address tim8_egr) (eqb value 1)
+    (cond (eqb address tim8_sr) (eqb value 4294967294)
+    (cond (eqb address tim8_cr1) (eqb value 129)
+    (cond (eqb address tim8_bdtr) (eqb value 32768)
+    (cond (eqb address tim8_ccer) (eqb value 0 || eqb value 1) false))))))))
+
+-- ADC1's CR, one command in each phase: out of deep power-down, the regulator on, calibrate,
+-- enable, and start a conversion.
+abbrev pub command : ℕ → ℕ → Bool
+command phase value =
+    (eqb phase 0 && eqb value 0) || (eqb phase 1 && eqb value 268435456)
+    || (eqb phase 2 && eqb value 2415919104) || (eqb phase 4 && eqb value 268435457)
+    || (eqb phase 6 && eqb value 268435461)
+
+-- PLL1 from the 32 MHz HSI: DIVM1 4 and PLL1RGE for 8 to 16 MHz, the wide VCO, the P output on
+-- (PLL1CFGR); N 25 for a 200 MHz VCO, and P 2 for 100 MHz (PLL1DIVR). FLASH's ACR at 4 wait
+-- states, WRHIGHFREQ 2 and the prefetch on, what 100 MHz needs in VOS3 (RM0481 table 48).
+abbrev pub pll1_source : ℕ
+pll1_source = 66573
+
+abbrev pub pll1_dividers : ℕ
+pll1_dividers = 16843288
+
+abbrev pub flash_100mhz : ℕ
+flash_100mhz = 292
+
+-- Each write sets one field, or turns USART3 on once its rate is set, or sends a byte once TXE is set.
+abbrev pub may_write : Bus → ℕ → ℕ → Bool
+may_write bus address value =
+    cond (eqb address ahb2enr) (changes bus.ahb2 (λ was. bit_or was clocks) value)
+    (cond (eqb address apb1lenr) (changes bus.apb1 (λ was. with_field was 18 1 1) value)
+    (cond (eqb address gpiod_afrh)
+      (bus.gpiod && (changes bus.afrh (λ was. with_field was 0 4 7) value
+        || changes bus.afrh (λ was. with_field was 4 4 7) value))
+    (cond (eqb address gpiod_moder)
+      (bus.gpiod && ((bus.af8 && changes bus.moder (λ was. with_field was 16 2 2) value)
+        || ((bus.af9 && changes bus.moder (λ was. with_field was 18 2 2) value)
+          || changes bus.moder (λ was. with_field was 28 2 1) value)))
+    (cond (eqb address usart3_brr)
+      (bus.usart && (not bus.cr1 && (leb 16 value && ltb value 65536)))
+    (cond (eqb address usart3_cr1) (bus.usart && (bus.brr && (not bus.cr1 && eqb value 13)))
+    (cond (eqb address usart3_tdr) (bus.usart && (bus.cr1 && (bus.txe && ltb value 256)))
+    (cond (eqb address apb2enr) (changes bus.apb2 (λ was. with_field was 13 1 1) value)
+    (cond (eqb address gpioc_moder)
+      (bus.gpioc && (changes bus.moder_c (λ was. with_field was 26 2 0) value
+        || (bus.af_pc6 && changes bus.moder_c (λ was. with_field was 12 2 2) value)))
+    (cond (eqb address gpioc_pupdr) (bus.gpioc && changes bus.pupdr_c (λ was. with_field was 26 2 2) value)
+    (cond (eqb address gpioc_afrl) (bus.gpioc && changes bus.afrl_c (λ was. with_field was 24 4 3) value)
+    (cond (eqb address gpiod_bsrr) (bus.gpiod && (eqb value 16384 || eqb value 1073741824))
+    (cond (eqb address dac_mcr) (bus.dac && eqb value 147456)
+    (cond (eqb address dac_dhr12r2) (bus.dac && ltb value 4096)
+    (cond (eqb address dac_cr) (bus.dac && (bus.dac_mode && eqb value 65536))
+    (cond (eqb address adc_cr) (bus.adc && command bus.phase value)
+    (cond (eqb address adc_isr) (bus.adc && (eqb bus.phase 4 && eqb value 1))
+    (cond (eqb address adc_sqr1) (bus.adc && (eqb bus.phase 6 && eqb value 1216))
+    (cond (eqb address adc_ccr) (bus.adc && (eqb bus.phase 0 && eqb value 131072))
+    (cond (eqb address flash_acr) (eqb value flash_100mhz)
+    (cond (eqb address pll1cfgr) (not bus.pll_on && eqb value pll1_source)
+    (cond (eqb address pll1divr) (not bus.pll_on && eqb value pll1_dividers)
+    (cond (eqb address rcc_cr) (bus.pll_cfg && (bus.pll_div && changes bus.cr (λ was. with_field was 24 1 1) value))
+    (cond (eqb address rcc_cfgr1) (bus.acr4 && (bus.pll_rdy && changes bus.cfgr1 (λ was. with_field was 0 2 3) value))
+      (bus.tim8 && timer address value))))))))))))))))))))))))
+
+-- Every write is below 0x4800_0000, which says at once that none is to the NVIC.
+abbrev pub peripheral_end : ℕ
+peripheral_end = 1207959552
+
+abbrev pub writes : Bus → ℕ → ℕ → Bool
+writes bus address value = ltb address peripheral_end && may_write bus address value
+
+abbrev pub ok : Bus → DeviceEvent → Bool
+ok bus (device_read address size _) = eqb size 4 && may_read bus address
+ok bus (device_write address size value) = eqb size 4 && writes bus address value
+ok _ _ = false
+
+-- A read of ADC1's CR that shows ADCAL clear ends the calibration.
+abbrev pub calibrated : ℕ → ℕ → ℕ
+calibrated phase cr = cond (eqb phase 3 && eqb (cr / 2147483648 % 2) 0) 4 phase
+
+-- A read of ADC1's ISR that shows ADRDY makes it ready, and one that shows EOC ends the conversion.
+abbrev pub flagged : ℕ → ℕ → ℕ
+flagged phase isr =
+    cond (eqb phase 5 && eqb (isr % 2) 1) 6 (cond (eqb phase 7 && eqb (isr / 4 % 2) 1) 8 phase)
+
+abbrev pub track : Bus → DeviceEvent → Bus
+track bus (device_read address _ value) =
+    cond (eqb address ahb2enr) (record bus { ahb2 = some value })
+    (cond (eqb address apb1lenr) (record bus { apb1 = some value })
+    (cond (eqb address gpiod_afrh) (record bus { afrh = some value })
+    (cond (eqb address gpiod_moder) (record bus { moder = some value })
+    (cond (eqb address usart3_isr) (record bus { txe = bus.txe || eqb (value / 128 % 2) 1 })
+    (cond (eqb address apb2enr) (record bus { apb2 = some value })
+    (cond (eqb address gpioc_moder) (record bus { moder_c = some value })
+    (cond (eqb address gpioc_pupdr) (record bus { pupdr_c = some value })
+    (cond (eqb address gpioc_afrl) (record bus { afrl_c = some value })
+    (cond (eqb address adc_cr) (record bus { phase = calibrated bus.phase value })
+    (cond (eqb address adc_isr) (record bus { phase = flagged bus.phase value })
+    (cond (eqb address adc_dr) (record bus { phase = cond (eqb bus.phase 8) 6 bus.phase })
+    (cond (eqb address flash_acr) (record bus { acr4 = bus.acr4 || eqb (value / 4 % 2) 1 })
+    (cond (eqb address rcc_cr)
+      (record bus { cr = some value; pll_rdy = bus.pll_rdy || (bus.pll_on && eqb (value / 33554432 % 2) 1) })
+    (cond (eqb address rcc_cfgr1) (record bus { cfgr1 = some value })
+      bus))))))))))))))
+track bus (device_write address _ value) =
+    cond (eqb address ahb2enr)
+      (record bus { ahb2 = none; gpioc = true; gpiod = true; adc = true; dac = true })
+    (cond (eqb address apb1lenr) (record bus { apb1 = none; usart = true })
+    (cond (eqb address gpiod_afrh) (record bus {
+        afrh = none;
+        af8 = changes bus.afrh (λ was. with_field was 0 4 7) value
+          || (bus.af8 && changes bus.afrh (λ was. with_field was 4 4 7) value);
+        af9 = changes bus.afrh (λ was. with_field was 4 4 7) value
+          || (bus.af9 && changes bus.afrh (λ was. with_field was 0 4 7) value);
+      })
+    (cond (eqb address gpiod_moder) (record bus { moder = none })
+    (cond (eqb address usart3_brr) (record bus { brr = true })
+    (cond (eqb address usart3_cr1) (record bus { cr1 = true })
+    (cond (eqb address usart3_tdr) (record bus { txe = false })
+    (cond (eqb address apb2enr) (record bus { apb2 = none; tim8 = true })
+    (cond (eqb address gpioc_moder) (record bus { moder_c = none })
+    (cond (eqb address gpioc_pupdr) (record bus { pupdr_c = none })
+    (cond (eqb address gpioc_afrl) (record bus { afrl_c = none; af_pc6 = true })
+    (cond (eqb address dac_mcr) (record bus { dac_mode = true })
+    (cond (eqb address adc_cr) (record bus { phase = suc bus.phase })
+    (cond (eqb address pll1cfgr) (record bus { pll_cfg = true })
+    (cond (eqb address pll1divr) (record bus { pll_div = true })
+    (cond (eqb address rcc_cr) (record bus { cr = none; pll_on = true })
+    (cond (eqb address rcc_cfgr1) (record bus { cfgr1 = none })
+      bus))))))))))))))))
+track bus _ = bus
+
+abbrev pub run : Bus → List DeviceEvent → Bus
+run bus [] = bus
+run bus (event ∷ rest) = run (track bus event) rest
+
+abbrev pub all_ok : Bus → List DeviceEvent → Bool
+all_ok _ [] = true
+all_ok bus (event ∷ rest) = ok bus event && all_ok (track bus event) rest
+
+-- ---- The claim
+
+-- Every access so far was allowed when it was made.
+abbrev pub Good : List Exchange → Type 0
+Good calls = all_ok at_reset (devices_of calls) ≡ true
+
+abbrev pub bus : List Exchange → Bus
+bus calls = run at_reset (devices_of calls)
+
+-- Nothing has started USART3 or ADC1 yet.
+abbrev pub Fresh : Bus → Type 0
+Fresh bus = (bus.cr1 ≡ false) × (bus.phase ≡ 0)
+
+-- The clocks of the GPIO ports, ADC12 and DAC12 are on.
+abbrev pub Clocked : Bus → Type 0
+Clocked bus = (bus.gpioc ≡ true) × (bus.gpiod ≡ true) × (bus.adc ≡ true) × (bus.dac ≡ true)
+
+-- USART3 is on too.
+abbrev pub Talking : Bus → Type 0
+Talking bus = Clocked bus × (bus.usart ≡ true) × (bus.cr1 ≡ true) × (bus.phase ≡ 0)
+
+-- USART3 is on, every clock the shell needs is on, and ADC1 is in `phase`.
+abbrev pub Armed : Bus → ℕ → Type 0
+Armed bus phase =
+    (bus.usart ≡ true) × (bus.cr1 ≡ true) × (bus.tim8 ≡ true) × (bus.gpioc ≡ true) × (bus.gpiod ≡ true)
+    × (bus.dac ≡ true) × (bus.adc ≡ true) × (bus.phase ≡ phase)
+
+-- All of that, with ADC1 ready for a conversion.
+abbrev pub Running : Bus → Type 0
+Running bus = Armed bus 6
+
+-- ---- Lemmas
+
+pub cond_split : (c : Bool) {p q : Bool} → cond c p q ≡ true → (c ≡ true) ⊎ (q ≡ true)
+cond_split true _ = inl refl
+cond_split false is = inr is
+
+pub at : {a x : ℕ} → eqb a x ≡ true → a ≡ x
+at {a} {x} is = (eqb-eq-true_iff a x).0 is
+
+pub run-++ : (bus : Bus) (first second : List DeviceEvent)
+    → run bus (first ++ second) ≡ run (run bus first) second
+run-++ _ [] _ = refl
+run-++ bus (event ∷ rest) second = run-++ (track bus event) rest second
+
+pub all_ok-++ : (bus : Bus) (first second : List DeviceEvent)
+    → all_ok bus (first ++ second) ≡ (all_ok bus first && all_ok (run bus first) second)
+all_ok-++ _ [] _ = refl
+all_ok-++ bus (event ∷ rest) second =
+    rw (all_ok-++ (track bus event) rest second,
+        and_assoc (ok bus event) (all_ok (track bus event) rest) (all_ok (run (track bus event) rest) second))
+      refl
+
+abbrev events_of : SystemRequest → ℤ → List DeviceEvent
+events_of asked result = device_events (record { request = asked; received = []; result = result })
+
+pub read_event : {address size : ℕ} (call : Exchange)
+    → call.request ≡ request "device_read" [ address, size ]
+    → device_events call ≡ [ device_read address size (to_bits i32 call.result) ]
+read_event call is = ap (λ asked. events_of asked call.result) is
+
+pub write_event : {address size value : ℕ} (call : Exchange)
+    → call.request ≡ request "device_write" [ address, size, value ]
+    → device_events call ≡ [ device_write address size value ]
+write_event call is = ap (λ asked. events_of asked call.result) is
+
+pub good_snoc : (old : List Exchange) (call : Exchange) → Good old
+    → all_ok (bus old) (device_events call) ≡ true → Good (old ++ [ call ])
+good_snoc old call good fine =
+    rw (devices_of-++ old [ call ], append-nil (device_events call),
+        all_ok-++ at_reset (devices_of old) (device_events call), good, fine) refl
+
+pub good_does : {old new : List Exchange} {events : List DeviceEvent} → Does old new events → Good old
+    → all_ok (bus old) events ≡ true → Good new
+good_does did good fine =
+    subst Good did.appended
+      (rw (devices_of-++ _ did.calls, did.did.1, all_ok-++ at_reset _ _, good, fine) refl)
+
+pub bus_does : {old new : List Exchange} {events : List DeviceEvent} → Does old new events
+    → bus new ≡ run (bus old) events
+bus_does did =
+    subst (λ calls. bus calls ≡ _) did.appended
+      (rw (devices_of-++ _ did.calls, did.did.1, run-++ at_reset _ _) refl)
+
+abbrev pub Ready : List Exchange → Type 0
+Ready calls = Good calls × Running (bus calls)
+
+-- What the setup leaves of USART3 as it was.
+abbrev pub UsartKept : Bus → Bus → Type 0
+UsartKept old new = (new.usart ≡ old.usart) × (new.brr ≡ old.brr) × (new.cr1 ≡ old.cr1)
+
+-- ---- Steps
+
+-- An ISR read that saw TXE leaves `txe` set; one that didn't saw bit 7 clear.
+abbrev pub Sees : Bus → ℕ → Type 0
+Sees bus isr = (isr / 128 % 2 ≡ 0) ⊎ (bus.txe ≡ true)
+
+pub or_true : (x : Bool) → (x || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+pub eqb_self : (n : ℕ) → eqb n n ≡ true
+eqb_self n = (eqb-eq-true_iff n n).1 refl
+
+pub saw_bit : (bit : ℕ) (txe : Bool) → bit < 2 → (bit ≡ 0) ⊎ ((txe || eqb bit 1) ≡ true)
+saw_bit zero _ _ = inl refl
+saw_bit (suc zero) txe _ = inr (or_true txe)
+saw_bit (suc (suc _)) _ beyond = absurd (omega beyond)
+
+pub sees_after : (bus : Bus) (isr : ℕ) → Sees (track bus (device_read usart3_isr 4 isr)) isr
+sees_after bus isr = saw_bit (isr / 128 % 2) bus.txe (mod-lt (isr / 128) (zero-lt-suc 1))
+
+-- A read whose bit was set leaves `flag` set; one that didn't saw the bit clear.
+abbrev pub Saw : Bool → ℕ → Type 0
+Saw flag bit = (bit ≡ 0) ⊎ (flag ≡ true)
+
+pub saw_after : (flag : Bool) (value divisor : ℕ) → Saw (flag || eqb (value / divisor % 2) 1) (value / divisor % 2)
+saw_after flag value divisor = saw_bit (value / divisor % 2) flag (mod-lt (value / divisor) (zero-lt-suc 1))
+
+pub flag_of : (flag : Bool) (bit : ℕ) → ¬ (bit ≡ 0) → Saw flag bit → flag ≡ true
+flag_of flag bit set (inl clear) = absurd (set clear)
+flag_of flag bit set (inr on) = on
+
+pub txe_of : (bus : Bus) (isr : ℕ) → ¬ (isr / 128 % 2 ≡ 0) → Sees bus isr → bus.txe ≡ true
+txe_of bus isr set (inl clear) = absurd (set clear)
+txe_of bus isr set (inr txe) = txe
+
+pub one_read : (bus : Bus) (address value : ℕ) → may_read bus address ≡ true
+    → all_ok bus [ device_read address 4 value ] ≡ true
+one_read bus address value fine = subst (λ it. (true && it) && true ≡ true) (sym fine) refl
+
+pub one_write : (bus : Bus) (address value : ℕ) → writes bus address value ≡ true
+    → all_ok bus [ device_write address 4 value ] ≡ true
+one_write bus address value fine = subst (λ it. (true && it) && true ≡ true) (sym fine) refl
+
+pub ready_after : {old new : List Exchange} {events : List DeviceEvent} → Does old new events → Good new
+    → Running (run (bus old) events) → Ready new
+ready_after did good running = (good, subst Running (sym (bus_does did)) running)
+
+pub tdr_ok : (bus : Bus) (byte : ℕ) → Running bus → bus.txe ≡ true → byte < 256
+    → may_write bus usart3_tdr byte ≡ true
+tdr_ok bus byte running txe small =
+    rw (running.0, running.1, txe, (ltb-eq-true_iff byte 256).1 small) refl
+
+pub left_true : {x : Bool} (y : Bool) → x ≡ true → (x || y) ≡ true
+left_true _ is = rw is refl
+
+pub right_true : (x : Bool) {y : Bool} → y ≡ true → (x || y) ≡ true
+right_true x is = rw is (or_true x)
+
+-- ---- Routing PD8 and PD9
+
+abbrev pub Pin : ℕ → Type 0
+Pin pin = (pin ≡ 8) ⊎ (pin ≡ 9)
+
+-- What `with_afrh_afsel` and `with_mode` give, as their contracts say.
+abbrev pub afsel7 : ℕ → ℕ → ℕ
+afsel7 afrh pin = bit_or (bit_and afrh (bit_not 32 ((2 ^ 4 - 1) * 2 ^ (4 * (pin - 8))))) (7 * 2 ^ (4 * (pin - 8)))
+
+abbrev pub alternate : ℕ → ℕ → ℕ
+alternate moder pin = bit_or (bit_and moder (bit_not 32 ((2 ^ 2 - 1) * 2 ^ (2 * pin)))) (2 * 2 ^ (2 * pin))
+
+pub route_afrh : (bus : Bus) (afrh value pin : ℕ) → bus.gpiod ≡ true → Pin pin → value ≡ afsel7 afrh pin
+    → may_write (track bus (device_read gpiod_afrh 4 afrh)) gpiod_afrh value ≡ true
+route_afrh bus afrh value pin on (inl eight) is =
+    rw (on, is, eight) (left_true _ (eqb_self (with_field afrh 0 4 7)))
+route_afrh bus afrh value pin on (inr nine) is =
+    rw (on, is, nine) (right_true _ (eqb_self (with_field afrh 4 4 7)))
+
+-- After PD8's or PD9's alternate function, and a read of MODER.
+abbrev pub routed : Bus → (afrh value moder : ℕ) → Bus
+routed bus afrh value moder =
+    track (track (track bus (device_read gpiod_afrh 4 afrh)) (device_write gpiod_afrh 4 value))
+      (device_read gpiod_moder 4 moder)
+
+pub route_moder : (bus : Bus) (afrh value moder mode pin : ℕ) → bus.gpiod ≡ true → Pin pin
+    → value ≡ afsel7 afrh pin → mode ≡ alternate moder pin
+    → may_write (routed bus afrh value moder) gpiod_moder mode ≡ true
+route_moder bus afrh value moder mode pin on (inl eight) is to =
+    rw (on, is, to, eight, eqb_self (with_field afrh 0 4 7), eqb_self (with_field moder 16 2 2)) refl
+route_moder bus afrh value moder mode pin on (inr nine) is to =
+    rw (on, is, to, nine, eqb_self (with_field afrh 4 4 7), eqb_self (with_field moder 18 2 2)) (right_true _ refl)
+
+-- ---- PC13 and PC6 in GPIOC's MODER
+
+pub pc13_moder : (bus : Bus) (moder value : ℕ) → bus.gpioc ≡ true → bus.moder_c ≡ some moder
+    → value ≡ with_field moder 26 2 0 → may_write bus gpioc_moder value ≡ true
+pc13_moder bus moder value on read is =
+    rw (on, read, is)
+      (left_true (bus.af_pc6 && eqb (with_field moder 26 2 0) (with_field moder 12 2 2))
+        (eqb_self (with_field moder 26 2 0)))
+
+pub pc6_moder : (bus : Bus) (moder value : ℕ) → bus.gpioc ≡ true → bus.moder_c ≡ some moder
+    → bus.af_pc6 ≡ true → value ≡ with_field moder 12 2 2 → may_write bus gpioc_moder value ≡ true
+pc6_moder bus moder value on read af is =
+    rw (on, read, af, is)
+      (right_true (eqb (with_field moder 12 2 2) (with_field moder 26 2 0)) (eqb_self (with_field moder 12 2 2)))
+
+-- ---- PD14, the marker
+
+pub mark_moder : (bus : Bus) (moder value : ℕ) → bus.gpiod ≡ true → bus.moder ≡ some moder
+    → value ≡ with_field moder 28 2 1 → may_write bus gpiod_moder value ≡ true
+mark_moder bus moder value on read is =
+    rw (on, read, is)
+      (right_true (bus.af8 && eqb (with_field moder 28 2 1) (with_field moder 16 2 2))
+        (right_true (bus.af9 && eqb (with_field moder 28 2 1) (with_field moder 18 2 2))
+          (eqb_self (with_field moder 28 2 1))))
+
+-- ---- TIM8
+
+pub timer_keeps : (bus : Bus) (address value : ℕ) → timer address value ≡ true
+    → run bus [ device_write address 4 value ] ≡ bus
+timer_keeps bus address value fine =
+  elim (cond_split (eqb address tim8_psc) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_arr) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_ccr1) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_ccmr1) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_egr) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_sr) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_cr1) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_bdtr) fine) [ inl is ↦ rw (at is) refl | inr fine ↦
+  elim (cond_split (eqb address tim8_ccer) fine) [ inl is ↦ rw (at is) refl | inr never ↦
+    absurd (false≢true never) ] ] ] ] ] ] ] ] ]
+
+-- ---- ADC1's flags
+
+pub odd : (bit : ℕ) → bit < 2 → ¬ (bit ≡ 0) → bit ≡ 1
+odd zero _ nonzero = absurd (nonzero refl)
+odd (suc zero) _ _ = refl
+odd (suc (suc _)) beyond _ = absurd (omega beyond)
+
+-- ADRDY seen.
+pub ready_at : (isr : ℕ) → ¬ (isr % 2 ≡ 0) → flagged 5 isr ≡ 6
+ready_at isr clear = rw (odd (isr % 2) (mod-lt isr (zero-lt-suc 1)) clear) refl
+
+-- EOC seen.
+pub ended_at : (isr : ℕ) → ¬ (isr / 4 % 2 ≡ 0) → flagged 7 isr ≡ 8
+ended_at isr clear = rw (odd (isr / 4 % 2) (mod-lt (isr / 4) (zero-lt-suc 1)) clear) refl
+
+pub even : (bit : ℕ) → bit < 2 → ¬ (bit ≡ 1) → bit ≡ 0
+even zero _ _ = refl
+even (suc zero) _ unset = absurd (unset refl)
+even (suc (suc _)) beyond _ = absurd (omega beyond)
+
+-- ADCAL seen clear.
+pub calibrated_at : (cr : ℕ) → ¬ (cr / 2147483648 % 2 ≡ 1) → calibrated 3 cr ≡ 4
+calibrated_at cr set = rw (even (cr / 2147483648 % 2) (mod-lt (cr / 2147483648) (zero-lt-suc 1)) set) refl
+

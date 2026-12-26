@@ -1,0 +1,91 @@
+-- The start code, as Core Machine ops: set the stack pointer, copy `.data` from flash to RAM a byte
+-- at a time, zero `.bss`, call `main`, then mask interrupts, call the safe-state hook and wait
+-- forever. After them comes the panic routine, which masks interrupts, puts `sp` back at the stack's
+-- top and calls the hook the same way. Interrupts are masked before `sp` moves, so that no handler
+-- pushes its frame over a stack that is still live, and before the hook, so that none runs once
+-- `main` is over.
+--
+-- Masking is a call of the `mask_interrupts` routine, at `mask`, which answers PRIMASK's old value in
+-- the word above its link. A word is reserved for that answer first, below `sp`, and dropped after.
+--
+-- The ops' addresses come from the linker, which lays the expansions out one after another, so
+-- the branches name them by their position (`at k`) and nothing here depends on a plug-in's sizes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleCoreMachine.Machine use At, Listing
+from RattleCoreMachine.Ops use
+    Op, add, alu_imm, bits8, branch_if, call, constant, jump, load, mov, r0, r1, r2, r3, sp, store,
+    sub, uge, wfi
+from RattleCoreMachine.Plugin use Plugin
+from RattleFunction.Processor use Image
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Where the linker put things. `.data` goes from `data_start` to `data_end` in RAM and its initial
+-- values are at `load` in flash; `.bss` goes from `bss` to `bss_end`; the stack ends at
+-- `stack_top`.
+pub record Settings : Type 0 where
+  pub stack_top : ℕ
+  pub load : ℕ
+  pub data_start : ℕ
+  pub data_end : ℕ
+  pub bss : ℕ
+  pub bss_end : ℕ
+  pub main : ℕ
+  pub hook : ℕ
+  pub mask : ℕ
+
+-- How many ops the start code has.
+abbrev pub size : ℕ
+size = 30
+
+-- The ops, from the first: the `k`th goes at `at k`.
+unfoldable pub ops : (at : ℕ → ℕ) → Settings → List Op
+ops at s =
+    (constant r0 s.stack_top) ∷
+    (mov sp r0) ∷
+    (constant r0 s.load) ∷
+    (constant r1 s.data_start) ∷
+    (constant r2 s.data_end) ∷
+    (branch_if uge r1 r2 (at 11)) ∷
+    (load bits8 r3 r0 0) ∷
+    (store bits8 r1 0 r3) ∷
+    (alu_imm add r0 1) ∷
+    (alu_imm add r1 1) ∷
+    (jump (at 5)) ∷
+    (constant r1 s.bss) ∷
+    (constant r2 s.bss_end) ∷
+    (constant r3 0) ∷
+    (branch_if uge r1 r2 (at 18)) ∷
+    (store bits8 r1 0 r3) ∷
+    (alu_imm add r1 1) ∷
+    (jump (at 14)) ∷
+    (call s.main) ∷
+    (alu_imm sub sp 4) ∷
+    (call s.mask) ∷
+    (alu_imm add sp 4) ∷
+    (call s.hook) ∷
+    wfi ∷
+    (jump (at 23)) ∷
+    (alu_imm sub sp 4) ∷
+    (call s.mask) ∷
+    (constant r0 s.stack_top) ∷
+    (mov sp r0) ∷
+    (jump (at 22)) ∷
+    []
+
+unfoldable pub nth : List Op → ℕ → Option Op
+nth [] k = none
+nth (o ∷ rest) zero = some o
+nth (o ∷ rest) (suc k) = nth rest k
+
+unfoldable pub op : (at : ℕ → ℕ) → Settings → ℕ → Option Op
+op at s k = nth (ops at s) k
+
+-- The listing has the start code's ops at their addresses, and the image has their expansions,
+-- each one ending where the next begins.
+abbrev pub Placed : (p : Plugin) → Listing → Image → (at : ℕ → ℕ) → Settings → Type 0
+Placed p listing image at s =
+    (k : ℕ) → k < size → (o : Op) → op at s k ≡ some o
+      → (listing (at k) ≡ some o) × At p image (at k) o (at (k + 1))

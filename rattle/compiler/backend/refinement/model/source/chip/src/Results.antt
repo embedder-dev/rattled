@@ -1,0 +1,124 @@
+-- Every way that a device tree can end under a profile, as a list, and whether it can get
+-- stuck. A tree that can't get stuck has at least one way to end.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from native.Nat use eq-or-lt_of_le
+from std.Logic use inl, inr
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, map
+from std.Path use refl, sym, ◌≡◌
+use Chip.Config.Profile.{Policy, Policy-admits, Profile, always, may, never}
+use Chip.Machine.Device.{Total}
+use Chip.Machine.Request.{DevReq, DevTree}
+use Chip.Machine.Tree.{ask, ret, stuck}
+from RattleBaremetal.Machine use has_any, has_any-append, false≢true
+
+-- `f n` for each `n` up to `bound`, joined.
+abbrev pub upto : {A : Type 0} → ℕ → (ℕ → List A) → List A
+upto zero f = f zero
+upto (suc n) f = upto n f ++ f (suc n)
+
+abbrev pub any_upto : ℕ → (ℕ → Bool) → Bool
+any_upto zero f = f zero
+any_upto (suc n) f = any_upto n f || f (suc n)
+
+-- Each way that `t` can end under `p`: the events it shows, oldest first, and its result.
+abbrev pub results : {C E α : Type 0} → Profile C → DevTree C E α → List (List E × α)
+results p (ret a) = [ ([], a) ]
+results p (stuck _) = []
+results p (ask (DevReq.any bound) k) = upto bound (λ n. results p (k n))
+results p (ask (DevReq.choice c) k) =
+  cond (Policy-admits (p c) false) (results p (k false)) []
+    ++ cond (Policy-admits (p c) true) (results p (k true)) []
+results p (ask (DevReq.emit e) k) = map (λ r. (e ∷ r.0, r.1)) (results p (k tt))
+
+-- Whether some answer that `p` admits leads `t` to a stuck leaf.
+abbrev pub may_stick : {C E α : Type 0} → Profile C → DevTree C E α → Bool
+may_stick p (ret a) = false
+may_stick p (stuck _) = true
+may_stick p (ask (DevReq.any bound) k) = any_upto bound (λ n. may_stick p (k n))
+may_stick p (ask (DevReq.choice c) k) =
+  (Policy-admits (p c) false && may_stick p (k false))
+    || (Policy-admits (p c) true && may_stick p (k true))
+may_stick p (ask (DevReq.emit e) k) = may_stick p (k tt)
+
+pub has_any-map : {A B : Type 0} (f : A → B) (xs : List A) → has_any xs ≡ true
+    → has_any (map f xs) ≡ true
+has_any-map f [] h = absurd (false≢true h)
+has_any-map f (x ∷ xs) h = refl
+
+pub has_any-append_right : {A : Type 0} (xs ys : List A) → has_any ys ≡ true
+    → has_any (xs ++ ys) ≡ true
+has_any-append_right [] ys h = h
+has_any-append_right (x ∷ xs) ys h = refl
+
+pub has_any-upto : {A : Type 0} (n : ℕ) (f : ℕ → List A) → has_any (f zero) ≡ true
+    → has_any (upto n f) ≡ true
+has_any-upto zero f h = h
+has_any-upto (suc n) f h = has_any-append (upto n f) (f (suc n)) (has_any-upto n f h)
+
+-- Every policy admits one answer or the other.
+pub Policy-admits_some : (x : Policy) → (b : Bool) × (Policy-admits x b ≡ true)
+unfolding Policy-admits
+Policy-admits_some never = (false, refl)
+Policy-admits_some may = (true, refl)
+Policy-admits_some always = (true, refl)
+
+has_any-choice : {A : Type 0} (x : Policy) (f : Bool → List A) (b : Bool)
+    → Policy-admits x b ≡ true → has_any (f b) ≡ true
+    → has_any (cond (Policy-admits x false) (f false) [] ++ cond (Policy-admits x true) (f true) [])
+      ≡ true
+unfolding Policy-admits
+has_any-choice never f false ok h = has_any-append (f false) [] h
+has_any-choice never f true ok h = absurd (false≢true ok)
+has_any-choice may f false ok h = has_any-append (f false) (f true) h
+has_any-choice may f true ok h = has_any-append_right (f false) (f true) h
+has_any-choice always f false ok h = absurd (false≢true ok)
+has_any-choice always f true ok h = h
+
+-- A total tree has a way to end.
+pub results-any : {C E α : Type 0} (p : Profile C) (t : DevTree C E α) → Total p t
+    → has_any (results p t) ≡ true
+results-any p (ret a) Total.ret = refl
+results-any p (stuck w) tot = elim tot [ ]
+results-any p (ask (DevReq.any bound) k) (Total.any h) =
+  has_any-upto bound (λ n. results p (k n)) (results-any p (k zero) (h zero omega))
+results-any p (ask (DevReq.choice c) k) (Total.choice h) =
+  let b = Policy-admits_some (p c) in
+  has_any-choice (p c) (λ x. results p (k x)) b.0 b.1 (results-any p (k b.0) (h b.0 b.1))
+results-any p (ask (DevReq.emit e) k) (Total.emit h) =
+  has_any-map (λ r. (e ∷ r.0, r.1)) (results p (k tt)) (results-any p (k tt) h)
+
+or-false : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or-false false b h = (refl, h)
+or-false true b h = absurd (false≢true (sym h))
+
+pub and-false : (a b : Bool) → (a && b) ≡ false → a ≡ true → b ≡ false
+and-false true b h ok = h
+and-false false b h ok = absurd (false≢true ok)
+
+any_upto-false : (n : ℕ) (f : ℕ → Bool) → any_upto n f ≡ false → (m : ℕ) → m ≤ n → f m ≡ false
+any_upto-false zero f h m le =
+  let e : m ≡ zero = omega in
+  rw e h
+any_upto-false (suc n) f h m le =
+  let both = or-false (any_upto n f) (f (suc n)) h in
+  elim (eq-or-lt_of_le le) [
+    | inl e ↦ rw e both.1
+    | inr lt ↦ any_upto-false n f both.0 m omega
+  ]
+
+-- A tree that can't get stuck under a profile is total under it.
+pub total_of : {C E α : Type 0} (p : Profile C) (t : DevTree C E α) → may_stick p t ≡ false
+    → Total p t
+total_of p (ret a) h = Total.ret
+total_of p (stuck w) h = absurd (false≢true (sym h))
+total_of p (ask (DevReq.any bound) k) h =
+  Total.any (λ n le. total_of p (k n) (any_upto-false bound (λ m. may_stick p (k m)) h n le))
+total_of p (ask (DevReq.choice c) k) h =
+  let both = or-false (Policy-admits (p c) false && may_stick p (k false))
+      (Policy-admits (p c) true && may_stick p (k true)) h in
+  Total.choice (λ b ok. elim b as (λ x. Policy-admits (p c) x ≡ true → Total p (k x)) [
+    | false ↦ λ ok'. total_of p (k false) (and-false (Policy-admits (p c) false) (may_stick p (k false)) both.0 ok')
+    | true ↦ λ ok'. total_of p (k true) (and-false (Policy-admits (p c) true) (may_stick p (k true)) both.1 ok')
+  ] ok)
+total_of p (ask (DevReq.emit e) k) h = Total.emit (total_of p (k tt) h)

@@ -1,0 +1,157 @@
+-- A context's picture once it has synchronized (`Afresh`), as a state of its simulation: what
+-- `Synchronizes` asks for holds between the two. The chip's bytes below `sp` can go in it too
+-- (`caught_up`), since whatever they are the simulation has to allow it.
+
+from Prim.Native.Nat use ℕ
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalChip.Valid use valid-of
+from RattleBaremetalHandlers.Sharing.Afresh use Afresh
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Instructions use shared_moved
+from RattleBaremetalHandlers.Sharing.Renewal use Fresh, clear_below
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, Shared, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, P, program
+from RattleBaremetalInterrupted.Code use local_of
+from RattleFunction.Agreement use Agree, is_private, is_real
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use IsAtomic, IsShared, is_atomic, is_fence
+from RattleFunction.Processor use Access, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State, Synchronizes, synchronizes
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Provenance
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use is_false
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, agree_at, agree_each, becomes_place, block_at, real_at, shape_has
+from std.Bool use false, true
+from std.List use []
+from std.Logic use inl
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) {g : Global}
+    {me : ThreadId} {locals : Locals target setting Describes} {own : Local}
+    (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+    (fresh : Fresh target setting Describes g me own) where
+  -- The picture with all of the chip's bytes. Only those below `sp` are new.
+  abbrev pub caught_up : (sp : ℕ) → Local
+  caught_up sp = record own { sp = sp; bytes = g.ram }
+
+  pub catches-up :
+      (sp : ℕ) → Shared target setting Describes g me (assigned locals me (some (caught_up sp)))
+  catches-up sp =
+      shared_moved target setting Describes shared is_own_local sp
+        (λ address.
+          inl
+            (by_test (is_dead_for target setting Describes g own address) (λ dead. rw dead refl)
+                λ alive. rw alive (sym (fresh.bytes address alive)),
+              refl))
+        shared.core.has_bytes shared.core.has_bytes
+
+  pub fresh-caught-up : Fresh target setting Describes g me (caught_up own.sp)
+  fresh-caught-up = record {
+    settled = record {
+      has_stack = fresh.settled.has_stack;
+      holds_nothing = fresh.settled.holds_nothing;
+      formed = fresh.settled.formed;
+      laid_out = fresh.settled.laid_out;
+      has_bytes = shared.core.has_bytes;
+      has_image = shared.core.has_image;
+      places = fresh.settled.places;
+      views = fresh.settled.views;
+      same_private = λ _ _ _. refl;
+      shielded = fresh.settled.shielded;
+    };
+    alike = fresh.alike;
+    contents = fresh.contents;
+    bytes = λ _ _. refl;
+  }
+
+  -- No block of the picture lies below `sp`, so it encodes the chip's bytes too.
+  pub agrees-caught-up : Agree Describes own.memory own.bytes → Agree Describes own.memory g.ram
+  agrees-caught-up agrees = agree_each Describes own.memory g.ram λ block address has.
+      let alive : is_dead_for target setting Describes g own address ≡ false = is_false _ λ dead.
+        clear_below target setting Describes {own = own} fresh.settled.formed fresh.settled.views
+          fresh.settled.shielded g block address dead
+          (sym (shape_has (fresh.alike.shape block) address) ∙ has) in
+      subst
+        (RattleFunction.Agreement.Encodes Describes own.memory
+          ((block_at own.memory block).contents address))
+        (fresh.bytes address alive)
+        (agree_at Describes own.memory own.bytes agrees block address has)
+
+-- ## An atomic access or a fence is still one after the context has synchronized
+
+mod _ (setting : Setting) {memory after : Memory} {bytes new_bytes : ℕ → ℕ}
+    (becomes : Becomes setting memory bytes after new_bytes) where
+  shared-still : (pointer : Pointer) → IsShared memory pointer → IsShared after pointer
+  shared-still _ is_shared id is_block =
+      let real : is_real (block_at memory id) ≡ true =
+        sym (real_at memory id) ∙ is_shared id is_block in
+      let place = becomes_place setting becomes id (rw real refl) in
+      real_at after id
+      ∙ (λ i. is_real (record (block_at after id) { addresses = place.1 i }))
+      ∙ real
+
+  pub atomic-still : {thread : Thread} {access : Access}
+      → ((address : ℕ)
+          → is_private setting memory address ≡ true
+          → is_private setting after address ≡ true)
+      → IsAtomic setting memory thread access
+      → IsAtomic setting after thread access
+  atomic-still _ (is_atomic {pointer} is_shared divides is_locked) =
+      is_atomic (shared-still pointer is_shared) divides is_locked
+  atomic-still private (is_fence {address} is_mine) = is_fence (private address is_mine)
+
+mod _ (b : Build) (facts : Facts b) (stack : Range) where
+  abbrev target : Target
+  target = (program b).declarations.target
+
+  abbrev within : Setting
+  within = on_stack b.setting stack
+
+  -- The simulation at a picture that its context has just taken, with these registers' `sp`.
+  abbrev pub pictured : State P → Local → State P
+  pictured now own = record now { memory = own.memory; cpu.bytes = own.bytes; touched = [] }
+
+  mod _ {g : Global} {me : ThreadId} {locals : Locals target b.setting (Describes b)}
+      {now : State P}
+      (now_is : Afresh target b.setting (Describes b) g me locals (local_of stack now)) where
+    abbrev pub before : State P
+    before = pictured now now_is.own
+
+    pub is-pictured : now_is.own ≡ local_of stack before
+    is-pictured = λ i. record {
+      stack = now_is.has_stack i;
+      sp = now_is.has_sp i;
+      memory = now_is.own.memory;
+      touched = now_is.is_untouched i;
+      bytes = now_is.own.bytes;
+    }
+
+    pub pictured-shared :
+        Shared target b.setting
+          (Describes b)
+          g me
+          (assigned locals me (some (local_of stack before)))
+    pictured-shared =
+        subst (λ own. Shared target b.setting (Describes b) g me (assigned locals me (some own)))
+          is-pictured now_is.shared
+
+    pub pictured-fresh : Fresh target b.setting (Describes b) g me (local_of stack before)
+    pictured-fresh = subst (Fresh target b.setting (Describes b) g me) is-pictured now_is.fresh
+
+    pub pictured-synchronizes : Synchronizes P within now before
+    pictured-synchronizes =
+        synchronizes {memory = now_is.own.memory} {bytes = now_is.own.bytes} {tables = now.tables}
+          now_is.becomes no_updates now_is.agrees
+          (valid-of thumb within facts.layout.no_cache before refl (
+            subst
+              (λ (target : Target).
+                RattleFunction.Agreement.IsWellFormedOn target within now_is.own.memory
+                  now_is.own.bytes)
+              facts.on_target now_is.valid))

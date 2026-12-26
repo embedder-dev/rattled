@@ -1,0 +1,108 @@
+-- The `Made` that `assemble`'s image is (`made_of`), for a program whose code is in flash. MIR's side, the program and its first memory, is given.
+
+from Prim.Native.Nat use Ordering, suc, zero, ℕ, ◌+◌, ◌-◌
+from Prim.Native.String use String, compare
+from Rattle.cm_backend.specs.Compiled use pointed_in
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.specs.Program use link_of
+from Rattle.cm_program.specs.Stack use frames_of, index_of, rank_of
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.cm_program_thumb.specs use routines_at, static_at
+from Rattle.cm_program_thumb.types use ops-Routines as Routines
+from Rattle.link_baremetal.specs use read_only
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Assembles use base_of
+from Rattle.link_baremetal_made.types use Assembled, Statics, lines-Line as Line
+from Rattle.link_baremetal_start.specs use at_of, settings_of
+from Rattle.link_baremetal_start.types use Settings
+from RattleBaremetalMade.Made use Line as Placed, Made
+use RattleBaremetalRuntime.Start as S
+from RattleBaremetalStack.Frames use contains, need
+use RattleCoreMachine.Ops as Ops
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Routine, function, panic, system_call
+from RattleLanguage.Bytes use range
+from RattleLanguage.Value use Callee
+from RattleMemory.Memory use Memory
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or
+from std.Bool use cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- `some` if the comparison found the name, and the next guess if not.
+abbrev pub pick : Ordering → Option ℕ → Option ℕ → Option ℕ
+pick Ordering.eq hit _ = hit
+pick Ordering.lt _ next = next
+pick Ordering.gt _ next = next
+
+-- Where the image enters a system call: the four routines after the start code, and no other.
+abbrev pub call_entry : Routines → String → Option ℕ
+call_entry r name = pick (compare name "mask_interrupts") (some r.mask_interrupts) (
+    pick (compare name "restore_interrupts") (some r.restore_interrupts) (
+      pick (compare name "device_read") (some r.device_read)
+        (pick (compare name "device_write") (some r.device_write) none)))
+
+-- Where the image enters a function: where it starts, if the driver listed it and it has no
+-- generic arguments.
+abbrev pub function_entry : List Entry → List ℕ → Callee → Option ℕ
+function_entry entries starts callee = elim callee.generic_args [
+  | [] ↦ elim (index_of entries callee.id) [ some j ↦ some (get_or starts j 0) | none ↦ none ]
+  | _ ∷ _ ↦ none
+]
+
+-- The two ways in are a direct call, 0, and a call through a pointer, 1. Both go to the function's
+-- start, and there are pointers only to `pointed`, the functions that the program makes them to.
+abbrev pub entry_of : (pointed : List ℕ) → List Entry → List ℕ → Routines → Routine → Option ℕ
+entry_of _ entries starts _ (function callee _ zero) = function_entry entries starts callee
+entry_of pointed entries starts _ (function callee _ (suc zero)) =
+    cond (contains pointed callee.id) (function_entry entries starts callee) none
+entry_of _ _ _ r panic = some r.panic
+entry_of _ _ _ r (system_call name) = call_entry r name
+entry_of _ _ _ _ _ = none
+
+-- The start code's op at `a`: the last of the first `k` ops that is there.
+unfoldable pub start_listing : (at : ℕ → ℕ) → S.Settings → ℕ → ℕ → Option Ops.Op
+start_listing at s zero a = none
+start_listing at s (suc k) a = cond (eqb (at k) a) (S.op at s k) (start_listing at s k a)
+
+-- What flash holds: `lay_out`'s read-only bytes from `flash`, then `.data`'s first values.
+abbrev pub flash_of : Assembled → ℕ → Option ℕ
+flash_of it a =
+    cond (leb it.image.flash a)
+      (get_elem? (read_only it.image ++ it.image.parts.«data») (a - it.image.flash)) none
+
+abbrev pub line_from : Line → Placed
+line_from l = record {
+  line = l.line;
+  handler = l.handler;
+  at = l.at;
+  offset = l.offset;
+  entry = l.entry;
+}
+
+-- What `assemble` made, as the proofs see it, with MIR's `program`, `main` and first memory.
+abbrev pub made_of : Word → Chip → Settings → Statics → Assembled → Program → ℕ → Memory → Made
+made_of word chip settings statics it program main memory =
+    let entries = it.program.entries in
+    let starts = it.text.program.starts in
+    let routines = routines_at it.text.start.at it.text.code in
+    let frames = frames_of (link_of word) entries in
+    let bottom = it.image.bss + it.image.parts.bss in
+    record {
+      program = program;
+      main = main;
+      statics = memory;
+      flash = flash_of it;
+      code = range (base_of chip) (it.hook - base_of chip);
+      entry = entry_of (pointed_in it.program.functions) entries starts routines;
+      static_address = static_at statics.places;
+      stack = range bottom (it.image.stack_top + 4 - bottom);
+      start = start_listing (at_of it.text.start.at) (settings_of settings) 30;
+      at = at_of it.text.start.at;
+      settings = settings_of settings;
+      frames = frames;
+      need = need frames (rank_of entries it.program.bound.ranks);
+      spare_main = it.spare;
+      lines = map line_from it.lines;
+    }

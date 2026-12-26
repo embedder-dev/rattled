@@ -6,6 +6,7 @@
 //! The semantics also checks that the tags differ. `usable/` proves that they do, given the checks
 //! of the `repr` that are made here.
 
+ghost { from Rattle.layout.specs.Arch use target_of };
 ghost { from Rattle.layout.specs.Errors use IsDefinite, Relates };
 ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
 ghost { from Rattle.layout.specs.Internal.Bounds use AreFromFields };
@@ -35,23 +36,24 @@ ghost { from RattleLanguage.Options use all, bind };
 ghost { from RattleLanguage.Target use max_type_size, x86_64 };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk, MatchResult };
-ghost { from RattleUsable.Conditions use Each, In, IsProper, is_supported_repr };
+ghost { from RattleUsable.Conditions use Each, In, IsProper, is_supported_repr_on };
 ghost { from std.List use map };
 ghost { from std.Option use none };
 
+use crate::arch::Arch;
 use crate::error::Error;
 use crate::layout::{Layout, NO_NICHE, Niche, int_size};
-use crate::repr::{is_order, is_supported, next_discriminant, next_order, restrict};
+use crate::repr::{is_order, is_supported_on, next_discriminant, next_order, restrict};
 use crate::shape::{Parts, Shape};
 use crate::third_party::enum_layout::arrange::{arrange, put_tag_in_front};
 use crate::third_party::enum_layout::plan::Plan;
 use crate::variant::Variant;
 use base::{Id, IdVec};
-use limits::MAX_TYPE_BYTES;
 use mir::{Element, Repr, TypeDefinition};
 
 /// `used` is a spare buffer, for the tags.
 pub(crate) fn lay_out_variants(
+    arch: Arch,
     definition: &TypeDefinition<'_>,
     unplaced: IdVec<Variant, Variant>,
     used: &mut Vec<u64>,
@@ -70,16 +72,17 @@ pub(crate) fn lay_out_variants(
     }
     ensures shape {
         (m : Meaning) (layouts : List (List Scalars.Layout))
+        → m.arch ≡ arch
         → map (map extent_of) layouts ≡ extents_in unplaced
         → let types = map (map (value_of m)) (types_in (Parts_variants_.Variants unplaced)) in
-          Relates result (IsInstanceOfShape (type_definition_of definition.now)) (
+          Relates result (IsInstanceOfShape (target_of arch) (type_definition_of definition.now)) (
             bind
               (arrange m.program (repr_of definition.now.repr) types layouts)
               (if_small m.program))
     }
 {
     let mut variants = unplaced;
-    let plan = make_plan(&definition.repr, &mut variants, used)?;
+    let plan = make_plan(arch, &definition.repr, &mut variants, used)?;
 
     let plain = Layout {
         size: plan.size,
@@ -105,6 +108,7 @@ pub(crate) fn lay_out_variants(
 
 #[inline]
 fn make_plan(
+    arch: Arch,
     repr: &Repr<'_>,
     variants: &mut IdVec<Variant, Variant>,
     used: &mut Vec<u64>,
@@ -114,20 +118,21 @@ fn make_plan(
     ensures {
         MatchResult result
           (λ plan.
-            IsPlanFor (repr_of repr.now) variants.old variants.new plan
-            × (plan.size ≤ max_type_size x86_64))
-          (λ error. IsDefinite error → IsTooLarge (repr_of repr.now) (extents_in variants.old))
+            IsPlanFor (target_of arch) (repr_of repr.now) variants.old variants.new plan
+            × (plan.size ≤ max_type_size (target_of arch)))
+          (λ error.
+            IsDefinite error → IsTooLarge (target_of arch) (repr_of repr.now) (extents_in variants.old))
     }
 {
-    if !is_supported(repr) {
+    if !is_supported_on(arch, repr) {
         return Err(Error::BadRepr);
     }
     prepare_all(repr, variants)?;
 
-    let Some(plan) = choose_plan(repr, variants, used) else {
+    let Some(plan) = choose_plan(arch, repr, variants, used) else {
         return Err(Error::BadRepr);
     };
-    if plan.size > MAX_TYPE_BYTES {
+    if plan.size > arch.max_type_size() {
         return Err(Error::TooLarge);
     }
     Ok(plan)
@@ -135,6 +140,7 @@ fn make_plan(
 
 #[inline]
 fn choose_plan(
+    arch: Arch,
     repr: &Repr<'_>,
     variants: &mut IdVec<Variant, Variant>,
     used: &mut Vec<u64>,
@@ -142,17 +148,18 @@ fn choose_plan(
     requires prepared { Each IsPrepared variants.old }
     requires placed { Each (IsPlaced 0 none) variants.old }
     requires fields { AreFromFields (cases_in variants.old) }
-    requires supported { is_supported_repr (repr_of repr.now) ≡ true }
+    requires supported { is_supported_repr_on (target_of arch) (repr_of repr.now) ≡ true }
     ensures {
         let cases = cases_in variants.old in
         IfSome result λ plan.
-          CarriesOut (plan_by_tag cases (repr_of repr.now).tag) variants.old variants.new plan
-          × HasOwnTags cases (repr_of repr.now).tag
+          CarriesOut (plan_by_tag (target_of arch) cases (repr_of repr.now).tag) variants.old
+            variants.new plan
+          × HasOwnTags (target_of arch) cases (repr_of repr.now).tag
     }
 {
     match repr.tag {
-        Some(int) => put_tag_in_front(variants, int_size(int), used),
-        None => arrange(variants, used),
+        Some(int) => put_tag_in_front(arch, variants, int_size(int), used),
+        None => arrange(arch, variants, used),
     }
 }
 

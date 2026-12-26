@@ -1,0 +1,266 @@
+-- One thread's memory operations keep memory well formed (`IsWellFormedOn`), on an image with no
+-- cache: blocks only lose bytes, and a new stack block lies in the stack, apart from the others.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBaremetalChip.Keeps use Keeps, adds, edits, same
+from RattleFunction.Agreement use IsWellFormedOn, block_is, has_byte, is_own, lies_on
+from RattleCoreMachine.Plugin use Plugin, machine_of
+from RattleCoreRefinement.Convention use core_abi
+from RattleFunction.Cache use no_updates
+from RattleFunction.Processor use Setting, in_cache
+from RattleFunction.Simulation use IsValid, State
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all, any
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, uninit
+from RattleMemory.Memory use Block, Memory, has_address, holds_static, is_clear_of, new_block, stack
+from RattleMemory.Proofs.Memory use all_passes, get_after_add, get_after_set, is_clear
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub fresh : Range → Block
+fresh part = new_block stack part λ _. uninit
+
+-- A real byte of a block in the stack, or in its shadow, is in the stack.
+pub fresh-in-stack :
+    (setting : Setting) (part : Range) (a : ℕ)
+    → lies_on setting.stack part ≡ true → has_byte a (fresh part) ≡ true
+    → in_range setting.stack a ≡ true
+fresh-in-stack setting part a lies has = grind (lies, has)
+
+pub fresh-own : (setting : Setting) (part : Range) → lies_on setting.stack part ≡ true → is_own setting (fresh part) ≡ true
+fresh-own setting part lies = grind (lies)
+
+pub fresh-static : (item : _) (part : Range) → holds_static item (fresh part) ≡ false
+fresh-static item part = refl
+
+-- A block that kept its addresses and holes, and only stopped being live.
+pub record Edited (old new : Block) : Type 0 where
+  pub kind : new.kind ≡ old.kind
+  pub addresses : new.addresses ≡ old.addresses
+  pub holes : new.holes ≡ old.holes
+  pub writable : new.writable ≡ old.writable
+  pub live : new.live ≡ true → old.live ≡ true
+
+pub edited-address : (old new : Block) (a : ℕ) → Edited old new → has_address new a ≡ true → has_address old a ≡ true
+edited-address old new a e has =
+    rw (sym e.addresses, sym e.holes) (grind (has, e.live))
+
+pub edited-byte : (old new : Block) (a : ℕ) → Edited old new → has_byte a new ≡ true → has_byte a old ≡ true
+edited-byte old new a e has =
+    rw (sym e.addresses) (grind (has, edited-address old new a e (grind (has))))
+
+-- ## Lists of blocks
+
+pub block_is-found : (test : Block → Bool) (memory : Memory) (id : BlockId)
+    → block_is test memory id ≡ true → (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)
+block_is-found test memory id passes =
+    elim (get_elem? memory id) as (λ f. get_elem? memory id ≡ f
+        → elim f [ some block ↦ test block | none ↦ false ] ≡ true
+        → (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)) [
+      | some block ↦ λ at p. (block, at, p)
+      | none ↦ λ _ p. absurd (grind (p))
+    ] refl passes
+
+pub block_is-at : (test : Block → Bool) (memory : Memory) (id : BlockId) (block : Block)
+    → get_elem? memory id ≡ some block → test block ≡ true → block_is test memory id ≡ true
+block_is-at test memory id block at p = rw (at) p
+
+pub any-set :
+    (test : Block → Bool) (memory : Memory) (id : BlockId) (old new : Block)
+    → get_elem? memory id ≡ some old → (test new ≡ true → test old ≡ true)
+    → any test (set memory id new) ≡ true → any test memory ≡ true
+any-set test memory id old new at back passes =
+    let found = any_found test (set memory id new) passes in
+    let moved = get_after_set memory id found.0 old new at in
+    by_test (eqb found.0 id)
+      (λ same_id. any_at test memory id old at (back (grind (moved, same_id, found.2, found.3))))
+      (λ other. any_at test memory found.0 found.1 (sym (grind_qf only (moved, other)) ∙ found.2) found.3)
+
+pub any-add :
+    (test : Block → Bool) (memory : Memory) (new : Block)
+    → any test (memory ++ [ new ]) ≡ true → (any test memory ≡ true) ⊎ (test new ≡ true)
+any-add test [] new passes = inr (grind (passes))
+any-add test (first ∷ rest) new passes =
+    by_test (test first) (λ here. inl (grind (here)))
+      (λ not_here. elim (any-add test rest new (grind (passes, not_here))) [
+        | inl later ↦ inl (grind (later))
+        | inr it ↦ inr it
+      ])
+
+-- ## Memory stays well formed
+
+mod _ (target : Target) (setting : Setting) (no_cache : (address : ℕ) → in_cache setting.image address ≡ false)
+    (bytes : ℕ → ℕ) where
+  pub kept-edits :
+      (memory : Memory) (id : BlockId) (old new : Block)
+      → get_elem? memory id ≡ some old → Edited old new
+      → IsWellFormedOn target setting memory bytes
+      → IsWellFormedOn target setting (set memory id new) bytes
+  kept-edits memory id old new at e wf =
+      let after = set memory id new in
+      let back : (other : BlockId) (block : Block) → get_elem? after other ≡ some block
+          → (old_block : Block) × (get_elem? memory other ≡ some old_block) × Edited old_block block =
+          λ other block found.
+            let moved = get_after_set memory id other old new at in
+            by_test (eqb other id)
+              (λ same_id.
+                 let is_new : new ≡ block = grind (moved, same_id, found) in
+                 let is_id : other ≡ id = grind (same_id) in
+                 (old, rw (is_id) at, subst (Edited old) is_new e))
+              (λ different.
+                 (block, sym (grind_qf only (moved, different)) ∙ found,
+                  record { kind = refl; addresses = refl; holes = refl; writable = refl; live = λ l. l })) in
+      let fewer : (a : ℕ) → any (has_byte a) after ≡ true → any (has_byte a) memory ≡ true =
+          λ a. any-set (has_byte a) memory id old new at (edited-byte old new a e) in
+      record {
+        has_bytes = wf.has_bytes;
+        has_image = wf.has_image;
+        is_mapped = λ a mapped.
+          wf.is_mapped a (by_test (any (has_byte a) after)
+            (λ has. grind (fewer a has))
+            (λ hasn't. grind (mapped, hasn't)));
+        image_is_apart = λ a outside.
+          let before = wf.image_is_apart a outside in
+          by_test (any (λ (block : Block). has_byte a block && block.writable) after)
+            (λ has. absurd (grind (before,
+               any-set (λ (block : Block). has_byte a block && block.writable) memory id old new at
+                 (λ p. grind (p, edited-byte old new a e (grind (p)), e.writable)) has)))
+            (λ hasn't. grind (before, hasn't));
+        cache_is_apart = λ a cached. absurd (grind (cached, no_cache a));
+        has_statics = λ other block item found holds.
+          let was = back other block found in
+          let older = wf.has_statics other was.0 item was.1 (rw (sym was.2.kind) holds) in
+          (rw (was.2.addresses) older.0, rw (was.2.addresses) older.1);
+        are_disjoint = λ one two a both.
+          let first = block_is-found (has_byte a) after one (grind (both)) in
+          let second = block_is-found (has_byte a) after two (grind (both)) in
+          let one_was = back one first.0 first.1 in
+          let two_was = back two second.0 second.1 in
+          wf.are_disjoint one two a (grind (
+            block_is-at (has_byte a) memory one one_was.0 one_was.1
+              (edited-byte one_was.0 first.0 a one_was.2 first.2),
+            block_is-at (has_byte a) memory two two_was.0 two_was.1
+              (edited-byte two_was.0 second.0 a two_was.2 second.2)));
+        owns_stack = λ other block a found has in_stack.
+          let was = back other block found in
+          rw (was.2.kind, was.2.addresses)
+            (wf.owns_stack other was.0 a was.1 (edited-address was.0 block a was.2 has) in_stack)
+      }
+
+  pub kept-adds :
+      (memory : Memory) (part : Range)
+      → lies_on setting.stack part ≡ true → all (is_clear_of part) memory ≡ true
+      → IsWellFormedOn target setting memory bytes
+      → IsWellFormedOn target setting (memory ++ [ fresh part ]) bytes
+  kept-adds memory part lies clear wf =
+      let after = memory ++ [ fresh part ] in
+      -- A block of `after` is the new one, or one of `memory`.
+      let which : (other : BlockId) (block : Block) → get_elem? after other ≡ some block
+          → ((other ≡ length memory) × (block ≡ fresh part)) ⊎ (get_elem? memory other ≡ some block) =
+          λ other block found.
+            let moved = get_after_add memory other (fresh part) in
+            by_test (eqb other (length memory))
+              (λ is_new. inl (grind (is_new), grind (moved, is_new, found)))
+              (λ old. inr (sym (grind_qf only (moved, old)) ∙ found)) in
+      let in_stack : (a : ℕ) → has_byte a (fresh part) ≡ true → in_range setting.stack a ≡ true =
+          λ a. fresh-in-stack setting part a lies in
+      -- The new block has none of an old block's addresses.
+      let apart : (other : BlockId) (old : Block) (a : ℕ) → get_elem? memory other ≡ some old
+          → has_address (fresh part) a ≡ true → has_address old a ≡ false =
+          λ other old a at has.
+            is_clear part old a (all_passes (is_clear_of part) memory other old clear at) (grind (has)) in
+      record {
+        has_bytes = wf.has_bytes;
+        has_image = wf.has_image;
+        is_mapped = λ a mapped.
+          wf.is_mapped a (by_test (any (has_byte a) after)
+            (λ has. elim (any-add (has_byte a) memory (fresh part) has) [
+              | inl old ↦ grind (old)
+              | inr new ↦ grind (in_stack a new)
+            ])
+            (λ hasn't. grind (mapped, hasn't)));
+        image_is_apart = λ a outside.
+          let before = wf.image_is_apart a outside in
+          by_test (any (λ (block : Block). has_byte a block && block.writable) after)
+            (λ has. absurd (elim (any-add (λ (block : Block). has_byte a block && block.writable) memory (fresh part) has) [
+              | inl old ↦ grind (before, old)
+              | inr new ↦ grind (before, in_stack a (grind (new)))
+            ]))
+            (λ hasn't. grind (before, hasn't));
+        cache_is_apart = λ a cached. absurd (grind (cached, no_cache a));
+        has_statics = λ other block item found holds.
+          elim (which other block found) [
+            | inl new ↦ absurd (grind (holds, new.1))
+            | inr old ↦ wf.has_statics other block item old holds
+          ];
+        are_disjoint = λ one two a both.
+          let first = block_is-found (has_byte a) after one (grind (both)) in
+          let second = block_is-found (has_byte a) after two (grind (both)) in
+          elim (which one first.0 first.1) [
+            | inl one_new ↦ elim (which two second.0 second.1) [
+                | inl two_new ↦ one_new.0 ∙ sym two_new.0
+                | inr two_old ↦
+                    let on_new : has_byte a (fresh part) ≡ true = subst (λ b. has_byte a b ≡ true) one_new.1 first.2 in
+                    absurd (grind (second.2, apart two second.0 a two_old (grind (on_new))))
+              ]
+            | inr one_old ↦ elim (which two second.0 second.1) [
+                | inl two_new ↦
+                    let on_new : has_byte a (fresh part) ≡ true = subst (λ b. has_byte a b ≡ true) two_new.1 second.2 in
+                    absurd (grind (first.2, apart one first.0 a one_old (grind (on_new))))
+                | inr two_old ↦ wf.are_disjoint one two a (grind (
+                    block_is-at (has_byte a) memory one first.0 one_old first.2,
+                    block_is-at (has_byte a) memory two second.0 two_old second.2))
+              ]
+          ];
+        owns_stack = λ other block a found has in_stack_too.
+          elim (which other block found) [
+            | inl new ↦ rw (new.1) (fresh-own setting part lies)
+            | inr old ↦ wf.owns_stack other block a old has in_stack_too
+          ]
+      }
+
+  pub kept :
+      (memory after : Memory)
+      → Keeps (λ part. lies_on setting.stack part ≡ true) memory after
+      → IsWellFormedOn target setting memory bytes
+      → IsWellFormedOn target setting after bytes
+  kept memory _ same wf = wf
+  kept memory _ (edits id old new at kind addresses holes writable live) wf =
+      kept-edits memory id old new at
+        (record { kind = kind; addresses = addresses; holes = holes; writable = writable; live = live }) wf
+  kept memory _ (adds address size lies clear) wf = kept-adds memory (range address size) lies clear wf
+
+  -- Code changes only bytes that the image doesn't give, and keeps each a byte.
+  pub kept-bytes :
+      (memory : Memory) (after : ℕ → ℕ)
+      → ((address : ℕ) → after address < 256)
+      → ((address n : ℕ) → setting.image.bytes address ≡ some n → after address ≡ bytes address)
+      → IsWellFormedOn target setting memory bytes
+      → IsWellFormedOn target setting memory after
+  kept-bytes memory after small same_image wf = record {
+    has_bytes = small;
+    has_image = λ address n given. same_image address n given ∙ wf.has_image address n given;
+    is_mapped = wf.is_mapped;
+    image_is_apart = wf.image_is_apart;
+    cache_is_apart = wf.cache_is_apart;
+    has_statics = wf.has_statics;
+    are_disjoint = wf.are_disjoint;
+    owns_stack = wf.owns_stack
+  }
+
+-- With the core's convention, the tables are nothing, so only memory has to be well formed.
+pub valid-of :
+    (p : Plugin) (setting : Setting) (no_cache : (address : ℕ) → in_cache setting.image address ≡ false)
+    (now : State (machine_of p (core_abi p)))
+    → now.tables ≡ tt
+    → IsWellFormedOn p.target setting now.memory now.cpu.bytes
+    → IsValid (machine_of p (core_abi p)) setting now
+valid-of p setting no_cache now tables wf =
+    (wf, rw (tables) no_updates, λ address cached. absurd (grind (cached, no_cache address)))

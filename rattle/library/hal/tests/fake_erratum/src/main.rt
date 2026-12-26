@@ -1,0 +1,74 @@
+//! The two kinds of errata token in docs/hal/errata-tokens.md, on the made-up erratum of
+//! `library/hal/model/src/Stale.antt`: the first read after the clock is enabled may be wrong on
+//! the affected revision. `MustSettle` is an obligation, linear, for a step that has to follow
+//! within one call. `Settled` is evidence, `Copy`, which crosses an `await`.
+
+#![total]
+
+mod sensor;
+
+use core::future::Future;
+use core::task::{Context, Poll};
+use sensor::{Sensor, Settled};
+
+/// On every revision. Without `settle`, `read` can't be called, and with `waive` in its place
+/// the proof fails, since `waive` needs a sensor without the erratum.
+fn first_sample(sensor: &mut Sensor, noise: u32) -> u32
+    requires { sensor.old.clocked ≡ false }
+    ensures { result ≡ 42 }
+{
+    let owed = sensor.enable();
+    let settled = sensor.settle(owed);
+    sensor.read(settled, noise)
+}
+
+/// On the unaffected revision only, with no extra read.
+fn first_sample_unaffected(sensor: &mut Sensor, noise: u32) -> u32
+    requires { sensor.old.clocked ≡ false }
+    requires { sensor.old.affected ≡ false }
+    ensures { result ≡ 42 }
+{
+    let owed = sensor.enable();
+    let settled = sensor.waive(owed);
+    sensor.read(settled, noise)
+}
+
+/// Is pending once, and then ready.
+#[derive(Drop)]
+struct Pause {
+    is_over: bool,
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+/// The evidence is held across an `await`, as a driver's handle would hold it.
+async fn sample_later(sensor: &mut Sensor, settled: Settled, noise: u32) -> u32
+    requires { sensor.old.clocked ≡ true }
+    requires { sensor.old.stale ≡ false }
+    ensures { result ≡ 42 }
+{
+    Pause { is_over: false }.await;
+    sensor.read(settled, noise)
+}
+
+fn main() -> u8 {
+    let mut affected = Sensor::new(true);
+    let mut unaffected = Sensor::new(false);
+    let mut other = Sensor::new(false);
+    let a = first_sample(&mut affected, 7);
+    let b = first_sample(&mut unaffected, 7);
+    let c = first_sample_unaffected(&mut other, 7);
+    if a == 42 && b == 42 && c == 42 { 42 } else { 1 }
+}

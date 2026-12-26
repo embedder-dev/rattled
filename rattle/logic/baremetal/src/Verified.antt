@@ -1,0 +1,99 @@
+-- The statement that the compiler checks of a program on a chip (D8). It is `IsVerified` on the
+-- freestanding target, with a fixed table of system calls: the chip's device rows, the masking
+-- rows and a report that shows nothing. Its claim also says that no trace asks a device for an
+-- access that may fault, which no row can say, since a footprint doesn't see the trace.
+
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Interrupts use with_interrupts
+from RattleBaremetal.Platform use accesses_fault, device_view, faults_in, with_devices
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Event, Footprint, SystemCall
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsVerified, Loader
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use is_report, thumbv8m_main
+from RattleLanguage.Value use Value, int, ptr
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub its_text : (operands : List Value) → Option Footprint
+its_text [ ptr start, int _ (pos size) ] =
+    some (record {
+      arguments = [ size ];
+      sent = [ record { start = start; size = size } ];
+      filled = [];
+    })
+its_text _ = none
+
+abbrev pub is_zero : ℤ → Bool
+is_zero (pos n) = eqb n 0
+is_zero (negsuc _) = false
+
+-- A panic's text goes nowhere the program can see, and the reply is that it showed no bytes. The
+-- trace still has the text. It is `silent_report` of `logic/statements/src/Linking/Bare.antt`.
+abbrev pub silent_report : SystemCall
+silent_report = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _. its_text;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. is_zero call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub reports : (name : String) → Option SystemCall
+reports name = cond (is_report name) (some silent_report) none
+
+-- The chip's table: what its devices answer, its interrupt mask, and the report.
+abbrev pub chip_calls : DeviceModel → (name : String) → Option SystemCall
+chip_calls model = with_interrupts (with_devices model reports)
+
+-- A bare machine gives a program no input, and no statics of its own.
+abbrev pub no_input : Loader (Unit {0})
+no_input = record { may_give = λ _. true; statics = λ _. []; exports = [] }
+
+-- The claim, and that no trace so far has asked a device for an access that may fault.
+abbrev pub without_device_faults {κ μ} : DeviceModel → Claim {κ, μ} → Claim {κ, μ}
+without_device_faults model claim = record claim {
+  always = λ events. claim.always events × Lift {0, κ} (faults_in model events ≡ false);
+}
+
+pub record IsVerifiedBareMetal {κ μ} (limits : CompilationConfig) (model : DeviceModel)
+    (crates : List CrateCode) (main : FunctionId) (claim : Claim {κ, μ}) : Type (κ ⊔ μ) where
+  pub verified :
+      IsVerified thumbv8m_main limits
+        (chip_calls model)
+        no_input crates main
+        λ _. without_device_faults model claim
+
+-- ---- Before a chip is picked
+
+-- What the compiler checks of a Thumb program: `IsVerified` with every chip's table. A crate's
+-- signatures for the chip's calls are the same on every chip, so the verdict needs no chip's
+-- model. On one chip, a claim that rules out that chip's device faults gives `IsVerifiedBareMetal`
+-- (`Proofs.OnTheChip`).
+abbrev pub IsVerifiedOnEveryChip {κ μ} :
+    (limits : CompilationConfig) (crates : List CrateCode) (main : FunctionId)
+    (claim : Unit {0} → Claim {κ, μ})
+    → Type (κ ⊔ μ)
+IsVerifiedOnEveryChip limits crates main claim =
+    (model : DeviceModel)
+    → IsVerified thumbv8m_main limits (chip_calls model) no_input crates main claim
+
+-- What a claim has to say for a chip: none of the accesses that it allows faults. It speaks of
+-- accesses that have had their replies, as `io` clauses do. A request that still waits for one is
+-- covered too, since a device's rows always have a reply (`Proofs.Faults`).
+abbrev pub RulesOutFaults {κ μ} : DeviceModel → Claim {κ, μ} → Type κ
+RulesOutFaults model claim =
+    (events : List Event)
+    → claim.always events
+    → accesses_fault model [] (device_view events) ≡ false

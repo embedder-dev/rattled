@@ -1,0 +1,175 @@
+-- A routine's return as the simulation asks for it (`IsReturn`). The undisturbed core's end is
+-- `Returned`, which says of every byte what it is, so h5's convention gives `HasReturned` for that
+-- core. The context's own memory differs from it where handlers have written, but not in the
+-- result's word, which is all of memory that `HasReturned` speaks of.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Platform use fits_word
+from RattleBaremetalH5.Convention use
+    holds-on, mask-returns, read-returns, restore-returns, write-returns
+from RattleBaremetalH5.Script use in_frame
+from RattleBaremetalHandlers.Sharing.Scene use on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, P, program
+from RattleBaremetalInterrupted.Routine.Call use
+    Call, HasAnswered, IsAnswer, IsFit, link-below, masks, operands_of, reads, restores_to,
+    result_of, words_of, writes
+from RattleBaremetalInterrupted.Routine.Frame use Became, place-is, routine_of
+from RattleBaremetalRoutines.Interrupts use Returned
+from RattleCoreMachine.Ops use sp, word32
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Convention use HasReturned
+from RattleFunction.Agreement use Agree, Encodes
+from RattleFunction.Cache use no_updates
+from RattleFunction.Processor use Cpu
+from RattleFunction.Simulation use IsCall, IsReturn, State
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use int
+from RattleMemory.Memory use Memory
+use RattleThumb.Inst as T
+from RattleThumbMachine.State use Registers, value
+from std.Bool use Bool, true
+from std.Option use none, some, some-injective
+from std.Path use ap, subst, sym, ◌≡◌
+
+-- The return has popped the link.
+pub popped-to : (before now : Cpu Registers) (masked : Bool) (bytes : ℕ → ℕ)
+    → Returned before masked bytes now
+    → value now.registers T.sp ≤ value before.registers T.sp + 4
+unfolding RattleArmv8m.Expand.reg W.wrap
+popped-to before now masked bytes back =
+    let is : value now.registers T.sp ≡ W.wrap word32 (value before.registers T.sp + 4) =
+      back.pops sp in
+    omega is
+
+mod _ (b : Build) (facts : Facts b) (stack : Range) where
+  -- For the undisturbed core, whatever memory is by then.
+  returned : (before now : Cpu Registers) (memory : Memory) (call : Call) (v : ℕ)
+      → IsFit call
+      → IsAnswer before call v
+      → HasAnswered before call v now
+      → HasReturned thumb
+          (on_stack b.setting stack)
+          before
+          (Encodes (Describes b) memory)
+          (routine_of b stack call)
+          (operands_of call)
+          (int i32 (result_of call v))
+          now
+  returned before now memory masks v _ is_answer back =
+      subst
+        (λ w.
+          HasAnswered before masks w now
+          → HasReturned thumb (on_stack b.setting stack) before (Encodes (Describes b) memory)
+              (routine_of b stack masks) (operands_of masks) (int i32 (result_of masks w)) now)
+        (sym is_answer)
+        (λ it.
+          (mask-returns (on_stack b.setting stack) facts.on_target (Describes b) memory before now
+            it).0)
+        back
+  returned before now memory (restores_to ty m) v fit is_answer back =
+      subst
+        (λ w.
+          HasAnswered before (restores_to ty m) w now
+          → HasReturned thumb (on_stack b.setting stack) before (Encodes (Describes b) memory)
+              (routine_of b stack (restores_to ty m)) (operands_of (restores_to ty m))
+              (int i32 (result_of (restores_to ty m) w)) now)
+        (sym is_answer)
+        (λ it.
+          (restore-returns (on_stack b.setting stack) facts.on_target (Describes b) memory before
+            now ty m _ fit.0 it).0)
+        back
+  returned before now memory (reads ty ty' A z) v fit is_answer back =
+      (read-returns (on_stack b.setting stack) facts.on_target (Describes b) memory before now ty
+        ty' A z v fit.0 fit.1 (fits_word z v fit.4 is_answer) back).0
+  returned before now memory (writes ty ty' ty'' A z V) v fit is_answer back =
+      subst
+        (λ w.
+          HasAnswered before (writes ty ty' ty'' A z V) w now
+          → HasReturned thumb (on_stack b.setting stack) before (Encodes (Describes b) memory)
+              (routine_of b stack (writes ty ty' ty'' A z V))
+              (operands_of (writes ty ty' ty'' A z V))
+              (int i32 (result_of (writes ty ty' ty'' A z V) w)) now)
+        (sym is_answer)
+        (λ it.
+          (write-returns (on_stack b.setting stack) facts.on_target (Describes b) memory before now
+            ty ty' ty'' A z V fit.0 fit.1 fit.2 it).0)
+        back
+
+  -- The same registers over other bytes, which agree in the result's word.
+  over-bytes : (before now : Cpu Registers) (memory : Memory) (bytes : ℕ → ℕ) (call : Call) (v : ℕ)
+      → IsFit call
+      → ((address : ℕ)
+          → in_frame before (words_of call) address ≡ true
+          → value before.registers T.sp + 4 ≤ address
+          → now.bytes address ≡ bytes address)
+      → HasReturned thumb
+          (on_stack b.setting stack)
+          before
+          (Encodes (Describes b) memory)
+          (routine_of b stack call)
+          (operands_of call)
+          (int i32 (result_of call v))
+          now
+      → HasReturned thumb
+          (on_stack b.setting stack)
+          before
+          (Encodes (Describes b) memory)
+          (routine_of b stack call)
+          (operands_of call)
+          (int i32 (result_of call v))
+          (record { registers = now.registers; bytes = bytes })
+  over-bytes before now memory bytes call v fit same it =
+      let declarations = (program b).declarations in
+      let at = place-is b stack before call fit in
+      let four : some it.has_result.layout.size ≡ some 4 =
+        ap (λ found. elim found [ some layout ↦ some layout.size | none ↦ none ])
+          (sym it.has_result.has_layout) in
+      record {
+        has_result =
+            holds-on declarations (Encodes (Describes b) memory) (int i32 (result_of call v)) _ _
+              it.has_result
+              λ i less.
+                same _ (grind only (at.0, less, some-injective _ _ four))
+                  (omega (at.0, link-below call));
+        is_back = it.is_back;
+        pops = it.pops;
+        keeps_frame = it.keeps_frame;
+        keeps = it.keeps;
+      }
+
+  pub is-return :
+      (called : State P) (call : Call) (fit : IsFit call)
+      (is_call : IsCall P
+        (on_stack b.setting stack)
+        (routine_of b stack call)
+        (operands_of call)
+        called)
+      (now : Cpu Registers) (memory : Memory) (bytes : ℕ → ℕ) (v : ℕ)
+      → IsAnswer called.cpu call v
+      → HasAnswered called.cpu call v now
+      → ((address : ℕ)
+          → in_frame called.cpu (words_of call) address ≡ true
+          → value called.cpu.registers T.sp + 4 ≤ address
+          → now.bytes address ≡ bytes address)
+      → Agree (Describes b) memory bytes
+      → Became b stack called call fit is_call memory bytes
+      → IsReturn P
+          (on_stack b.setting stack)
+          (routine_of b stack call)
+          (operands_of call)
+          called
+          (int i32 (result_of call v))
+          (record called {
+            memory = memory;
+            cpu = record { registers = now.registers; bytes = bytes };
+          })
+  is-return called call fit is_call now memory bytes v is_answer back same agrees became = record {
+    in_sync = agrees;
+    returns =
+        over-bytes called.cpu now memory bytes call v fit same
+          (returned called.cpu now memory call v fit is_answer back);
+    memory = became;
+    tables = no_updates;
+  }

@@ -7,20 +7,22 @@
 //! has a small check for each crate's imports, and three cheap ones over the whole program.
 
 ghost { from Rattle.antt.specs.Term use term_of };
-ghost { from Rattle.prover.specs.Verdict use quote_limits };
+ghost { from Rattle.prover.specs.Verdict use quote_handler, quote_limits };
+ghost { from Rattle.quote.specs.Basic use quote_list };
 ghost { from RattleLemmas.Text use codes };
 
 use crate::Theorem;
 use crate::instances::Added;
 use crate::layers::Place;
+use crate::link::handlers::{Handler, lines_of, registers_of};
 use crate::link::items::pick_name;
 use crate::link::routines::STAND_INS;
 use antt::{Fields, Location, Module, Term};
-use base::ItemPath;
+use base::{ItemId, ItemPath};
 use goals::{Library, instances, linking};
 use limits::CompilationConfig;
-use quote::cite;
-use statements::{Named, apply_all, list};
+use quote::{cite, cons, nil, quote_id};
+use statements::{Named, apply_all, list, quote_registers};
 
 /// An item of one of `RattleStatements.Linking`'s modules.
 #[never_panics]
@@ -85,6 +87,8 @@ pub struct Host {
     pub has_routines: bool,
     /// If so, the imports' stand-ins have that crate, and the proof stands under `foreign` and `axioms`.
     pub has_imports: bool,
+    /// If so, the program is for Thumb, and each check that names the host holds on every chip.
+    pub on_chips: bool,
 }
 
 impl Host {
@@ -103,21 +107,26 @@ pub fn is_verified(
     main_crate: &str,
     host: &Host,
 ) -> Term {
+    let mut crates = places_of(theorems);
+    if host.on_chips {
+        check_headers(program, &crates, host);
+        return on_every_chip(program, theorems, &crates, main_crate, host);
+    }
+
     // The link looks up each system call that a crate makes.
     program.unfold(ItemPath::root("RattleLinux").child("Proofs"), "call_table");
 
-    let (limits, mut crates) = (host.limits, places_of(theorems));
     if host.has_stand_ins() {
-        define_typed_crates(program, "linked_crates", &crates, limits);
+        define_typed_crates(program, "linked_crates", &crates, host);
         crates.push(Place {
             krate: STAND_INS,
             lower: None,
         });
     }
-    check_headers(program, &crates, limits);
+    check_headers(program, &crates, host);
 
     let mut proof = Named::new()
-        .with("typed", from_headers("program_is_typed", &crates, limits))
+        .with("typed", from_headers("program_is_typed", &crates, host))
         .with("loads", Term::project(loads(&crates, host), "alone"))
         .with(
             "correct",
@@ -133,8 +142,8 @@ pub fn is_verified(
 }
 
 #[never_panics]
-fn from_headers(lemma: &str, crates: &[Place<'_>], limits: CompilationConfig) -> Term {
-    with_loader(lemma, limits)
+fn from_headers(lemma: &str, crates: &[Place<'_>], host: &Host) -> Term {
+    with_loader(lemma, host)
         .apply(for_each_crate(crates, "headers"))
         .apply(own("fit_together"))
 }
@@ -142,7 +151,7 @@ fn from_headers(lemma: &str, crates: &[Place<'_>], limits: CompilationConfig) ->
 #[never_panics]
 fn loads(crates: &[Place<'_>], host: &Host) -> Term {
     let calls = || cite("RattleLinux", "SystemCalls", "linux_calls");
-    let loads = from_headers("program_loads", crates, host.limits)
+    let loads = from_headers("program_loads", crates, host)
         .apply(calls())
         .apply(linking("refl"));
     if !host.has_stand_ins() {
@@ -178,7 +187,7 @@ fn linked_code(host: &Host) -> Term {
         "typed_crates"
     };
     staged("Headers", "code_in")
-        .apply(target())
+        .apply(target_of(host))
         .apply(quote_limits(host.limits))
         .apply(own(crates))
 }
@@ -186,6 +195,15 @@ fn linked_code(host: &Host) -> Term {
 #[never_panics]
 pub fn target() -> Term {
     cite("RattleLanguage", "Target", "x86_64")
+}
+
+#[never_panics]
+fn target_of(host: &Host) -> Term {
+    if host.on_chips {
+        cite("RattleLanguage", "Target", "thumbv8m_main")
+    } else {
+        target()
+    }
 }
 
 #[never_panics]
@@ -222,16 +240,22 @@ fn on_linux(definition: Term, host: &Host) -> Term {
 }
 
 #[never_panics]
-fn of_typed_crates(name: &str, limits: CompilationConfig) -> Term {
+fn of_typed_crates(name: &str, host: &Host) -> Term {
     staged("Headers", name)
-        .apply(target())
-        .apply(quote_limits(limits))
+        .apply(target_of(host))
+        .apply(quote_limits(host.limits))
         .apply(own("typed_crates"))
 }
 
+/// A chip has no loader.
 #[never_panics]
-fn with_loader(name: &str, limits: CompilationConfig) -> Term {
-    of_typed_crates(name, limits).apply(cite("RattleLinuxHost", "Loading", "known_linux_loader"))
+fn with_loader(name: &str, host: &Host) -> Term {
+    let loader = if host.on_chips {
+        staged("Launching", "no_loader")
+    } else {
+        cite("RattleLinuxHost", "Loading", "known_linux_loader")
+    };
+    of_typed_crates(name, host).apply(loader)
 }
 
 #[never_panics]
@@ -258,16 +282,16 @@ fn for_each_crate(crates: &[Place<'_>], check: &str) -> Term {
 }
 
 #[never_panics]
-fn check_headers(program: &mut Module, crates: &[Place<'_>], limits: CompilationConfig) {
+fn check_headers(program: &mut Module, crates: &[Place<'_>], host: &Host) {
     for krate in crates.iter().rev() {
         by_refl(
             program,
             &format!("{}-headers", krate.name()),
-            with_loader("HeadersAreFound", limits).apply(krate.cite(Library::Typing, "typed")),
+            with_loader("HeadersAreFound", host).apply(krate.cite(Library::Typing, "typed")),
         );
     }
-    define_typed_crates(program, "typed_crates", crates, limits);
-    by_refl(program, "fit_together", with_loader("FitTogether", limits));
+    define_typed_crates(program, "typed_crates", crates, host);
+    by_refl(program, "fit_together", with_loader("FitTogether", host));
 }
 
 #[never_panics]
@@ -275,15 +299,15 @@ fn define_typed_crates(
     program: &mut Module,
     name: &str,
     crates: &[Place<'_>],
-    limits: CompilationConfig,
+    host: &Host,
 ) {
     let mut all = Vec::new();
     for krate in crates.iter().rev() {
         all.push(krate.cite(Library::Typing, "typed"));
     }
     let ty = staged("Headers", "TypedCrate")
-        .apply(target())
-        .apply(quote_limits(limits));
+        .apply(target_of(host))
+        .apply(quote_limits(host.limits));
     program.define(name, list_type(ty), list(all), None);
 }
 
@@ -382,6 +406,262 @@ fn is_correct(
             arguments,
         ),
         "correct",
+    )
+}
+
+/// `verified_on_every_chip`, from checks that each hold by `refl` under any chip's model.
+#[never_panics]
+fn on_every_chip(
+    program: &mut Module,
+    theorems: &[&Theorem],
+    crates: &[Place<'_>],
+    main_crate: &str,
+    host: &Host,
+) -> Term {
+    let mut linked = Vec::new();
+    for &theorem in theorems {
+        let found = on_the_chip(staged("Staged", "AreExportedBy"), host)
+            .apply(staged_crates(&linked))
+            .apply(Term::project(own(&name_for(theorem, "crate")), "imports"));
+        by_refl_on_every_chip(program, &name_for(theorem, "imports"), found);
+        linked.push(theorem);
+    }
+
+    let limit = || statements::lock_limit(main_crate);
+    let of_chip_program = |name: &str| {
+        on_the_chip(program_item(name), host)
+            .apply(staged_crates(&linked))
+            .apply(main_claim(main_crate))
+    };
+    by_refl_on_every_chip(
+        program,
+        "have_the_code",
+        of_chip_program("HaveTheCode").apply(linked_code(host)),
+    );
+    by_refl_on_every_chip(
+        program,
+        "has_main",
+        of_chip_program("HasMain").apply(limit()),
+    );
+    by_refl(
+        program,
+        "ids_are_apart",
+        staged("Staged", "IdsAreApart").apply(staged_crates(&linked)),
+    );
+    by_refl_on_every_chip(program, "rules_agree", of_chip_program("RulesAgree"));
+
+    apply_all(
+        staged("EveryChip", "verified_on_every_chip"),
+        vec![
+            quote_limits(host.limits),
+            own("typed_crates"),
+            for_each_crate(crates, "headers"),
+            own("fit_together"),
+            staged_crates(&linked),
+            main_claim(main_crate),
+            limit(),
+            own("have_the_code"),
+            own("has_main"),
+            each_crates_imports(crates),
+            own("ids_are_apart"),
+            own("rules_agree"),
+        ],
+    )
+}
+
+/// That each crate finds its imports, under any chip's model.
+#[never_panics]
+fn each_crates_imports(crates: &[Place<'_>]) -> Term {
+    let mut imports = Named::new().into_record();
+    for krate in crates {
+        let found = own(&format!("{}-imports", krate.name())).apply(Term::Innermost(0));
+        imports = Term::pair(found, imports);
+    }
+    Term::lambda("model", imports)
+}
+
+/// `verified_with_registers`, or `verified_on_core` if no handler accesses any, from the checks of
+/// `on_every_chip`, which has to have defined them, and from each handler's contract.
+#[never_panics]
+pub fn on_every_core(
+    program: &mut Module,
+    theorems: &[&Theorem],
+    main_crate: &str,
+    host: &Host,
+    handlers: &[Handler],
+) -> Term {
+    let crates = places_of(theorems);
+    let registers = registers_of(handlers);
+    let mut handled = Named::new().into_record();
+    for handler in handlers.iter().rev() {
+        let one = Named::new()
+            .with("serves", serves(handler, main_crate))
+            .with("roams", linking("refl"));
+        handled = Term::pair(one.into_record(), handled);
+    }
+    let all_handled = cite("RattlePreemption", "Programs", "AllHandled")
+        .apply(main_claim(main_crate))
+        .apply(Term::Number(HANDLER_LIMIT))
+        .apply(quote_registers(&registers))
+        .apply(handler_table(handlers));
+    program.define("handled", all_handled, handled, None);
+
+    let uses = cite("RattlePreemption", "Programs", "uses_of")
+        .apply(main_claim(main_crate))
+        .apply(Term::Number(HANDLER_LIMIT))
+        .apply(quote_registers(&registers))
+        .apply(handler_table(handlers))
+        .apply(own("handled"));
+    by_refl_on_every_chip(
+        program,
+        "handlers_exported",
+        on_the_chip(staged("Staged", "AreExportedBy"), host)
+            .apply(staged_crates(theorems))
+            .apply(uses),
+    );
+
+    let checked = Named::new()
+        .with("have_code", own("have_the_code"))
+        .with("has_main", own("has_main"))
+        .with("imports", each_crates_imports(&crates))
+        .with("apart", own("ids_are_apart"))
+        .with("rules", own("rules_agree"));
+    let mut arguments = vec![
+        quote_limits(host.limits),
+        own("typed_crates"),
+        for_each_crate(&crates, "headers"),
+        own("fit_together"),
+        staged_crates(theorems),
+        main_claim(main_crate),
+        statements::lock_limit(main_crate),
+        checked.into_record(),
+        linking("refl"),
+        Term::Number(HANDLER_LIMIT),
+    ];
+    let name = if registers.is_empty() {
+        "verified_on_core"
+    } else {
+        arguments.push(quote_registers(&registers));
+        "verified_with_registers"
+    };
+    arguments.push(handler_table(handlers));
+    arguments.push(own("handled"));
+    arguments.push(own("handlers_exported"));
+    apply_all(cite("RattlePreemption", "Verified", name), arguments)
+}
+
+/// A handler's contract asks nothing, so it may start under any lock limit.
+const HANDLER_LIMIT: u64 = 0;
+
+/// Each line with its handler, as the logic lists them.
+#[never_panics]
+fn handler_table(handlers: &[Handler]) -> Term {
+    quote_handlers(&lines_of(handlers))
+}
+
+#[never_panics]
+pub fn quote_handlers<level l>(mut lines: &[(u32, ItemId)]) -> Term
+    logic l
+    ensures { term_of result ≡ quote_list (quote_handler {l}) lines.now }
+{
+    let mut table = nil();
+    while let Some((&(line, handler), earlier)) = lines.split_last() {
+        table = cons(Term::pair(Term::Number(line as u64), quote_id(handler)), table);
+        lines = earlier;
+    }
+    table
+}
+
+/// A handler's `HandlerContract`. The theorem step made sure that its contract is a plain total
+/// function's, whose clauses take no ghosts and whose guarantees are the defaults with no bounds. Its
+/// `requires` is `MayAccess` of its registers, if it has any.
+#[never_panics]
+fn serves(handler: &Handler, main_crate: &str) -> Term {
+    let clauses = Named::new()
+        .with("requires", of_handler(handler, "requires").apply(Term::Innermost(0)))
+        .with("ensures", of_handler(handler, "ensures").apply(Term::Innermost(0)))
+        .with("total_if", of_handler(handler, "total_if"))
+        .with("allows", of_handler(handler, "allows"));
+    let written = Term::lambda("κ", Term::lambda("ghosts", clauses.into_record()));
+    let nothing = || Named::new().into_record();
+    let at_entry = |proof: Term| Term::lambda("this", Term::lambda("at_entry", proof));
+    let asked = if handler.registers.is_empty() {
+        nothing()
+    } else {
+        let may_access = cite("RattlePreemption", "Functions", "may_access")
+            .apply(quote_registers(&handler.registers))
+            .apply(Term::Innermost(1))
+            .apply(Term::Innermost(0))
+            .apply(linking("refl"));
+        // The clause is raised to the logic's level.
+        Named::new().with("lower", may_access).into_record()
+    };
+    let may_panic = Term::project(Term::project(main_claim(main_crate), "wanted"), "may_panic");
+    Named::new()
+        .with("contract", of_handler(handler, "contract"))
+        .with("is_it", linking("refl"))
+        .with("generics", nothing())
+        .with("Ghost", of_handler(handler, "Ghosts"))
+        .with("ghost", nothing())
+        .with("written", written)
+        .with("is_plain", Term::lambda("_", linking("refl")))
+        .with("requires", at_entry(asked))
+        .with("is_total", at_entry(nothing()))
+        .with(
+            "allows",
+            at_entry(cite("RattlePreemption", "Functions", "handler_never_panics").apply(may_panic)),
+        )
+        .into_record()
+}
+
+/// A definition of the handler's contract, as its crate's statements name it.
+#[never_panics]
+fn of_handler(handler: &Handler, part: &str) -> Term {
+    let path = handler.path.as_str();
+    let (krate, below) = path.split_once("::").unwrap_or((path, ""));
+    Term::global(
+        &statements::Library::Contracts.path(krate),
+        &format!("{}-{part}", below.replace("::", "-")),
+    )
+}
+
+/// The definition on the host of the chip whose model is the innermost variable.
+#[never_panics]
+fn on_the_chip(definition: Term, host: &Host) -> Term {
+    let on = |name: &str| {
+        staged("Chip", name)
+            .apply(Term::Innermost(0))
+            .apply(quote_limits(host.limits))
+    };
+    definition.apply(on("chip_host")).apply(on("known_chip"))
+}
+
+/// A check over every chip's model, which `refl` proves under each.
+#[never_panics]
+fn by_refl_on_every_chip(program: &mut Module, name: &str, statement: Term) {
+    let model = cite("RattleBaremetal", "Device", "DeviceModel");
+    program.define_opaque(
+        name,
+        Term::pi("model", model, statement),
+        Term::lambda("_", linking("refl")),
+        None,
+    );
+}
+
+#[never_panics]
+fn program_item(name: &str) -> Term {
+    let module = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("Staged")
+        .child("Program");
+    Term::global(&module, name)
+}
+
+#[never_panics]
+pub fn main_claim(main_crate: &str) -> Term {
+    Term::global(
+        &statements::Library::Contracts.path(main_crate),
+        "main-claim",
     )
 }
 

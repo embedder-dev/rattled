@@ -1,0 +1,869 @@
+-- A call statement over the Core Machine, up to the callee's entry: the core's counterpart of
+-- baseline's `Lemmas/Calls/Entering.antt`.
+--
+-- The code lowers `sp` by the room for the arguments and the result, writes each argument, and
+-- calls. There MIR enters the callee too, and the simulation stops with `CallsOn`: the callee is
+-- listed and has room, and once it returns the invariant's `after_a_call` holds.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use arrives, is_dead_below
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, pushed, put, readable_all, registers_after, view
+from RattleCoreMachine.Ops use
+    Op, WordSize, add, alu_imm, call, call_register, fp, r0, sp, sub, word32, word64, word_bytes
+from RattleCoreMachine.Plugin use Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, CallsListedIn, DescribedIn, Heap, HoldsIn, Shared, along, at_address,
+    frame_base, no_reserves, past_reserves, the_context, the_declarations, the_runner, unless_fault,
+    word, world_at
+from RattleCoreRefinement.Addresses use above_address
+from RattleCoreRefinement.Call use
+    Around, PassAs, PassEach, argument_room, arguments_room, body_room
+from RattleCoreRefinement.Changes use
+    arguments_in_stack, in_part, is_unreachable, local_is_own, own_is_not_scratch, scope_order,
+    still_has_value, with_scratch, with_values
+from RattleCoreRefinement.Codegen use Address, Read, operand_repr
+from RattleCoreRefinement.Continuations use
+    Allows, Continuation, Position, after_a_call, aiming, at, goal_in
+from RattleCoreRefinement.Convention use
+    HasArguments, PointsToCode, arguments_size, bytes_from, padded, type_of, type_size
+from RattleCoreRefinement.Correct use CorrectStatement
+from RattleCoreRefinement.Fragments use Fragment, Is, Label
+from RattleCoreRefinement.Frame use
+    Plan, Repr, fixed_repr, home_size, local_repr, local_ty, long_repr, no_repr, scalar_repr,
+    unit_repr
+from RattleCoreRefinement.Homes use frame_order
+from RattleCoreRefinement.Invariant use
+    IsFrame, IsOwn, IsScratch, Ready, Scope, arguments_top, stack_limit, the_start
+from RattleCoreRefinement.Moves use Moves, operand_room
+from RattleCoreRefinement.Loads use r0_is_scratch
+from RattleCoreRefinement.Operands use loaded, put-same, run_load_scalar
+from RattleCoreRefinement.Preempting use frame_shields, frame_stands, link_stays
+from RattleCoreRefinement.Representing use read-written, word_modulus, written-outside
+from RattleCoreRefinement.Return use limit_is_low, wrap_small
+from RattleCoreRefinement.Running use
+    Core, From, GoesTo, assume_valid, forget_instruction, read-agrees, run_calling, run_moving,
+    take_step, the_processor
+from RattleCoreRefinement.Stores use frame_is_addressable, word_is_positive
+from RattleCoreRefinement.Top use aligned_of, whole_minus
+from RattleCoreRefinement.Values use AsWord, Represents
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use Flow, finish_with, or_fault
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Operations use Call, call as invoke
+use RattleDenotation.Operations as Mir-operations
+from RattleFunction.Agreement use
+    Encodes, IsPublic, IsWellFormedOn, has_byte, is_private, is_real, lies_on, own_part
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use Cpu, Image, Setting, function
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Slots, byte_is_in_range, frame_after_others, is_callers, own_found,
+    private_unless_owned, same_place, whose_block
+from RattleFunction.Simulation use State, is_kept
+from RattleInstances.Thread use calls
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionId, FunctionRef, Local, Operand, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Callee, Provenance, Value, ptr, to_function
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind, root-node, trigger-bind
+from RattleTrees.Tree use Tree, node, trigger, ◌>>=◌
+from native.Bool use all_below_of_forall, eqb, leb, ltb
+from native.List use drop, get_elem?
+from native.Nat use add-mod_right, mod-eq_of_lt
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A word that fits reads back whole: the link a call pushed.
+pub read-written_word : (w : WordSize) (bytes : ℕ → ℕ) (address value : ℕ)
+    → value < W.modulus w
+    → W.read (W.write bytes address (word_bytes w) value) address (word_bytes w) ≡ value
+read-written_word w bytes address value fits =
+    read-written bytes address (word_bytes w) value
+    ∙ mod-eq_of_lt (omega only (fits, word_modulus w))
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+    (frame : IsFrame scope locals shared bytes) where
+  -- Below the scope's bottom there is room for the deepest call's arguments and result, and below
+  -- that for all that a listed callee needs.
+  pub callee_room : (callee : FunctionId)
+      → this.lists callee ≡ true
+      → stack_limit this
+          + this.needs callee
+          + body_room {p = this.host.plugin} this.plan this.plan.f.body
+        ≤ scope.bottom
+  callee_room callee is_listed = omega only (scope_order frame, frame_order scope.prepared,
+      frame.is_scope.has_bottom, this.covers callee is_listed, this.has_room)
+
+  -- Below the scope's bottom there is room for every statement's arguments, result and link.
+  pub statements_room : stack_limit this + body_room {p = this.host.plugin} this.plan this.plan.f.body
+      ≤ scope.bottom
+  statements_room = omega only (scope_order frame, frame_order scope.prepared, frame.is_scope.has_bottom,
+      this.frame_fits, this.has_room)
+
+mod _ (this : Activation) (shared : Shared) where
+  -- Each argument's bytes and word, from `offset` on, for as long as their bytes stay.
+  abbrev pub Passes : (offset : ℕ) → List Value → (bytes : ℕ → ℕ) → Type 0
+  Passes _ [] _ = Unit
+  Passes offset (value ∷ rest) bytes =
+      ((other : ℕ → ℕ)
+        → ((a : ℕ)
+            → offset ≤ a
+            → a < offset
+                + padded this.host.plugin.word (type_size (the_declarations this) (type_of value))
+            → other a ≡ bytes a)
+        → HoldsIn this shared value (bytes_from offset other)
+          × AsWord this.host.plugin.word (W.read other offset (word this)) value)
+      × Passes
+          (offset
+            + padded this.host.plugin.word (type_size (the_declarations this) (type_of value)))
+          rest bytes
+
+  -- The convention's arguments, in any bytes that agree with them.
+  pub has_arguments :
+      (values : List Value) (offset : ℕ) {bytes : ℕ → ℕ} (cpu : Cpu this.host.plugin.chip.Registers)
+      (is_private : ℕ → Bool)
+      → Passes offset values bytes
+      → ((a : ℕ)
+          → offset ≤ a
+          → a < offset + arguments_size this.host.plugin.word (the_declarations this) values
+          → cpu.bytes a ≡ bytes a)
+      → HasArguments this.host.plugin this.host.setting cpu
+          (Encodes (DescribedIn this) shared.memory)
+          is_private offset values
+  has_arguments [] _ _ _ _ _ = tt
+  has_arguments (value ∷ rest) offset cpu is_private passes same =
+      let first = passes.0 cpu.bytes λ a low high. same a low (omega only high) in
+      (first.0, first.1,
+        has_arguments rest _ cpu is_private passes.1
+          λ a low high. same a (omega only low) (omega only high))
+
+mod _ {this : Activation} {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this}
+    {locals : Locals} (labels : Label → ℕ) (moves : Moves this) (base : ℕ) where
+  -- `PassEach` writes each argument at its offset above `sp`, which is at `base`.
+  pub pass_each :
+      (sources : List Operand) (offset : ℕ) (values : List Value) {pc next : ℕ} {s : Core}
+      → PassEach {p = this.host.plugin} this.plan offset sources (at labels this) pc next
+      → Ready scope base locals h.shared s
+      → traverse (read (the_context this) locals) sources ≡ some values
+      → base + offset + arguments_room {p = this.host.plugin} this.plan sources ≤ scope.bottom
+      → ((t : Core)
+          → Ready scope base locals h.shared t
+          → ((a : ℕ)
+              → (t.bytes a ≡ s.bytes a)
+                ⊎ ((base + offset ≤ a)
+                    × (a < base
+                          + offset
+                          + arguments_room {p = this.host.plugin} this.plan sources)))
+          → Passes this h.shared (base + offset) values t.bytes
+          → arguments_size this.host.plugin.word (the_declarations this) values
+            ≡ arguments_room {p = this.host.plugin} this.plan sources
+          → At aim tree h next t)
+      → At aim tree h pc s
+  pass_each [] offset values {pc} {next} {s} code ready found _ rest = at_address code (
+      subst⁻¹
+        (λ them.
+          Passes this h.shared (base + offset) them s.bytes
+          → arguments_size this.host.plugin.word (the_declarations this) them ≡ 0
+          → At aim tree h next s)
+        (some-injective {A = List Value} [] values found) (rest _ ready λ _. inl refl) tt refl)
+  pass_each (source ∷ others) offset values {pc} {next} {s} code ready found fits rest =
+      let w = this.host.plugin.word in
+      let ctx = the_context this in
+      let (value, is_read, more) = bind_found (read ctx locals source) _ found in
+      let (later, are_read, same) = bind_found (traverse (read ctx locals) others) _ more in
+      let values_are : value ∷ later ≡ values = some-injective (value ∷ later) values same in
+      let address = base + offset in
+      let order = scope_order ready.frame in
+      let limit = frame_is_addressable ready in
+      let to : Address = record { base = sp; offset = W.wrap w offset } in
+      let has_repr : ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr) = λ is_none.
+        subst
+          (λ repr.
+            PassAs {p = this.host.plugin} this.plan repr to source (at labels this) pc code.middle)
+          is_none code.first in
+      let room_is : operand_room this source
+          ≡ argument_room {p = this.host.plugin} this.plan source =
+        ap (λ v. home_size v (operand_repr {p = this.host.plugin} this.plan source))
+          this.has_word in
+      let padded_is : operand_room this source
+          ≡ padded w (type_size (the_declarations this) (type_of value)) =
+        moves.has_room source value ready is_read has_repr in
+      record {
+        from = assume_valid λ valid.
+            (moves.passes_out labels to source value address code.first ready is_read
+              (λ e. cc only e)
+              (ap (λ b. W.wrap w (b + W.wrap w offset)) ready.has_sp.0
+                ∙ above_address w base offset (omega only (fits, order, limit, word_is_positive w)))
+              (λ a low high.
+                let scratch : IsScratch scope a =
+                  inl (omega only (ready.has_sp, low, high, fits, room_is, order)) in
+                (is_unreachable ready.frame valid.well_formed a (inr scratch),
+                  λ own. own_is_not_scratch ready.frame a own scratch))
+              λ t sp_kept fp_kept changes passed.
+                let still : Ready scope base locals h.shared t = record {
+                  frame = with_scratch ready.frame valid.well_formed t.bytes λ a. elim (changes a) [
+                    | inl kept ↦ inl kept
+                    | inr inside ↦
+                        inr (inl (omega only (ready.has_sp, inside, fits, room_is, order)),
+                          omega only (inside, fits, room_is, order))
+                  ];
+                  has_sp = (sp_kept ∙ ready.has_sp.0, ready.has_sp.1, ready.has_sp.2);
+                  has_fp = fp_kept ∙ ready.has_fp;
+                } in
+                pass_each others (offset + argument_room {p = this.host.plugin} this.plan source)
+                  later code.rest still are_read (omega only fits)
+                  λ u ready_u changes_u passes_u sized_u.
+                    subst⁻¹
+                      (λ them.
+                        Passes this h.shared (base + offset) them u.bytes
+                        → arguments_size this.host.plugin.word (the_declarations this) them
+                          ≡ arguments_room {p = this.host.plugin} this.plan (source ∷ others)
+                        → At aim tree h next u)
+                      values_are
+                      (rest u ready_u λ a. elim (changes_u a) [
+                        | inl kept_u ↦ elim (changes a) [
+                          | inl kept ↦ inl (kept_u ∙ kept)
+                          | inr inside ↦ inr (omega only (inside, room_is))
+                        ]
+                        | inr inside ↦ inr (omega only inside)
+                      ])
+                      (λ other agrees. passed other λ a low high.
+                          agrees a low (omega only (high, padded_is)) ∙ elim (changes_u a) [
+                            | inl kept_u ↦ kept_u
+                            | inr inside ↦ absurd (omega only (inside, high, room_is))
+                          ],
+                        subst (λ at_offset. Passes this h.shared at_offset later u.bytes)
+                          (omega only (padded_is, room_is)) passes_u)
+                      (omega only (padded_is, room_is, sized_u))).from;
+      }
+
+-- ## Words and alignment
+
+pub pushed_is : (w : WordSize) (b : ℕ)
+    → word_bytes w ≤ b
+    → b < W.modulus w
+    → W.wrap w (b + W.modulus w - word_bytes w) ≡ b - word_bytes w
+unfolding W.wrap
+pushed_is w b is_above is_word =
+    let m = W.modulus w in
+    ap (λ n. n % m) {x = b + m - word_bytes w} {y = (b - word_bytes w) + m}
+      (omega only (is_above, is_word))
+    ∙ add-mod_right (b - word_bytes w) m
+    ∙ mod-eq_of_lt (omega only (is_above, is_word))
+
+pub sub_small : (w : WordSize) (a b : ℕ) → b ≤ a → a < W.modulus w → W.alu w sub a b ≡ a - b
+unfolding W.alu W.wrap
+sub_small w a b is_below is_word =
+    let m = W.modulus w in
+    let a_is : a % m ≡ a = mod-eq_of_lt is_word in
+    let b_is : b % m ≡ b = mod-eq_of_lt (omega only (is_below, is_word)) in
+    rw (a_is, b_is)
+      (ap (λ n. n % m) {x = a + (m - b)} {y = (a - b) + m} (omega only (is_below, is_word))
+        ∙ add-mod_right (a - b) m
+        ∙ mod-eq_of_lt (omega only (is_below, is_word)))
+
+pub padded_whole : (w : WordSize) (n : ℕ) → padded w n % word_bytes w ≡ 0
+padded_whole word32 n = omega
+padded_whole word64 n = omega
+
+pub home_whole : (w : WordSize) (repr : Repr) → home_size w repr % word_bytes w ≡ 0
+home_whole word32 unit_repr = omega
+home_whole word64 unit_repr = omega
+home_whole w (fixed_repr size _) = padded_whole w size
+home_whole word32 (long_repr _) = omega
+home_whole word64 (long_repr _) = omega
+home_whole word32 (scalar_repr _) = omega
+home_whole word64 (scalar_repr _) = omega
+home_whole word32 no_repr = omega
+home_whole word64 no_repr = omega
+
+pub sum_whole : (w : WordSize) (a b : ℕ)
+    → a % word_bytes w ≡ 0
+    → b % word_bytes w ≡ 0
+    → (a + b) % word_bytes w ≡ 0
+sum_whole word32 a b first second = omega only (first, second)
+sum_whole word64 a b first second = omega only (first, second)
+
+pub below_whole : (w : WordSize) (b r : ℕ)
+    → b % word_bytes w ≡ 0
+    → r % word_bytes w ≡ 0
+    → r + word_bytes w ≤ b
+    → (b - r - word_bytes w) % word_bytes w ≡ 0
+below_whole word32 b r first second fits = omega only (first, second, fits)
+below_whole word64 b r first second fits = omega only (first, second, fits)
+
+pub arguments_whole : {p : Plugin} (plan : Plan) (sources : List Operand)
+    → arguments_room {p = p} plan sources % word_bytes p.word ≡ 0
+arguments_whole _ [] = omega
+arguments_whole {p} plan (source ∷ rest) =
+    sum_whole p.word _ _ (home_whole p.word _) (arguments_whole {p = p} plan rest)
+
+-- ## Blocks above the callee's frame
+
+lies_inside : (low high : ℕ) (part : Range)
+    → (low ≤ part.start) × (end_of part ≤ high)
+    → lies_on (range low (high - low)) part ≡ true
+lies_inside low high part place = grind_qf only place
+
+lies_above : (low top high : ℕ) (part : Range)
+    → low ≤ top
+    → top ≤ high
+    → lies_on (range top (high - top)) part ≡ true
+    → lies_on (range low (high - low)) part ≡ true
+lies_above low top high part is_lower is_higher lies = grind_qf only (is_lower, is_higher, lies)
+
+pub private_is_writable : (setting : Setting) (h : Heap) (address : ℕ)
+    → is_private setting h.shared.memory address ≡ true
+    → is_writable setting h.shared.memory h.touched address ≡ true
+private_is_writable setting h address is_hidden = grind_qf only is_hidden
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+    (frame : IsFrame scope locals shared bytes) where
+  -- MIR's stack blocks lie above a callee's frame that ends below the scope's bottom.
+  pub blocks_are_above : (top : ℕ) (id : BlockId) (part : Block)
+      → top ≤ scope.bottom
+      → own_part this.host.setting shared.memory id ≡ some part
+      → lies_on (range top (end_of this.host.setting.stack - top)) part.addresses ≡ true
+  blocks_are_above top id part is_low is_own =
+      let order = scope_order frame in
+      elim (whose_block frame.in_frame id part is_own) [
+        | inl is_mine ↦ lies_inside top (end_of this.host.setting.stack) part.addresses (
+            omega only
+              (frame.is_scope.has_blocks id part is_mine, order, is_low, arguments_in_stack this))
+        | inr is_theirs ↦
+            lies_above top (arguments_top this) (end_of this.host.setting.stack) part.addresses
+              (omega only (order, is_low)) (arguments_in_stack this)
+              ((the_start this).stack_is_free id part is_theirs)
+      ]
+
+mod _ {this : Activation} {slots : Slots} {memory : Memory} {bytes : ℕ → ℕ}
+    (frame : InFrame (the_start this) (DescribedIn this) slots memory bytes) where
+  -- The callers' bytes above the function's arguments stay out of MIR's reach.
+  pub callers_stay_private : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting memory some_bytes
+      → (address : ℕ) → arguments_top this ≤ address
+      → is_callers (the_start this) address ≡ true
+      → is_private this.host.setting memory address ≡ true
+  callers_stay_private well_formed address above was_theirs =
+      let setting = this.host.setting in
+      let on_stack : in_range setting.stack address ≡ true = grind_qf only was_theirs in
+      let mapped = well_formed.is_mapped address (grind_qf only on_stack) in
+      let low : address < 2 ^ 47 = omega only (mapped, limit_is_low this.host.plugin.target) in
+      private_unless_owned setting memory _ address well_formed on_stack λ id part found has.
+        elim (whose_block frame id part found) [
+          | inl is_slot ↦ grind_qf only ((frame.are_new id part is_slot).1,
+              byte_is_in_range part address has, above, on_stack, low)
+          | inr is_old ↦
+              let old = own_found setting this.start.memory id part is_old in
+              let same = (same_place setting (is_real old.0) old.0 part old.3).1 address in
+              grind_qf only
+                (any_at (has_byte address) this.start.memory id old.0 old.1 (same ∙ has),
+                  was_theirs)
+        ]
+
+-- ## The call
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) (moves : Moves this) where
+  -- With the arguments in place, the code calls the callee, and MIR does too. The simulation stops
+  -- at the callee's entry, which the function lists and has room for.
+  pub enters_callee :
+      {here : Position labels this} {to : ℕ} {rest : Flow → Computation} {locals : Locals}
+      {h : Heap} {pc : ℕ} {s : Core} (target : Local) (callee : Callee) (values : List Value)
+      (result : Concrete) (way : ℕ) (going : Op) (address base passed room middle next : ℕ)
+      → Allows labels this Allowed
+      → this.lists callee.id ≡ true
+      → this.host.setting.image.entry (function callee result way) ≡ some address
+      → GoesTo this.host.plugin s.view going address
+      → Is {p = this.host.plugin} going (at labels this) pc next
+      → Read {p = this.host.plugin} this.plan target
+          (record { base = sp; offset = W.wrap this.host.plugin.word passed })
+          (at labels this)
+          next middle
+      → Is {p = this.host.plugin} (alu_imm add sp room) (at labels this) middle to
+      → passed + home_size this.plan.word (local_repr this.plan target) ≡ room
+      → base + room ≡ here.scope.bottom
+      → stack_limit this + this.needs callee.id + room ≤ here.scope.bottom
+      → arguments_size this.host.plugin.word (the_declarations this) values ≡ passed
+      → padded this.host.plugin.word (type_size (the_declarations this) result)
+        ≤ home_size this.plan.word (local_repr this.plan target)
+      → room % word this ≡ 0
+      → (next % 2 ≡ 0) × (this.host.plugin.link next < W.modulus this.host.plugin.word)
+      → Ready here.scope base locals h.shared s
+      → Passes this h.shared base values s.bytes
+      → Continuation labels this here to rest
+      → At
+          (aiming this (goal_in labels this Allowed origin) here.frames)
+          (node (
+            op (inr (invoke callee values result)) λ value.
+              finish_with (the_context this) (local_types this.plan.f) locals target value
+              >>= rest))
+          h pc s
+  unfolding permits is_plain readable_all registers_after memory_after counter_after put pushed
+  enters_callee {here} {to} {rest} {locals} {h} {pc} {s} target callee values result way going address
+        base passed room middle next allows listed has_entry goes call_op reads frees has_room frees_to roomy sized result_fits
+        whole links ready passes after =
+      let p = this.host.plugin in
+      let w = p.word in
+      let wb = word this in
+      let runner = the_runner this in
+      let setting = this.host.setting in
+      let caller : Value → Computation = λ value.
+        finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest in
+      let invocation = invoke callee values result in
+      let goal = goal_in labels this Allowed origin in
+      let order = scope_order ready.frame in
+      let limit = frame_is_addressable ready in
+      let needs = this.needs_frame callee.id listed in
+      let positive = word_is_positive w in
+      let pushed_at : W.wrap w (s.view sp + W.modulus w - wb) ≡ base - wb =
+        ap (λ b. W.wrap w (b + W.modulus w - wb)) ready.has_sp.0
+        ∙ pushed_is w base (omega only (order, roomy, needs, frees_to))
+            (omega only (order, limit, frees_to, positive)) in
+      let has_word : leb wb (s.view sp) ≡ true =
+        grind_qf only (ready.has_sp.0, order, roomy, needs, frees_to) in
+      let written : ℕ → ℕ = λ a. W.write s.bytes (base - wb) wb (p.link next) a in
+      let IsLeft : (ℕ → ℕ) → Type 0 =
+        λ bytes. (a : ℕ) → is_dead_below setting (base - wb) a ≡ false → bytes a ≡ written a in
+      let h_passed : Heap = record h { reserves = no_reserves } in
+      let w_at = world_at this here.frames (node (op (inr invocation) caller)) h_passed in
+      past_reserves (record {
+        from = assume_valid λ valid.
+            let pushed_frame : (bytes : ℕ → ℕ)
+                → IsLeft bytes
+                → IsFrame here.scope locals h.shared bytes =
+              λ bytes same. with_scratch ready.frame valid.well_formed bytes λ a.
+                by_test (leb setting.stack.start a && ltb a base)
+                  (λ inside. inr (inl (grind_qf only (inside, order, roomy, needs, frees_to)),
+                    grind_qf only (inside, order, frees_to, roomy)))
+                  λ outside. inl (
+                    same a (grind_qf only outside)
+                    ∙ written-outside s.bytes (base - wb) wb (p.link next) a
+                        (grind_qf only (outside, order, roomy, needs, frees_to))) in
+            subst⁻¹
+              (λ n.
+                From goal (record w_at { thread = at_node n this.site.callers })
+                  this.start.cpu.registers pc s)
+              (root-node (op (inr invocation) caller))
+              (take_step _ (calls invocation caller this.site.callers) (
+                run_calling going address goes call_op
+                  (rw (has_word, pushed_at) (
+                    all_below_of_forall wb
+                      (λ i. is_writable setting h.shared.memory h.touched (base - wb + i))
+                      λ i is_in. private_is_writable setting h (base - wb + i) (
+                        is_unreachable ready.frame valid.well_formed (base - wb + i)
+                          (inr (inl (omega only (is_in, order, roomy, needs, frees_to)))))))
+                  λ between first.
+                    (rw pushed_at (
+                        frame_shields ready.frame (base - wb)
+                          (omega only (order, roomy, needs, frees_to))),
+                      record {
+                        reaches = λ registers bytes steps count shows keeps counts second.
+                            let left : IsLeft bytes =
+                              link_stays setting base (base - wb) wb (p.link next) s.bytes between
+                                bytes (omega only (order, roomy, needs, frees_to))
+                                (λ a alive. first.agrees a (
+                                  subst⁻¹ (λ at. is_dead_below setting at a ≡ false) ready.has_sp.0
+                                    alive))
+                                λ a alive.
+                                  second.agrees a (
+                                    subst⁻¹ (λ at. is_dead_below setting at a ≡ false) pushed_at
+                                      alive)
+                                  ∙ ap (λ at. W.write between at wb (p.link next) a) pushed_at in
+                            let site : CallSite = record {
+                              callee = callee;
+                              arguments = values;
+                              result_type = result;
+                              way = way;
+                              callers = caller ∷ this.site.callers;
+                            } in
+                            let sp_is : view p registers sp ≡ base - wb =
+                              ap (λ v. v sp) shows.view ∙ pushed_at in
+                            let fp_is : view p registers fp ≡ frame_base this =
+                              ap (λ v. v fp) shows.view ∙ ready.has_fp in
+                            let top_is : view p registers sp + wb ≡ base =
+                              omega only (sp_is, order, roomy, needs, frees_to) in
+                            let frame_now = pushed_frame bytes left in
+                            arrives (
+                              inr ((omega only counts, omega only counts),
+                                inr (site,
+                                  record {
+                                    has_entered = refl;
+                                    is_call = record {
+                                      is_at = has_entry ∙ ap some (sym shows.is_at);
+                                      in_sync = frame_now.in_frame.agree;
+                                      passes = record {
+                                        has_arguments = rw top_is (
+                                            has_arguments this h.shared values base
+                                              (record { registers = registers; bytes = bytes })
+                                              (is_private setting h.shared.memory) passes
+                                              λ a low _.
+                                                left a (grind_qf only (low, positive))
+                                                ∙ written-outside s.bytes (base - wb) wb
+                                                    (p.link next) a
+                                                    (inr (
+                                                      omega only
+                                                        (low, order, roomy, needs, frees_to))));
+                                        has_result_place = record {
+                                          is_above = (omega,
+                                              omega only (sp_is, top_is, sized, has_room,
+                                                result_fits, frees_to, order,
+                                                arguments_in_stack this));
+                                          each = λ a inside.
+                                              is_unreachable ready.frame valid.well_formed a (
+                                                inr (inl (
+                                                  omega only (in_part _ a inside, top_is, sized,
+                                                    has_room, result_fits, frees_to, ready.has_sp,
+                                                    order, roomy, needs))));
+                                        };
+                                        is_aligned = rw sp_is (
+                                            subst (λ b. (b - wb) % wb ≡ 0) (omega only frees_to)
+                                              (below_whole w here.scope.bottom room
+                                                ready.frame.is_scope.has_bottom.2 whole
+                                                (omega only (order, roomy, needs))));
+                                        is_in_stack =
+                                            omega only (sp_is, order, roomy, needs, frees_to);
+                                        fp_is_word = omega only (fp_is, order, limit, positive);
+                                      };
+                                      stack_is_free = λ block_id block found.
+                                          blocks_are_above ready.frame _ block_id block
+                                            (omega only (top_is, sized, has_room, frees_to)) found;
+                                    };
+                                    has_frame = refl;
+                                  },
+                                  allows site _
+                                    (omega only (top_is, sized, order, roomy, needs, frees_to))
+                                    (omega only (sp_is, order, roomy, needs, frees_to))
+                                    listed,
+                                  λ later exit.
+                                    let returned = exit.is_return.returns in
+                                    let becomes = exit.is_return.memory in
+                                    let after_shared : Shared = record { memory = later.memory } in
+                                    let link_back : W.read bytes (view p registers sp) wb
+                                        ≡ p.link next =
+                                      ap (λ a. W.read bytes a wb) sp_is
+                                      ∙ read-agrees bytes written (base - wb) wb
+                                          (λ i _. left (base - wb + i) grind_qf)
+                                      ∙ read-written_word w s.bytes (base - wb) (p.link next)
+                                          links.1 in
+                                    let kept_above : (a : ℕ)
+                                        → here.scope.bottom ≤ a
+                                        → is_kept (the_processor runner) setting (routine_of site)
+                                            values (record { registers = registers; bytes = bytes })
+                                            a
+                                          ≡ true =
+                                      λ a is_above. grind_qf only (is_above, top_is, sized,
+                                        has_room, result_fits, frees_to) in
+                                    let own_above : (a : ℕ)
+                                        → IsOwn here.scope a
+                                        → here.scope.bottom ≤ a =
+                                      λ a own. elim own [
+                                        | inl in_homes ↦ omega only (in_homes, order)
+                                        | inr (n, is_pinned) ↦
+                                            omega only
+                                              ((ready.frame.is_scope.has_pinned a n is_pinned).0,
+                                                order)
+                                      ] in
+                                    let same_own : (a : ℕ)
+                                        → IsOwn here.scope a
+                                        → later.cpu.bytes a ≡ bytes a =
+                                      λ a own.
+                                        becomes.same_private_bytes a
+                                          (kept_above a (own_above a own))
+                                          (is_unreachable frame_now valid.well_formed a
+                                            (inl own)) in
+                                    let advances : Grows setting h.shared.memory later.memory =
+                                      record { keeps = becomes.same_addresses } in
+                                    after_a_call here to rest later (record {
+                                      locals = locals;
+                                      target = target;
+                                      result = exit.result;
+                                      passed = passed;
+                                      room = room;
+                                      at_sp = base;
+                                      frees_to = frees_to;
+                                      middle = middle;
+                                      reads =
+                                          subst⁻¹
+                                            (λ at_pc.
+                                              Read {p = p} this.plan target
+                                                (record { base = sp; offset = W.wrap w passed })
+                                                (at labels this) at_pc middle)
+                                            (returned.is_back
+                                              ∙ ap p.code_address link_back
+                                              ∙ p.links_back next links.0)
+                                            reads;
+                                      frees = frees;
+                                      has_room = has_room;
+                                      is_returning = exit.is_returning;
+                                      has_frames = ap (drop 1) exit.same_frames;
+                                      keeps = p.keeps_trans keeps returned.keeps;
+                                      ready = record {
+                                        frame =
+                                            with_values frame_now after_shared later.cpu.bytes
+                                              advances locals
+                                              (frame_after_others frame_now.in_frame
+                                                (DescribedIn this)
+                                                (callers_stay_private {this = this}
+                                                  frame_now.in_frame valid.well_formed)
+                                                becomes
+                                                (λ a is_above _.
+                                                  kept_above a (omega only (is_above, order)))
+                                                exit.is_return.in_sync)
+                                              (λ a own _ _. same_own a own)
+                                              λ local value is_set.
+                                                still_has_value frame_now after_shared
+                                                  later.cpu.bytes advances local value is_set
+                                                  λ a inside.
+                                                    same_own a
+                                                      (local_is_own frame_now local a
+                                                        (frame_now.has_values local value
+                                                          is_set).can_hold.exists
+                                                        inside).0;
+                                        has_sp =
+                                            (returned.pops
+                                                ∙ ap (λ a. W.wrap w (a + wb)) sp_is
+                                                ∙ wrap_small w (base - wb + wb) (
+                                                    omega only (order, limit, frees_to, roomy,
+                                                      needs, positive))
+                                                ∙ omega only (order, roomy, needs, frees_to),
+                                              ready.has_sp.1, ready.has_sp.2);
+                                        has_fp = returned.keeps_frame ∙ fp_is;
+                                      };
+                                      has_result =
+                                          subst
+                                            (λ a.
+                                              HoldsIn this after_shared exit.result
+                                                (bytes_from a later.cpu.bytes))
+                                            (omega only (top_is, sized)) returned.has_result;
+                                      after = after;
+                                    }))));
+                      })));
+      })
+
+-- ## The call statement
+
+-- The local's type, as the plan and as MIR find it.
+own_result : {this : Activation} (local : Local) {mine : Concrete}
+    → bind (get_elem? (local_types this.plan.f) local) (concrete (the_context this)) ≡ some mine
+    → concrete (the_context this) (local_ty this.plan local) ≡ some mine
+own_result {this} local {mine} found =
+    let (ty, has_ty, gives) = bind_found (get_elem? (local_types this.plan.f) local) _ found in
+    let typed : local_ty this.plan local ≡ ty = rw has_ty refl in
+    ap (concrete (the_context this)) typed ∙ gives
+
+-- A word in a register is a function pointer's: the address of the callee's code, and its way in
+-- through a pointer.
+callee_of : (image : Image) (memory : Memory) (w : WordSize) (word : ℕ) (value : Value) (callee : Callee)
+    → Represents w (IsPublic (PointsToCode image) memory) word value
+    → as_callee value ≡ some callee
+    → (result : Concrete) → image.entry (function callee result 1) ≡ some word
+callee_of image memory w word (ptr pointer) callee represents is_callee result =
+    by_provenance pointer.provenance represents.2 is_callee
+  where
+    by_provenance : (provenance : Provenance)
+        → IsPublic (PointsToCode image) memory provenance
+        → as_callee (ptr (record { address = pointer.address; provenance = provenance }))
+          ≡ some callee
+        → image.entry (function callee result 1) ≡ some word
+    by_provenance (to_function origin target) describes gives =
+        let (same_address, same_callee) = only_if_found (eqb pointer.address origin) target gives in
+        subst (λ it. image.entry (function it result 1) ≡ some word) same_callee (
+          describes result ∙ ap some (grind_qf only (same_address, represents.1)))
+    by_provenance _ _ gives = absurd (cc only gives)
+callee_of _ _ _ _ _ _ represents gives _ = absurd (cc only gives)
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) (moves : Moves this) where
+  -- What is left of a call statement once MIR knows the callee.
+  abbrev calls_known : Local → List Operand → Locals → Callee → Tree (Mir-operations.Op ⊕ Call) Flow
+  calls_known local arguments locals callee =
+      let ctx = the_context this in
+      let types = local_types this.plan.f in
+      or_fault (traverse (read ctx locals) arguments) >>= λ values.
+      or_fault (bind (get_elem? types local) (concrete ctx)) >>= λ result.
+      trigger (inr (invoke callee values result)) >>= finish_with ctx types locals local
+
+  -- The code between the arguments and the result goes to the callee's code by this way. It may
+  -- load a register first, but writes nothing.
+  abbrev GoesOn : {here : Position labels this} → Locals → Heap → (callee : Callee) (way : ℕ)
+      → (result : Concrete) → Fragment this.host.plugin → Type 0
+  GoesOn {here} locals h callee way result calling =
+      (tree : Computation) (base pc next : ℕ) (s : Core)
+      → calling (at labels this) pc next
+      → Ready here.scope base locals h.shared s
+      → ((t : Core) (going : Op) (address middle : ℕ)
+          → ((a : ℕ) → t.bytes a ≡ s.bytes a)
+          → Ready here.scope base locals h.shared t
+          → this.lists callee.id ≡ true
+          → this.host.setting.image.entry (function callee result way) ≡ some address
+          → GoesTo this.host.plugin t.view going address
+          → Is {p = this.host.plugin} going (at labels this) middle next
+          → At (aiming this (goal_in labels this Allowed origin) here.frames) tree h middle t)
+      → At (aiming this (goal_in labels this Allowed origin) here.frames) tree h pc s
+
+  -- From MIR's reading of the arguments to the statement's end.
+  known_correct : (local : Local) (callee : Callee) (way : ℕ) (arguments : List Operand)
+      (calling : Fragment this.host.plugin)
+      {here : Position labels this} {from to : ℕ} {s : Core} {rest : Flow → Computation}
+      {locals : Locals} {h : Heap}
+      → Allows labels this Allowed
+      → arguments_room {p = this.host.plugin} this.plan arguments
+          + home_size this.host.plugin.word (local_repr this.plan local)
+        ≤ body_room {p = this.host.plugin} this.plan this.plan.f.body
+      → Around {p = this.host.plugin} this.plan local arguments calling (at labels this) from to
+      → ((result : Concrete)
+          → concrete (the_context this) (local_ty this.plan local) ≡ some result
+          → GoesOn {here = here} locals h callee way result calling)
+      → Continuation labels this here to rest
+      → Ready here.scope here.scope.bottom locals h.shared s
+      → At (aiming this (goal_in labels this Allowed origin) here.frames)
+          (calls_known local arguments locals callee >>= rest) h from s
+  unfolding registers_after memory_after counter_after permits put is_plain
+  known_correct local callee way arguments calling {here} {from} {to} {s} {rest} {locals}
+        {h} allows small around goes_on after ready =
+      let p = this.host.plugin in
+      let w = p.word in
+      let ctx = the_context this in
+      let types = local_types this.plan.f in
+      let housed = around.fact in
+      let sub_op = around.code.first in
+      let pass = around.code.rest.first in
+      let call_code = around.code.rest.rest.first in
+      let reads = around.code.rest.rest.rest.first in
+      let frees = around.code.rest.rest.rest.rest in
+      let passed = arguments_room {p = p} this.plan arguments in
+      let room = passed + home_size w (local_repr this.plan local) in
+      let order = scope_order ready.frame in
+      let limit = frame_is_addressable ready in
+      let bound = statements_room ready.frame in
+      let roomy : stack_limit this + room ≤ here.scope.bottom = omega only (bound, small) in
+      let base = here.scope.bottom - room in
+      let room_whole : room % word_bytes w ≡ 0 =
+        sum_whole w _ _ (arguments_whole {p = p} this.plan arguments) (home_whole w _) in
+      let sub_whole : (here.scope.bottom - room) % word_bytes w ≡ 0 =
+        whole_minus w _ _ ready.frame.is_scope.has_bottom.2 room_whole in
+      let sp_now : W.alu w sub (s.view sp) room ≡ here.scope.bottom - room =
+        ap (λ v. W.alu w sub v room) ready.has_sp.0
+        ∙ sub_small w here.scope.bottom room (omega only roomy)
+            (omega only (order, limit, word_is_positive w)) in
+      along (bind_assoc _ _ rest) (
+        unless_fault (traverse (read ctx locals) arguments) λ values found.
+          along (bind_assoc _ _ rest) (
+            unless_fault (bind (get_elem? types local) (concrete ctx)) λ result found_result.
+              let is_own = own_result {this = this} local found_result in
+              along (bind_assoc _ _ rest) (
+                along (trigger-bind _ _) (
+                  (record {
+                    from = assume_valid λ valid.
+                        run_moving sub_op (rw sp_now (aligned_of w _ sub_whole))
+                          λ bytes stands.
+                            (rw sp_now (frame_shields ready.frame base (omega only roomy)),
+                              forget_instruction (
+                                (pass_each labels moves base arguments 0 values pass
+                                  (record {
+                                    frame =
+                                        (frame_stands valid.well_formed ready bytes
+                                          stands.agrees).frame;
+                                    has_sp =
+                                        (ap (λ v. W.alu w sub v room) ready.has_sp.0
+                                            ∙ sub_small w here.scope.bottom room
+                                                (omega only roomy)
+                                                (omega only
+                                                  (order, limit, word_is_positive w)),
+                                          omega only roomy, omega);
+                                    has_fp = ready.has_fp;
+                                  })
+                                  found (omega only roomy)
+                                  λ t ready_t _ passes sized.
+                                    goes_on result is_own _ _ _ _ t call_code ready_t
+                                      λ u going address middle same ready_u listed has_entry goes
+                                          call_op.
+                                        let bound = callee_room ready.frame callee.id listed in
+                                        enters_callee labels this Allowed origin moves local
+                                          callee values result way going address base passed
+                                          room around.code.rest.rest.rest.middle
+                                          around.code.rest.rest.middle allows listed has_entry
+                                          goes call_op reads frees
+                                          (ap
+                                            (λ v.
+                                              passed + home_size v (local_repr this.plan local))
+                                            this.has_word)
+                                          (omega only roomy) (omega only (bound, small)) sized
+                                          (moves.result_fits local result housed is_own)
+                                          (sum_whole w _ _
+                                            (arguments_whole {p = p} this.plan arguments)
+                                            (home_whole w _))
+                                          (this.host.links_after _ _ _ call_op.is_listed
+                                            call_op.is_expanded)
+                                          ready_u
+                                          (subst⁻¹
+                                            (λ (them : ℕ → ℕ). Passes this h.shared base values them)
+                                            (fun_ext same)
+                                            (subst
+                                              (λ at. Passes this h.shared at values t.bytes)
+                                              omega passes))
+                                          after).from));
+                  })))))
+
+  -- `LeafProofs.call`: a call, from MIR's reading of its callee to the statement's end. A call
+  -- through a pointer loads it once the arguments are passed, and goes to the code that it holds.
+  pub call_correct : (local : Local) (callee : FunctionRef) (arguments : List Operand)
+      → Allows labels this Allowed
+      → CallsListedIn this (Mir.call local callee arguments)
+      → CorrectStatement labels this Allowed origin (Mir.call local callee arguments)
+  call_correct local (FunctionRef.function id []) arguments allows listed here nesting from to code
+        fits s rest after continues locals h ready =
+      let image = this.host.setting.image in
+      let callee : Callee = record { id = id; generic_args = [] } in
+      let (planned, has_planned, around) = code in
+      along (bind_assoc _ _ rest) (
+        along (pure-bind _ _) (
+          known_correct local callee 0 arguments _ allows listed.1 around
+            (λ result is_own _ _ _ _ t calls ready_t next.
+              let (address, has_entry, is_call) = calls in
+              let same : planned ≡ result =
+                some-injective planned result (
+                  sym (this.has_shapes.concrete (local_ty this.plan local) planned has_planned)
+                  ∙ is_own) in
+              next t (call address) address _ (λ _. refl) ready_t listed.0
+                (subst (λ it. image.entry (function callee it 0) ≡ some address) same has_entry) refl
+                is_call)
+            after ready))
+  call_correct local (FunctionRef.indirect pointer) arguments allows listed here nesting from to
+        code fits s rest after continues locals h ready =
+      let ctx = the_context this in
+      let image = this.host.setting.image in
+      along (bind_assoc _ _ rest) (
+        unless_fault (bind (read ctx locals pointer) as_callee) λ callee found.
+          let (value, is_read, is_callee) = bind_found (read ctx locals pointer) as_callee found in
+          known_correct local callee 1 arguments _ allows listed.1 code
+            (λ result is_own _ _ _ _ t calls ready_t next.
+              run_load_scalar labels r0 pointer value r0_is_scratch calls.first ready_t is_read
+                λ word represents ready_u.
+                  let has_entry =
+                    callee_of image h.shared.memory this.plan.word word value callee represents
+                      is_callee result in
+                  let (_, fits_word, goes) = this.host.pointers_go callee result word has_entry in
+                  next (loaded r0 word t) (call_register r0) word _ (λ _. refl) ready_u
+                    (listed.0 callee result word has_entry) has_entry
+                    (ap this.host.plugin.code_address (put-same t.view r0 word) ∙ goes) calls.rest)
+            after ready)
+  call_correct _ (FunctionRef.function _ (_ ∷ _)) _ _ _ _ _ _ _ code _ _ _ _ _ _ _ _ = absurd code
+  call_correct _ (FunctionRef.method _ _ _ _) _ _ _ _ _ _ _ code _ _ _ _ _ _ _ _ = absurd code
+  call_correct _ (FunctionRef.indirect_c _) _ _ _ _ _ _ _ code _ _ _ _ _ _ _ _ = absurd code

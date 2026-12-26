@@ -1,0 +1,6 @@
+/* STM32H563ZI, run from SRAM: code in SRAM1, data and stack in SRAM2 and SRAM3. */
+MEMORY
+{
+  FLASH : ORIGIN = 0x20000000, LENGTH = 256K
+  RAM   : ORIGIN = 0x20040000, LENGTH = 384K
+}

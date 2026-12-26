@@ -1,0 +1,407 @@
+-- A handler's context in its veneer. The veneer writes only the 24 bytes below the interrupt's
+-- frame, where MIR has nothing, so MIR's core stays where it is.
+
+use ChipThumb.Exceptions.{XState, frame_base, ipsr_of, is_thread}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetalException.Alike use Alike, alike-refl, alike-sp
+from RattleBaremetalException.Veneer use Place, sp-near, stage-kept
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Instructions use Moves, refreshed, shared_moved
+from RattleBaremetalHandlers.Sharing.Laws use moves_alone
+from RattleBaremetalHandlers.Sharing.Renewal use clear_below
+from RattleBaremetalHandlers.Sharing.Scene use
+    Global, HasBytes, Local, Present, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, low, program, spare_of, vectors
+from RattleBaremetalInterrupted.Placed use image_same, veneer_inside
+from RattleBaremetalInterrupted.Scene use Contexts, Pictures, Rests, Scene
+from RattleBaremetalInterrupted.Tower use At, Handling, Veneered, handler_stack
+from RattleBaremetalPreempted.Matches use Matches
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use Agree, Encodes, has_byte, is_private, own_part
+from RattleFunction.Processor use Cpu
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInterrupts.Core use Core, Frame
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again, is_false, never_both
+from RattleThreads.Proofs.Sharing.Blocks use block_found_at, some_has, which_has
+use RattleThumb.Inst as T
+from RattleThumbMachine.State use Registers, value
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sp_value : (registers : Registers) → thumb_sp registers ≡ value registers T.sp
+unfolding value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+sp_value registers = refl
+
+mod _ (b : Build) (facts : Facts b) {frame : Frame} {rest : List Frame}
+    (it : Handling b frame rest) where
+  abbrev base : ℕ
+  base = frame_base it.before
+
+  ends_at : end_of (handler_stack b it) ≡ base
+  ends_at = omega only it.has_room
+
+  -- ## A stack with nothing on it
+
+  mod _ {memory : Memory}
+      (is_bare : (block : BlockId)
+        → own_part (on_stack b.setting (handler_stack b it)) memory block ≡ none) where
+    pub bare_shield : (sp : ℕ)
+        → low b ≤ sp
+        → sp ≤ base
+        → IsShieldedAt (on_stack b.setting (handler_stack b it)) memory sp
+    bare_shield sp above below = record {
+      above = omega only above;
+      below = omega only (below, ends_at);
+      blocks = λ id block found. absurd (none-ne-some block (sym (is_bare id) ∙ found));
+    }
+
+  veneer_near : {thread : Thread} {own : Local} {registers : Registers}
+      → Veneered b it thread own registers
+      → (base ≤ own.sp + 24) × (own.sp ≤ base)
+  veneer_near {registers = registers} here =
+      let near =
+        sp-near it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+          (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits here.place _
+          here.stage in
+      let is = here.has_sp ∙ sp_value registers in (omega only (near, is), omega only (near, is))
+
+  pub veneer_rests : {thread : Thread} {own : Local} {registers : Registers}
+      → Veneered b it thread own registers
+      → Rests b (handler_stack b it) (spare_of b (frame ∷ rest)) own registers
+  veneer_rests here =
+      let near = veneer_near here in
+      record {
+        same_stack = here.same_stack;
+        has_sp = here.has_sp;
+        has_spare = omega only (near, it.has_room);
+        shielded = bare_shield here.is_bare _ (omega only (near, it.has_room)) near.1;
+      }
+
+  pub veneer_stays : {thread : Thread} {own : Local} {registers other : Registers}
+      → Alike other registers
+      → Veneered b it thread own registers
+      → Veneered b it thread own other
+  veneer_stays {own = own} {registers} {other} alike here = record {
+    place = here.place;
+    thread_at = here.thread_at;
+    stage =
+        stage-kept it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+          (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits here.place _ _
+          (record { alike = alike; same = λ _ _ _. refl; same_code = λ _ _ _. refl }) here.stage;
+    unmasked = alike.same_primask ∙ here.unmasked;
+    same_stack = here.same_stack;
+    has_sp = here.has_sp ∙ sp_value registers ∙ sym (alike-sp alike) ∙ sym (sp_value other);
+    nothing_touched = here.nothing_touched;
+    is_bare = here.is_bare;
+    agrees = here.agrees;
+    knows_frame = here.knows_frame;
+  }
+
+  -- ## What the handler knows is so
+
+  mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local} (scene : Scene b s core g contexts locals)
+      (is_active : core.active ≡ frame ∷ rest) (is_own : locals (length core.active) ≡ some own)
+      (is_lower : locals (length rest) ≡ some it.lower)
+      (same_stack : own.stack ≡ handler_stack b it) where
+    abbrev me : ℕ
+    me = length core.active
+
+    present : Present (program b).declarations.target b.setting (Describes b) g me own
+    present = scene.all.shared.present me own is_own
+
+    below : Present (program b).declarations.target b.setting (Describes b) g (length rest) it.lower
+    below = scene.all.shared.present (length rest) it.lower is_lower
+
+    is_dead : (address : ℕ) → Bool
+    is_dead = is_dead_for (program b).declarations.target b.setting (Describes b) g own
+
+    s_is_ram : (address : ℕ) → s.core.cpu.bytes address ≡ g.ram address
+    s_is_ram address = ap (λ (it : ℕ → ℕ). it address) (sym scene.same_bytes)
+
+    -- The preempted context knows the frame, so it is as the processor left it.
+    pub frame_is : (address : ℕ)
+        → base ≤ address
+        → address < base + 32
+        → it.lower.bytes address ≡ g.ram address
+    frame_is address above under = sym (
+        below.same_private address (it.is_free address above under)
+          (is_false _ λ dead. grind only (dead, above, it.lower_sp)))
+
+    pub image_is : (address : ℕ)
+        → is_some (b.setting.image.bytes address) ≡ true
+        → own.bytes address ≡ g.ram address
+    image_is address inside =
+        image_same b facts present.has_image address inside
+        ∙ sym (image_same b facts scene.all.shared.core.has_image address inside)
+
+    mod _
+        (is_bare : (block : BlockId)
+          → own_part (on_stack b.setting (handler_stack b it)) own.memory block ≡ none) where
+      pub is_empty : (address : ℕ)
+          → low b ≤ address
+          → address < base
+          → any (has_byte address) own.memory ≡ false
+      is_empty address above under = is_false _ λ has.
+          let found = which_has own.memory address has in
+          clear_below (program b).declarations.target b.setting (Describes b)
+            {own = record own { sp = base }} present.formed (λ _. refl)
+            (subst (λ stack. IsShieldedAt (on_stack b.setting stack) own.memory base)
+              (sym same_stack) (bare_shield is_bare base (omega only it.has_room) omega))
+            g found.0 address (rw same_stack (grind only (above, under))) found.1
+
+      pub is_mine : (address : ℕ)
+          → low b ≤ address
+          → address < base
+          → is_private (on_stack b.setting own.stack) own.memory address ≡ true
+      is_mine address above under =
+          let empty = is_empty address above under in
+          let on_it : in_range own.stack address ≡ true =
+            rw same_stack (grind only (above, under)) in
+          grind_qf only (on_it, empty)
+
+      pub own_is :
+          ((address : ℕ)
+            → base ≤ address
+            → address < base + 32
+            → own.bytes address ≡ it.lower.bytes address)
+          → low b ≤ own.sp
+          → (address : ℕ) → own.sp ≤ address
+          → address < base + 32
+          → own.bytes address ≡ g.ram address
+      own_is knows_frame starts address above under =
+          by_test (leb base address)
+            (λ over.
+              let over : base ≤ address = grind only over in
+              knows_frame address over under ∙ frame_is address over under)
+            λ inside. sym (
+              present.same_private address
+                (is_mine address (omega only (starts, above)) (grind only inside))
+                (is_false _ λ dead. grind only (dead, above)))
+
+      -- ## The veneer's own instruction
+
+      mod _ (here : Veneered b it (contexts me) own s.core.cpu.registers) where
+        near : (base ≤ own.sp + 24) × (own.sp ≤ base)
+        near = veneer_near here
+
+        starts : low b ≤ own.sp
+        starts = omega only (near, it.has_room)
+
+        abbrev At_ : Place → Cpu Registers → Type 0
+        At_ = At b it
+
+        code_there : (address : ℕ)
+            → (b.veneers frame.line).at ≤ address
+            → address < (b.veneers frame.line).at + 32
+            → is_some (b.setting.image.bytes address) ≡ true
+        code_there address above under =
+            veneer_inside b facts (facts.has_lines frame.line it.handler it.is_handler) address
+              above under
+
+        pub chip_stage : At_ here.place s.core.cpu
+        chip_stage =
+            stage-kept it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+              (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits here.place _
+              s.core.cpu
+              (record {
+                alike = alike-refl _;
+                same = λ a above under.
+                    s_is_ram a
+                    ∙ sym (
+                        own_is here.knows_frame starts a
+                          (omega only (above, here.has_sp, sp_value s.core.cpu.registers)) under);
+                same_code =
+                    λ a above under. s_is_ram a ∙ sym (image_is a (code_there a above under));
+              })
+              here.stage
+
+        mod _ {t : XState b.rev} {next : Place} (stage : At_ next t.core.cpu)
+            (keeps : (a : ℕ)
+              → (a + 24 < base) ⊎ (base ≤ a)
+              → t.core.cpu.bytes a ≡ s.core.cpu.bytes a)
+            (small : HasBytes t.core.cpu.bytes)
+            (same_mask : t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask)
+            (same_exc : t.exc ≡ s.exc) where
+          in_window : (address : ℕ) → Bool
+          in_window address = leb base (address + 24) && ltb address base
+
+          abbrev found : (address : ℕ) → ℕ
+          found =
+              refreshed (program b).declarations.target b.setting (Describes b) scene.all.shared
+                is_own
+
+          pub next_bytes : (address : ℕ) → ℕ
+          next_bytes address = cond (in_window address) (t.core.cpu.bytes address) (found address)
+
+          split : (address : ℕ)
+              → ((base ≤ address + 24)
+                  × (address < base)
+                  × (next_bytes address ≡ t.core.cpu.bytes address))
+                ⊎ ((next_bytes address ≡ found address)
+                    × (t.core.cpu.bytes address ≡ g.ram address)
+                    × ((address + 24 < base) ⊎ (base ≤ address)))
+          unfolding next_bytes in_window
+          split address =
+              by_test (leb base (address + 24) && ltb address base)
+                (λ inside. inl (grind only inside, grind only inside, rw inside refl))
+                λ outside.
+                  let out : (address + 24 < base) ⊎ (base ≤ address) =
+                    by_test (leb base address) (λ over. inr (grind only over))
+                      λ under. inl (grind only (outside, under)) in
+                  inr (rw outside refl, keeps address out ∙ s_is_ram address, out)
+
+          -- What it knew and what is really there are one but where it wrote, or below `sp`.
+          still : (address : ℕ)
+              → own.bytes address ≡ g.ram address
+              → next_bytes address ≡ t.core.cpu.bytes address
+          unfolding is_dead
+          still address known = elim (split address) [
+            | inl (_, _, is) ↦ is
+            | inr (is, same, _) ↦
+                is
+                ∙ by_test (is_dead address) (λ dead. rw dead refl) (λ alive. rw alive known)
+                ∙ sym same
+          ]
+
+          -- Where it doesn't own the byte, it knows what it did.
+          same_known : (address : ℕ)
+              → (address < low b) ⊎ (base ≤ address)
+              → next_bytes address ≡ own.bytes address
+          unfolding is_dead
+          same_known address out = elim (split address) [
+            | inl (above, under, _) ↦ absurd (elim out [
+              | inl low_down ↦ omega only (low_down, above, it.has_room)
+              | inr over ↦ omega only (over, under)
+            ])
+            | inr (is, _, _) ↦
+                let alive : is_dead address ≡ false = is_false _ λ dead.
+                  let bounds : (low b ≤ address) × (address < own.sp) =
+                    (grind only (dead, start_is), grind only dead) in
+                  elim out [
+                    | inl low_down ↦ omega only (low_down, bounds)
+                    | inr over ↦ omega only (over, bounds, near)
+                  ] in
+                is ∙ rw alive refl
+          ]
+            where
+              start_is : own.stack.start ≡ low b
+              start_is = ap (λ (stack : Range). stack.start) same_stack
+
+          next_near :
+              (base ≤ value t.core.cpu.registers T.sp + 24)
+              × (value t.core.cpu.registers T.sp ≤ base)
+          next_near =
+              sp-near it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+                (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits next _ stage
+
+          moves_so :
+              Moves
+                (program b).declarations.target
+                b.setting
+                (Describes b)
+                scene.all.shared is_own next_bytes t.core.cpu.bytes
+          moves_so address = elim (split address) [
+            | inl (above, under, is) ↦
+                let mine = is_mine address (omega only (above, it.has_room)) under in
+                inr (grind_qf only mine, is)
+            | inr (is, same, _) ↦ inl (is, same)
+          ]
+
+          next_small : HasBytes next_bytes
+          unfolding is_dead
+          next_small address = elim (split address) [
+            | inl (_, _, is) ↦ rw is (small address)
+            | inr (is, _, _) ↦ rw is (
+                by_test (is_dead address)
+                  (λ dead. rw dead (scene.all.shared.core.has_bytes address))
+                  λ alive. rw alive (present.has_bytes address))
+          ]
+
+          abbrev pub next_own : Local
+          next_own = record own { sp = thumb_sp t.core.cpu.registers; bytes = next_bytes }
+
+          abbrev pub next_global : Global
+          next_global = record g { ram = t.core.cpu.bytes }
+
+          pub next_scene :
+              Scene b t core next_global
+                (assigned contexts me (contexts me))
+                (assigned locals me (some next_own))
+          next_scene =
+              subst
+                (λ contexts'.
+                  Scene b t core next_global contexts' (assigned locals me (some next_own)))
+                (fun_ext (assigned_again contexts me))
+                (record {
+                  trace = scene.trace;
+                  reached = scene.reached;
+                  all =
+                      moves_alone (program b) b.chip (vectors b) b.setting (Describes b) scene.all
+                        t.core.cpu.bytes
+                        (shared_moved (program b).declarations.target b.setting (Describes b)
+                          scene.all.shared is_own (thumb_sp t.core.cpu.registers) moves_so
+                          next_small small);
+                  same_bytes = refl;
+                  matches =
+                      subst (λ masked. Matches masked t.exc core) (sym same_mask)
+                        (subst (λ exc. Matches s.core.cpu.registers.primask exc core) (sym same_exc)
+                          scene.matches);
+                  placed = scene.placed;
+                })
+
+          pub next_stage :
+              At_ next (record { registers = t.core.cpu.registers; bytes = next_bytes })
+          next_stage =
+              stage-kept it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+                (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits next t.core.cpu _
+                (record {
+                  alike = alike-refl _;
+                  same = λ a above under. elim (split a) [
+                    | inl (_, _, is) ↦ is
+                    | inr (_, _, out) ↦
+                        let over : base ≤ a = elim out [
+                          | inl low_down ↦ absurd (omega only (low_down, above, next_near))
+                          | inr over ↦ over
+                        ] in
+                        still a (here.knows_frame a over under ∙ frame_is a over under)
+                  ];
+                  same_code = λ a above under. still a (image_is a (code_there a above under));
+                })
+                stage
+
+          pub next_agrees : Agree (Describes b) own.memory next_bytes
+          next_agrees id block address is has =
+              subst (Encodes (Describes b) own.memory (block.contents address))
+                (sym (same_known address (outside (leb base address) refl)))
+                (here.agrees id block address is has)
+            where
+              outside :
+                  (over : Bool) → leb base address ≡ over → (address < low b) ⊎ (base ≤ address)
+              outside true over = inr (grind only over)
+              outside false under =
+                  by_test (leb (low b) address)
+                    (λ above. absurd (
+                      never_both
+                        (some_has own.memory id address
+                          (ap (has_byte address) (block_found_at own.memory id is) ∙ has))
+                        (is_empty address (grind only above) (grind only under))))
+                    λ low_down. inl (grind only low_down)
+
+          pub next_frame : (address : ℕ)
+              → base ≤ address
+              → address < base + 32
+              → next_bytes address ≡ it.lower.bytes address
+          next_frame address above under =
+              same_known address (inr above) ∙ here.knows_frame address above under

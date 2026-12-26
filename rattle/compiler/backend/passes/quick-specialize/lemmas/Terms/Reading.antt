@@ -12,11 +12,13 @@ from Rattle.mir.specs.Types.TyTerm use Term
 from Rattle.mir.types use rvalue-GenericArg as GenericArg, ty-Ty as Ty
 from Rattle.specializer.specs.Internal.Terms.Meaning use
     Graph, Head, Mean, Meant, Reads, Scope, as_value, called, callee_in, closed, combined, counted,
-    known, meanings, meant, method_by, names_item, nothing, scalars, scope_at, value_in, valued
+    known, meanings, meant, method_by, names_item, nothing, of_value, scalars, scope_at, value_in,
+    valued
 from Rattle.specializer.specs.Internal.Terms.Reading use AreMethods, MeansOwn, Picks, PicksKnown
 from Rattle.specializer.specs.Internal.Terms.Steps use
     Grows, HasMore, IsNode, IsOwnType, IsPicked, IsPickedType, Steps
-from Rattle.specializer.specs.Internal.Terms.Table use IsGraph, IsTable, graph_of, value_of
+from Rattle.specializer.specs.Internal.Terms.Table use
+    IsGraph, IsTable, graph_of, target_in, value_of
 from Rattle.specializer.specs.Lemmas.Terms.Growing use head_at, still_mean
 from Rattle.specializer.specs.Lemmas.Terms.Interning use value_as_built
 from Rattle.specializer.specs.Lemmas.Terms.Lists use
@@ -29,7 +31,7 @@ from Rattle.specializer.specs.Types.Terms use Terms
 from Rattle.specializer.types use terms-Kind as Kind
 from RattleLanguage.Options use all, bind, traverse, ◌>>=◌
 use RattleLanguage.Syntax as Mir
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target, x86_64
 from RattleLanguage.Types use
     Concrete, Declarations, Environment, a_const, add_terms, array_of, as_const, concrete_term,
     concrete_type, fits_usize, lookup, part_of, simd_of
@@ -41,16 +43,7 @@ from std.Bool use cond, false, or-true, true, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-
-pub fits_word : (declarations : Declarations) (number : ℕ)
-    → declarations.target ≡ x86_64
-    → number < 2 ^ 64
-    → fits_usize declarations.target number ≡ true
-fits_word _ number is small =
-    ap (λ target. fits_usize target number) is
-    ∙ ap (λ test. ltb number 0x100000000 || test) (ltb_of_lt number (2 ^ 64) small)
-    ∙ or-true (ltb number 0x100000000)
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 valued_same : (a b : Option Concrete) → valued a ≡ valued b → a ≡ b
 valued_same a b p = sym (as_valued a) ∙ ap (λ it. it >>= as_value) p ∙ as_valued b
@@ -83,12 +76,11 @@ mean_next {scope} {graph} {terms} term it inside means = record {
 }
 
 scalar_type :
-    (declarations : Declarations) (environment : Environment) (own : List ℕ) (ty : Ty) (term : ℕ)
+    (target : Target) (environment : Environment) (own : List ℕ) (ty : Ty) (term : ℕ)
     → IsPickedType own ty term
     → ((index : ℕ) × (ty ≡ Ty.Term index) × IsPicked own index term)
       ⊎ ((get_elem? scalars term ≡ some (ty_of ty))
-          × (concrete_type declarations.target [] (ty_of ty)
-              ≡ concrete_type declarations.target environment (ty_of ty)))
+          × (concrete_type target [] (ty_of ty) ≡ concrete_type target environment (ty_of ty)))
 scalar_type _ _ _ (Ty.Term index) _ there = inl (index, refl, there)
 scalar_type _ _ _ _ _ there = inr (there, refl)
 
@@ -124,7 +116,7 @@ mod _ {scope : Scope} {graph : Graph} {own : List ℕ} (environment : Environmen
         ∙ mapped_at (meant scope graph) own index there) in
       (it.are_in term (in_at own index there), sym same ∙ rw place)
 
-  mod _ (is_graph : IsGraph graph) where
+  mod _ {target : Target} (is_graph : IsGraph target graph) where
     -- MIR finds no value for a term that the item doesn't have.
     pick_means : (index term : ℕ)
         → IsPicked own index term
@@ -209,13 +201,12 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
   pub scalar_means : (scope : Scope) (term : ℕ) (ty : Mir.Ty)
       → get_elem? scalars term ≡ some ty
       → (term < length (graph_of terms))
-        × (meant scope (graph_of terms) term ≡ valued (concrete_type declarations.target [] ty))
+        × (meant scope (graph_of terms) term ≡ valued (concrete_type scope.target [] ty))
   scalar_means scope term ty there =
       let head = table.is_graph.has_scalars term (is_below scalars term there) in
       (is_below (graph_of terms) term head,
         value_as_built table.is_graph term _ head scope refl
-          ∙ ap (λ found. valued (found >>= concrete_type x86_64 [])) there
-          ∙ ap (λ target. valued (concrete_type target [] ty)) (sym table.lists.is_for_x86))
+          ∙ ap (λ found. valued (found >>= concrete_type scope.target [])) there)
 
   mod _ {scope : Scope} {own : List ℕ} (environment : Environment)
       (it : Mean scope (graph_of terms) own (map valued environment)) where
@@ -223,8 +214,8 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         → IsPickedType own ty term
         → (term < length (graph_of terms))
           × (meant scope (graph_of terms) term
-              ≡ valued (concrete_type declarations.target environment (ty_of ty)))
-    picked_type_means ty term is = elim (scalar_type declarations environment own ty term is) [
+              ≡ valued (concrete_type scope.target environment (ty_of ty)))
+    picked_type_means ty term is = elim (scalar_type scope.target environment own ty term is) [
       | inl (index, same, there) ↦
           rw same (pick_means environment it table.is_graph index term there)
       | inr (there, same) ↦
@@ -236,13 +227,13 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         → IsOwnType own ty term
         → (term < length (graph_of terms))
           × (meant scope (graph_of terms) term
-              ≡ valued (concrete_type declarations.target environment (ty_of ty)))
+              ≡ valued (concrete_type scope.target environment (ty_of ty)))
     own_type_means ty term is = picked_type_means ty term (own_is_picked own ty term is)
 
     pub picked_types_mean : (types : List Ty) (fields : List ℕ)
         → Each (IsPickedType own) types fields
         → Mean scope (graph_of terms) fields (
-            map (λ ty. valued (concrete_type declarations.target environment ty)) (map ty_of types))
+            map (λ ty. valued (concrete_type scope.target environment ty)) (map ty_of types))
     picked_types_mean [] [] _ = record { are_in = λ _ never. absurd never; each = refl }
     picked_types_mean (ty ∷ rest) (term ∷ later) (first, others) =
         let more = picked_types_mean rest later others in
@@ -403,7 +394,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       → Mean scope (graph_of terms) terms.own (map valued environment)
       → IsPickedType terms.own ty term
       → value_in scope (graph_of terms) term
-        ≡ concrete_type declarations.target environment (ty_of ty)
+        ≡ concrete_type scope.target environment (ty_of ty)
   picked_type_value environment ty term it is =
       ap (λ found. found >>= as_value) (picked_type_means environment it ty term is).1 ∙ as_valued _
 
@@ -428,11 +419,13 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
   pub fixed_array_means : (term : ℕ) (ty : Ty) (count : ℕ)
       → Counted term Kind.Array ty count
       → Means term (Mir.type_term (Mir.array (ty_of ty) count))
-  fixed_array_means _ ty _ (first, second, is, has, node) = λ depth values environment it.
+  fixed_array_means _ ty count (first, second, is, has, node) = λ depth values environment it.
       (node_inside node,
         node_means node depth values 0 (λ never. cc only never) refl
           ∙ rw (picked_type_value environment ty first it is,
-                value_holds_in (scope_at declarations depth values) (graph_of terms) second has)
+                value_holds_in (scope_at declarations depth values) (graph_of terms) second
+                  (subst (λ target. value_in (closed target) (graph_of terms) second ≡ some (a_const count))
+                    (sym table.lists.on_arch) has))
               (elim (by_cases (concrete_type declarations.target environment (ty_of ty))) [
                 | inl missing ↦ rw missing
                 | inr (_, there) ↦ rw there
@@ -441,23 +434,36 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
   pub fixed_simd_means : (term : ℕ) (ty : Ty) (count : ℕ)
       → Counted term Kind.Simd ty count
       → Means term (Mir.type_term (Mir.simd (ty_of ty) count))
-  fixed_simd_means _ ty _ (first, second, is, has, node) = λ depth values environment it.
+  fixed_simd_means _ ty count (first, second, is, has, node) = λ depth values environment it.
       (node_inside node,
         node_means node depth values 0 (λ never. cc only never) refl
           ∙ rw (picked_type_value environment ty first it is,
-                value_holds_in (scope_at declarations depth values) (graph_of terms) second has)
+                value_holds_in (scope_at declarations depth values) (graph_of terms) second
+                  (subst (λ target. value_in (closed target) (graph_of terms) second ≡ some (a_const count))
+                    (sym table.lists.on_arch) has))
               (elim (by_cases (concrete_type declarations.target environment (ty_of ty))) [
                 | inl missing ↦ rw missing
                 | inr (_, there) ↦ rw there
               ]))
 
   pub const_means : (term number : ℕ)
-      → number < 2 ^ 64
+      → fits_usize declarations.target number ≡ true
       → value_of terms term ≡ some (a_const number)
       → Means term (Mir.const_term number)
-  const_means term number small has = λ _ _ _ _. (value_inside closed (graph_of terms) term has,
-      closed_holds _ (graph_of terms) term (value_means _ has)
-        ∙ rw (fits_word declarations number table.lists.is_for_x86 small))
+  const_means term number fits has = λ _ _ _ _. (value_inside (closed (target_in terms)) (graph_of terms) term has,
+      closed_holds _ (graph_of terms) term
+        (subst (λ target. meant (closed target) (graph_of terms) term ≡ some (of_value (a_const number)))
+          (sym table.lists.on_arch) (value_means _ has))
+        ∙ rw fits)
+
+  -- A number the target's `usize` can't hold means nothing.
+  pub nothing_means : (number : ℕ)
+      → fits_usize declarations.target number ≡ false
+      → Means nothing (Mir.const_term number)
+  nothing_means number misfits _ _ _ _ =
+      rw misfits (is_below (graph_of terms) nothing table.is_graph.has_nothing,
+        meant_by_values _ (graph_of terms) nothing _ table.is_graph table.is_graph.has_nothing
+          λ never. cc only never)
 
   abbrev Known : (term : ℕ) → Kind → (payload : ℕ) → List ℕ → List GenericArg → Type 0
   Known term kind payload first more =

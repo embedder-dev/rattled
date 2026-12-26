@@ -1,0 +1,168 @@
+-- MIR makes its own steps, until the innermost context is at an instruction of compiled code, in a
+-- routine, or ending. A handler that has returned is in its veneer again.
+
+use ChipThumb.Exceptions.{XState}
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local
+from RattleBaremetalInterrupted.Build use Build, Facts, spare_of
+from RattleBaremetalInterrupted.Code use Exited, Origin, Running, Settled
+from RattleBaremetalInterrupted.Finish use finishes
+from RattleBaremetalInterrupted.Further use goes_by, goes_further, goes_so
+from RattleBaremetalInterrupted.Parts use CodePart, IsMain, IsPart, RoutinePart, StartPart
+from RattleBaremetalInterrupted.Scene use Activity, Contexts, Goes, Pictures, Scene
+from RattleBaremetalInterrupted.Tower use
+    Busy, Handles, Handling, IsHandler, Veneered, handler_stack
+from RattleInterrupts.Core use Core, Frame
+from RattleLanguage.Bytes use Range
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) (code : CodePart b facts) (routines : RoutinePart b facts)
+    (start : StartPart b facts) where
+  mod _ {stack : Range} {spare : ℕ} (is_part : IsPart b stack) (enough : 8 ≤ spare)
+      (origin : Origin b facts stack spare) {s : XState b.rev} {core : Core} {g : Global}
+      {contexts : Contexts b} {locals : Pictures b} {own : Local}
+      (scene : Scene b s core g contexts locals)
+      (is_own : locals (length core.active) ≡ some own) where
+    abbrev pub BusyOrOut : Activity
+    BusyOrOut thread own registers =
+        Busy b facts routines start (length core.active) stack spare origin thread own registers
+        ⊎ Exited b facts stack spare origin thread own registers
+
+    pub settle :
+        Running b facts stack spare origin (contexts (length core.active)) own s.core.cpu.registers
+        → Goes b core contexts locals own BusyOrOut s
+    settle running =
+        let went = code.settles is_part origin scene is_own running in
+        goes_by {t = s} {Doing = Settled b facts stack spare origin} {Next = BusyOrOut} went
+          λ _ _ scene' is_own' it. elim it [
+            | inl stopped ↦ inl (inl stopped)
+            | inr (inl calling) ↦
+                inl (inr (inl (routines.begins is_part origin scene' is_own' calling)))
+            | inr (inr (inl exited)) ↦ inr exited
+            | inr (inr (inr panicked)) ↦
+                let ending = start.panics is_part enough scene' is_own' panicked in
+                inl (inr (inr (at_depth (ap length went.same_active) ending)))
+          ]
+      where
+        at_depth : {depth depth' : ℕ} {thread : _} {own : Local} {registers : _}
+            → depth ≡ depth'
+            → start.Ending depth stack spare thread own registers
+            → start.Ending depth' stack spare thread own registers
+        at_depth {thread = thread} {own} {registers} same =
+            subst (λ depth. start.Ending depth stack spare thread own registers) same
+
+  -- ## `main`
+
+  pub main_settles : (origin : Origin b facts b.setting.stack b.spare_main)
+      → IsMain b facts origin
+      → {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+        {own : Local}
+      → Scene b s core g contexts locals
+      → core.active ≡ []
+      → locals (length core.active) ≡ some own
+      → Running b facts b.setting.stack b.spare_main origin
+          (contexts (length core.active))
+          own s.core.cpu.registers
+      → Goes b core contexts locals own
+          (Busy b facts routines start 0 b.setting.stack b.spare_main origin)
+          s
+  main_settles origin is_main {s} {core} {g} {contexts} {locals} {own} scene is_active is_own
+        running =
+      let went =
+        settle (record { same_start = refl; ends_inside = omega }) facts.start_code.enough origin
+          scene is_own running in
+      goes_by {t = s} went λ contexts' locals' scene' is_own' it.
+        let none_active = went.same_active ∙ is_active in
+        elim it [
+          | inl busy ↦
+              subst
+                (λ depth.
+                  Busy b facts routines start depth b.setting.stack b.spare_main origin
+                    (contexts' (length went.core'.active)) went.own' s.core.cpu.registers)
+                (ap length is_active) busy
+          | inr exited ↦
+              let me_is : length went.core'.active ≡ 0 = ap length none_active in
+              inr (inr (
+                subst
+                  (λ id.
+                    start.Ending 0 b.setting.stack b.spare_main (contexts' id) went.own'
+                      s.core.cpu.registers)
+                  (sym me_is)
+                  (start.ends origin is_main scene' none_active
+                    (subst (λ id. locals' id ≡ some went.own') me_is is_own')
+                    (subst
+                      (λ id.
+                        Exited b facts b.setting.stack b.spare_main origin (contexts' id) went.own'
+                          s.core.cpu.registers)
+                      me_is exited))))
+        ]
+
+  -- ## A handler
+
+  mod _ {frame : Frame} {rest : List Frame} (it : Handling b frame rest) where
+    pub is_part_of : IsPart b (handler_stack b it)
+    is_part_of = record {
+      same_start = refl;
+      ends_inside = omega only (it.inside, it.is_part.ends_inside, it.has_room);
+    }
+
+    pub handler_settles : (origin : Origin b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+        → IsHandler b facts it origin
+        → {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+          {locals : Pictures b} {own : Local}
+        → Scene b s core g contexts locals
+        → core.active ≡ frame ∷ rest
+        → locals (length core.active) ≡ some own
+        → locals (length rest) ≡ some it.lower
+        → Running b facts
+            (handler_stack b it)
+            (spare_of b (frame ∷ rest))
+            origin
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → Goes b core contexts locals own (Handles b facts routines start it) s
+    handler_settles origin is_handler {s} {core} {g} {contexts} {locals} {own} scene is_active
+          is_own is_lower running =
+        let went = settle is_part_of it.enough origin scene is_own running in
+        let me = length core.active in
+        let active' = went.same_active ∙ is_active in
+        let own_there = assigned_at locals (some went.own') (ap length went.same_active) in
+        let lower_there : assigned locals me (some went.own') (length rest) ≡ some it.lower =
+          assigned_off locals (some went.own')
+            (λ same. absurd (omega only (same, ap length is_active)))
+          ∙ is_lower in
+        let thread_there : went.thread ≡ assigned contexts me went.thread
+              (length went.core'.active) =
+          sym (assigned_at contexts went.thread (ap length went.same_active)) in
+        elim went.doing [
+          | inl busy ↦ record {
+            core' = went.core';
+            g' = went.g';
+            thread = went.thread;
+            own' = went.own';
+            same_active = went.same_active;
+            same_stack = went.same_stack;
+            scene = went.scene;
+            doing = inr (origin, is_handler,
+                subst
+                  (λ depth.
+                    Busy b facts routines start depth (handler_stack b it)
+                      (spare_of b (frame ∷ rest)) origin went.thread went.own' s.core.cpu.registers)
+                  (ap length is_active) busy);
+          }
+          | inr exited ↦ goes_further {t = s} {Next = Handles b facts routines start it} went (
+              goes_so {t = s} {Doing = Veneered b it} {Next = Handles b facts routines start it}
+                (λ _ _ _ here. inl here)
+                (finishes b facts it went.scene active' own_there lower_there origin is_handler (
+                  subst
+                    (λ thread.
+                      Exited b facts (handler_stack b it) (spare_of b (frame ∷ rest)) origin thread
+                        went.own' s.core.cpu.registers)
+                    thread_there exited)))
+        ]

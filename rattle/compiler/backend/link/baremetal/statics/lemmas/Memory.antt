@@ -1,0 +1,319 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's first memory, where the statics have places of their own: it is there unless the program is at
+-- fault, and it has a block for each static, at that static's place.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.link_baremetal_statics.specs.Placed use ArePlacedBy, Each, IsApart
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use block_is, is_real
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range, end_of, overlap, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Generics, Static, StaticId
+from RattleLanguage.Target use Target, address_space, thumbv8m_main
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant
+from RattleMemory.Memory use Block, Memory, allocate, holds_static, is_clear_of, new_block, static
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+mod _ {X : Type 0} where
+  pub each_at :
+      (P : X → Type 0) (xs : List X) → Each P xs → (i : ℕ) (x : X) → get_elem? xs i ≡ some x → P x
+  each_at _ [] _ _ _ found = absurd (cc only found)
+  each_at P (first ∷ _) each zero x found =
+      let same : first ≡ x = cc only found in subst P same each.0
+  each_at P (_ ∷ rest) each (suc i) x found = each_at P rest each.1 i x found
+
+  pub each_with_last :
+      (P : X → Type 0) (xs : List X) (last : X) → Each P xs → P last → Each P (xs ++ [ last ])
+  each_with_last _ [] _ _ holds = (holds, tt)
+  each_with_last P (_ ∷ rest) last each holds = (each.0, each_with_last P rest last each.1 holds)
+
+  -- The first that passes the test.
+  pub each_found : (P : X → Type 0) (test : X → Bool) (xs : List X)
+      → Each P xs
+      → any test xs ≡ true
+      → (x : X) × P x × (test x ≡ true)
+  each_found _ _ [] _ never = absurd (cc only never)
+  each_found P test (first ∷ rest) each found =
+      by_test (test first) (λ passes. (first, each.0, passes))
+        λ fails. each_found P test rest each.1 (grind_qf only (found, fails))
+
+-- ## Results that aren't undefined
+
+-- The result is what `next` gives, for what was found.
+pub record Goes {A B : Type 0} (found : Option A) (next : A → Result B) (result : Result B)
+    : Type 0 where
+  pub it : A
+  pub is_found : found ≡ some it
+  pub goes_on : result ≡ next it
+
+goes_through : {A B : Type 0} (found : Option A) (next : A → Result B)
+    → ¬ ((required found >>= next) ≡ undefined)
+    → Goes found next (required found >>= next)
+goes_through none _ never = absurd (never refl)
+goes_through (some it) _ _ = record { it = it; is_found = refl; goes_on = refl }
+
+passes_through : {B : Type 0} (test : Bool) (next : Result B)
+    → ¬ ((require test >> next) ≡ undefined)
+    → (require test >> next) ≡ next
+passes_through true _ _ = refl
+passes_through false _ never = absurd (never refl)
+
+still_defined : {B : Type 0} {result next : Result B}
+    → result ≡ next
+    → ¬ (result ≡ undefined)
+    → ¬ (next ≡ undefined)
+still_defined same never is = never (same ∙ is)
+
+-- ## One static
+
+abbrev pub block_of : Static → Range → Bytes → Block
+block_of item span bytes =
+    record (new_block (static item.id) span (overwrite span bytes λ _. uninit)) {
+      writable = item.writable;
+    }
+
+are_clear : (span : Range) (memory : Memory)
+    → Each (λ old. IsApart old span) (map (λ (block : Block). block.addresses) memory)
+    → all (is_clear_of span) memory ≡ true
+are_clear _ [] _ = refl
+are_clear span (first ∷ rest) (is_apart, others) =
+    rw is_apart (grind_qf only (are_clear span rest others))
+
+map_last : (memory : Memory) (block : Block)
+    → map (λ (it : Block). it.addresses) (memory ++ [ block ])
+      ≡ map (λ (it : Block). it.addresses) memory ++ [ block.addresses ]
+map_last [] _ = refl
+map_last (first ∷ rest) block = ap (λ later. first.addresses ∷ later) (map_last rest block)
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev pub context_of : Environment → Context
+  context_of environment = record { declarations = program.declarations; environment = environment }
+
+  abbrev pub HasEnvironment : Static → Environment → Type 0
+  HasEnvironment item environment =
+      instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+      ≡ some environment
+
+  -- The span is one that the machine may choose for the static.
+  pub record Fits (item : Static) (span : Range) : Type 0 where
+    pub has_start : placement.of_static item.id ≡ span.start
+    pub is_above : 0 < span.start
+    pub is_below : end_of span < 2 ^ 32
+    pub has_shape : (environment : Environment) (layout : Layout)
+        → HasEnvironment item environment
+        → type_layout (context_of environment) item.type ≡ some layout
+        → (layout.size ≡ span.size) × (span.start % layout.align ≡ 0)
+
+  mod _ (IsAt : Static → Range → Type 0)
+      (fits : (item : Static) (span : Range) → IsAt item span → Fits item span)
+      (is_for_thumb : program.declarations.target ≡ thumbv8m_main)
+      (contents : Static → Context → Layout → Option Bytes) where
+    pub record IsBlock (block : Block) : Type 0 where
+      pub item : Static
+      pub span : Range
+      pub is_at : IsAt item span
+      pub environment : Environment
+      pub layout : Layout
+      pub bytes : Bytes
+      pub has_environment : HasEnvironment item environment
+      pub has_layout : type_layout (context_of environment) item.type ≡ some layout
+      pub has_bytes : contents item (context_of environment) layout ≡ some bytes
+      pub is_block : block ≡ block_of item span bytes
+
+    allocates : (item : Static) (span : Range) (layout : Layout) (bytes : Bytes) (memory : Memory)
+        → Fits item span
+        → (layout.size ≡ span.size) × (span.start % layout.align ≡ 0)
+        → all (is_clear_of span) memory ≡ true
+        → (allocate program.declarations.target
+              (block_of item (range (placement.of_static item.id) layout.size) bytes)
+              layout.align memory
+            >>= λ (it : Pointer × Memory). done it.1)
+          ≡ done (memory ++ [ block_of item span bytes ])
+    allocates item span layout bytes memory fit (has_size, is_aligned) is_clear =
+        let is_span : Path Range (range (placement.of_static item.id) layout.size) span =
+          rw (fit.has_start, has_size) refl in
+        let is_above : ltb 0 span.start ≡ true = grind_qf only fit.is_above in
+        let is_below : ltb (end_of span) (address_space program.declarations.target) ≡ true =
+          rw is_for_thumb (grind_qf only fit.is_below) in
+        ap
+          (λ (own : Range).
+            allocate program.declarations.target (block_of item own bytes) layout.align memory
+            >>= λ (it : Pointer × Memory). done it.1)
+          is_span
+        ∙ rw (is_above, is_aligned, is_below, is_clear) refl
+
+    adds_one : (item : Static) (span : Range) (memory : Memory)
+        → IsAt item span
+        → all (is_clear_of span) memory ≡ true
+        → ¬ (add_static program placement contents item memory ≡ undefined)
+        → (block : Block) × IsBlock block
+          × (block.addresses ≡ span)
+          × (add_static program placement contents item memory ≡ done (memory ++ [ block ]))
+    adds_one item span memory is_at is_clear never =
+        let fit = fits item span is_at in
+        let placing = λ (layout : Layout) (bytes : Bytes).
+          allocate program.declarations.target
+            (block_of item (range (placement.of_static item.id) layout.size) bytes) layout.align
+            memory
+          >>= λ (it : Pointer × Memory). done it.1 in
+        let filling = λ (environment : Environment) (layout : Layout).
+          required (contents item (context_of environment) layout) >>= placing layout in
+        let laying = λ (environment : Environment).
+          required (type_layout (context_of environment) item.type) >>= filling environment in
+        let generics : Generics = record { parameter_count = 0; terms = item.terms } in
+        let is_new =
+          passes_through (all (λ old. not (holds_static item.id old)) memory)
+            (required (instantiate program.declarations generics []) >>= laying) never in
+        let first =
+          goes_through (instantiate program.declarations generics []) laying
+            (still_defined is_new never) in
+        let after_first = is_new ∙ first.goes_on in
+        let second =
+          goes_through (type_layout (context_of first.it) item.type) (filling first.it)
+            (still_defined after_first never) in
+        let after_second = after_first ∙ second.goes_on in
+        let third =
+          goes_through (contents item (context_of first.it) second.it) (placing second.it)
+            (still_defined after_second never) in
+        (block_of item span third.it,
+          record {
+            item = item;
+            span = span;
+            is_at = is_at;
+            environment = first.it;
+            layout = second.it;
+            bytes = third.it;
+            has_environment = first.is_found;
+            has_layout = second.is_found;
+            has_bytes = third.is_found;
+            is_block = refl;
+          },
+          refl,
+          after_second
+            ∙ third.goes_on
+            ∙ allocates item span second.it third.it memory fit
+                (fit.has_shape first.it second.it first.is_found second.is_found) is_clear)
+
+    -- ## All of them
+
+    pub record Has (count : ℕ) (result : Result Memory) : Type 0 where
+      pub memory : Memory
+      pub is_done : result ≡ done memory
+      pub each : Each IsBlock memory
+      pub has_count : length memory ≡ count
+
+    adds_all : (items : List Static) (memory : Memory)
+        → ArePlacedBy IsAt (map (λ (block : Block). block.addresses) memory) items
+        → Each IsBlock memory
+        → ¬ (add_statics program placement contents items memory ≡ undefined)
+        → Has (length memory + length items) (add_statics program placement contents items memory)
+    adds_all [] memory _ each _ = record {
+      memory = memory;
+      is_done = refl;
+      each = each;
+      has_count = omega only;
+    }
+    adds_all (item ∷ rest) memory (span, is_at, are_apart, others) each never =
+        let next = add_statics program placement contents rest in
+        let one = add_static program placement contents item memory in
+        let (block, is_block, has_span, is_one) =
+          adds_one item span memory is_at (are_clear span memory are_apart)
+            λ fails. never (ap (λ (it : Result Memory). it >>= next) fails) in
+        let goes : (one >>= next) ≡ next (memory ++ [ block ]) =
+          ap (λ (it : Result Memory). it >>= next) is_one in
+        let spans : map (λ (it : Block). it.addresses) (memory ++ [ block ])
+            ≡ map (λ (it : Block). it.addresses) memory ++ [ span ] =
+          map_last memory block
+          ∙ ap (λ it. map (λ (it : Block). it.addresses) memory ++ [ it ]) has_span in
+        let all =
+          adds_all rest (memory ++ [ block ])
+            (subst⁻¹ (λ earlier. ArePlacedBy IsAt earlier rest) spans others)
+            (each_with_last IsBlock memory block each is_block) (still_defined goes never) in
+        record {
+          memory = all.memory;
+          is_done = goes ∙ all.is_done;
+          each = all.each;
+          has_count = omega only (all.has_count, length-append memory [ block ]);
+        }
+
+  -- ## The first memory
+
+  abbrev pub initial_bytes : Static → Context → Layout → Option Bytes
+  initial_bytes item context layout =
+      bind (value_of_constant program placement item.id context item.initial)
+        (layout.encode (placement.of_nans item.id))
+
+  mod _ (IsAt : Static → Range → Type 0)
+      (fits : (item : Static) (span : Range) → IsAt item span → Fits item span)
+      (is_for_thumb : program.declarations.target ≡ thumbv8m_main) where
+    abbrev pub IsInitial : Block → Type 0
+    IsInitial = IsBlock IsAt fits is_for_thumb initial_bytes
+
+    pub starts_with :
+        ArePlacedBy IsAt [] program.statics
+        → ¬ (initial_memory program placement ≡ undefined)
+        → Has IsAt fits is_for_thumb initial_bytes
+            (length program.statics)
+            (initial_memory program placement)
+    starts_with are_placed never =
+        let empty = λ (_ : Static) (_ : Context) (_ : Layout). some λ (_ : ℕ). uninit in
+        let second = add_statics program placement initial_bytes program.statics [] in
+        let next = λ (_ : Memory). second in
+        let first =
+          adds_all IsAt fits is_for_thumb empty program.statics [] are_placed tt
+            λ fails. never (ap (λ (it : Result Memory). it >>= next) fails) in
+        let goes : initial_memory program placement ≡ second =
+          ap (λ (it : Result Memory). it >>= next) first.is_done in
+        let all =
+          adds_all IsAt fits is_for_thumb initial_bytes program.statics [] are_placed tt
+            (still_defined goes never) in
+        record {
+          memory = all.memory;
+          is_done = goes ∙ all.is_done;
+          each = all.each;
+          has_count = omega only all.has_count;
+        }
+
+    pub initial_is_real : (block : Block) → IsInitial block → is_real block ≡ true
+    initial_is_real _ it =
+        let fit = fits it.item it.span it.is_at in
+        rw it.is_block (grind_qf only (fit.is_above, fit.is_below))
+
+    pub all_are_real : (memory : Memory)
+        → Each IsInitial memory
+        → (id : BlockId) → id < length memory
+        → block_is is_real memory id ≡ true
+    all_are_real [] _ _ inside = absurd (omega only inside)
+    all_are_real (block ∷ _) (first, _) zero _ = initial_is_real block first
+    all_are_real (_ ∷ rest) (_, others) (suc id) inside =
+        all_are_real rest others id (omega only inside)
+
+pub position_is_listed : (id : StaticId) (items : List Static) (position : BlockId)
+    → position_of id items ≡ some position
+    → position < length items
+position_is_listed _ [] _ never = absurd (cc only never)
+position_is_listed id (first ∷ rest) position found =
+    by_test (eqb first.id id)
+      (λ here. let same : 0 ≡ position = cc only (rw here at found) in omega only same)
+      λ further.
+        let (later, is_later, same) =
+          bind_found (position_of id rest) (λ it. some (it + 1)) (rw further at found) in
+        let is_next : later + 1 ≡ position = cc only same in
+        omega only (position_is_listed id rest later is_later, is_next)

@@ -1,0 +1,84 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the tool's verdict claims, and what a chip's verdict then says of the HEX file. This fails if `main`
+-- loses a clause.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Guarantee {𝓁 ≥ 1} ⦃this_target : ThisTarget⦄ where
+use ChipThumb.Exceptions.{XState, xchip}
+use ChipThumb.Nvic.{xmodel}
+from Prim.Native.Nat use ℕ
+from Rattle.baremetal_image.contracts {𝓁} use main-guarantee
+from Rattle.baremetal_image.specs {𝓁} use Exits, IsImageOf
+from Rattle.baremetal_image.specs.Streams use OnlyStreams
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of
+from Rattle.encoding.specs.File use read_file
+from Rattle.mir_file.specs use handlers_file, mir_file
+from Rattle.std.specs.Lemmas.Claims use AlwaysOfCalls, EndsOfCalls
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Verified use without_device_faults
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalClaim.Claim use KeepsClaim
+from RattleBaremetalFlashed.H5 use MirDoes, VerifiedOnTheH5
+from RattleBaremetalLoading.Runs use placed
+from RattleGenerated.Logic.Special {𝓁} use Both
+from RattleGenerated.Prelude use Option, Some
+from RattleGuarantees.Guarantee use Claim, apart_from_reports
+from RattleLanguage.Limits use CompilationConfig
+from RattleLinuxInputs.Inputs use Inputs
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, map
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev writes_the_image : Claim {0, 0}
+writes_the_image = apart_from_reports (record {
+  always = AlwaysOfCalls OnlyStreams;
+  ensures = EndsOfCalls OnlyStreams λ status calls. Both (Unit {0}) (Exits status calls);
+  may_panic = true;
+  total = none;
+  detaches = true;
+  limit = none;
+})
+
+its_claim : (inputs : Inputs) → main-guarantee inputs ≡ writes_the_image
+its_claim _ = refl
+
+abbrev or_else : {A : Type 0} → A → Option A → A
+or_else usual it = elim it [ Some value ↦ value | _ ↦ usual ]
+
+-- `mir` and `handlers` are the verdict's files, `verdict` is what it says of the program in them, and `it` is
+-- what the tool's own verdict says of its run. Then the chip does what the MIR may do, and keeps the claim.
+on_the_board {κ μ} :
+    {limits : CompilationConfig} {main : ℕ} {crates : List Crate} {hints : List ℕ}
+    {table : List (ℕ × ℕ)} {good : Revision → Type 0} {claim : Claim {κ, μ}}
+    {mir handlers hex : List ℕ}
+    → read_file mir_file mir ≡ Some ((limits, main), (crates, hints))
+    → read_file handlers_file handlers ≡ Some table
+    → (verdict : VerifiedOnTheH5 limits (map code_of crates) main table good claim)
+      (it : IsImageOf mir handlers hex) (rev : Revision)
+    → good rev
+    → (now : XState rev) (accesses : List DeviceEvent)
+    → RunsTo (xchip rev) (placed it.is_image.segments) it.hook now accesses
+    → let at_hook = eqb ((xchip rev).program_counter now) it.hook in
+      ∥ MirDoes it.limits (map code_of it.crates) it.main it.table rev accesses at_hook ∥₁
+      × KeepsClaim (without_device_faults (of_machine (xmodel rev)) claim) accesses at_hook
+on_the_board {limits} {main} {crates} {hints} {table} {good} {claim} {hex = hex} is_mir is_table
+      verdict it rev is_good now accesses runs =
+    let program : (CompilationConfig × ℕ) × (List Crate × List ℕ) =
+      ((limits, main), (crates, hints)) in
+    let same_program = ap (or_else program) (sym is_mir ∙ it.is_mir) in
+    let same_table = ap (or_else table) (sym is_table ∙ it.is_table) in
+    let its : VerifiedOnTheH5 it.limits (map code_of it.crates) it.main it.table good claim =
+      subst
+        (λ handlers. VerifiedOnTheH5 it.limits (map code_of it.crates) it.main handlers good claim)
+        same_table
+        (subst (λ file. VerifiedOnTheH5 file.0.0 (map code_of file.1.0) file.0.1 table good claim)
+          same_program verdict) in
+    (its.explained it.hook hex it.is_image rev is_good now accesses runs,
+      its.keeps it.hook hex it.is_image rev is_good now accesses runs)

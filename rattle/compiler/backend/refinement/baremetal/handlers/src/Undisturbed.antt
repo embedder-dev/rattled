@@ -1,0 +1,94 @@
+-- `ReachesAnyway` says more than `Reaches`: a handler that never runs clobbers nothing. So what
+-- the refinement proves from `Reaches` holds of code proved this way.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use
+    Clobbers, ReachesAnyway, aborts, arrives, assumes, by_atomic, by_instruction, by_memory,
+    by_routine, by_step, faults, panics
+from RattleBaremetalHandlers.Within use CoreImplementsAnyway
+from RattleBaremetalStack.Within use CoreImplements
+from RattleBaremetalStack.Frames use Frames
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Processor use Cpu, Image, Processor, Setting, plain
+from RattleFunction.Function use CallSite, IsEntry
+use RattleFunction.Simulation as S
+from RattleFunction.Simulation use Reaches, State, Synchronizes, synchronizes
+from std.Bool use Bool, true
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- An instruction that may run with some rights to read may run with more, and does the same.
+abbrev pub Widens : Processor → Type 0
+Widens processor =
+    (image : Image) (fewer more writable : (address : ℕ) → Bool)
+    (cpu : Cpu processor.Registers)
+    → ((address : ℕ) → fewer address ≡ true → more address ≡ true)
+    → processor.MayRun image (plain fewer writable) cpu
+    → processor.MayRun image (plain more writable) cpu
+      × ((after : Cpu processor.Registers)
+          → processor.Step image (plain more writable) cpu after
+          → processor.Step image (plain fewer writable) cpu after)
+
+mod _ (processor : Processor) (setting : Setting) (sp_of : processor.Registers → ℕ)
+    (widens : Widens processor) where
+  undisturbed : (cpu : Cpu processor.Registers)
+      → ((address : ℕ) → cpu.bytes address < 256)
+      → Clobbers processor setting sp_of cpu cpu
+  undisturbed cpu has_bytes =
+      record { same_registers = refl; same_bytes = λ _ _. refl; has_bytes = has_bytes }
+
+  pub reaches : {spare : ℕ} {Goal : State processor → Type 0} {now : State processor}
+      → ReachesAnyway processor setting sp_of spare Goal now
+      → Reaches processor setting Goal now
+  reaches (arrives goal) = S.arrives goal
+  reaches (faults it) = S.faults it
+  reaches (panics _ is_at why) = S.panics is_at why
+  reaches (aborts is_at why) = S.aborts is_at why
+  reaches (assumes next) = S.assumes λ valid. reaches (next valid)
+  reaches (by_instruction {now = now} _ may _ next) = S.assumes λ valid.
+      let same = undisturbed now.cpu valid.0.has_bytes in
+      let wide = widens setting.image _ _ _ now.cpu (λ _ h. grind_qf (h)) (may now.cpu same) in
+      S.by_instruction wide.0 λ after step. S.assumes λ then_valid.
+          reaches (
+            next now.cpu after after same (wide.1 after step)
+              (undisturbed after then_valid.0.has_bytes))
+  reaches (by_step moves next) = S.by_step moves (reaches next)
+  reaches (by_memory is_at choice is_local possible next) =
+      S.by_memory is_at choice is_local possible
+        λ skipped answer memory performed. reaches (next skipped answer memory performed)
+  reaches (by_atomic _ its_access in_sync safe next) =
+      S.by_atomic its_access in_sync
+        (λ before thread memory synced performed.
+          safe before thread memory synced performed before.cpu (after-sync synced))
+        λ before after thread memory left synced performed step again.
+          reaches (
+            next before after thread memory before.cpu left synced performed (after-sync synced)
+              step again)
+    where
+      after-sync : {a b : State processor} → Synchronizes processor setting a b
+          → Clobbers processor setting sp_of b.cpu b.cpu
+      after-sync (synchronizes _ _ _ valid) = undisturbed _ valid.0.has_bytes
+  reaches (by_routine _ is_at routine is_call next) =
+      S.by_routine is_at routine is_call λ answer later returned. reaches (next answer later returned)
+
+  pub implements : (frames : Frames)
+      → ((site : CallSite) (start : State processor)
+          → IsEntry processor setting site start
+          → setting.stack.start ≤ sp_of start.cpu.registers)
+      → CoreImplementsAnyway processor setting sp_of frames
+      → CoreImplements processor setting frames
+  implements frames in_stack core need covers id site start same entry room =
+      let sim = core 0 need covers id site start same entry (omega only room, omega only (in_stack site start entry)) in
+      record {
+        Invariant = sim.Invariant;
+        at_start = sim.at_start;
+        is_kept = λ now holds.
+            reaches_then 0 0
+              (λ next _ _ goal. S.arrives (elim goal [
+                | inl done ↦ inl done
+                | inr (moved, inl again) ↦ inr (moved, inl again)
+                | inr (moved, inr (callee, is_entry, has_room, listed, returns)) ↦
+                    inr (moved, inr (callee, is_entry, omega only has_room.0, listed, returns))
+              ]))
+              (reaches (sim.is_kept now holds)) (omega only) (omega only);
+      }

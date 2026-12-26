@@ -1,0 +1,130 @@
+-- The link, for a program whose handlers run on one core with it. Beside what the program alone
+-- asks for, each handler's contract has to serve its line.
+mod Linked {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌⊢◌
+from RattleContracts.Crate {𝓁} use Crate
+from RattleContracts.Link {𝓁} use
+    AlwaysProved, IsConsistent, Linked, Loads, linked_facts, linked_proof, linked_setting,
+    linked_spare
+from RattleContracts.Program {𝓁} use Platform, has_no_clash, program_of
+from RattleContracts.Proofs.Start {𝓁} use all_wanted
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program, enter
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, CoreSteps, StartsOnCore, Vectors, may_take_in, on_core
+from RattleMachine.Machine use State, halted, running, start, trace_of
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattlePreemption.Adequacy {𝓁} use core_adequacy
+from RattlePreemption.Cores {𝓁} use AllowedIn
+from RattleBaremetal.Interrupts use is_masked
+from RattlePreemption.Masks use IsKept, MasksMayHang
+from RattlePreemption.Resting {𝓁} use Service
+from RattleReordering.Proofs.Trees ⊥ ⊥ use NeverAwaits
+from RattleSep.Conclusion use Guarantee, IsAllowed, IsPermitted
+from RattleSep.Proofs.Adequacy {𝓁} use first_state
+from RattleSep.Proofs.Wanted {𝓁} use Available
+from RattleSep.State.Model {𝓁} use model
+from RattleSpecs.Contract {𝓁} use the_logic
+from std.Bool use false, true
+from std.List use List, []
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub KeepsAt : Guarantee {𝓁} → State → Type 𝓁
+KeepsAt g (running _ world) = IsAllowed g world.trace
+KeepsAt g (halted how events) = IsPermitted g how events × IsAllowed g events
+
+-- The core never takes a line with no handler, whose default handler is undefined. An invariant of
+-- the run gives it, which may use the claim at each core on the way.
+pub record HasNoStray (g : Guarantee {𝓁}) (program : Program) (chip : Chip) (vectors : Vectors)
+    : Type (𝓁 + 1) where
+  pub Reached : Core → Type 𝓁
+  pub begins : (first : State) → trace_of first ≡ [] → Reached (on_core first)
+  pub goes_on : (core next : Core)
+      → CoreStep program chip vectors core next
+      → AllowedIn g core.state
+      → Reached core
+      → Reached next
+  -- The NMI is the one line that masking doesn't hold back.
+  pub unmasked : (core : Core) (threads : List Thread) (w : World) (line : ℕ)
+      → Reached core
+      → core.state ≡ running threads w
+      → may_take_in chip w core line ≡ true
+      → is_masked w.trace ≡ false
+  pub handled : (core : Core) (threads : List Thread) (w : World) (line : ℕ)
+      → Reached core
+      → IsAllowed g w.trace
+      → core.state ≡ running threads w
+      → may_take_in chip w core line ≡ true
+      → ¬ (vectors line ≡ none)
+
+mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guarantee {𝓁})
+    (IsHandler : Invocation → Type 0) where
+  -- In each setting of the link, a service for the handlers, with what `main` leaves for them.
+  pub record AlwaysServed (proofs : AlwaysProved platform crates main g) : Type (𝓁 + 2) where
+    pub in_any_setting :
+        ⦃R : Resources⦄ ⦃S : Setting⦄ (linked : Linked platform crates g)
+        (marks : proofs.mark ≡ S.mark)
+        → (service : Service IsHandler) × ((proofs.in_any_setting linked marks).spare
+            ⊢ service.Shared)
+
+  mod _ (no_clash : has_no_clash platform crates ≡ true) (consistent : IsConsistent g)
+      (proofs : AlwaysProved platform crates main g) (served : AlwaysServed proofs)
+      (hang : MasksMayHang g.outside) (chip : Chip) (vectors : Vectors)
+      (alone : (i : Invocation) → NeverAwaits (enter (program_of platform crates) i))
+      (each_is_one : (line : _) (handler : Invocation)
+        → vectors line ≡ some handler
+        → IsHandler handler)
+      (no_stray : HasNoStray g (program_of platform crates) chip vectors) where
+    abbrev program : Program
+    program = program_of platform crates
+
+    keeps_loaded :
+        ⦃R : Resources⦄ (available : Available all_wanted) (placement : Placement platform.target)
+        (memory : Memory)
+        → initial_memory program placement ≡ done memory
+        → (last : Core) → CoreSteps program chip vectors (on_core (first_state main memory)) last
+        → ∥ (KeepsAt g last.state × no_stray.Reached last × IsKept last) ∥₁
+    keeps_loaded available placement memory loaded =
+        let S =
+          linked_setting platform crates main g no_clash consistent proofs available placement in
+        let facts =
+          linked_facts platform crates main g no_clash consistent proofs available placement in
+        let it = served.in_any_setting ⦃S = S⦄ facts.0 refl in
+        core_adequacy ⦃D = the_declarations ⦃S = S⦄⦄ ⦃M = the_machine ⦃S = S⦄⦄
+          ⦃L = the_logic ⦃S = S⦄⦄ program placement main
+          (linked_proof platform crates main g no_clash consistent proofs available placement)
+          memory loaded it.0
+          (subst (λ (spare : Assertion). spare ⊢ it.0.Shared)
+            (sym
+              (linked_spare platform crates main g no_clash consistent proofs available placement))
+            it.1)
+          (subst (λ (g : Guarantee {𝓁}). MasksMayHang g.outside) facts.0.claims hang) chip vectors
+          alone each_is_one no_stray.Reached (no_stray.begins _ refl) no_stray.goes_on
+          no_stray.unmasked no_stray.handled
+
+    pub keeps_on_core :
+        Loads program
+        → (first last : Core) → StartsOnCore program chip vectors main first
+        → CoreSteps program chip vectors first last
+        → ∥ (KeepsAt g last.state × no_stray.Reached last × IsKept last) ∥₁
+    keeps_on_core loads first last (state, (placement, started), is_first) steps =
+        by_loading (initial_memory program placement) refl started
+      where
+        by_loading : (loaded : Result Memory)
+            → initial_memory program placement ≡ loaded
+            → start main loaded ≡ some state
+            → ∥ (KeepsAt g last.state × no_stray.Reached last × IsKept last) ∥₁
+        by_loading (done memory) e begins =
+            keeps_loaded ⦃R = (model all_wanted).0⦄ (model all_wanted).1 placement memory e last (
+              subst (λ core. CoreSteps program chip vectors core last)
+                (sym is_first ∙ λ i. on_core (some-injective _ _ (sym begins) i)) steps)
+        by_loading undefined e _ = absurd (loads.never_fails placement e)
+        by_loading impossible _ begins = absurd (none-ne-some state begins)

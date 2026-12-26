@@ -1,0 +1,367 @@
+-- The pieces that `device_read` and `device_write` share on the H5 chip: how the routine was called
+-- (`Called`), where it is and what it has kept (`At`), the tests of the size that pick one of three
+-- ways (`test`), and the loads of the frame's words and the branches between them (`by-frame-load`,
+-- `jump`). Each is about a routine whose code is the list `xs` of `N` bytes, laid at the call's
+-- program counter.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use all_below, all_below_of_forall, eqb
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Memory use addresses-all, read-agrees
+from RattleArmv8m.Straight use ip-value, value-small
+from RattleArmv8m.Stack use read-small
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalH5.Code use Like, drop_n, lies-piece, like-flags, like-ip, like-pc, like-r0, take_n
+pub from RattleBaremetalH5.Script use Called
+from RattleBaremetalH5.Script use
+    Lies, Script, by-memory-at, in_frame, in_lent, ip-level, pc-level, straight
+from RattleBaremetalRoutines.Interrupts use exec-load-ip, wrap-small
+from RattleCoreMachine.Machine use count_bytes
+from RattleCoreMachine.Ops use Register, fp, r0, r1, r2, r3, r4, r5, sp
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu
+from RattleThumb.Encode use encode, entry_of
+from RattleThumb.RoundTrip use lies_at
+use RattleThumb.Inst as T
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute, only
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc
+from RattleThumbMachine.Step use all
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+use ChipThumb.Chip.{State}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+-- ## Single steps
+
+pub exec-cmp-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ) → k < 256
+    → execute (T.cmp_imm T.r12 k) (entry_of (T.cmp_imm T.r12 k)).size regs bytes
+      ≡ only (with_flags (with_pc regs (regs.pc + 4))
+           (E.arithmetic (E.add_with_carry (value regs T.r12) (E.inverted k) true))) bytes
+unfolding execute E.expand_imm E.general_or_sp RattleThumb.Encode.reg_number entry_of RattleThumb.Encode.dp_imm_entry
+exec-cmp-ip regs bytes k small = grind (small)
+
+pub exec-beq :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+    → execute (T.b_cond T.eq k) (entry_of (T.b_cond T.eq k)).size regs bytes
+      ≡ only (with_pc regs (cond regs.flags.z (E.branch_target regs.pc k 20) (regs.pc + 4))) bytes
+unfolding execute E.holds entry_of RattleThumb.Encode.branch_entry
+exec-beq regs bytes k = refl
+
+pub exec-b :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+    → execute (T.b k) (entry_of (T.b k)).size regs bytes ≡ only (with_pc regs (E.branch_target regs.pc k 24)) bytes
+unfolding execute
+exec-b regs bytes k = refl
+
+-- `cmp` with a small number sets Z exactly when ip holds it.
+pub cmp-z :
+    (x k : ℕ) → x < 4294967296 → k < 256
+    → (E.arithmetic (E.add_with_carry x (E.inverted k) true)).z ≡ eqb x k
+unfolding E.arithmetic E.add_with_carry E.inverted E.wrap E.bit
+cmp-z x k small little = grind (small, little)
+
+pub near-target : (at k bits : ℕ) → at + 4 + 2 * k < 4294967296 → k < 2 ^ (bits - 1)
+    → E.branch_target at k bits ≡ at + 4 + 2 * k
+unfolding E.branch_target E.wrap
+near-target at k bits room small = grind (room, small)
+
+pub value-with-pc : (regs : Registers) (p : ℕ) (x : T.Reg) → value (with_pc regs p) x ≡ value regs x
+unfolding value with_pc
+value-with-pc regs p x = refl
+
+pub value-with-flags :
+    (regs : Registers) (p : ℕ) (f : Flags) (x : T.Reg) → value (with_flags (with_pc regs p) f) x ≡ value regs x
+unfolding value with_pc with_flags
+value-with-flags regs p f x = refl
+
+pub cond-both : (b : Bool) (x y x' y' : ℕ) → x ≡ x' → y ≡ y' → cond b x y ≡ cond b x' y'
+cond-both b x y x' y' ex ey = rw (ex, ey) refl
+
+pub eqb-same : (z k : ℕ) → eqb z k ≡ true → z ≡ k
+eqb-same z k h = grind (h)
+
+-- ## The call
+
+pub frame-reads :
+    (c : Cpu Registers) (size words : ℕ) → Called c size words → (k : ℕ) → k + 4 ≤ 4 * words
+    → all (in_frame c words) (E.addresses (E.wrap (value c.registers T.sp + k)) 4) ≡ true
+frame-reads c size words called k inside =
+    let a = value c.registers T.sp in
+    rw (wrap-small (a + k) (omega (called.room)))
+      (addresses-all (in_frame c words) (a + k) 4 (omega (called.room))
+         (all_below_of_forall 4 (λ i. in_frame c words (a + k + i)) (λ i lt. grind (inside, lt))))
+
+pub frame-writes :
+    (c : Cpu Registers) (size words : ℕ) → Called c size words → (k : ℕ) → k + 4 ≡ 4 * words
+    → all (in_lent c words) (E.addresses (E.wrap (value c.registers T.sp + k)) 4) ≡ true
+frame-writes c size words called k last =
+    let a = value c.registers T.sp in
+    rw (wrap-small (a + k) (omega (called.room, last)))
+      (addresses-all (in_lent c words) (a + k) 4 (omega (called.room, last))
+         (all_below_of_forall 4 (λ i. in_lent c words (a + k + i)) (λ i lt. grind (last, lt))))
+
+pub link-reads :
+    (c : Cpu Registers) (size words : ℕ) → Called c size words → 1 ≤ words
+    → all_below 4 (λ i. in_frame c words (value c.registers T.sp + i)) ≡ true
+link-reads c size words called one =
+    all_below_of_forall 4 (λ i. in_frame c words (value c.registers T.sp + i)) (λ i lt. grind (one, lt))
+
+-- A word of the frame, read as the core reads it.
+pub frame-word :
+    (c : Cpu Registers) (size words : ℕ) → Called c size words → (bytes : ℕ → ℕ) (k : ℕ) → k + 4 ≤ 4 * words
+    → E.read bytes (E.wrap (value c.registers T.sp + k)) 4 ≡ W.read bytes (value c.registers T.sp + k) 4
+frame-word c size words called bytes k inside =
+    let a = value c.registers T.sp in
+    rw (wrap-small (a + k) (omega (called.room))) (read-agrees bytes (a + k) 4 (omega (called.room)))
+
+-- ## Where the routine is
+
+-- The core is at `pc`, memory is `M`, r0 holds `r`, and the rest of the view, the registers that
+-- the plug-in keeps and PRIMASK are as they were at the call.
+pub record At (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (pc : ℕ) : Type 0 where
+  pub here : c.registers.pc ≡ pc
+  pub memory : c.bytes ≡ M
+  pub like : Like before.registers c.registers
+  pub first : value c.registers T.r0 ≡ r
+
+pub at-ip :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (pc p x : ℕ) → At before M r c pc
+    → At before M r (record { registers = assign (with_pc c.registers p) T.r12 x; bytes = c.bytes }) p
+unfolding value assign with_pc RattleThumb.Encode.reg_number
+at-ip before M r c pc p x now = record {
+    here = refl; memory = now.memory;
+    like = like-ip before.registers c.registers p x now.like;
+    first = grind (now.first) }
+
+pub at-r0 :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (pc p x : ℕ) → At before M r c pc
+    → x < 4294967296
+    → At before M x (record { registers = assign (with_pc c.registers p) T.r0 x; bytes = c.bytes }) p
+unfolding value assign with_pc RattleThumb.Encode.reg_number
+at-r0 before M r c pc p x now small = record {
+    here = refl; memory = now.memory;
+    like = like-r0 before.registers c.registers p x now.like;
+    first = grind (small) }
+
+pub at-pc :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (pc p : ℕ) → At before M r c pc
+    → At before M r (record { registers = with_pc c.registers p; bytes = c.bytes }) p
+unfolding value with_pc
+at-pc before M r c pc p now = record {
+    here = refl; memory = now.memory; like = like-pc before.registers c.registers p now.like; first = now.first }
+
+pub at-flags :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (pc p : ℕ) (f : Flags)
+    → At before M r c pc
+    → At before M r (record { registers = with_flags (with_pc c.registers p) f; bytes = c.bytes }) p
+unfolding value with_pc with_flags
+at-flags before M r c pc p f now = record {
+    here = refl; memory = now.memory;
+    like = like-flags before.registers c.registers p f now.like; first = now.first }
+
+pub at-move :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (p q : ℕ) → At before M r c p → p ≡ q
+    → At before M r c q
+at-move before M r c p q now e = subst (At before M r c) e now
+
+-- The view, sp included, as at the call, once r0 is back.
+pub view-all :
+    (before regs : Registers) → Like before regs → value regs T.r0 ≡ value before T.r0
+    → (x : Register) → value regs (reg x) ≡ value before (reg x)
+unfolding reg
+view-all before regs l first r0 = first
+view-all before regs l first r1 = l.view r1 refl
+view-all before regs l first r2 = l.view r2 refl
+view-all before regs l first r3 = l.view r3 refl
+view-all before regs l first r4 = l.view r4 refl
+view-all before regs l first r5 = l.view r5 refl
+view-all before regs l first fp = l.view fp refl
+view-all before regs l first sp = l.view sp refl
+
+pub at-sp :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (c : Cpu Registers) (pc : ℕ) → At before M r c pc
+    → value c.registers T.sp ≡ value before.registers T.sp
+unfolding reg
+at-sp before M r c pc now = now.like.view sp refl
+
+-- ## On the way
+
+-- Inside the routine's `N` bytes of code from `at`, having made the accesses that `Made` allows.
+abbrev pub Inside : {rev : Revision} (at N : ℕ) (Made : List DeviceEvent → Type 0) → List DeviceEvent → State rev → Type 0
+Inside at N Made made s = (at ≤ s.cpu.registers.pc) × (s.cpu.registers.pc < at + N) × Made made
+
+pub inside :
+    {rev : Revision} (at N : ℕ) (Made : List DeviceEvent → Type 0) (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ)
+    (c : Cpu Registers) (k : ℕ) (made : List DeviceEvent) (s : State rev)
+    → s.cpu ≡ c → At before M r c (at + k) → k < N → Made made → Inside at N Made made s
+inside at N Made before M r c k made s is now lt so_far =
+    let pc : s.cpu.registers.pc ≡ at + k = ap (λ d. d.registers.pc) is ∙ now.here in
+    (rw (pc) (omega), rw (pc) (omega (lt)), so_far)
+
+-- The routine's own code, where it is, and memory there as at the call.
+pub record Code (before : Cpu Registers) (xs : List ℕ) (N : ℕ) (M : ℕ → ℕ) : Type 0 where
+  pub lies : lies_at before.bytes before.registers.pc xs
+  pub kept : (k : ℕ) → k < N → M (before.registers.pc + k) ≡ before.bytes (before.registers.pc + k)
+
+pub count-take : (n : ℕ) (xs : List ℕ) → count_bytes (take_n n xs) ≤ n
+unfolding count_bytes take_n
+count-take zero xs = omega
+count-take (suc n) [] = omega
+count-take (suc n) (x ∷ xs) = let h = count-take n xs in omega (h)
+
+-- An instruction of the code, `k` bytes in.
+pub code-at :
+    (before : Cpu Registers) (xs : List ℕ) (N : ℕ) (M : ℕ → ℕ) → Code before xs N M
+    → (c : Cpu Registers) → c.bytes ≡ M
+    → (k : ℕ) (ys : List ℕ) → k + count_bytes ys ≤ N
+    → take_n (count_bytes ys) (drop_n k xs) ≡ ys
+    → c.registers.pc ≡ before.registers.pc + k
+    → Lies before N c ys
+code-at before xs N M code c mem k ys room cut here =
+    let at = before.registers.pc in
+    let lies = lies-piece before.bytes c.bytes at xs k ys c.registers.pc code.lies
+      (λ j lt.
+        let short = count-take (count_bytes ys) (drop_n k xs) in
+        ap (λ f. f (at + k + j)) mem
+          ∙ subst (λ y. M y ≡ before.bytes y) {x = at + (k + j)} {y = at + k + j} (omega)
+              (code.kept (k + j) (omega (lt, short, room))))
+      cut here in
+    record { lies = lies; low = rw (here) (omega); high = rw (here) (omega (room)) }
+
+-- ## Steps of memory only
+
+-- A branch from `pc` by `k` halfwords that stays below 2^32.
+pub branch-at :
+    (before : Cpu Registers) (M : ℕ → ℕ) (r : ℕ) (d : Cpu Registers) (pc k bits target : ℕ)
+    → At before M r d pc → pc + 4 + 2 * k ≡ target → target < 4294967296 → k < 2 ^ (bits - 1)
+    → E.branch_target d.registers.pc k bits ≡ target
+branch-at before M r d pc k bits target now sum below small =
+    rw (now.here) (near-target pc k bits (rw (sum) below) small) ∙ sum
+
+-- `cmp.w ip, #k` and `beq.w`: on to the branch's target if ip holds `k`, else to the next.
+pub test :
+    {rev : Revision} {did : Bool} {Made : List DeviceEvent → Type 0} {Goal : List DeviceEvent → State rev → Type 0}
+    (before : Cpu Registers) (xs : List ℕ) (N words : ℕ) (M : ℕ → ℕ) (r z : ℕ)
+    → Called before N words → Code before xs N M → Made []
+    → (o k j : ℕ) → k < 256 → j < 524288 → o + 8 + 2 * j < N
+    → straight (T.cmp_imm T.r12 k) ≡ true → straight (T.b_cond T.eq j) ≡ true
+    → take_n (count_bytes (encode (T.cmp_imm T.r12 k))) (drop_n o xs) ≡ encode (T.cmp_imm T.r12 k)
+    → take_n (count_bytes (encode (T.b_cond T.eq j))) (drop_n (o + 4) xs) ≡ encode (T.b_cond T.eq j)
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c → At before M r c (before.registers.pc + o)
+    → value c.registers T.r12 ≡ z
+    → ((t : State rev) (d : Cpu Registers) → t.cpu ≡ d
+        → At before M r d (cond (eqb z k) (before.registers.pc + o + 8 + 2 * j) (before.registers.pc + o + 8))
+        → value d.registers T.r12 ≡ z
+        → Script before N words none (Inside before.registers.pc N Made) Goal did [] t)
+    → Script before N words none (Inside before.registers.pc N Made) Goal did [] s
+unfolding only all with_flags with_pc encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.dp_imm_entry
+    RattleThumb.Encode.branch_entry count_bytes
+test {rev} {did} {Made} {Goal} before xs N words M r z called code quiet o k j small near room ok1 ok2 cut1 cut2 s c is now ip next =
+    let at = before.registers.pc in
+    let R = c.registers in
+    let F = E.arithmetic (E.add_with_carry (value R T.r12) (E.inverted k) true) in
+    let e1 : Effect = record {
+        registers = with_flags (with_pc R (R.pc + 4)) F; bytes = c.bytes; reads = []; writes = [] } in
+    let c1 = after_effect e1 in
+    let at1 : At before M r c1 (at + o + 4) =
+        at-move before M r c1 _ _ (at-flags before M r c (at + o) (R.pc + 4) F now) (ap (λ q. q + 4) now.here) in
+    let ip1 : value c1.registers T.r12 ≡ z = value-with-flags R (R.pc + 4) F T.r12 ∙ ip in
+    let P = cond F.z (E.branch_target c1.registers.pc j 20) (c1.registers.pc + 4) in
+    let e2 : Effect = record { registers = with_pc c1.registers P; bytes = c1.bytes; reads = []; writes = [] } in
+    let c2 = after_effect e2 in
+    let zf : F.z ≡ eqb z k = cmp-z (value R T.r12) k (value-small R T.r12) small ∙ ap (λ q. eqb q k) ip in
+    let goes : P ≡ cond (eqb z k) (at + o + 8 + 2 * j) (at + o + 8) =
+        ap (λ b. cond b (E.branch_target c1.registers.pc j 20) (c1.registers.pc + 4)) zf
+          ∙ cond-both (eqb z k) _ _ _ _
+              (branch-at before M r c1 (at + o + 4) j 20 (at + o + 8 + 2 * j) at1 (omega)
+                 (omega (called.fits, room)) near)
+              (ap (λ q. q + 4) at1.here ∙ omega) in
+    by-memory-at [] s c (T.cmp_imm T.r12 k) e1 is ok1
+      (code-at before xs N M code c now.memory o (encode (T.cmp_imm T.r12 k)) (omega (room)) cut1 now.here)
+      (exec-cmp-ip R c.bytes k small)
+      (at-sp before M r c (at + o) now) (at-sp before M r c1 (at + o + 4) at1) refl refl
+      (inside at N Made before M r c o [] s is now (omega (room)) quiet)
+      (λ t1 h1.
+        by-memory-at [] t1 c1 (T.b_cond T.eq j) e2 h1 ok2
+          (code-at before xs N M code c1 now.memory (o + 4) (encode (T.b_cond T.eq j)) (omega (room)) cut2
+             (at1.here ∙ omega))
+          (exec-beq c1.registers c1.bytes j)
+          (at-sp before M r c1 (at + o + 4) at1)
+          (value-with-pc c1.registers P T.sp ∙ at-sp before M r c1 (at + o + 4) at1) refl refl
+          (inside at N Made before M r c1 (o + 4) [] t1 h1 (at-move before M r c1 _ _ at1 (omega)) (omega (room)) quiet)
+          (λ t2 h2.
+            next t2 c2 h2 (at-move before M r c2 P _ (at-pc before M r c1 (at + o + 4) P at1) goes)
+              (value-with-pc c1.registers P T.r12 ∙ ip1)))
+
+-- `ldr.w ip, [sp, #off]`: a word of the frame into ip.
+pub by-frame-load :
+    {rev : Revision} {did : Bool} {Made : List DeviceEvent → Type 0} {Goal : List DeviceEvent → State rev → Type 0}
+    {made : List DeviceEvent}
+    (before : Cpu Registers) (xs : List ℕ) (N words : ℕ) (M : ℕ → ℕ) (r : ℕ)
+    → Called before N words → Code before xs N M → Made made
+    → (o off : ℕ) → off + 4 ≤ 4 * words → o + 4 ≤ N
+    → straight (T.load T.word T.r12 T.sp off) ≡ true
+    → take_n (count_bytes (encode (T.load T.word T.r12 T.sp off))) (drop_n o xs) ≡ encode (T.load T.word T.r12 T.sp off)
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c → At before M r c (before.registers.pc + o)
+    → ((t : State rev) (d : Cpu Registers) → t.cpu ≡ d → At before M r d (before.registers.pc + o + 4)
+        → value d.registers T.r12 ≡ W.read M (value before.registers T.sp + off) 4
+        → Script before N words none (Inside before.registers.pc N Made) Goal did made t)
+    → Script before N words none (Inside before.registers.pc N Made) Goal did made s
+unfolding all with_pc encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.memory_entry count_bytes
+by-frame-load {rev} {did} {Made} {Goal} {made} before xs N words M r called code so_far o off frame room ok cut s c is now next =
+    let at = before.registers.pc in
+    let a = value before.registers T.sp in
+    let R = c.registers in
+    let spc : value R T.sp ≡ a = at-sp before M r c (at + o) now in
+    let x = E.read c.bytes (E.wrap (value R T.sp + off)) 4 in
+    let word : x ≡ W.read M (a + off) 4 = rw (spc, now.memory) (frame-word before N words called M off frame) in
+    let small : x < 4294967296 = rw (word) (read-small M (a + off)) in
+    let e : Effect = record {
+        registers = assign (with_pc R (R.pc + 4)) T.r12 x; bytes = c.bytes;
+        reads = E.addresses (E.wrap (value R T.sp + off)) 4; writes = [] } in
+    let d = after_effect e in
+    by-memory-at made s c (T.load T.word T.r12 T.sp off) e is ok
+      (code-at before xs N M code c now.memory o (encode (T.load T.word T.r12 T.sp off)) (omega (room)) cut now.here)
+      (exec-load-ip R c.bytes off) spc (ip-level R (R.pc + 4) x ∙ spc)
+      (rw (spc) (frame-reads before N words called off frame)) refl
+      (inside at N Made before M r c o made s is now (omega (room)) so_far)
+      (λ t h.
+        next t d h
+          (at-move before M r d _ _ (at-ip before M r c (at + o) (R.pc + 4) x now) (ap (λ q. q + 4) now.here))
+          (ip-value (with_pc R (R.pc + 4)) x small ∙ word))
+
+-- `b.w`: on to `target`, `j` halfwords on.
+pub jump :
+    {rev : Revision} {did : Bool} {Made : List DeviceEvent → Type 0} {Goal : List DeviceEvent → State rev → Type 0}
+    {made : List DeviceEvent}
+    (before : Cpu Registers) (xs : List ℕ) (N words : ℕ) (M : ℕ → ℕ) (r : ℕ)
+    → Called before N words → Code before xs N M → Made made
+    → (o j target : ℕ) → o + 4 + 2 * j ≡ target → o + 4 ≤ N → target < N → j < 8388608
+    → straight (T.b j) ≡ true
+    → take_n (count_bytes (encode (T.b j))) (drop_n o xs) ≡ encode (T.b j)
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c → At before M r c (before.registers.pc + o)
+    → ((t : State rev) (d : Cpu Registers) → t.cpu ≡ d → At before M r d (before.registers.pc + target)
+        → value d.registers T.r12 ≡ value c.registers T.r12
+        → Script before N words none (Inside before.registers.pc N Made) Goal did made t)
+    → Script before N words none (Inside before.registers.pc N Made) Goal did made s
+unfolding only all encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.branch_entry count_bytes
+jump {rev} {did} {Made} {Goal} {made} before xs N words M r called code so_far o j target sum room inside_ small ok cut s c is now next =
+    let at = before.registers.pc in
+    let goal = E.branch_target c.registers.pc j 24 in
+    let e : Effect = record { registers = with_pc c.registers goal; bytes = c.bytes; reads = []; writes = [] } in
+    let level = at-sp before M r c (at + o) now in
+    let goes : goal ≡ at + target =
+        branch-at before M r c (at + o) j 24 (at + target) now (omega (sum)) (omega (called.fits, inside_)) small in
+    by-memory-at made s c (T.b j) e is ok
+      (code-at before xs N M code c now.memory o (encode (T.b j)) (omega (room)) cut now.here)
+      (exec-b c.registers c.bytes j) level (pc-level c.registers goal ∙ level) refl refl
+      (inside at N Made before M r c o made s is now (omega (room)) so_far)
+      (λ t h.
+        next t (after_effect e) h
+          (at-move before M r (after_effect e) goal _ (at-pc before M r c (at + o) goal now) goes)
+          (value-with-pc c.registers goal T.r12))

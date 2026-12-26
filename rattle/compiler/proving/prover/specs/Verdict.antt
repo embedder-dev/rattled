@@ -13,7 +13,8 @@ from Rattle.codegen.specs.Crate use Crate
 from Rattle.core.specs.Text.Utf8 use encode_all
 from Rattle.prover.specs.Code {𝓁} use Quotes
 from Rattle.quote.specs.Basic use item, quote_bool, quote_list, record_of
-from RattleGenerated.Prelude use ⊤
+from Rattle.resolve.types use collect-options-BuildTarget as BuildTarget
+from RattleGenerated.Prelude use Option, Some, ⊤
 from RattleLanguage.Limits use CompilationConfig
 from RattleLemmas.Quantifiers use All, AllZip
 from RattleLemmas.Text use codes
@@ -27,10 +28,14 @@ from std.Path use refl, ◌≡◌
 abbrev pub quote_limits : CompilationConfig → Term
 quote_limits it = record_of [ ("max_type_depth", number it.max_type_depth) ]
 
+-- The semantics' target that a build is for.
+abbrev pub cite_target : BuildTarget → Term
+cite_target BuildTarget.X64Linux = item "RattleLanguage" "Target" "x86_64"
+cite_target BuildTarget.ThumbV8mMainNone = item "RattleLanguage" "Target" "thumbv8m_main"
+
 -- Contracts and routines take the target as an instance.
-abbrev pub for_the_build : Term → Term
-for_the_build =
-    let_instance (item "RattleGlue" "Linking" "targeting" · item "RattleLanguage" "Target" "x86_64")
+abbrev pub for_the_build : BuildTarget → Term → Term
+for_the_build target = let_instance (item "RattleGlue" "Linking" "targeting" · cite_target target)
 
 -- For a program with so many `asm fn`s.
 abbrev pub claim_of : (routines : ℕ) → Term
@@ -53,15 +58,18 @@ statement_of routines limits code main_crate =
 -- `paths` are the libraries that have the crates' code.
 abbrev pub statement :
     (routines : ℕ) → CompilationConfig → (paths : List Path) (main_crate : Text) → Term
-statement routines limits paths main_crate = for_the_build (
+statement routines limits paths main_crate = for_the_build BuildTarget.X64Linux (
     statement_of routines limits (quote_list (λ path. global path (codes "code")) paths) main_crate)
 
+abbrev pub IsProvedIn : List Definition → (name : Text) (type : Term) → Type 0
+IsProvedIn program name type =
+    (proof : Term) × IsIn (record { name = name; type = type; body = proof }) program
+
 abbrev pub IsStated : List Definition → (type : Term) → Type 0
-IsStated program type =
-    (proof : Term) × IsIn (record { name = codes "theorem"; type = type; body = proof }) program
+IsStated program type = IsProvedIn program (codes "theorem") type
 
 abbrev pub assembles : (has_avx512 : Bool) (routine : Term) (bytes : List ℕ) → Term
-assembles has_avx512 routine bytes = for_the_build (
+assembles has_avx512 routine bytes = for_the_build BuildTarget.X64Linux (
     global [ codes "std", codes "Path" ] (encode_all (codes "◌≡◌"))
     · (item "RattleAssembly" "Encoding" "assemble"
         · quote_bool has_avx512
@@ -101,7 +109,7 @@ pub record HasRoutines (has_avx512 : Bool) (program : List Definition) (assembly
         (record {
           name = codes "routines";
           type = item "RattleSwapping" "Linking" "Routines";
-          body = for_the_build (quote_list cite_routine routines);
+          body = for_the_build BuildTarget.X64Linux (quote_list cite_routine routines);
         })
         program
 
@@ -128,6 +136,67 @@ pub record WasChecked (crates : List Crate) (main : ℕ) (limits : CompilationCo
   pub stated : IsStated program (statement (length assembly) limits paths main_crate)
   pub assembled : 0 < length assembly → HasRoutines uses_avx512 program assembly
   pub is_needed : length assembly ≡ 0 → uses_avx512 ≡ false
+
+-- ---- For a chip
+
+abbrev pub for_the_chip : Term → Term
+for_the_chip = for_the_build BuildTarget.ThumbV8mMainNone
+
+abbrev pub chip_statement_of : CompilationConfig → (code : Term) (main_crate : Text) → Term
+chip_statement_of limits code main_crate =
+    item "RattleBaremetal" "Verified" "IsVerifiedOnEveryChip"
+    · quote_limits limits
+    · code
+    · number (item_id [ main_crate, codes "main" ])
+    · (global [ codes "RattleStatements", codes "Linking", codes "ChipClaim" ] (codes "chip_claim")
+        · global [ codes "Rattle", main_crate, codes "contracts" ] (codes "main-claim"))
+
+abbrev pub chip_statement : CompilationConfig → (paths : List Path) (main_crate : Text) → Term
+chip_statement limits paths main_crate = for_the_chip (
+    chip_statement_of limits (quote_list (λ path. global path (codes "code")) paths) main_crate)
+
+-- An interrupt line with its handler's id.
+abbrev pub quote_handler : ℕ × ℕ → Term
+quote_handler it = pair (number it.0) (number it.1)
+
+-- What the main crate's `proofs/MODULE.antt` says of a program, for the one that was proved.
+abbrev pub joined_statement_of :
+    (file : Text)
+    → CompilationConfig
+    → (code : Term) (main_crate : Text) (handlers : List (ℕ × ℕ)) → Term
+joined_statement_of file limits code main_crate handlers =
+    global [ codes "Rattle", main_crate, codes "crate", codes "proofs", file ] (codes "Statement")
+    · quote_limits limits
+    · code
+    · number (item_id [ main_crate, codes "main" ])
+    · quote_list quote_handler handlers
+
+abbrev pub joined_statement :
+    (file : Text)
+    → CompilationConfig
+    → (paths : List Path) (main_crate : Text) (handlers : List (ℕ × ℕ)) → Term
+joined_statement file limits paths main_crate handlers =
+    for_the_chip (
+      joined_statement_of file limits (quote_list (λ path. global path (codes "code")) paths)
+        main_crate handlers)
+
+-- `chip_theorem` is the module of the program's own proofs that takes its theorem to a chip, if it has one.
+pub record WasCheckedForChips (crates : List Crate) (main : ℕ) (limits : CompilationConfig)
+    (handlers : List (ℕ × ℕ)) (chip_theorem : Option Text) (axioms : List Text) : Type 0 where
+  pub below : Libraries
+  pub program : List Definition
+  pub accepted : Accepted axioms (below ++ [ ([ codes "Program" ], generated program) ])
+  pub direct : All IsDirect below
+  pub paths : List Path
+  pub quoted : AllZip (IsQuotedIn below) paths crates
+  pub main_crate : Text
+  pub is_main : main ≡ item_id [ main_crate, codes "main" ]
+  pub stated : IsStated program (chip_statement limits paths main_crate)
+  pub joined : (file : Text)
+      → chip_theorem ≡ Some file
+      → IsProvedIn program
+          (codes "on_the_chip")
+          (joined_statement file limits paths main_crate handlers)
 
 -- The quote has all of the limits, so this fails if the logic's get another field.
 quote_limits-is_whole :

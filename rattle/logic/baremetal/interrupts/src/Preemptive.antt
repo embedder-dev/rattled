@@ -1,0 +1,93 @@
+-- What it means for a program with interrupt handlers to keep `main`'s contract on a chip (D10).
+-- It is `IsCorrect` with the machine's runs replaced by the core's, and `IsFair` by fairness on
+-- one core and bounded arrival. The compiler half of D10 fixes how `#[interrupt]` functions
+-- become the vector table; until then the statement takes the table as given.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Verified use IsVerifiedBareMetal, chip_calls, without_device_faults
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Assumptions, Claim, MayEndAs, main_call, may_block
+from RattleInterrupts.Core use
+    Chip, Core, CoreSteps, Frame, MayEndOnCore, MayHaveTraceOnCore, StartsOnCore, Vectors
+from RattleInterrupts.Runs use BoundedArrival, CoreRun, IsFairOnCore, TerminatesOnCore
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Outcome, running, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleTrees.Node use ret
+from native.List use get_elem?, length
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- `fn handler()`
+abbrev pub handler_call : FunctionId → Invocation
+handler_call handler = call (record { id = handler; generic_args = [] }) [] (scalar Ty.unit)
+
+abbrev pub handler_calls : (handlers : ℕ → Option FunctionId) → Vectors
+handler_calls handlers line = elim (handlers line) [
+  | some handler ↦ some (handler_call handler)
+  | none ↦ none
+]
+
+pub record MeetsOnCore {program : Program} {chip : Chip} {vectors : Vectors} (it : Assumptions)
+    (run : CoreRun program chip vectors) : Type 0 where
+  pub is_fair : IsFairOnCore run (may_block it)
+  pub arrives : BoundedArrival run
+  -- Only finitely many calls pass `it.finitely_many`.
+  pub since : ℕ
+  pub settles : (time : ℕ)
+      → since ≤ time
+      → count it.finitely_many (calls_of (trace_of (run.state time).state))
+        ≡ count it.finitely_many (calls_of (trace_of (run.state since).state))
+
+pub record IsCorrectOnCore {κ μ} (program : Program) (chip : Chip) (vectors : Vectors)
+    (main : FunctionId) (claim : Claim {κ, μ}) : Type (κ ⊔ μ) where
+  pub starts : (first : Core) × StartsOnCore program chip vectors (main_call main) first
+  pub always : (trace : List Event)
+      → MayHaveTraceOnCore program chip vectors (main_call main) trace
+      → ∥ claim.always (calls_in trace) ∥₁
+  pub ends_well : (outcome : Outcome) (trace : List Event)
+      → MayEndOnCore program chip vectors (main_call main) outcome trace
+      → ∥ MayEndAs claim outcome trace ∥₁
+  pub terminates : (it : Assumptions)
+      → claim.total ≡ some it
+      → TerminatesOnCore program chip vectors (main_call main) (MeetsOnCore it)
+
+-- Each handler returns with interrupts unmasked, as it found them. It is no part of what `main`
+-- claims, but the compiled program returns from a handler as this one does only if it holds.
+abbrev pub ReturnsUnmasked : Program → Chip → Vectors → (main : FunctionId) → Type 0
+ReturnsUnmasked program chip vectors main =
+    (first core : Core) (threads : List Thread) (world : World) (frame : Frame) (rest : List Frame)
+    (value : Value)
+    → StartsOnCore program chip vectors (main_call main) first
+    → CoreSteps program chip vectors first core
+    → core.state ≡ running threads world
+    → core.active ≡ frame ∷ rest
+    → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+    → is_masked world.trace ≡ false
+
+-- A program with handlers on a chip: what `IsVerifiedBareMetal` says of its runs with no handler,
+-- and `main`'s contract on every run of the core. A claim about a handler's own calls is a clause
+-- on the whole trace, which has them in the order the core made them.
+pub record IsVerifiedOnCore {κ μ} (limits : CompilationConfig) (chip : Chip)
+    (crates : List CrateCode) (main : FunctionId) (handlers : ℕ → Option FunctionId)
+    (claim : Claim {κ, μ}) : Type (κ ⊔ μ) where
+  pub bare : IsVerifiedBareMetal limits chip.model crates main claim
+  pub correct :
+      IsCorrectOnCore
+        (link thumbv8m_main limits (chip_calls chip.model) crates)
+        chip
+        (handler_calls handlers)
+        main
+        (without_device_faults chip.model claim)

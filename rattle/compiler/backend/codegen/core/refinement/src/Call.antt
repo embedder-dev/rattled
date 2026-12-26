@@ -1,0 +1,190 @@
+-- The code of a call, a return and the prologue, by the core's convention (`Convention`): the
+-- core's counterpart of baseline's `specs/Internal/Call.antt` and `Prologue.antt`.
+--
+-- A caller lowers `sp` by the room that the arguments and the result take, writes each argument
+-- above `sp` (a scalar as its whole word), and calls. The call pushes the link, so the callee finds its arguments one word above
+-- its `sp`, and the place for the result above them. The return pops the link, so the caller
+-- finds `sp` where it left it, reads the result into the local's home, and frees the room.
+
+from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from RattleCoreMachine.Ops use
+    add, alu_imm, call, call_register, fp, mov, r0, return, sp, sub, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Codegen use
+    Address, Load, LoadScalar, Read, Store, Write, WriteAs, at_home, word_width
+from RattleCoreRefinement.Fragments use Fragment, Given, Is, Never, Nothing, ◌▹◌
+from RattleCoreRefinement.Frame use
+    IsHoused, Plan, Repr, home_size, local_repr, local_ty, parameter_offset, result_home,
+    scalar_repr
+from RattleCoreRefinement.Codegen use IsScalar, operand_repr
+from RattleFunction.Processor use Routine, function, system_call
+from Prim.Native.String use String
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionId, FunctionRef, Local, Operand, Statement, with_storage, ◌⨾◌
+from native.List use length
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The callee is listed (the bare-metal claim's `Frames.calls`). Code that calls through a
+-- pointer has `Pointers`, which says that every function that a pointer may hold is listed.
+abbrev pub CalleeListed : (FunctionId → Bool) → (Pointers : Type 0) → FunctionRef → Type 0
+CalleeListed lists _ (FunctionRef.function id _) = lists id ≡ true
+CalleeListed _ Pointers (FunctionRef.indirect _) = Pointers
+CalleeListed _ _ _ = Unit
+
+mod _ {p : Plugin} where
+  -- Calls a function's code, as its entry for this result type.
+  abbrev pub CallTo : Callee → Concrete → Fragment p
+  CallTo callee result at from to =
+      (address : ℕ)
+      × (at.image.entry (function callee result 0) ≡ some address)
+      × Is (call address) at from to
+
+  -- Calls the code of one of the linker's routines, which comes back as a function does.
+  abbrev pub CallRoutine : Routine → Fragment p
+  CallRoutine routine at from to =
+      (address : ℕ) × (at.image.entry routine ≡ some address) × Is (call address) at from to
+
+  abbrev pub Leave : Fragment p
+  Leave =
+      Is (mov sp fp)
+      ▹ Load (word_width p.word) fp (record { base = sp; offset = 0 })
+      ▹ Is (alu_imm add sp (word_bytes p.word))
+      ▹ Is return
+
+  mod _ (plan : Plan) where
+    abbrev pub argument_room : Operand → ℕ
+    argument_room argument = home_size p.word (operand_repr {p = p} plan argument)
+
+    abbrev pub arguments_room : List Operand → ℕ
+    arguments_room [] = 0
+    arguments_room (argument ∷ rest) = argument_room argument + arguments_room rest
+
+    -- Writes an argument. A scalar goes as its whole word, extended (`Convention.AsWord`).
+    abbrev pub PassAs : Repr → Address → Operand → Fragment p
+    PassAs (scalar_repr _) to argument =
+        LoadScalar plan r0 argument ▹ Store (word_width p.word) to r0
+    PassAs repr to argument = WriteAs plan repr to argument
+
+    -- Writes each argument at its offset above `sp`.
+    abbrev pub PassEach : (offset : ℕ) → List Operand → Fragment p
+    PassEach _ [] = Nothing
+    PassEach offset (argument ∷ rest) =
+        PassAs (operand_repr {p = p} plan argument)
+          (record { base = sp; offset = W.wrap p.word offset }) argument
+        ▹ PassEach (offset + argument_room argument) rest
+
+    -- The local's type, as the callee knows it.
+    abbrev pub WithResult : Local → (Concrete → Fragment p) → Fragment p
+    WithResult local fragment at from to =
+        (result : Concrete)
+        × (plan.shapes.concrete (local_ty plan local) ≡ some result)
+        × fragment result at from to
+
+    abbrev pub Around : Local → List Operand → Fragment p → Fragment p
+    Around local arguments calling =
+        let room = arguments_room arguments + home_size p.word (local_repr plan local) in
+        Given (IsHoused plan local) (
+          Is (alu_imm sub sp room)
+          ▹ PassEach 0 arguments
+          ▹ calling
+          ▹ Read plan local
+              (record { base = sp; offset = W.wrap p.word (arguments_room arguments) })
+          ▹ Is (alu_imm add sp room))
+
+    -- On bare metal every function is specialized, so a direct call names no generics.
+    abbrev pub CallCode : Local → FunctionRef → List Operand → Fragment p
+    CallCode local (FunctionRef.function id []) arguments =
+        WithResult local λ result.
+          Around local arguments (CallTo (record { id = id; generic_args = [] }) result)
+    -- The pointer is the address of the callee's code. It is loaded last, since the arguments pass
+    -- through the same register.
+    CallCode local (FunctionRef.indirect pointer) arguments =
+        Around local arguments (LoadScalar plan r0 pointer ▹ Is (call_register r0))
+    CallCode _ _ _ = Never
+
+    -- A system call is a call of the linker's routine for it, by the same convention. It answers
+    -- with a signed word, so the target is a scalar.
+    abbrev pub SystemCallCode : Local → String → List Operand → Fragment p
+    SystemCallCode local name arguments =
+        Given (IsScalar (local_repr plan local)) (Around local arguments (CallRoutine (system_call name)))
+
+    -- The room that an assignment takes below the frame: a system call's arguments and result,
+    -- and the link that its call pushes, since the routine is no function with a frame of its own.
+    abbrev pub rvalue_room : Local → Mir.Rvalue → ℕ
+    rvalue_room local (Mir.intrinsic (Mir.system_call _) arguments) =
+        arguments_room arguments + home_size p.word (local_repr plan local) + word_bytes p.word
+    rvalue_room _ _ = 0
+
+    abbrev mutual
+      -- The most room for a call's arguments and result that the statement takes below the
+      -- caller's frame.
+      pub statement_room : Statement → ℕ
+      statement_room (Mir.call local _ arguments) =
+          arguments_room arguments + home_size p.word (local_repr plan local)
+      statement_room (Mir.assign local rvalue) = rvalue_room local rvalue
+      statement_room (with_storage _ _ body) = body_room body
+      statement_room (Mir.cond _ on_true on_false) = max (body_room on_true) (body_room on_false)
+      statement_room (Mir.switch _ arms) = arms_room arms
+      statement_room (Mir.block body) = body_room body
+      statement_room (Mir.loop body) = body_room body
+      statement_room _ = 0
+
+      pub body_room : Body → ℕ
+      body_room Mir.skip = 0
+      body_room (first ⨾ rest) = max (statement_room first) (body_room rest)
+
+      pub arms_room : Arms → ℕ
+      arms_room (Mir.arm _ body rest) = max (body_room body) (arms_room rest)
+      arms_room (Mir.otherwise body) = body_room body
+
+    -- Every callee is listed, and each call's room is at most `bound`.
+    abbrev mutual
+      pub CallsListed : (FunctionId → Bool) → (Pointers : Type 0) → (bound : ℕ) → Statement → Type 0
+      CallsListed lists Pointers bound (Mir.call local callee arguments) =
+          CalleeListed lists Pointers callee
+          × (statement_room (Mir.call local callee arguments) ≤ bound)
+      CallsListed lists _ bound (Mir.assign local (Mir.intrinsic (Mir.system_call name) arguments)) =
+          rvalue_room local (Mir.intrinsic (Mir.system_call name) arguments) ≤ bound
+      CallsListed lists Pointers bound (with_storage _ _ body) = BodyListed lists Pointers bound body
+      CallsListed lists Pointers bound (Mir.cond _ on_true on_false) =
+          BodyListed lists Pointers bound on_true × BodyListed lists Pointers bound on_false
+      CallsListed lists Pointers bound (Mir.switch _ arms) = ArmsListed lists Pointers bound arms
+      CallsListed lists Pointers bound (Mir.block body) = BodyListed lists Pointers bound body
+      CallsListed lists Pointers bound (Mir.loop body) = BodyListed lists Pointers bound body
+      CallsListed _ _ _ _ = Unit
+
+      pub BodyListed : (FunctionId → Bool) → (Pointers : Type 0) → (bound : ℕ) → Body → Type 0
+      BodyListed _ _ _ Mir.skip = Unit
+      BodyListed lists Pointers bound (first ⨾ rest) =
+          CallsListed lists Pointers bound first × BodyListed lists Pointers bound rest
+
+      pub ArmsListed : (FunctionId → Bool) → (Pointers : Type 0) → (bound : ℕ) → Arms → Type 0
+      ArmsListed lists Pointers bound (Mir.arm _ body rest) =
+          BodyListed lists Pointers bound body × ArmsListed lists Pointers bound rest
+      ArmsListed lists Pointers bound (Mir.otherwise body) = BodyListed lists Pointers bound body
+
+    -- What the bare-metal claim calls the function's frame: the most bytes that its own code uses
+    -- below the `frame_top` it was entered with. Its arguments, the link, the caller's `fp`, the
+    -- fixed part, and the most room that a call takes for its arguments and result.
+    abbrev pub frame_size : ℕ
+    frame_size =
+        parameter_offset plan (length plan.f.parameters) + 2 * word_bytes p.word
+        + plan.greatest_depth + body_room plan.f.body
+
+    abbrev pub ReturnValue : Operand → Fragment p
+    ReturnValue source = Write plan (at_home p.word (result_home plan)) source ▹ Leave
+
+    -- Saves the caller's `fp` below the link, points `fp` at it, and takes the frame.
+    abbrev pub PrologueCode : Fragment p
+    PrologueCode =
+        Is (alu_imm sub sp (word_bytes p.word))
+        ▹ Store (word_width p.word) (record { base = sp; offset = 0 }) fp
+        ▹ Is (mov fp sp)
+        ▹ Is (alu_imm sub sp plan.greatest_depth)

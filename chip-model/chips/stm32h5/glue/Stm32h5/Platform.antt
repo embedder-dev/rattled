@@ -1,0 +1,78 @@
+-- The STM32H5 that the Lean model defines, as the framework's Platform. tools/lean2antt translates
+-- the model to the library Stm32h5Lean, whose words are Lean's `BitVec 32` and whose trees are
+-- Lean's. Here words and addresses become numbers and the trees become the framework's. It reads
+-- the translator's twins over native arithmetic (`platform-nat`, which `platform-nat_eq` shows is
+-- the model's `platform`), since Lean's own clauses count in unary.
+from Prim.Native.Nat use ℕ
+from std.Bool use false
+use Chip.Base.Word.{Size, byte, half, word}
+use Chip.Config.Profile.{Policy, Profile, always, may, never}
+use Chip.Machine.Device.{Platform}
+use Chip.Machine.Request.{DevReq, DevTree}
+use Chip.Machine.Tree.{Unmodelled, ask, ret, stuck}
+from Stm32h5Lean.Chip.Base.Word use Chip-Size, Size-byte-con, Size-half-con, Size-word-con
+from Stm32h5Lean.Chip.Config.Profile use Policy-always-con, Policy-may-con, Policy-never-con
+from Stm32h5Lean.Chip.Machine.Request use DevReq-any-con, DevReq-choice-con, DevReq-emit-con, dev_sig
+from Stm32h5Lean.Chip.Machine.Tree use
+    Chip-Tree, Tree-ask-con, Tree-ret-con, Tree-stuck-con, Unmodelled-address-con,
+    Unmodelled-feature-con, Unmodelled-instruction-con, Unmodelled-register-con,
+    Unmodelled-unclocked-con, Unmodelled-unpredictable-con
+from Stm32h5Lean.Init.Prelude use BitVec, BitVec-of_nat-nat, BitVec-to_nat, PUnit-unit
+from Stm32h5Lean.Stm32h5.Config use Choice, Choice-coded, Revision, Revision-profile-nat
+from Stm32h5Lean.Stm32h5.Platform.Platform use platform-nat as lean
+from Stm32h5Lean.Stm32h5.Platform.State use Event, Event-coded, Input, Stm32h5-State, reset-nat
+
+abbrev pub State : Type 0
+State = Stm32h5-State
+
+abbrev pub Lean-Tree : Type 0 → Type 0
+Lean-Tree α = Chip-Tree (dev_sig Choice ⦃cC = Choice-coded⦄ Event ⦃cE = Event-coded⦄) α
+
+abbrev pub of_why : Stm32h5Lean.Chip.Machine.Tree.Unmodelled → Unmodelled
+of_why Unmodelled-instruction-con = Unmodelled.instruction
+of_why Unmodelled-address-con = Unmodelled.address
+of_why Unmodelled-register-con = Unmodelled.register
+of_why Unmodelled-feature-con = Unmodelled.feature
+of_why Unmodelled-unclocked-con = Unmodelled.unclocked
+of_why Unmodelled-unpredictable-con = Unmodelled.unpredictable
+
+-- A tree of the Lean model as the framework's, with `f` applied to what it ends with.
+abbrev pub of_tree : {α β : Type 0} → (α → β) → Lean-Tree α → DevTree Choice Event β
+of_tree f (Tree-ret-con a) = ret (f a)
+of_tree f (Tree-stuck-con why) = stuck (of_why why)
+of_tree f (Tree-ask-con (DevReq-any-con bound) k) = ask (DevReq.any bound) (λ n. of_tree f (k n))
+of_tree f (Tree-ask-con (DevReq-choice-con c) k) = ask (DevReq.choice c) (λ b. of_tree f (k b))
+of_tree f (Tree-ask-con (DevReq-emit-con e) k) = ask (DevReq.emit e) (λ _. of_tree f (k PUnit-unit))
+
+abbrev pub of_size : Size → Chip-Size
+of_size byte = Size-byte-con
+of_size half = Size-half-con
+of_size word = Size-word-con
+
+abbrev pub of_policy : Stm32h5Lean.Chip.Config.Profile.Policy → Policy
+of_policy Policy-never-con = never
+of_policy Policy-may-con = may
+of_policy Policy-always-con = always
+
+-- A number as a word: its low 32 bits.
+abbrev pub to_word : ℕ → BitVec 32
+to_word n = BitVec-of_nat-nat 32 n
+
+abbrev pub platform : Platform Choice Event Input State
+platform = record {
+  load = λ s a z. of_tree (λ r. (BitVec-to_nat r.0, r.1)) (lean.load s (to_word a) (of_size z));
+  store = λ s a z v. of_tree (λ d. d) (lean.store s (to_word a) (of_size z) (to_word v));
+  step = λ s. of_tree (λ d. d) (lean.step s);
+  irq = lean.irq;
+  input = λ s x. of_tree (λ d. d) (lean.input s x);
+  device = λ a. lean.device (to_word a);
+  block = λ a. lean.block (to_word a);
+}
+
+-- The profile of each silicon revision.
+abbrev pub profile : Revision → Profile Choice
+profile rev = λ c. of_policy (Revision-profile-nat rev c)
+
+-- The state after a power-on reset, with `image` in flash and `ram` in SRAM, byte by byte.
+abbrev pub power_on : Revision → (image ram : ℕ → ℕ) → State
+power_on rev image ram = reset-nat rev (λ a. BitVec-of_nat-nat 8 (image a)) (λ a. BitVec-of_nat-nat 8 (ram a)) (λ _. false)

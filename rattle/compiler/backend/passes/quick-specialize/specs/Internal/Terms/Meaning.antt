@@ -8,7 +8,7 @@ from Rattle.specializer.types use terms-Kind as Kind
 from RattleIeee.Float use binary32, binary64
 from RattleLanguage.Options use only_if, traverse, ◌>>=◌
 use RattleLanguage.Syntax as Mir
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target, bits32, bits64
 from RattleLanguage.Types use
     Concrete, Declarations, Environment, a_const, add_terms, apply_witness, array_of, as_const,
     concrete_type, from_args, instance_of, instantiate, lookup, maybe_uninit_of, part_of, simd_of,
@@ -113,15 +113,20 @@ abbrev pub counted : (Concrete → ℕ → Concrete) → List Concrete → Optio
 counted make [ first, count ] = as_const count >>= λ n. some (make first n)
 counted _ _ = none
 
-abbrev pub joined : (low : ℕ) → List Concrete → Option Concrete
-joined low [] = some (a_const low)
-joined low (a_const high ∷ _) = only_if (ltb high (2 ^ 32)) (a_const (low + 2 ^ 32 * high))
-joined _ _ = none
+-- A constant's high half is below this, so that a `usize` holds it.
+abbrev pub high_limit : Target → ℕ
+high_limit target = elim target.pointer_size [ bits32 ↦ 1 | bits64 ↦ 2 ^ 32 ]
 
-abbrev pub built : Head → (arguments : List Concrete) → Option Meant
-built head arguments = elim head.kind [
-  | Kind.Scalar ↦ valued (get_elem? scalars head.payload >>= concrete_type x86_64 [])
-  | Kind.Const ↦ valued (joined head.payload arguments)
+abbrev pub joined : Target → (low : ℕ) → List Concrete → Option Concrete
+joined _ low [] = some (a_const low)
+joined target low (a_const high ∷ _) =
+    only_if (ltb high (high_limit target)) (a_const (low + 2 ^ 32 * high))
+joined _ _ _ = none
+
+abbrev pub built : Target → Head → (arguments : List Concrete) → Option Meant
+built target head arguments = elim head.kind [
+  | Kind.Scalar ↦ valued (get_elem? scalars head.payload >>= concrete_type target [])
+  | Kind.Const ↦ valued (joined target head.payload arguments)
   | Kind.MaybeUninit ↦ valued (get_elem? arguments 0 >>= λ inner. some (maybe_uninit_of inner))
   | Kind.Array ↦ valued (counted array_of arguments)
   | Kind.Simd ↦ valued (counted simd_of arguments)
@@ -133,18 +138,19 @@ built head arguments = elim head.kind [
 
 -- What open terms depend on.
 pub record Scope : Type 0 where
+  pub target : Target
   pub parameter : ℕ → Option Concrete
   pub reduce : Head → (arguments : List Concrete) → Option Meant
 
-abbrev pub closed : Scope
-closed = record { parameter = λ _. none; reduce = λ _ _. none }
+abbrev pub closed : Target → Scope
+closed target = record { target = target; parameter = λ _. none; reduce = λ _ _. none }
 
 abbrev pub meant_at : List (Option Meant) → (term : ℕ) → Option Meant
 meant_at meanings term = get_elem? meanings term >>= λ found. found
 
 mod _ (scope : Scope) where
   abbrev pub combined : Head → List Concrete → Option Meant
-  combined head values = cond (is_reduced head.kind) (scope.reduce head values) (built head values)
+  combined head values = cond (is_reduced head.kind) (scope.reduce head values) (built scope.target head values)
 
   abbrev pub meaning_by : (value : ℕ → Option Concrete) → Head → Option Meant
   meaning_by value head = elim head.kind [
@@ -164,9 +170,9 @@ mod _ (scope : Scope) where
   value_in graph term = meant graph term >>= as_value
 
 -- What the parameters stand for, in the environment that is made of this term's arguments.
-abbrev pub bound_by : Graph → (term : ℕ) → Option (List Concrete)
-bound_by graph term =
-    get_elem? graph term >>= λ (head : Head). traverse (value_in closed graph) head.arguments
+abbrev pub bound_by : Target → Graph → (term : ℕ) → Option (List Concrete)
+bound_by target graph term =
+    get_elem? graph term >>= λ (head : Head). traverse (value_in (closed target) graph) head.arguments
 
 mod _ (declarations : Declarations) where
   abbrev pub method_by : Environment → Mir.FunctionId × List Mir.TermIndex → Option Callee
@@ -193,7 +199,11 @@ mod _ (declarations : Declarations) where
 
   -- `depth` is how deeply parts may nest.
   abbrev pub scope_at : (depth : ℕ) (arguments : List Concrete) → Scope
-  scope_at depth arguments = record { parameter = get_elem? arguments; reduce = reduced depth }
+  scope_at depth arguments = record {
+    target = declarations.target;
+    parameter = get_elem? arguments;
+    reduce = reduced depth;
+  }
 
   abbrev pub terms_at : (depth : ℕ) → Mir.Generics → (arguments : List Concrete) → Environment
   terms_at depth generics arguments =
@@ -220,7 +230,7 @@ AreIn graph terms = (term : ℕ) → IsIn term terms → term < length graph
 pub record Gives (scope : Scope) (graph : Graph) (term value : ℕ) : Type 0 where
   pub has_term : term < length graph
   pub has_value : value < length graph
-  pub same : meant scope graph term ≡ meant closed graph value
+  pub same : meant scope graph term ≡ meant (closed scope.target) graph value
 
 pub record Mean (scope : Scope) (graph : Graph) (terms : List ℕ) (meanings : List (Option Meant))
     : Type 0 where
@@ -240,5 +250,5 @@ mod _ (declarations : Declarations) (graph : Graph) where
   abbrev pub Evaluates : (stamp term value : ℕ) → Type 0
   Evaluates stamp term value =
       (arguments : List Concrete)
-      → bound_by graph stamp ≡ some arguments
+      → bound_by declarations.target graph stamp ≡ some arguments
       → Gives (scope_at declarations declarations.limits.max_type_depth arguments) graph term value

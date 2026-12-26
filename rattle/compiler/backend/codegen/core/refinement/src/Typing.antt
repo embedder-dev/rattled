@@ -1,0 +1,249 @@
+-- A value's own type, and the values that have bytes: the core's counterpart of the "A value's own
+-- type" part of baseline's `lemmas/Values.antt` and of `specs/Internal/Value/Typing.antt`. Nothing
+-- here is particular to a target.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.Layout use
+    Layout, composite_layout, if_small, layout_of, layout_within, scalar_layout, shape_by
+from RattleLanguage.Layout.Scalars use maybe_uninit_layout, pointer_layout, restricted
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Layout use both_true
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use Ty, non_null, raw_pointer
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, compare_concrete, instance_of, maybe_uninit_of, same_type,
+    scalar, simd_of
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, any_bytes, bool, eqb_Format, eqb_IntTy, fits, float, int, maybe_nan,
+    ptr,
+    unit
+from RattleIeee.Float use Format, binary32, binary64
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HasLayout : Declarations → Concrete → Type 0
+HasLayout declarations ty = is_some (layout_of declarations ty) ≡ true
+
+-- The value is of its own type.
+abbrev pub IsWellTyped : Declarations → Value → Type 0
+IsWellTyped declarations value =
+    is_some (bind (layout_of declarations (type_of value)) λ layout. layout.encode 0 value) ≡ true
+
+abbrev pub value_size : Declarations → Value → ℕ
+value_size declarations value = type_size declarations (type_of value)
+
+
+pub eq_of_same_type : (a b : Concrete) → same_type a b ≡ true → a ≡ b
+eq_of_same_type a b = by_decision (compare_concrete a b)
+  where
+    by_decision : (decision : Dec (a ≡ b))
+        → (elim decision as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true
+        → a ≡ b
+    by_decision (yes same) _ = same
+    by_decision (no _) agrees = absurd (cc only agrees)
+
+pub eq_of_eqb_Format : (a b : Format) → eqb_Format a b ≡ true → a ≡ b
+eq_of_eqb_Format binary32 binary32 _ = refl
+eq_of_eqb_Format binary64 binary64 _ = refl
+eq_of_eqb_Format _ _ same = absurd (cc only same)
+
+pub cond_found : {A : Type 0} (test : Bool) (option : Option A) {a : A}
+    → cond test option none ≡ some a
+    → (test ≡ true) × (option ≡ some a)
+cond_found true _ found = (refl, found)
+cond_found false _ found = absurd (cc only found)
+
+abbrev IsOwnType : Value → Concrete → Type 0
+IsOwnType value ty =
+    (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+
+mod _ (target : Target) (nans : ℕ) (bytes : Bytes) where
+  type_of_scalar : (ty : Ty) (value : Value)
+      → bind (scalar_layout target ty) (λ layout. layout.encode nans value) ≡ some bytes
+      → IsOwnType value (scalar ty)
+  type_of_scalar Ty.unit unit _ = inl refl
+  type_of_scalar Ty.bool (bool _) _ = inl refl
+  type_of_scalar raw_pointer (ptr _) _ = inl refl
+  type_of_scalar non_null (ptr _) _ = inr (refl, refl)
+  type_of_scalar (Ty.int ty) (int own n) encodes = inl (
+      ap (λ it. scalar (Ty.int it))
+        (eq_of_eqb_IntTy own ty
+          (both_true target _ _ (only_if_found (eqb_IntTy own ty && fits ty n) _ encodes).0).0))
+  type_of_scalar (Ty.float format) (float own _) encodes = inl (
+      ap (λ it. scalar (Ty.float it))
+        (eq_of_eqb_Format own format (cond_found (eqb_Format own format) _ encodes).0))
+  type_of_scalar (Ty.maybe_nan format) (maybe_nan own none) encodes = inl (
+      ap (λ it. scalar (Ty.maybe_nan it))
+        (eq_of_eqb_Format own format (cond_found (eqb_Format own format) _ encodes).0))
+  type_of_scalar (Ty.maybe_nan format) (maybe_nan own (some _)) encodes = inl (
+      ap (λ it. scalar (Ty.maybe_nan it))
+        (eq_of_eqb_Format own format (cond_found (eqb_Format own format) _ encodes).0))
+  type_of_scalar _ _ encodes = absurd (cc only encodes)
+
+  type_of_bytes : (ty : Concrete) (inner : Layout) (value : Value)
+      → (maybe_uninit_layout ty inner).encode nans value ≡ some bytes
+      → type_of value ≡ maybe_uninit_of ty
+  type_of_bytes ty _ (any_bytes own _) encodes =
+      ap maybe_uninit_of (eq_of_same_type own ty (cond_found (same_type own ty) _ encodes).0)
+  type_of_bytes _ _ _ encodes = absurd (cc only encodes)
+
+  type_of_aggregate : (ty : Concrete) (shape : Shape) (value : Value)
+      → (aggregate_layout target ty shape).encode nans value ≡ some bytes
+      → type_of value ≡ ty
+  type_of_aggregate ty _ (aggregate own _ _) encodes =
+      eq_of_same_type own ty (cond_found (same_type own ty) _ encodes).0
+  type_of_aggregate _ _ _ encodes = absurd (cc only encodes)
+
+type_of_composite :
+    (declarations : Declarations) (ty : Concrete) (layout : Layout) (nans : ℕ) (value : Value)
+    (bytes : Bytes)
+    → composite_layout declarations
+        (λ field. layout_within declarations declarations.limits.max_type_depth field)
+        ty
+      ≡ some layout
+    → layout.encode nans value ≡ some bytes
+    → type_of value ≡ ty
+type_of_composite declarations ty _ nans value bytes has_layout encodes =
+    let (shape, _, same) =
+      bind_found
+        (bind
+          (shape_by declarations
+            (λ field. layout_within declarations declarations.limits.max_type_depth field) ty)
+          (if_small declarations))
+        _ has_layout in
+    type_of_aggregate declarations.target nans bytes ty shape value
+      (ap (λ found. bind found λ (it : Layout). it.encode nans value) same ∙ encodes)
+
+unrestricted :
+    (target : Target) (valid : Option (ℕ × ℕ)) (plain : Layout) (nans : ℕ) (value : Value)
+    (bytes : Bytes)
+    → (restricted target valid plain).encode nans value ≡ some bytes
+    → (own : Bytes) × (plain.encode nans value ≡ some own)
+unrestricted _ none _ _ _ bytes encodes = (bytes, encodes)
+unrestricted _ (some (_, _)) plain nans value _ encodes =
+    let (own, gives, _) = bind_found (plain.encode nans value) _ encodes in (own, gives)
+
+mod _ (declarations : Declarations) (layout : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
+    (encodes : layout.encode nans value ≡ some bytes) where
+  pub type_of_encoded : (ty : Concrete)
+      → layout_of declarations ty ≡ some layout
+      → (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+  type_of_encoded (scalar ty) has_layout =
+      type_of_scalar declarations.target nans bytes ty value
+        (ap (λ found. bind found λ (it : Layout). it.encode nans value) has_layout ∙ encodes)
+  type_of_encoded (maybe_uninit_of ty) has_layout =
+      let (inner, _, same) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth ty) _
+          has_layout in
+      inl (
+        type_of_bytes declarations.target nans bytes ty inner value
+          (ap (λ found. bind found λ (it : Layout). it.encode nans value) same ∙ encodes))
+  type_of_encoded (array_of element count) has_layout = inl (
+      type_of_composite declarations (array_of element count) layout nans value bytes has_layout
+        encodes)
+  type_of_encoded (simd_of lane count) has_layout = inl (
+      type_of_composite declarations (simd_of lane count) layout nans value bytes has_layout
+        encodes)
+  type_of_encoded (instance_of id arguments) has_layout =
+      let ty = instance_of id arguments in
+      let composite =
+        composite_layout declarations
+          (λ field. layout_within declarations declarations.limits.max_type_depth field) ty in
+      let (definition, _, is_instance) = bind_found (declarations.types id) _ has_layout in
+      let (narrowed, has_narrowed, is_hidden) =
+        bind_found
+          (bind composite
+            λ plain. some (restricted declarations.target definition.repr.valid plain))
+          _ is_instance in
+      let (plain, is_composite, is_restricted) = bind_found composite _ has_narrowed in
+      let encoded : Option Layout → Option Bytes =
+        λ found. bind found λ (it : Layout). it.encode nans value in
+      let (own, plain_encodes) =
+        unrestricted declarations.target definition.repr.valid plain nans value bytes
+          (ap encoded is_restricted ∙ ap encoded is_hidden ∙ encodes) in
+      inl (type_of_composite declarations ty plain nans value own is_composite plain_encodes)
+  type_of_encoded _ has_layout = absurd (cc only has_layout)
+
+-- A pointer that isn't null is stored as any other is.
+as_raw_pointer : (target : Target) (nans others : ℕ) (bytes : Bytes) (value : Value)
+    → (pointer_layout target 1).encode nans value ≡ some bytes
+    → (pointer_layout target 0).encode others value ≡ (pointer_layout target 1).encode others value
+as_raw_pointer target _ _ _ (ptr pointer) encodes =
+    let is_in_range =
+      (only_if_found (leb 1 pointer.address && ltb pointer.address (address_space target)) _
+        encodes).0 in
+    let same : leb 0 pointer.address && ltb pointer.address (address_space target)
+        ≡ leb 1 pointer.address && ltb pointer.address (address_space target) =
+      grind_qf only is_in_range in
+    ap
+      (λ test. only_if test (
+        number_bytes target.endianness (pointer_layout target 0).size pointer.address
+          pointer.provenance))
+      same
+as_raw_pointer _ _ _ _ _ _ = refl
+
+-- A value's own type has the layout of any type that it has, except for the null pointer's niche.
+pub own_layout :
+    (declarations : Declarations) (ty : Concrete) (layout : Layout) (nans : ℕ) (value : Value)
+    (bytes : Bytes)
+    → layout_of declarations ty ≡ some layout
+    → layout.encode nans value ≡ some bytes
+    → (own : Layout) × (layout_of declarations (type_of value) ≡ some own)
+      × (own.size ≡ layout.size)
+      × ((others : ℕ) → own.encode others value ≡ layout.encode others value)
+      × ((type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null)))
+own_layout declarations ty layout nans value bytes has_layout encodes =
+    elim (type_of_encoded declarations layout nans value bytes encodes ty has_layout) [
+      | inl same ↦
+          (layout, ap (layout_of declarations) same ∙ has_layout, refl, λ _. refl, inl same)
+      | inr (is_raw, is_non_null) ↦
+          let same : pointer_layout declarations.target 1 ≡ layout =
+            cc only (sym (ap (layout_of declarations) is_non_null) ∙ has_layout) in
+          (pointer_layout declarations.target 0, ap (layout_of declarations) is_raw,
+            ap (λ (it : Layout). it.size) same,
+            λ others.
+              as_raw_pointer declarations.target nans others bytes value
+                (ap (λ (it : Layout). it.encode nans value) same ∙ encodes)
+              ∙ ap (λ (it : Layout). it.encode others value) same,
+            inr (is_raw, is_non_null))
+    ]
+
+
+pub by_option : {A Goal : Type 0} (option : Option A)
+    → (option ≡ none → Goal)
+    → ((a : A) → option ≡ some a → Goal)
+    → Goal
+by_option none if_none _ = if_none refl
+by_option (some a) _ if_some = if_some a refl
+
+pub is_well_typed : (context : Context) (value : Value) (ty : Ty)
+    → has_type context value ty ≡ true
+    → IsWellTyped context.declarations value
+is_well_typed context value ty is_typed =
+    by_option (bind (type_layout context ty) λ layout. layout.encode 0 value)
+      (λ has_none. absurd (cc only (sym (ap is_some has_none) ∙ is_typed)))
+      λ bytes has_bytes.
+        let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ has_bytes in
+        let (found, _, is_layout) = bind_found (concrete context ty) _ has_layout in
+        let (own, has_own, _, same, _) =
+          own_layout context.declarations found layout 0 value bytes is_layout encodes in
+        rw has_own (ap is_some (same 0 ∙ encodes))
+
+-- A pointer that a local may hold is inside the address space.
+pub address_is_inside : (context : Context) (pointer : Pointer) (ty : Ty)
+    → has_type context (ptr pointer) ty ≡ true
+    → pointer.address < address_space context.declarations.target
+address_is_inside context pointer ty is_typed =
+    by_test (ltb pointer.address (address_space context.declarations.target))
+      (λ holds. grind_qf only holds)
+      λ fails. absurd (grind_qf only (fails, is_well_typed context (ptr pointer) ty is_typed))

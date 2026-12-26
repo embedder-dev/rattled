@@ -1,0 +1,491 @@
+//! Operands, homes and copies: the core's `Codegen.antt`.
+
+ghost { from Rattle.cm_backend.specs.Emits use Agrees, Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Listing use register_of, width_of };
+ghost { from Rattle.cm_backend.specs.Meaning use IsSmall, home_from, repr_from, scalar_from, word_of };
+ghost { from Rattle.cm_backend.specs.Values use address_from };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { use RattleCoreRefinement.Codegen as spec };
+ghost { from RattleCoreRefinement.Frame use Plan, home, local_repr, repr_of as spec_repr_of };
+ghost { from RattleCoreRefinement.Fragments use Is, When };
+ghost { use RattleCoreMachine.Words as W };
+ghost { use RattleCoreMachine.Ops as Ops };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from native.Bool use leb, ltb };
+ghost { from RattleCoreMachine.Plugin use Plugin };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Logic use ◌↔◌ };
+ghost { from Rattle.limits.specs.TheConstants use MAX_FIXED_VALUE_BYTES };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+use crate::codegen::{word_width, Codegen};
+use crate::frame::{Home, Repr, Scalar, Slot, Word};
+use crate::listing::{Op, Register, Width};
+use crate::refusal::Refusal;
+use limits::MAX_FIXED_VALUE_BYTES;
+use mir::{IntTy, Local, Operand, Ty};
+
+/// A register and an offset from it, as a word.
+#[derive(Clone, Copy, Drop)]
+pub struct Address {
+    pub base: Register,
+    pub offset: u64,
+}
+
+impl Word {
+    /// An offset, as a word.
+    pub(crate) fn wrap(self, offset: u64) -> u64
+        ensures { result ≡ W.wrap (word_of self) offset }
+    {
+        match self {
+            Word::W32 => offset % 4294967296,
+            Word::W64 => offset,
+        }
+    }
+
+    /// The word that takes an offset away.
+    pub(crate) fn negate(self, offset: u64) -> u64
+        ensures { result ≡ W.negate (word_of self) offset }
+    {
+        let wrapped = self.wrap(offset);
+        if wrapped == 0 {
+            return 0;
+        }
+        match self {
+            Word::W32 => 4294967296 - wrapped,
+            Word::W64 => u64::MAX - wrapped + 1,
+        }
+    }
+}
+
+/// Where a home is.
+pub fn at_home(word: Word, home: Home) -> Address
+    ensures { address_from result ≡ spec.at_home (word_of word) (home_from home) }
+{
+    match home {
+        Home::Above(offset) => Address { base: Register::Fp, offset: word.wrap(offset) },
+        Home::Below(offset) => Address { base: Register::Fp, offset: word.negate(offset) },
+    }
+}
+
+impl Scalar {
+    pub(crate) fn bits(self) -> u32
+        ensures { result ≡ spec.scalar_bits (scalar_from self) }
+    {
+        match self {
+            Scalar::Bool => 8,
+            Scalar::Int(IntTy::U8 | IntTy::I8) => 8,
+            Scalar::Int(IntTy::U16 | IntTy::I16) => 16,
+            Scalar::Int(IntTy::U32 | IntTy::I32) => 32,
+            Scalar::Int(IntTy::U64 | IntTy::I64) => 64,
+            Scalar::Int(IntTy::U128 | IntTy::I128) => 128,
+        }
+    }
+
+    fn sign_bit(self) -> u128
+        ensures { result ≡ 2 ^ (spec.scalar_bits (scalar_from self) - 1) }
+    {
+        match self {
+            Scalar::Bool => 128,
+            Scalar::Int(IntTy::U8 | IntTy::I8) => 128,
+            Scalar::Int(IntTy::U16 | IntTy::I16) => 32768,
+            Scalar::Int(IntTy::U32 | IntTy::I32) => 2147483648,
+            Scalar::Int(IntTy::U64 | IntTy::I64) => 9223372036854775808,
+            Scalar::Int(IntTy::U128 | IntTy::I128) => 170141183460469231731687303715884105728,
+        }
+    }
+
+    /// Whether the bits are a value of this scalar.
+    pub(crate) fn fits(self, bits: u128) -> bool
+        ensures { IsTrue result ↔ (bits < 2 ^ spec.scalar_bits (scalar_from self)) }
+    {
+        bits / self.sign_bit() < 2
+    }
+
+    pub(crate) fn has_sign(self) -> bool
+        ensures { result ≡ spec.has_sign (scalar_from self) }
+    {
+        match self {
+            Scalar::Bool => false,
+            Scalar::Int(IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::U64 | IntTy::U128) => false,
+            Scalar::Int(_) => true,
+        }
+    }
+
+    /// How much a load or a store of it moves.
+    pub fn width(self) -> Width
+        ensures { width_of result ≡ spec.scalar_width (scalar_from self) }
+    {
+        match self.bits() {
+            8 => Width::Bits8,
+            16 => Width::Bits16,
+            32 => Width::Bits32,
+            _ => Width::Bits64,
+        }
+    }
+}
+
+impl Address {
+    /// `bytes` further on.
+    pub fn plus(self, word: Word, bytes: u64) -> Address
+        ensures { address_from result ≡ spec.plus (word_of word) (address_from self) bytes }
+    {
+        let sum = (self.offset as u128 + bytes as u128) % word.modulus();
+        Address { base: self.base, offset: sum as u64 }
+    }
+}
+
+impl Width {
+    pub fn bytes(self) -> u64
+        ensures { result ≡ Ops.width_bytes (width_of self) }
+    {
+        match self {
+            Width::Bits8 => 1,
+            Width::Bits16 => 2,
+            Width::Bits32 => 4,
+            Width::Bits64 => 8,
+        }
+    }
+}
+
+impl Word {
+    /// The widest move of at most `left` bytes, but at least one.
+    fn widest<level l>(self, left: u64) -> Width
+    where
+        l >= 1,
+        logic l
+        ensures is { (p : Plugin) → p.word ≡ word_of self → width_of result ≡ spec.widest {p = p} left }
+        ensures fits { (1 ≤ left) → Ops.width_bytes (width_of result) ≤ left }
+        ensures moves { 1 ≤ Ops.width_bytes (width_of result) }
+    {
+        if left < 2 {
+            Width::Bits8
+        } else if left < 4 {
+            Width::Bits16
+        } else if left < 8 {
+            Width::Bits32
+        } else {
+            match self {
+                Word::W32 => Width::Bits32,
+                Word::W64 => Width::Bits64,
+            }
+        }
+    }
+
+    pub(crate) fn bits(self) -> u32
+        ensures { result ≡ Ops.word_bits (word_of self) }
+    {
+        match self {
+            Word::W32 => 32,
+            Word::W64 => 64,
+        }
+    }
+
+    pub(crate) fn modulus(self) -> u128
+        ensures value { result ≡ W.modulus (word_of self) }
+        ensures bounds { (0 < result) × (result ≤ 18446744073709551616) }
+    {
+        match self {
+            Word::W32 => 4294967296,
+            Word::W64 => 18446744073709551616,
+        }
+    }
+
+    /// A constant's bits, extended to a word. Bits that don't fit a word are refused.
+    pub(crate) fn constant(self, kind: Scalar, bits: u128) -> Result<u64, Refusal>
+        ensures {
+            IfOk result λ it. it ≡ W.wrap (word_of self) (spec.extended (word_of self) (scalar_from kind) bits)
+        }
+    {
+        let modulus = self.modulus();
+        if bits >= modulus {
+            return Err(Refusal::IllTyped);
+        }
+        let sign_bit = kind.sign_bit();
+        let negative = self.is_negative(kind, bits);
+        let extended = if negative { (bits + modulus - 2 * sign_bit) % modulus } else { bits };
+        Ok(extended as u64)
+    }
+
+    /// A two-word number's low word, as a constant.
+    pub(crate) fn low_word(self, number: u128) -> u64
+        ensures { result ≡ W.wrap (word_of self) (W.wrap (word_of self) number) }
+    {
+        (number % self.modulus()) as u64
+    }
+
+    /// A two-word number's high word, as a constant.
+    pub(crate) fn high_word(self, number: u128) -> u64
+        ensures {
+            result
+            ≡ W.wrap (word_of self) (W.wrap (word_of self) (number / W.modulus (word_of self)))
+        }
+    {
+        let modulus = self.modulus();
+        (number / modulus % modulus) as u64
+    }
+
+    /// Whether the bits are a negative number that a word extends.
+    fn is_negative(self, kind: Scalar, bits: u128) -> bool
+        ensures {
+            result
+            ≡ (spec.has_sign (scalar_from kind)
+              && ltb (spec.scalar_bits (scalar_from kind)) (Ops.word_bits (word_of self))
+              && leb (2 ^ (spec.scalar_bits (scalar_from kind) - 1)) bits)
+        }
+    {
+        kind.has_sign() && kind.bits() < self.bits() && kind.sign_bit() <= bits
+    }
+}
+
+impl<'a> Codegen<'a> {
+    /// A local's home, and what it holds.
+    pub fn slot(&self, local: Local) -> Result<Slot, Refusal>
+        ensures {
+            IfOk result λ slot. (plan : Plan) → Agrees plan self.now
+              → (home_from slot.home ≡ home plan local)
+                × (repr_from slot.repr ≡ local_repr plan local)
+                × IsSmall slot.repr
+        }
+    {
+        let Some(slot) = self.frame.homes.get(local as usize) else {
+            return Err(Refusal::IllTyped);
+        };
+        Ok(*slot)
+    }
+
+    /// Loads a scalar operand into a register, as a whole word.
+    pub fn load_scalar<level l>(&mut self, to: Register, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.LoadScalar {p = p} plan (register_of to) (operand_of source)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        match source {
+            Operand::Copy(local) => {
+                let slot = self.slot(local)?;
+                let Repr::Scalar(_) = slot.repr else {
+                    return Err(Refusal::IllTyped);
+                };
+                let home = at_home(self.word, slot.home);
+                self.op(Op::Load(word_width(self.word), to, home.base, home.offset));
+            }
+            Operand::Constant(ty, bits) => self.load_constant(to, ty, bits as u128)?,
+            Operand::WideConstant(ty, bits) => self.load_constant(to, ty, bits)?,
+        }
+        Ok(())
+    }
+
+    fn load_constant<level l>(&mut self, to: Register, ty: Ty, bits: u128) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.LoadScalar {p = p} plan (register_of to) (Written.constant (ty_of ty) bits)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let Repr::Scalar(kind) = Repr::of(self.word, ty, self.layouts) else {
+            return Err(Refusal::IllTyped);
+        };
+        let word = self.word.constant(kind, bits)?;
+        self.op(Op::Constant(to, word));
+        Ok(())
+    }
+
+    /// Stores a register to a scalar local's home.
+    pub fn store_scalar<level l>(&mut self, local: Local, from: Register) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. spec.StoreScalar {p = p} plan local (register_of from)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let slot = self.slot(local)?;
+        let Repr::Scalar(_) = slot.repr else {
+            return Err(Refusal::IllTyped);
+        };
+        let home = at_home(self.word, slot.home);
+        self.op(Op::Store(word_width(self.word), home.base, home.offset, from));
+        Ok(())
+    }
+
+    /// Copies `size` bytes through `r0`, the widest moves first.
+    pub fn copy_fixed<level l>(&mut self, to: Address, from: Address, size: u64)
+    where
+        l >= 1,
+        logic l
+        requires { size ≤ MAX_FIXED_VALUE_BYTES }
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. spec.CopyFixed {p = p} (address_from to) (address_from from) size)
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let mut done: u64 = 0;
+        let mut left: u64 = size;
+        while done < size {
+            let width = self.word.widest(size - done);
+            let source = from.plus(self.word, done);
+            let target = to.plus(self.word, done);
+            self.op(Op::Load(width, Register::R0, source.base, source.offset));
+            self.op(Op::Store(width, target.base, target.offset, Register::R0));
+            done += width.bytes();
+            left -= 1;
+        }
+    }
+
+    /// What a constant's type needs.
+    pub(crate) fn constant_repr(&self, ty: Ty) -> Repr
+        ensures {
+            (plan : Plan) → Agrees plan self.now
+            → repr_from result ≡ spec_repr_of plan.word plan.shapes (ty_of ty)
+        }
+    {
+        Repr::of(self.word, ty, self.layouts)
+    }
+
+    /// Extends a narrow signed scalar in `r0` to the word.
+    fn extend<level l>(&mut self, kind: Scalar)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan.
+                When
+                  (spec.has_sign (scalar_from kind)
+                    && ltb (spec.scalar_bits (scalar_from kind)) (Ops.word_bits p.word))
+                  (Is (Ops.extend true (spec.scalar_width (scalar_from kind)) Ops.r0)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        if kind.has_sign() && kind.bits() < self.word.bits() {
+            self.op(Op::Extend(true, kind.width(), Register::R0));
+        }
+    }
+
+    /// A local's home.
+    pub fn home(&self, local: Local) -> Result<(Address, Repr), Refusal>
+        ensures {
+            IfOk result λ it. (plan : Plan) → Agrees plan self.now
+              → (address_from it.0 ≡ spec.at_home plan.word (home plan local))
+                × (repr_from it.1 ≡ local_repr plan local)
+        }
+    {
+        let slot = self.slot(local)?;
+        Ok((at_home(self.word, slot.home), slot.repr))
+    }
+
+    /// Writes an operand's value to memory.
+    pub fn write<level l>(&mut self, to: Address, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.Write {p = p} plan (address_from to) (operand_of source)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        match source {
+            Operand::Copy(local) => {
+                let (home, repr) = self.home(local)?;
+                match repr {
+                    Repr::Unit => {}
+                    Repr::Scalar(kind) => {
+                        let width = word_width(self.word);
+                        self.op(Op::Load(width, Register::R0, home.base, home.offset));
+                        self.op(Op::Store(kind.width(), to.base, to.offset, Register::R0));
+                    }
+                    Repr::Long(_) => self.copy_fixed(to, home, 2 * self.word.bytes()),
+                    Repr::Fixed(size, _) => {
+                        if size > MAX_FIXED_VALUE_BYTES {
+                            return Err(Refusal::LargeType);
+                        }
+                        self.copy_fixed(to, home, size);
+                    }
+                    Repr::Nothing => return Err(Refusal::Unsupported),
+                }
+                Ok(())
+            }
+            Operand::Constant(ty, bits) => self.write_constant(to, ty, bits as u128),
+            Operand::WideConstant(ty, bits) => self.write_constant(to, ty, bits),
+        }
+    }
+
+    fn write_constant<level l>(&mut self, to: Address, ty: Ty, bits: u128) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.Write {p = p} plan (address_from to) (Written.constant (ty_of ty) bits)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        match self.constant_repr(ty) {
+            Repr::Unit => {}
+            Repr::Scalar(kind) => {
+                let word = self.word.constant(kind, bits)?;
+                self.op(Op::Constant(Register::R0, word));
+                self.op(Op::Store(kind.width(), to.base, to.offset, Register::R0));
+            }
+            Repr::Long(_) => {
+                let width = word_width(self.word);
+                let high = to.plus(self.word, self.word.bytes());
+                self.op(Op::Constant(Register::R0, self.word.low_word(bits)));
+                self.op(Op::Store(width, to.base, to.offset, Register::R0));
+                self.op(Op::Constant(Register::R0, self.word.high_word(bits)));
+                self.op(Op::Store(width, high.base, high.offset, Register::R0));
+            }
+            Repr::Fixed(_, _) | Repr::Nothing => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+
+    /// Reads a value of the local's type from memory into its home.
+    pub fn read<level l>(&mut self, local: Local, from: Address) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. spec.Read {p = p} plan local (address_from from)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (home, repr) = self.home(local)?;
+        match repr {
+            Repr::Unit => {}
+            Repr::Scalar(kind) => {
+                self.op(Op::Load(kind.width(), Register::R0, from.base, from.offset));
+                self.extend(kind);
+                let width = word_width(self.word);
+                self.op(Op::Store(width, home.base, home.offset, Register::R0));
+            }
+            Repr::Long(_) => self.copy_fixed(home, from, 2 * self.word.bytes()),
+            Repr::Fixed(size, _) => {
+                if size > MAX_FIXED_VALUE_BYTES {
+                    return Err(Refusal::LargeType);
+                }
+                self.copy_fixed(home, from, size);
+            }
+            Repr::Nothing => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+}

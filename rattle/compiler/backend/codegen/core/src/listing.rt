@@ -1,0 +1,308 @@
+//! The Core Machine's ops, and the listing that the core writes: ops in order, with labels.
+//!
+//! An op names code by a label, a function or a runtime routine, and a static by its id. The plug-in places the listing and
+//! expands each op, so only it learns the addresses that the Core Machine's own ops name.
+
+ghost { from Rattle.cm_backend.specs.Listing use AreAimed, Draft, draft };
+ghost { from native.List use get_elem? as slice_get, length };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::refusal::Refusal;
+use base::ItemId;
+use mir::Ty;
+use std::marker::Model;
+
+/// The Core Machine's registers: six for scratch, the frame's base and the stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Register {
+    R0,
+    R1,
+    R2,
+    R3,
+    R4,
+    R5,
+    Fp,
+    Sp,
+}
+
+/// How much a load or a store moves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Width {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AluOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Mul,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PairOp {
+    AddPair,
+    SubPair,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShiftOp {
+    Shl,
+    Shr,
+    Sar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DivideOp {
+    Udiv,
+    Sdiv,
+    Urem,
+    Srem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CountOp {
+    Clz,
+    Ctz,
+    Popcount,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Condition {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+/// The runtime's routines that the core's code goes to. They don't come back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Routine {
+    Panic,
+    Overflow,
+}
+
+/// The linker's routines for system calls, which the core's code calls and which come back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Service {
+    Report,
+    DeviceRead,
+    DeviceWrite,
+    MaskInterrupts,
+    RestoreInterrupts,
+}
+
+/// Whom a call goes to, for the stack check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Callee {
+    Function(ItemId),
+    /// Any function that a pointer may hold.
+    Pointer,
+}
+
+/// A place in the listing. A jump may name it before it is bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Label {
+    pub(crate) index: usize,
+}
+
+/// The right to bind a label. It can't be copied, and binding uses it up.
+#[derive(Drop)]
+pub struct Unbound {
+    label: Label,
+}
+
+impl Label {
+    /// Which of its listing's labels this is.
+    pub fn index(self) -> usize
+        ensures { result ≡ self.index }
+    {
+        self.index
+    }
+
+    /// The label made after this one.
+    pub(crate) fn after(self) -> Result<Label, Refusal>
+        ensures { IfOk result λ it. it.index ≡ self.index + 1 }
+    {
+        let Some(index) = self.index.checked_add(1) else {
+            return Err(Refusal::Unsupported);
+        };
+        Ok(Label { index })
+    }
+}
+
+impl Unbound {
+    /// The right to bind a label that was made before. Binding still asks that it be open.
+    pub(crate) fn at(label: Label) -> Unbound
+        ensures { result.label ≡ label }
+    {
+        Unbound { label }
+    }
+
+    /// What a jump names.
+    #[inline(always)]
+    pub fn label(&self) -> Label
+        ensures { result ≡ self.now.label }
+    {
+        self.label
+    }
+}
+
+/// One op of the listing. Words and offsets are the Core Machine's words, below zero in two's
+/// complement. Where the Core Machine names a code address, this names a label, a function, a
+/// static or a routine instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Mov(Register, Register),
+    Constant(Register, u64),
+    Address(Register, Register, u64),
+    Load(Width, Register, Register, u64),
+    Store(Width, Register, u64, Register),
+    Extend(bool, Width, Register),
+    Alu(AluOp, Register, Register),
+    AluImm(AluOp, Register, u64),
+    AluPair(PairOp, Register, Register, Register, Register),
+    MultiplyWide(bool, Register, Register, Register),
+    Shift(ShiftOp, Register, Register),
+    ShiftImm(ShiftOp, Register, u64),
+    Divide(DivideOp, Register, Register),
+    Count(CountOp, Register),
+    Set(Condition, Register, Register, Register),
+    Select(Condition, Register, Register, Register, Register),
+    Jump(Label),
+    BranchIf(Condition, Register, Register, Label),
+    JumpRegister(Register),
+    /// Puts a static's address in the register.
+    StaticAddress(Register, ItemId),
+    /// Puts the address that a pointer to this function holds in the register.
+    FunctionAddress(Register, ItemId),
+    /// Calls a function, as its entry for a result of this type.
+    Call(ItemId, Ty),
+    /// Calls the function whose address the register holds.
+    CallRegister(Register),
+    Return,
+    Trap,
+    Hint,
+    /// Goes to the routine.
+    JumpTo(Routine),
+    /// Calls the routine for a system call, which comes back as a function does.
+    CallService(Service),
+}
+
+/// The ops so far, and where each label is bound: before the op with that index.
+#[derive(Drop)]
+pub struct Listing {
+    ops: Vec<Op>,
+    labels: Vec<Option<usize>>,
+    ghost invariant: { AreAimed (draft ops labels) },
+}
+
+impl Model for Listing {
+    ghost Value = { Draft };
+
+    ghost Listing = {
+        λ ops labels. draft ops labels
+    };
+}
+
+impl Listing {
+    ghost { from Rattle.cm_backend.specs.Listing use Appends, IsAimedIn, empty, op_code };
+    ghost {
+      from Rattle.cm_backend.specs.Labels use Closes, IsComplete, IsMade, IsOpen, Opens, Settles
+    };
+    ghost { from RattleCoreRefinement.Fragments use Binds, Nothing };
+
+    pub fn new() -> Listing
+        ensures value { result ≡ empty }
+        ensures complete { IsComplete result }
+    {
+        Listing {
+            ops: Vec::with_capacity(256),
+            labels: Vec::with_capacity(16),
+        }
+    }
+
+    /// Adds an op. A label that it names may be bound later.
+    pub fn emit<level l>(&mut self, op: Op)
+    where
+        l >= 1,
+        logic l
+        requires { IsAimedIn self.old op }
+        ensures appends { Appends self.old self.new (λ _ concrete. op_code concrete op) }
+        ensures labels { Settles self.old self.new }
+    {
+        self.ops.push(op);
+    }
+
+    pub fn new_label<level l>(&mut self) -> Unbound
+    where
+        l >= 1,
+        logic l
+        ensures appends { Appends self.old self.new (λ _ _. Nothing) }
+        ensures labels { Opens self.old self.new result.label.index }
+    {
+        let index = self.labels.len();
+        self.labels.push(None);
+        Unbound {
+            label: Label { index },
+        }
+    }
+
+    /// A new label before the next op, for jumps back to it.
+    pub fn label_here<level l>(&mut self) -> Label
+    where
+        l >= 1,
+        logic l
+        ensures appends { Appends self.old self.new (λ _ _. Binds result.index) }
+        ensures labels { Settles self.old self.new × IsMade self.new result.index }
+    {
+        let index = self.labels.len();
+        self.labels.push(Some(self.ops.len()));
+        Label { index }
+    }
+
+    /// Binds a label before the next op. Later jumps can still name it.
+    pub fn bind<level l>(&mut self, unbound: Unbound)
+    where
+        l >= 1,
+        logic l
+        requires { IsOpen self.old unbound.label.index }
+        ensures appends { Appends self.old self.new (λ _ _. Binds unbound.label.index) }
+        ensures labels { Closes self.old self.new unbound.label.index }
+    {
+        let at = self.ops.len();
+        self.labels[unbound.label.index] = Some(at);
+    }
+
+    /// The ops, for the plug-in to expand.
+    pub fn ops(&self) -> &[Op]
+        ensures { result.now ≡ self.now.items }
+    {
+        &self.ops
+    }
+
+    /// The label that `new_label` makes next.
+    pub fn next_label(&self) -> Label
+        ensures { result.index ≡ length self.now.labels }
+    {
+        Label { index: self.labels.len() }
+    }
+
+    /// Where each label is bound.
+    pub fn labels(&self) -> &[Option<usize>]
+        ensures { result.now ≡ self.now.labels }
+    {
+        &self.labels
+    }
+}

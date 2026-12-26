@@ -1,0 +1,241 @@
+-- MIR's machine (with instances) beside the simulation's state, on bare metal: one thread, whose
+-- thread and memory are the simulation's, and the moves that MIR makes in the simulation as steps
+-- of the machine.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from native.Bool use ltb
+from RattleBaremetalChip.Alone use plain-alone
+from RattleBaremetalChip.Atomics use AtomicRequest, atomic-request
+from RattleFunction.Operations use IsAtomic, at_builtin, perform_atomic, perform_local_on, resumed
+from RattleFunction.Processor use Processor, Setting, program_in
+from RattleFunction.Simulation use State, after_step
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Platform use device_view, in_one_register, is_word_or_less, reply_allowed, write_row
+from RattleBaremetal.Verified use chip_calls
+from RattleBaremetalChip.Devices use
+    after_read, after_write, asked_read, asked_write, read-asks, read-replies, read_call, write-asks,
+    write-replies, write_call, write_exchange
+from RattleDenotation.Operations use await_reply, system_call
+from RattleInstances.Machine use
+    Step, Steps, calls_platform, first_step, moves, no_steps, performs, schedules, violates
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Value use fits, int
+from RattleMachine.Machine use is_asleep
+from RattleInstances.Thread use ThreadStep
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Target use Target, little_endian, signed_word
+from RattleDenotation.Operations use on_memory, on_world, plain
+from RattleMachine.Machine use faulted, halted, running
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, refusals
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
+from RattleMemory.Result use Result, done, undefined
+from RattleOneThread.Proofs.Simple use IsAlone
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], append-nil, ◌∷◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- With no other thread, nothing is skipped.
+pub local-alone :
+    (target : Target) (memory : Memory) (o : MemoryOp) (choice : MemoryChoice o)
+    → perform_local_on target memory o choice 0 ≡ perform_memory target o choice memory
+local-alone target memory (load p size align) choice = refl
+local-alone target memory (store p size align bytes) choice = refl
+local-alone target memory (allocate_stack size align) choice =
+    ap (perform_memory target (allocate_stack size align) choice) (append-nil memory)
+local-alone target memory (free_stack p size) choice = refl
+local-alone target memory (free_thread_local p size) choice = refl
+local-alone target memory (map_pages size) choice = refl
+local-alone target memory (unmap_pages p size) choice = refl
+local-alone target memory (expose p) choice = refl
+local-alone target memory (find_exposed address) choice = refl
+local-alone target memory (find_static item) choice = refl
+
+mod _ {processor : Processor} (setting : Setting) where
+  pub record Mirrors (now : State processor) (world : World) : Type 0 where
+    pub same_memory : world.memory ≡ now.memory
+    pub alone : IsAlone world
+    pub no_sleepers : world.sleepers ≡ []
+
+  -- MIR chooses, reserves, calls or returns.
+  pub mirror-step :
+      (now : State processor) (world : World) (thread : Thread)
+      → Mirrors now world
+      → ThreadStep (program_in setting) now.thread thread
+      → Step (program_in setting) (running [ now.thread ] world) (running [ thread ] world)
+        × Mirrors (after_step processor setting now thread now.memory) world
+  mirror-step now world thread mirrors move =
+      (schedules [ now.thread ] world 0 now.thread refl (rw (mirrors.no_sleepers) refl) (moves move),
+       record { same_memory = mirrors.same_memory; alone = mirrors.alone; no_sleepers = mirrors.no_sleepers })
+
+  -- MIR makes a plain access: the machine makes it too, or faults where it is undefined.
+  pub mirror-memory :
+      (now : State processor) (world : World) (o : MemoryOp) (next : MemoryAnswer o → Computation)
+      (callers : List Caller) (choice : MemoryChoice o)
+      → Mirrors now world
+      → (program_in setting).declarations.target ≡ processor.target
+      → now.thread ≡ at_builtin (on_memory o) next callers
+      → (result : Result (MemoryAnswer o × Memory))
+      → perform_local_on processor.target now.memory o choice 0 ≡ result
+      → ((answer : MemoryAnswer o) (memory : Memory) → result ≡ done (answer, memory)
+          → (after : World)
+            × Step (program_in setting) (running [ now.thread ] world)
+                (running [ resumed (next answer) callers ] after)
+            × ((later : State processor) → later.memory ≡ memory → Mirrors later after)
+            × (after.trace ≡ refusals o answer world.trace))
+        × (result ≡ undefined
+          → Step (program_in setting) (running [ now.thread ] world) (halted faulted world.trace))
+  mirror-memory now world o next callers choice mirrors on_target is_at result performed =
+      let same : perform_memory (program_in setting).declarations.target o choice world.memory ≡ result =
+          rw (on_target, mirrors.same_memory) (sym (local-alone processor.target now.memory o choice) ∙ performed) in
+      (λ answer memory done_is.
+         let made = plain-alone (program_in setting).declarations.target o choice world answer memory
+             mirrors.alone (same ∙ done_is) in
+         (made.0,
+          rw (is_at) (schedules [ at_builtin (on_memory o) next callers ] world 0 _ refl
+            (rw (mirrors.no_sleepers) refl)
+            (performs (plain o) next callers choice answer made.0 made.1)),
+          λ later same_memory. record {
+            same_memory = made.2.memory_is ∙ sym same_memory;
+            alone = made.2.alone;
+            no_sleepers = made.2.sleepers_are ∙ mirrors.no_sleepers },
+          made.2.trace_is),
+       λ undefined_is.
+         rw (is_at) (schedules [ at_builtin (on_memory o) next callers ] world 0 _ refl
+           (rw (mirrors.no_sleepers) refl)
+           (violates (plain o) next callers choice
+             (rw (same ∙ undefined_is) refl))))
+
+  -- MIR makes an atomic operation or a fence: the machine makes it too, or faults where it is
+  -- undefined.
+  pub mirror-atomic :
+      (now : State processor) (world : World) {access : _}
+      → Mirrors now world
+      → (program_in setting).declarations.target.endianness ≡ little_endian
+      → IsAtomic setting now.memory now.thread access
+      → ((later : Thread) (memory : Memory)
+          → perform_atomic now.thread now.memory ≡ done (later, memory)
+          → (after : World)
+            × Step (program_in setting) (running [ now.thread ] world) (running [ later ] after)
+            × ((then : State processor) → then.memory ≡ memory → Mirrors then after)
+            × (after.trace ≡ world.trace))
+        × (perform_atomic now.thread now.memory ≡ undefined
+          → Step (program_in setting) (running [ now.thread ] world) (halted faulted world.trace))
+  mirror-atomic now world {access} mirrors is_little atomic_at =
+      let same = mirrors.same_memory in
+      let it : AtomicRequest (program_in setting).declarations.target world now.thread =
+          atomic-request _ is_little setting world now.thread mirrors.alone
+            (subst⁻¹ (λ memory. IsAtomic setting memory now.thread access) same atomic_at) in
+      let there : (result : _) → perform_atomic now.thread now.memory ≡ result
+          → perform_atomic now.thread world.memory ≡ result =
+          λ result performed. ap (perform_atomic now.thread) same ∙ performed in
+      let awake : is_asleep world 0 ≡ false = rw (mirrors.no_sleepers) refl in
+      (λ later memory performed.
+         let (answer, after, went, later_is, left) = it.makes later memory (there _ performed) in
+         (after,
+          subst⁻¹ (λ t. Step (program_in setting) (running [ t ] world) (running [ later ] after)) it.is_at
+            (subst⁻¹
+              (λ t. Step (program_in setting) (running [ at_builtin (on_world it.request) it.next it.callers ] world)
+                (running [ t ] after))
+              later_is
+              (schedules [ at_builtin (on_world it.request) it.next it.callers ] world 0 _ refl awake
+                (performs it.request it.next it.callers it.choice answer after went))),
+          λ then then_memory. record {
+            same_memory = left.memory_is ∙ sym then_memory;
+            alone = left.alone;
+            no_sleepers = left.sleepers_are ∙ mirrors.no_sleepers },
+          left.trace_is),
+       λ performed.
+         subst⁻¹ (λ t. Step (program_in setting) (running [ t ] world) (halted faulted world.trace)) it.is_at
+           (schedules [ at_builtin (on_world it.request) it.next it.callers ] world 0 _ refl awake
+             (violates it.request it.next it.callers it.choice
+               (it.is_undefined (there _ performed)))))
+
+  -- `device_read`: the request, then the reply that the chip's device gave.
+  pub mirror-read :
+      (model : DeviceModel) (now : State processor) (world : World) (A z : ℕ) (ty ty' : IntTy)
+      (next : ℤ → Computation) (callers : List Caller) (junk : ℕ → ℕ) (result : ℤ)
+      → Mirrors now world
+      → (program_in setting).system_calls "device_read" ≡ chip_calls model "device_read"
+      → now.thread ≡ at_builtin (system_call "device_read" [ int ty (pos A), int ty' (pos z) ]) next callers
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → is_word_or_less z ≡ true
+      → fits (signed_word (program_in setting).declarations.target) result
+          && reply_allowed model
+               (device_view (asked_read model (program_in setting).declarations.target world A z).trace)
+               [ A, z ] result
+        ≡ true
+      → Steps (program_in setting) (running [ now.thread ] world)
+          (running [ resumed (next result) callers ]
+            (after_read model (program_in setting).declarations.target world A z result))
+        × ((later : State processor) → later.memory ≡ now.memory
+            → Mirrors later (after_read model (program_in setting).declarations.target world A z result))
+  mirror-read model now world A z ty ty' next callers junk result mirrors calls is_at held held' w ok =
+      let t = (program_in setting).declarations.target in
+      let asks = read-asks model t world A z ty ty' junk held held' w in
+      let replies = read-replies model t world A z result ok in
+      let awake : is_asleep world 0 ≡ false = rw (mirrors.no_sleepers) refl in
+      (rw (is_at)
+         (first_step
+           (schedules [ at_builtin (system_call "device_read" [ int ty (pos A), int ty' (pos z) ]) next callers ]
+              world 0 _ refl awake
+              (calls_platform "device_read" [ int ty (pos A), int ty' (pos z) ] next callers junk
+                 (read_call model t world A z) (asked_read model t world A z)
+                 (rw (calls) asks)))
+           (first_step
+             (schedules _ (asked_read model t world A z) 0 _ refl (rw (mirrors.no_sleepers) refl)
+               (performs (await_reply (read_call model t world A z)) next callers ([], result) result
+                  (after_read model t world A z result) replies))
+             (no_steps _))),
+       λ later same_memory. record {
+         same_memory = mirrors.same_memory ∙ sym same_memory;
+         alone = mirrors.alone;
+         no_sleepers = mirrors.no_sleepers })
+
+  -- `device_write`: the request, then its reply.
+  pub mirror-write :
+      (model : DeviceModel) (now : State processor) (world : World) (A z V : ℕ) (ty ty' ty'' : IntTy)
+      (next : ℤ → Computation) (callers : List Caller) (junk : ℕ → ℕ) (result : ℤ)
+      → Mirrors now world
+      → (program_in setting).system_calls "device_write" ≡ chip_calls model "device_write"
+      → now.thread ≡ at_builtin (system_call "device_write" [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]) next callers
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → in_one_register ty'' ≡ true
+      → (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+      → fits (signed_word (program_in setting).declarations.target) result
+          && (write_row model).allows
+               (asked_write model (program_in setting).declarations.target world A z V).trace
+               (write_exchange model (program_in setting).declarations.target world A z V result)
+        ≡ true
+      → Steps (program_in setting) (running [ now.thread ] world)
+          (running [ resumed (next result) callers ]
+            (after_write model (program_in setting).declarations.target world A z V result))
+        × ((later : State processor) → later.memory ≡ now.memory
+            → Mirrors later (after_write model (program_in setting).declarations.target world A z V result))
+  mirror-write model now world A z V ty ty' ty'' next callers junk result mirrors calls is_at held held'
+        held'' w ok =
+      let t = (program_in setting).declarations.target in
+      let asks = write-asks model t world A z V ty ty' ty'' junk held held' held'' w in
+      let replies = write-replies model t world A z V result ok in
+      let awake : is_asleep world 0 ≡ false = rw (mirrors.no_sleepers) refl in
+      (rw (is_at)
+         (first_step
+           (schedules [ at_builtin (system_call "device_write" [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]) next callers ]
+              world 0 _ refl awake
+              (calls_platform "device_write" [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ] next callers junk
+                 (write_call model t world A z V) (asked_write model t world A z V)
+                 (rw (calls) asks)))
+           (first_step
+             (schedules _ (asked_write model t world A z V) 0 _ refl (rw (mirrors.no_sleepers) refl)
+               (performs (await_reply (write_call model t world A z V)) next callers ([], result) result
+                  (after_write model t world A z V result) replies))
+             (no_steps _))),
+       λ later same_memory. record {
+         same_memory = mirrors.same_memory ∙ sym same_memory;
+         alone = mirrors.alone;
+         no_sleepers = mirrors.no_sleepers })

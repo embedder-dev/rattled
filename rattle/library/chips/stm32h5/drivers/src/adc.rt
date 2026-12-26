@@ -1,0 +1,130 @@
+//! Single conversions on ADC1, once it is enabled and calibrated. `base` is `stm32h5_registers::adc::ADC1`.
+
+use stm32h5_registers::adc;
+use stm32h5_access::adc as access;
+
+use crate::poll;
+
+/// Starts a conversion of the sequence: a read of CR, then a write with ADSTART set and the other bits kept.
+#[partial]
+pub fn start(base: u32)
+    requires { base + 8 < 2 ^ 32 }
+    ensures io {
+        (cr : ℕ) × specs.Does io.old io.new [
+            specs.device_read (base + 8) 4 cr,
+            specs.device_write (base + 8) 4 (specs.with_field cr 2 1 1),
+        ]
+    }
+{
+    let cr = access::read_cr(base);
+    access::write_cr(base, adc::with_cr_adstart(cr, true));
+}
+
+/// Whether a conversion has ended: one read of ISR.
+#[partial]
+pub fn done(base: u32) -> bool
+    ensures io {
+        (isr : ℕ) × specs.Does io.old io.new [ specs.device_read base 4 isr ] × (result ≡ eqb (isr / 2 ^ 2 % 2) 1)
+    }
+{
+    adc::isr_eoc(access::read_isr(base))
+}
+
+/// Takes the result: one read of DR, which also clears EOC.
+#[partial]
+pub fn take(base: u32) -> u32
+    requires { base + 64 < 2 ^ 32 }
+    ensures io {
+        (dr : ℕ) × specs.Does io.old io.new [ specs.device_read (base + 64) 4 dr ] × (result ≡ dr / 2 ^ 0 % 2 ^ 16)
+    }
+{
+    adc::dr_rdata(access::read_dr(base))
+}
+
+/// Wakes ADC1 from deep power-down and turns on its voltage regulator: CR with DEEPPWD cleared, then CR with
+/// ADVREGEN set, each a read and a write. RM0481 asks for tADCVREG_STUP (10 µs) after this before calibrating;
+/// the model is untimed, so that wait is the caller's.
+#[partial]
+pub fn power_up(base: u32)
+    requires { base + 8 < 2 ^ 32 }
+    ensures io {
+        (cr : ℕ) × (woken : ℕ) × specs.Does io.old io.new (
+            [ specs.device_read (base + 8) 4 cr, specs.device_write (base + 8) 4 (specs.with_field cr 29 1 0) ]
+            ++ [ specs.device_read (base + 8) 4 woken, specs.device_write (base + 8) 4 (specs.with_field woken 28 1 1) ])
+    }
+{
+    update_cr(base, 29, 0);
+    update_cr(base, 28, 1);
+}
+
+/// Calibrates ADC1 for single-ended inputs: CR with ADCAL set, then reads of CR until the ADC clears ADCAL.
+#[partial]
+pub fn calibrate(base: u32)
+    requires { base + 8 < 2 ^ 32 }
+    ensures io {
+        (cr : ℕ) × (busy : List ℕ) × (done : ℕ) × specs.Does io.old io.new (
+            [ specs.device_read (base + 8) 4 cr, specs.device_write (base + 8) 4 (specs.with_field cr 31 1 1) ]
+            ++ (specs.polls (base + 8) busy ++ [ specs.device_read (base + 8) 4 done ]))
+        × specs.AllBit 31 1 busy × (done / 2 ^ 31 % 2 ≡ 0)
+    }
+{
+    update_cr(base, 31, 1);
+    poll::until(base + 8, 31, false);
+}
+
+/// Turns ADC1 on: clears ADRDY, sets ADEN, then reads ISR until the ADC sets ADRDY.
+#[partial]
+pub fn turn_on(base: u32)
+    requires { base + 8 < 2 ^ 32 }
+    ensures io {
+        (cr : ℕ) × (busy : List ℕ) × (ready : ℕ) × specs.Does io.old io.new (
+            ([ specs.device_write base 4 1 ]
+            ++ [ specs.device_read (base + 8) 4 cr, specs.device_write (base + 8) 4 (specs.with_field cr 0 1 1) ])
+            ++ (specs.polls base busy ++ [ specs.device_read base 4 ready ]))
+        × specs.AllBit 0 0 busy × (ready / 2 ^ 0 % 2 ≡ 1)
+    }
+{
+    access::write_isr(base, adc::isr_adrdy_of());
+    update_cr(base, 0, 1);
+    poll::until(base, 0, true);
+}
+
+/// Converts the sequence once and gives the result: `start`, reads of ISR until EOC, then `take`.
+#[partial]
+pub fn convert(base: u32) -> u32
+    requires { base + 64 < 2 ^ 32 }
+    ensures io {
+        (cr : ℕ) × (busy : List ℕ) × (ended : ℕ) × (dr : ℕ) × specs.Does io.old io.new (
+            ([ specs.device_read (base + 8) 4 cr, specs.device_write (base + 8) 4 (specs.with_field cr 2 1 1) ]
+            ++ (specs.polls base busy ++ [ specs.device_read base 4 ended ]))
+            ++ [ specs.device_read (base + 64) 4 dr ])
+        × specs.AllBit 2 0 busy × (ended / 2 ^ 2 % 2 ≡ 1) × (result ≡ dr / 2 ^ 0 % 2 ^ 16)
+    }
+{
+    start(base);
+    poll::until(base, 2, true);
+    take(base)
+}
+
+/// CR with the bit at `lsb` set to `x` and the others kept: a read and a write.
+#[partial]
+fn update_cr(base: u32, lsb: u32, x: u32)
+    requires { base + 8 < 2 ^ 32 × lsb < 32 × x < 2 }
+    ensures io {
+        (cr : ℕ) × specs.Does io.old io.new
+            [ specs.device_read (base + 8) 4 cr, specs.device_write (base + 8) 4 (specs.with_field cr lsb 1 x) ]
+    }
+{
+    let cr = access::read_cr(base);
+    access::write_cr(base, hal::bits::with_field(cr, lsb, 1, x));
+}
+
+/// Makes channel `ch` the whole regular sequence: one write of SQR1 with L 0 (one conversion) and SQ1 `ch`
+/// (bits 6 to 10). PA0 is channel 0. No conversion may be running.
+#[partial]
+pub fn select_channel(base: u32, ch: u32)
+    requires { base + 48 < 2 ^ 32 × ch < 20 }
+    ensures io { specs.Does io.old io.new [ specs.device_write (base + 48) 4 (ch * 64) ] }
+{
+    access::write_sqr1(base, ch * 64);
+}

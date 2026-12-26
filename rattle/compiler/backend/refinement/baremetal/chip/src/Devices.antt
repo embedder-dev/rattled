@@ -1,0 +1,110 @@
+-- The device rows in MIR's machine, with one thread: a read or a write is a request and then its
+-- reply, and the trace's device accesses grow by the one access.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleBaremetal.Device use DeviceModel, device_read, device_write
+from RattleBaremetal.Platform use
+    device_view, in_one_register, is_word_or_less, read_row, reply_allowed, write_row
+from RattleBaremetal.Verified use chip_calls
+pub from RattleBaremetalH5.Convention use device_view-append
+from RattleDenotation.Platform use Exchange, OpenCall, SystemRequest, replied, requested
+from RattleDenotation.Operations use await_reply
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use IntTy, i32
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use fits, int, to_bits
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Result use done
+from native.Bool use ltb
+from std.Bool use true, ◌&&◌
+from std.List use [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## `device_read`
+
+mod _ (model : DeviceModel) (target : Target) (world : World) (A z : ℕ) where
+  abbrev pub read_request : SystemRequest
+  read_request = record { name = "device_read"; arguments = [ A, z ]; sent = [] }
+
+  abbrev pub read_call : OpenCall
+  read_call = record { row = read_row model; request = read_request; filled = [] }
+
+  abbrev pub asked_read : World
+  asked_read = record world { trace = world.trace ++ [ requested 0 read_request ] }
+
+  abbrev pub read_exchange : ℤ → Exchange
+  read_exchange result = record { request = read_request; received = []; result = result }
+
+  abbrev pub after_read : ℤ → World
+  after_read result = record asked_read { trace = asked_read.trace ++ [ replied 0 (read_exchange result) ] }
+
+  pub read-asks :
+      (ty ty' : IntTy) (junk : ℕ → ℕ)
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → is_word_or_less z ≡ true
+      → start_call target 0 (chip_calls model "device_read") "device_read" [ int ty (pos A), int ty' (pos z) ]
+          junk world
+        ≡ done (read_call, asked_read)
+  read-asks ty ty' junk held held' w = rw (held, held', w) refl
+
+  pub read-replies :
+      (result : ℤ)
+      → fits (RattleLanguage.Target.signed_word target) result
+          && reply_allowed model (device_view asked_read.trace) [ A, z ] result ≡ true
+      → perform target 0 (await_reply read_call) ([], result) asked_read ≡ done (result, after_read result)
+  read-replies result ok = rw (ok) refl
+
+  pub read-view :
+      (result : ℤ)
+      → device_view (after_read result).trace ≡ device_view world.trace ++ [ device_read A z (to_bits i32 result) ]
+  read-view result =
+      device_view-append asked_read.trace [ replied 0 (read_exchange result) ]
+        ∙ ap (λ v. v ++ [ device_read A z (to_bits i32 result) ])
+            (device_view-append world.trace [ requested 0 read_request ] ∙ append-nil (device_view world.trace))
+        ∙ refl
+
+-- ## `device_write`
+
+mod _ (model : DeviceModel) (target : Target) (world : World) (A z V : ℕ) where
+  abbrev pub write_request : SystemRequest
+  write_request = record { name = "device_write"; arguments = [ A, z, V ]; sent = [] }
+
+  abbrev pub write_call : OpenCall
+  write_call = record { row = write_row model; request = write_request; filled = [] }
+
+  abbrev pub asked_write : World
+  asked_write = record world { trace = world.trace ++ [ requested 0 write_request ] }
+
+  abbrev pub write_exchange : ℤ → Exchange
+  write_exchange result = record { request = write_request; received = []; result = result }
+
+  abbrev pub after_write : ℤ → World
+  after_write result = record asked_write { trace = asked_write.trace ++ [ replied 0 (write_exchange result) ] }
+
+  pub write-asks :
+      (ty ty' ty'' : IntTy) (junk : ℕ → ℕ)
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → in_one_register ty'' ≡ true
+      → (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+      → start_call target 0 (chip_calls model "device_write") "device_write"
+          [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ] junk world
+        ≡ done (write_call, asked_write)
+  write-asks ty ty' ty'' junk held held' held'' w = rw (held, held', held'', w) refl
+
+  pub write-replies :
+      (result : ℤ)
+      → fits (RattleLanguage.Target.signed_word target) result
+          && (write_row model).allows asked_write.trace (write_exchange result) ≡ true
+      → perform target 0 (await_reply write_call) ([], result) asked_write ≡ done (result, after_write result)
+  write-replies result ok = rw (ok) refl
+
+  pub write-view :
+      (result : ℤ)
+      → device_view (after_write result).trace ≡ device_view world.trace ++ [ device_write A z V ]
+  write-view result =
+      device_view-append asked_write.trace [ replied 0 (write_exchange result) ]
+        ∙ ap (λ v. v ++ [ device_write A z V ])
+            (device_view-append world.trace [ requested 0 write_request ] ∙ append-nil (device_view world.trace))
+        ∙ refl

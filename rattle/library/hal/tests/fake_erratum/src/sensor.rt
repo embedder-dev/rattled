@@ -1,0 +1,88 @@
+//! The made-up peripheral of `library/hal/model/src/Stale.antt`, and its two tokens. It
+//! makes no device calls: the machine's state lives in these fields, and
+//! a read that the erratum spoils gives `noise`, which the driver doesn't choose.
+
+/// The machine's state.
+#[derive(Drop)]
+pub struct Sensor {
+    pub affected: bool,
+    pub clocked: bool,
+    pub stale: bool,
+}
+
+/// Owed once the clock is on: the next read may be wrong. It is linear, so a driver can't let it
+/// go, and only `settle`, or `waive` on a revision without the erratum, takes it.
+pub struct MustSettle {
+    owed: (),
+}
+
+/// Shows that the sensor's reads are right. It is `Copy`, so a handle can hold it across an
+/// `await`, and only this module makes one.
+#[derive(Clone, Copy)]
+pub struct Settled {
+    shown: (),
+}
+
+impl Sensor {
+    pub fn new(affected: bool) -> Sensor
+        ensures { result.affected ≡ affected }
+        ensures { result.clocked ≡ false }
+        ensures { result.stale ≡ false }
+    {
+        Sensor { affected, clocked: false, stale: false }
+    }
+
+    pub fn enable(&mut self) -> MustSettle
+        requires { self.old.clocked ≡ false }
+        ensures { self.new.affected ≡ self.old.affected }
+        ensures { self.new.clocked ≡ true }
+        ensures { self.new.stale ≡ self.old.affected }
+    {
+        self.clocked = true;
+        self.stale = self.affected;
+        MustSettle { owed: () }
+    }
+
+    fn read_raw(&mut self, noise: u32) -> u32
+        requires { self.old.clocked ≡ true }
+        ensures { self.new.affected ≡ self.old.affected }
+        ensures { self.new.clocked ≡ true }
+        ensures { self.new.stale ≡ false }
+        ensures { self.old.stale ≡ false → result ≡ 42 }
+    {
+        let value = if self.stale { noise } else { 42 };
+        self.stale = false;
+        value
+    }
+
+    /// The workaround: one read, thrown away.
+    pub fn settle(&mut self, owed: MustSettle) -> Settled
+        requires { self.old.clocked ≡ true }
+        ensures { self.new.affected ≡ self.old.affected }
+        ensures { self.new.clocked ≡ true }
+        ensures { self.new.stale ≡ false }
+    {
+        let MustSettle { owed: () } = owed;
+        let _ = self.read_raw(0);
+        Settled { shown: () }
+    }
+
+    /// On a revision without the erratum, the evidence is free.
+    pub fn waive(&self, owed: MustSettle) -> Settled
+        requires { self.now.affected ≡ false }
+    {
+        let MustSettle { owed: () } = owed;
+        Settled { shown: () }
+    }
+
+    pub fn read(&mut self, _settled: Settled, noise: u32) -> u32
+        requires { self.old.clocked ≡ true }
+        requires { self.old.stale ≡ false }
+        ensures { self.new.affected ≡ self.old.affected }
+        ensures { self.new.clocked ≡ true }
+        ensures { self.new.stale ≡ false }
+        ensures { result ≡ 42 }
+    {
+        self.read_raw(noise)
+    }
+}

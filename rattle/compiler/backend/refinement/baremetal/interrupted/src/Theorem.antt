@@ -1,0 +1,140 @@
+-- The theorem (`explained`): on the chip with its exceptions, from reset, the image does only
+-- what MIR's core allows, whichever lines the devices raise and whenever their handlers start.
+--
+-- `Facts` is all that it takes. `explained_on_core` puts the three parts together, which prove what
+-- each kind of code does while the program runs (`Parts`).
+
+use ChipThumb.Exceptions.{XState, keeps-accesses, xallowed, xchip, xtracked}
+use ChipThumb.Nvic.{XTracks, xmodel}
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use has_any, possible
+from RattleBaremetalClaim.Chip use RunsTo, from_reset, then_step
+from RattleBaremetalH5.Start use mir-starts
+from RattleBaremetalHandlers.Awake use core_steps
+from RattleBaremetalInterrupted.Build use Build, Facts, first, program, vectors
+from RattleBaremetalInterrupted.Code use Running
+from RattleBaremetalInterrupted.Compiled use code_part
+from RattleBaremetalInterrupted.Further use goes_nowhere
+from RattleBaremetalInterrupted.Onward use Loose, runs_on
+from RattleBaremetalInterrupted.Parts use
+    CodePart, Explained, IsExplainedAwake, IsTracked, RoutinePart, StartPart
+from RattleBaremetalInterrupted.Routine use routines as routine_part
+from RattleBaremetalInterrupted.Scene use IsAllowed
+from RattleBaremetalInterrupted.Start use start_part
+from RattleBaremetalInterrupted.Step use live_is_away, live_steps
+from RattleBaremetalInterrupted.Tower use Live, ground
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) (code : CodePart b facts) (routines : RoutinePart b facts)
+    (start : StartPart b facts) where
+  -- What holds throughout a run.
+  abbrev Holds : XState b.rev → Type 0
+  Holds s = start.Booting s ⊎ Live b facts routines start s ⊎ start.Masked s
+
+  steps : (s : XState b.rev) (accesses : List DeviceEvent) (t : XState b.rev)
+      → IsTracked b s
+      → IsAllowed b t
+      → ¬ (s.core.cpu.registers.pc ≡ b.hook)
+      → (xchip b.rev).Step s accesses t
+      → Holds s
+      → Holds t
+  steps s accesses t tracked _ _ step (inl booting) =
+      elim (start.boot_steps s accesses t tracked booting step) [
+        | inl booting ↦ inl booting
+        | inr (origin, is_main, core, _, contexts, locals, own, is_active, scene, is_own, running) ↦
+            let me_is : 0 ≡ length core.active = sym (ap length is_active) in
+            inr (inl (
+              runs_on b facts code routines start [] (origin, is_main) is_active ground
+                (goes_nowhere {Doing = Loose b facts code routines start [] (origin, is_main)} scene
+                  (subst (λ id. locals id ≡ some own) me_is is_own)
+                  (inr (
+                    subst
+                      (λ id.
+                        Running b facts b.setting.stack b.spare_main origin (contexts id) own
+                          t.core.cpu.registers)
+                      me_is running)))))
+      ]
+  steps s accesses t tracked allowed _ step (inr (inl live)) =
+      inr (live_steps b facts code routines start live accesses t tracked allowed step)
+  steps s accesses t tracked _ away step (inr (inr masked)) =
+      inr (inr (start.masked_steps s accesses t tracked masked away step))
+
+  tracked : {s : XState b.rev} {accesses : List DeviceEvent}
+      → RunsTo (xchip b.rev) b.flash b.hook s accesses
+      → IsTracked b s
+  tracked {s} {accesses} run =
+      subst (λ made. XTracks b.rev (possible (xmodel b.rev) made) s.core.dev)
+        (sym (keeps-accesses b.rev b.flash b.hook s accesses run))
+        (xtracked b.rev b.flash b.hook s accesses run)
+
+  allowed : {s : XState b.rev} {accesses : List DeviceEvent}
+      → RunsTo (xchip b.rev) b.flash b.hook s accesses
+      → IsAllowed b s
+  allowed {s} {accesses} run =
+      subst (λ made. has_any (possible (xmodel b.rev) made) ≡ true)
+        (sym (keeps-accesses b.rev b.flash b.hook s accesses run))
+        (xallowed b.rev b.flash b.hook s accesses run)
+
+  holds : (s : XState b.rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip b.rev) b.flash b.hook s accesses
+      → Holds s
+  holds s accesses (from_reset reset) = inl (start.boot_reset s reset)
+  holds s accesses
+        (then_step {before = before} {earlier = earlier} {accesses = more} run away step) =
+      steps before more s (tracked run) (allowed (then_step run away step)) away step
+        (holds before earlier run)
+
+  live_explained : {s : XState b.rev} → Live b facts routines start s → Explained b s
+  live_explained {s} live =
+      let laid = facts.start_code.laid in
+      ∣ (record {
+        first = first b;
+        last = live.core;
+        starts = (_, mir-starts b.setting b.main b.statics laid.placement laid.has_statics, refl);
+        steps = core_steps live.scene.reached;
+        same_accesses = sym live.scene.matches.same_accesses;
+        has_ended = λ at_hook.
+            absurd
+              (live_is_away b facts code routines start live ((eqb-eq-true_iff _ _).0 at_hook));
+      },
+        live.scene.reached) ∣₁
+
+  every_explained : {s : XState b.rev} → Holds s → Explained b s
+  every_explained {s} (inl booting) = start.boot_explained s booting
+  every_explained (inr (inl live)) = live_explained live
+  every_explained {s} (inr (inr masked)) = start.masked_explained s masked
+
+  pub explained_on_core : (now : XState b.rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip b.rev) b.flash b.hook now accesses
+      → ∥ IsExplainedAwake
+          (program b)
+          b.chip
+          (vectors b)
+          b.main accesses
+          (eqb ((xchip b.rev).program_counter now) b.hook) ∥₁
+  explained_on_core now accesses run =
+      subst
+        (λ made.
+          ∥ IsExplainedAwake (program b) b.chip (vectors b) b.main made
+            (eqb now.core.cpu.registers.pc b.hook) ∥₁)
+        (keeps-accesses b.rev b.flash b.hook now accesses run)
+        (every_explained (holds now accesses run))
+
+pub explained : (b : Build)
+    → Facts b
+    → (now : XState b.rev) (accesses : List DeviceEvent)
+    → RunsTo (xchip b.rev) b.flash b.hook now accesses
+    → ∥ IsExplainedAwake
+        (program b)
+        b.chip
+        (vectors b)
+        b.main accesses
+        (eqb ((xchip b.rev).program_counter now) b.hook) ∥₁
+explained b facts =
+    explained_on_core b facts (code_part b facts) (routine_part b facts) (start_part b facts)

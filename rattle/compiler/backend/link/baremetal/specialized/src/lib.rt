@@ -1,0 +1,64 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The specializer, run on the crates of a program for a Cortex-M chip.
+//!
+//! The Thumb build has no shared generic code, so each generic function that the program calls needs
+//! an instance of its own. The result lists the functions that the specializer wrote. All others stay
+//! as their crates have them.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod check;
+mod shelf;
+mod walk;
+
+ghost { from Rattle.link_baremetal_specialized.specs.Program use AreVersionsFor };
+ghost { from RattleLemmas.Results use IfOk };
+
+use base::ItemId;
+use codegen::{Named, Unit};
+use layout::Arch;
+use limits::CompilationConfig;
+use mir::PackedFunction;
+use specializer::{Library, Policy};
+use walk::Walker;
+
+/// Why the program can't be specialized.
+#[derive(Clone, Copy, Debug)]
+pub enum Failure {
+    /// Two items have this id.
+    SameId(ItemId),
+    /// The specializer read an item that no crate has.
+    Missing(ItemId),
+    /// An instance of this function is too large to write.
+    TooLarge(ItemId),
+    /// The specializer worked with other limits.
+    OtherLimits,
+}
+
+/// The new versions of the functions that `roots` reach, and the instances that they call. With
+/// these in place of the crates' own, the program is a specialization of the crates'.
+pub fn specialize<level l>(
+    crates: &[Unit],
+    roots: &[ItemId],
+    limits: CompilationConfig,
+    fuel: u32,
+) -> Result<Vec<Named<PackedFunction>>, Failure>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (AreVersionsFor limits crates.now) }
+{
+    let shelf = shelf::shelf_of(crates);
+    let library = Library::new_on(&shelf, Vec::new(), limits, Arch::Thumbv8mMain);
+    if !library.limits().is_same(limits) {
+        return Err(Failure::OtherLimits);
+    }
+    let crate_id = ItemId::root("the whole program");
+    let mut walker = Walker::new(crate_id, &library, Policy::new(fuel));
+    walk::walk(&mut walker, &library, roots)?;
+    let shown = check::check(crates, &walker)?;
+    Ok(shown)
+}

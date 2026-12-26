@@ -1,0 +1,263 @@
+-- A step of the chip while the innermost context is in its veneer: the veneer's own instruction, the
+-- call of the handler, the exception's return, or an interrupt.
+
+use ChipThumb.Exceptions.{XState, XStep, frame_base, ipsr_of, is_thread}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalException.Veneer use
+    Ends, Follows, Place, after, called, entered, gives_back, half_named, is_inside, linked,
+    lowered, moves, preempted, preempted_there, pushed, raised_sp, returned, stored, veneer-returns,
+    veneer-steps, waits, waits_there
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasBytes, Local, on_stack
+from RattleBaremetalInterrupted.Build use Build, Facts, low, spare_of
+from RattleBaremetalInterrupted.Call use calls_handler, handler_origin, is_handler, runs_on
+from RattleBaremetalInterrupted.Code use Origin, Running
+from RattleBaremetalInterrupted.Further use goes_further
+from RattleBaremetalInterrupted.Scene use
+    Activity, After, Contexts, Goes, Pictures, Scene, goes, intervened, leaves
+from RattleBaremetalInterrupted.Tower use At, Handling, IsHandler, ThreadAt, Veneered, handler_stack
+from RattleBaremetalInterrupted.Veneer use
+    chip_stage, is_mine, next_agrees, next_frame, next_own, next_scene, next_stage
+from RattleBaremetalPreempted.Access use raised, taken
+from RattleFunction.Agreement use is_private
+from RattleInterrupts.Core use Core, Frame
+from RattleInterrupts.Preemptive use handler_call
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Thread, at_node, new_thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Proofs.Landing.Facts use assigned_at
+from RattleTrees.Node use ret
+from native.List use length
+from std.Bool use false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) {frame : Frame} {rest : List Frame}
+    (it : Handling b frame rest) where
+  -- The handler's code has begun.
+  abbrev pub Begins : Activity
+  Begins thread own registers =
+      (origin : Origin b facts (handler_stack b it) (spare_of b (frame ∷ rest))) × IsHandler b facts
+        it origin
+      × Running b facts (handler_stack b it) (spare_of b (frame ∷ rest)) origin thread own registers
+
+  abbrev pub Onward : Activity
+  Onward thread own registers = Veneered b it thread own registers ⊎ Begins thread own registers
+
+  -- The processor has returned from the exception.
+  pub record Returned (s : XState b.rev) (thread : Thread) (t : XState b.rev) : Type 0 where
+    pub alike : Alike t.core.cpu.registers it.before
+    pub same_bytes : t.core.cpu.bytes ≡ s.core.cpu.bytes
+    pub exc : t.exc ≡ record s.exc { active = rest }
+    pub value : Value
+    pub is_returning : thread ≡ at_node (ret value) []
+
+  mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local} (scene : Scene b s core g contexts locals)
+      (is_active : core.active ≡ frame ∷ rest) (is_own : locals (length core.active) ≡ some own)
+      (is_lower : locals (length rest) ≡ some it.lower)
+      (here : Veneered b it (contexts (length core.active)) own s.core.cpu.registers)
+      (accesses : List DeviceEvent) (t : XState b.rev) (step : XStep b.rev s accesses t) where
+    abbrev me : ThreadId
+    me = length core.active
+
+    chip_at : At b it here.place s.core.cpu
+    chip_at =
+        chip_stage b facts it scene is_active is_own is_lower here.same_stack here.is_bare here
+
+    abbrev Result : Type 0
+    Result = After b s core contexts locals own Onward (Returned s (contexts me)) accesses t
+
+    mod _ {next : Place} (stage : At b it next t.core.cpu)
+        (keeps : (a : ℕ)
+          → (a + 24 < frame_base it.before) ⊎ (frame_base it.before ≤ a)
+          → t.core.cpu.bytes a ≡ s.core.cpu.bytes a)
+        (small : HasBytes t.core.cpu.bytes)
+        (same_mask : t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask)
+        (same_exc : t.exc ≡ s.exc) where
+      abbrev later : Local
+      later =
+          next_own b facts it scene is_active is_own is_lower here.same_stack here.is_bare here
+            {t = t} {next = next} stage keeps small same_mask same_exc
+
+      -- The chip has moved, and MIR hasn't.
+      abbrev chip_goes : {Doing : Activity}
+          → Doing (contexts me) later t.core.cpu.registers
+          → Goes b core contexts locals own Doing t
+      chip_goes doing = record {
+        core' = core;
+        g' = _;
+        thread = contexts me;
+        own' = later;
+        same_active = refl;
+        same_stack = refl;
+        scene =
+            next_scene b facts it scene is_active is_own is_lower here.same_stack here.is_bare here
+              {t = t} {next = next} stage keeps small same_mask same_exc;
+        doing = doing;
+      }
+
+      stays_inside : ThreadAt b it next (contexts me) → Goes b core contexts locals own Onward t
+      stays_inside thread_at = chip_goes {Doing = Onward} (
+          inl (record {
+            place = next;
+            thread_at = thread_at;
+            stage =
+                next_stage b facts it scene is_active is_own is_lower here.same_stack here.is_bare
+                  here {t = t} {next = next} stage keeps small same_mask same_exc;
+            unmasked = same_mask ∙ here.unmasked;
+            same_stack = here.same_stack;
+            has_sp = refl;
+            nothing_touched = here.nothing_touched;
+            is_bare = here.is_bare;
+            agrees =
+                next_agrees b facts it scene is_active is_own is_lower here.same_stack here.is_bare
+                  here {t = t} {next = next} stage keeps small same_mask same_exc;
+            knows_frame =
+                next_frame b facts it scene is_active is_own is_lower here.same_stack here.is_bare
+                  here {t = t} {next = next} stage keeps small same_mask same_exc;
+          }))
+
+    abbrev Moved : Type 0
+    Moved = Goes b core contexts locals own Onward t
+
+    goes_in : (stage : At b it called t.core.cpu)
+        → ((a : ℕ)
+            → (a + 24 < frame_base it.before) ⊎ (frame_base it.before ≤ a)
+            → t.core.cpu.bytes a ≡ s.core.cpu.bytes a)
+        → HasBytes t.core.cpu.bytes
+        → t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask
+        → t.exc ≡ s.exc
+        → contexts me ≡ new_thread (handler_call it.handler)
+        → Moved
+    goes_in stage keeps small same_mask same_exc is_at =
+        let first : Goes b core contexts locals own (λ _ _ _. Unit {0}) t =
+          chip_goes {next = called} stage keeps small same_mask same_exc tt in
+        let own' = later {next = called} stage keeps small same_mask same_exc in
+        let at_call =
+          next_stage b facts it scene is_active is_own is_lower here.same_stack here.is_bare here
+            {t = t} {next = called} stage keeps small same_mask same_exc in
+        let agrees =
+          next_agrees b facts it scene is_active is_own is_lower here.same_stack here.is_bare here
+            {t = t} {next = called} stage keeps small same_mask same_exc in
+        let mine : (address : ℕ)
+            → low b ≤ address
+            → address < frame_base it.before
+            → is_private (on_stack b.setting (handler_stack b it)) own.memory address ≡ true =
+          λ address above under.
+            subst (λ stack. is_private (on_stack b.setting stack) own.memory address ≡ true)
+              here.same_stack
+              (is_mine b facts it scene is_active is_own is_lower here.same_stack here.is_bare
+                address above under) in
+        let scene' =
+          next_scene b facts it scene is_active is_own is_lower here.same_stack here.is_bare here
+            {t = t} {next = called} stage keeps small same_mask same_exc in
+        goes_further {t = t} {Next = Onward} first (
+          calls_handler b facts {Doing = Onward} scene' (assigned_at locals (some own') refl)
+            (assigned_at contexts (contexts me) refl ∙ is_at)
+            (inr (handler_origin b facts it {own = own'} at_call agrees here.is_bare mine,
+              is_handler b facts it {own = own'} at_call agrees here.is_bare mine
+                (next_frame b facts it scene is_active is_own is_lower here.same_stack here.is_bare
+                  here {t = t} {next = called} stage keeps small same_mask same_exc)
+                (scene'.all.shared.present me own' (assigned_at locals (some own') refl)).has_image,
+              runs_on b facts it {own = own'} at_call agrees here.is_bare mine
+                λ i. record own' { stack = here.same_stack i; touched = here.nothing_touched i })))
+
+    -- ## The veneer's instructions
+
+    s_small : HasBytes s.core.cpu.bytes
+    s_small a =
+        subst (λ (bytes : ℕ → ℕ). bytes a < 256) scene.same_bytes
+          (scene.all.shared.core.has_bytes a)
+
+    follows : (place : Place)
+        → is_inside place ≡ true
+        → ThreadAt b it place (contexts me)
+        → Follows it.before
+            (ipsr_of rest)
+            (is_thread rest)
+            (b.veneers frame.line).at
+            (b.veneers frame.line).offset
+            (b.veneers frame.line).entry
+            it.fits
+            (after place)
+            s t
+        → accesses ≡ []
+        → Result
+    follows _ _ _ (waits line raises same exc) empty =
+        intervened empty (raised line raises same exc)
+    follows _ _ _ (preempted line en) empty = intervened empty (taken line en)
+    follows entered _ at (moves stage keeps small mask exc) _ =
+        goes (stays_inside {next = pushed} stage keeps (small s_small) mask exc at)
+    follows pushed _ at (moves stage keeps small mask exc) _ =
+        goes (stays_inside {next = lowered} stage keeps (small s_small) mask exc at)
+    follows lowered _ at (moves stage keeps small mask exc) _ =
+        goes (stays_inside {next = half_named} stage keeps (small s_small) mask exc at)
+    follows half_named _ at (moves stage keeps small mask exc) _ =
+        goes (stays_inside {next = linked} stage keeps (small s_small) mask exc at)
+    follows linked _ at (moves stage keeps small mask exc) _ =
+        goes (stays_inside {next = stored} stage keeps (small s_small) mask exc at)
+    follows stored _ at (moves stage keeps small mask exc) _ =
+        goes (goes_in stage keeps (small s_small) mask exc at)
+    follows called never _ _ _ = absurd (false≢true never)
+    follows returned _ at (moves stage keeps small mask exc) _ =
+        goes (stays_inside {next = raised_sp} stage keeps (small s_small) mask exc at)
+    follows raised_sp never _ _ _ = absurd (false≢true never)
+
+    inside : (place : Place)
+        → is_inside place ≡ true
+        → ThreadAt b it place (contexts me)
+        → At b it place s.core.cpu
+        → Result
+    inside place is at stage =
+        let it' =
+          veneer-steps it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+            (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits place is s t accesses
+            stage step in
+        follows place is at it'.1 it'.0
+
+    leaves_by :
+        Ends it.before
+          (ipsr_of rest)
+          (is_thread rest)
+          (b.veneers frame.line).at
+          (b.veneers frame.line).offset
+          (b.veneers frame.line).entry
+          it.fits rest s t
+        → (value : Value) × (contexts me ≡ at_node (ret value) [])
+        → accesses ≡ []
+        → Result
+    leaves_by (gives_back alike bytes exc) returning _ = leaves (record {
+      alike = alike;
+      same_bytes = bytes;
+      exc = exc;
+      value = returning.0;
+      is_returning = returning.1;
+    })
+    leaves_by (waits_there line raises same exc) _ empty =
+        intervened empty (raised line raises same exc)
+    leaves_by (preempted_there line en) _ empty = intervened empty (taken line en)
+
+    by_place :
+        (place : Place) → ThreadAt b it place (contexts me) → At b it place s.core.cpu → Result
+    by_place entered at stage = inside entered refl at stage
+    by_place pushed at stage = inside pushed refl at stage
+    by_place lowered at stage = inside lowered refl at stage
+    by_place half_named at stage = inside half_named refl at stage
+    by_place linked at stage = inside linked refl at stage
+    by_place stored at stage = inside stored refl at stage
+    by_place called never _ = absurd never
+    by_place returned at stage = inside returned refl at stage
+    by_place raised_sp at stage =
+        let it' =
+          veneer-returns it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+            (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits s t accesses frame
+            rest stage (scene.matches.same_active ∙ is_active) refl refl
+            (here.unmasked ∙ sym it.unmasked) it.pc_small step in
+        leaves_by it'.1 at it'.0
+
+    pub veneer_goes : Result
+    veneer_goes = by_place here.place here.thread_at chip_at

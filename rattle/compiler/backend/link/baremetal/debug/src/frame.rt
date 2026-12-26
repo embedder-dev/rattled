@@ -1,0 +1,221 @@
+//! `.debug_frame`: where each function's caller's `sp`, `fp` and return address are, at each address.
+//! `rows` follows the effects of the ops in the order that they are placed. That is enough for the
+//! core's code, whose `sp` changes relative to the frame's base only in the prologue and in each
+//! return's epilogue, which are straight lines. After a return the code goes on with the frame as
+//! the prologue left it.
+
+use crate::bytes::Out;
+use crate::{Conventions, Effect, Function};
+
+const CIE_ID: u64 = 0xffff_ffff;
+const CIE_VERSION: u8 = 4;
+
+const DW_CFA_ADVANCE_LOC: u8 = 0x40;
+const DW_CFA_OFFSET: u8 = 0x80;
+const DW_CFA_ADVANCE_LOC1: u8 = 0x02;
+const DW_CFA_ADVANCE_LOC2: u8 = 0x03;
+const DW_CFA_ADVANCE_LOC4: u8 = 0x04;
+const DW_CFA_UNDEFINED: u8 = 0x07;
+const DW_CFA_SAME_VALUE: u8 = 0x08;
+const DW_CFA_REGISTER: u8 = 0x09;
+const DW_CFA_DEF_CFA: u8 = 0x0c;
+const DW_CFA_DEF_CFA_REGISTER: u8 = 0x0d;
+const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
+const DW_CFA_OFFSET_EXTENDED_SF: u8 = 0x11;
+
+/// Where the caller's value of a register is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rule {
+    /// In the register still.
+    Same,
+    /// In memory at the frame's base plus this.
+    At(i32),
+    /// In this other register.
+    In(u8),
+    /// Nowhere: there is no caller.
+    Undefined,
+}
+
+/// From `address` on: the frame's base is `base_register` plus `base_offset`, and the caller's `fp`
+/// and return address are where `fp` and `link` say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Row {
+    pub address: u32,
+    pub base_register: u8,
+    pub base_offset: u32,
+    pub fp: Rule,
+    pub link: Rule,
+}
+
+/// The rows of a function, from its first address. Each differs from the one before it.
+pub fn rows(function: &Function, conventions: &Conventions) -> Vec<Row> {
+    let c = conventions;
+    let link = if function.outermost { Rule::Undefined } else { Rule::At(-(c.word as i32)) };
+    let entry = Row { address: function.address, base_register: c.sp, base_offset: c.word, fp: Rule::Same, link };
+    let mut rows = vec![entry];
+    let mut now = entry;
+    let mut body = entry;
+    for op in &function.ops {
+        let on_sp = now.base_register == c.sp;
+        match op.effect {
+            Effect::None => {}
+            Effect::Push(n) if on_sp => now.base_offset += n,
+            Effect::Pop(n) if on_sp => now.base_offset = now.base_offset.saturating_sub(n),
+            Effect::SaveFp(offset) if on_sp => now.fp = Rule::At(offset as i32 - now.base_offset as i32),
+            Effect::FpIsSp if on_sp => {
+                now.base_register = c.fp;
+                body = now;
+            }
+            Effect::SpIsFp if !on_sp && now.base_register == c.fp => now.base_register = c.sp,
+            Effect::RestoreFp => now.fp = Rule::Same,
+            Effect::Return => {
+                if on_sp {
+                    let mut popped = now;
+                    popped.base_offset = popped.base_offset.saturating_sub(c.word);
+                    if popped.link != Rule::Undefined {
+                        popped.link = Rule::In(c.scratch);
+                    }
+                    push(&mut rows, popped, op.start + c.link_popped_at);
+                }
+                now = body;
+            }
+            _ => {}
+        }
+        push(&mut rows, now, op.end);
+    }
+    rows
+}
+
+fn push(rows: &mut Vec<Row>, mut row: Row, address: u32) {
+    row.address = address;
+    let count = rows.len();
+    if count == 0 || rows[count - 1].address != address {
+        if count == 0 || !same_rules(&rows[count - 1], &row) {
+            rows.push(row);
+        }
+    } else if count >= 2 && same_rules(&rows[count - 2], &row) {
+        rows.pop();
+    } else {
+        rows[count - 1] = row;
+    }
+}
+
+fn same_rules(a: &Row, b: &Row) -> bool {
+    a.base_register == b.base_register && a.base_offset == b.base_offset && a.fp == b.fp && a.link == b.link
+}
+
+/// One CIE, and an FDE for each function.
+pub fn write(functions: &[Function], conventions: &Conventions) -> Out {
+    let c = conventions;
+    let mut out = Out::default();
+    let start = out.open();
+    out.number(4, CIE_ID);
+    out.raw(&[CIE_VERSION, 0, c.word as u8, 0]);
+    out.unsigned(c.instruction as u64);
+    out.signed(-(c.word as i64));
+    out.unsigned(c.link as u64);
+    out.raw(&[DW_CFA_DEF_CFA]);
+    out.unsigned(c.sp as u64);
+    out.unsigned(c.word as u64);
+    rule(&mut out, c, c.link, Rule::At(-(c.word as i32)));
+    rule(&mut out, c, c.fp, Rule::Same);
+    pad(&mut out, start, c);
+    out.close(start);
+
+    for function in functions {
+        let rows = rows(function, c);
+        let end = function.ops.last().map_or(function.address, |op| op.end);
+        let start = out.open();
+        out.number(4, 0);
+        out.number(4, function.address as u64);
+        out.number(4, (end - function.address) as u64);
+        let mut last = Row {
+            address: function.address,
+            base_register: c.sp,
+            base_offset: c.word,
+            fp: Rule::Same,
+            link: Rule::At(-(c.word as i32)),
+        };
+        for row in rows {
+            advance(&mut out, (row.address - last.address) / c.instruction);
+            change(&mut out, c, &last, &row);
+            last = row;
+        }
+        pad(&mut out, start, c);
+        out.close(start);
+    }
+    out
+}
+
+fn advance(out: &mut Out, delta: u32) {
+    if delta == 0 {
+    } else if delta < 0x40 {
+        out.raw(&[DW_CFA_ADVANCE_LOC | delta as u8]);
+    } else if delta <= 0xff {
+        out.raw(&[DW_CFA_ADVANCE_LOC1, delta as u8]);
+    } else if delta <= 0xffff {
+        out.raw(&[DW_CFA_ADVANCE_LOC2]);
+        out.number(2, delta as u64);
+    } else {
+        out.raw(&[DW_CFA_ADVANCE_LOC4]);
+        out.number(4, delta as u64);
+    }
+}
+
+fn change(out: &mut Out, c: &Conventions, from: &Row, to: &Row) {
+    let register = from.base_register != to.base_register;
+    let offset = from.base_offset != to.base_offset;
+    if register && offset {
+        out.raw(&[DW_CFA_DEF_CFA]);
+        out.unsigned(to.base_register as u64);
+        out.unsigned(to.base_offset as u64);
+    } else if register {
+        out.raw(&[DW_CFA_DEF_CFA_REGISTER]);
+        out.unsigned(to.base_register as u64);
+    } else if offset {
+        out.raw(&[DW_CFA_DEF_CFA_OFFSET]);
+        out.unsigned(to.base_offset as u64);
+    }
+    if from.fp != to.fp {
+        rule(out, c, c.fp, to.fp);
+    }
+    if from.link != to.link {
+        rule(out, c, c.link, to.link);
+    }
+}
+
+fn rule(out: &mut Out, c: &Conventions, register: u8, rule: Rule) {
+    match rule {
+        Rule::Same => {
+            out.raw(&[DW_CFA_SAME_VALUE]);
+            out.unsigned(register as u64);
+        }
+        Rule::Undefined => {
+            out.raw(&[DW_CFA_UNDEFINED]);
+            out.unsigned(register as u64);
+        }
+        Rule::In(other) => {
+            out.raw(&[DW_CFA_REGISTER]);
+            out.unsigned(register as u64);
+            out.unsigned(other as u64);
+        }
+        Rule::At(offset) => {
+            let factored = offset / -(c.word as i32);
+            if factored >= 0 && register < 0x40 {
+                out.raw(&[DW_CFA_OFFSET | register]);
+                out.unsigned(factored as u64);
+            } else {
+                out.raw(&[DW_CFA_OFFSET_EXTENDED_SF]);
+                out.unsigned(register as u64);
+                out.signed(factored as i64);
+            }
+        }
+    }
+}
+
+/// An entry's length is a multiple of the address size. `DW_CFA_nop` is 0.
+fn pad(out: &mut Out, start: usize, c: &Conventions) {
+    let length = out.len() - start - 4;
+    let padded = length.next_multiple_of(c.word as usize);
+    out.bytes.resize(start + 4 + padded, 0);
+}

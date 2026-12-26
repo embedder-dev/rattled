@@ -29,7 +29,7 @@ use crate::clauses::{
     self, all_clauses, all_of, check_keywords, field_names, fields_of, parameter_name,
     plain_clauses,
 };
-use crate::entry::{self, is_main};
+use crate::entry::{self, is_handler, is_main, quote_registers, registers_of};
 use crate::names::{Library, Named, list, logic, lowered, quote_bool, quote_id};
 use crate::opaque::{is_apart_from_impl, opaque_type_of};
 use crate::scope::{Shape, Value};
@@ -44,7 +44,8 @@ use role::{Role, role_of};
 pub(crate) use summarizing::{summarize, summarize_unwritten};
 use types::{FunctionRef, Head, OwnerRef};
 
-/// Whether other crates can reach a function. The compiler may call a private lang item for them.
+/// Whether other crates can reach a function. The compiler may call a private lang item for them, and a
+/// chip's program has the handlers of every crate.
 pub(crate) fn is_exported(function: FunctionRef<'_>) -> bool {
     let is_method = match &function.owner() {
         OwnerRef::Module => false,
@@ -52,7 +53,7 @@ pub(crate) fn is_exported(function: FunctionRef<'_>) -> bool {
         OwnerRef::Impl(owner) => owner.implements().is_some(),
     };
     let item = function.item();
-    item.is_public() || is_method || item.lang().is_some() || is_main(item.get())
+    item.is_public() || is_method || item.lang().is_some() || is_main(item.get()) || is_handler(item.get())
 }
 
 pub(crate) fn state_function<'a>(
@@ -358,6 +359,14 @@ impl<'w, 'a> Function<'w, 'a> {
 
         // This also refuses two clauses of one name.
         let mut whole = all_of(written, keyword)?;
+        let registers = registers_of(written.item.get());
+        if keyword == "requires" && !registers.is_empty() && plain_clauses(written.syntax, keyword).is_empty() {
+            // The record of ghosts comes between.
+            let call = binders.len().saturating_add(1);
+            whole = quote::cite("RattleDescriptions", "Calls", "MayAccess")
+                .apply(quote_registers(registers))
+                .apply(Term::Local(call));
+        }
         if keyword == "ensures" && self.returns_value() {
             let result = binders.len().saturating_add(values.len()).saturating_sub(1);
             let value = match &self.terms.read_constant() {

@@ -3,6 +3,7 @@
 
 //! Evaluates terms, as `Types.antt` does.
 
+ghost { from Rattle.layout.specs.Arch use target_of };
 ghost { from Rattle.layout.specs.Errors use Gives, Relates, to_maybe };
 ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
 ghost { from Rattle.layout.specs.Internal.Nodes use Grows };
@@ -14,7 +15,6 @@ ghost { from Rattle.layout.specs.Interpreting use IsMethod };
 ghost { from Rattle.layout.types use concrete-Node as Node };
 ghost { from Rattle.mir.specs.Items use generics_of };
 ghost { from RattleLanguage.Options use traverse };
-ghost { from RattleLanguage.Target use x86_64 };
 ghost { use RattleLanguage.Types };
 ghost { from RattleLanguage.Types use environment_by, lookup, part_of };
 ghost { from RattleLemmas.Results use IfOk };
@@ -23,6 +23,7 @@ ghost { from native.List use get_elem? as get_elem__ };
 ghost { from std.List use map };
 ghost { from std.Option use some };
 
+use crate::arch::Arch;
 use crate::concrete::{Arguments, Concrete, NO_ARGUMENTS, Node};
 use crate::environment::Environment;
 use crate::error::Error;
@@ -35,6 +36,7 @@ use mir::{Element, Generics, List, Term, TermIndex};
 /// Adds the values of an item's terms to those of its parameters.
 #[partial]
 pub(crate) fn instantiate<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     generics: &Generics<'_>,
@@ -42,10 +44,11 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
 ) -> Result<Environment, Error>
     requires { KnowsAll nodes.old arguments }
     ensures step {
-        Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. (values : List Types.Concrete)
+        Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. m.arch ≡ arch
+          → (values : List Types.Concrete)
           → Agrees m arguments (map some values)
           → Relates result (Agrees m) (
-              environment_by x86_64
+              environment_by (target_of m.arch)
                 (part_of m.program m.program.limits.max_type_depth)
                 (generics_of generics.now)
                 values)
@@ -55,12 +58,13 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
 {
     let depth = max_type_depth(items);
     let mut known = KnownParts::new();
-    parts::instantiate(items, nodes, &mut known, generics, arguments, depth)
+    parts::instantiate(arch, items, nodes, &mut known, generics, arguments, depth)
 }
 
 #[inline]
 #[partial]
 pub(crate) fn evaluate<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     earlier: &Environment,
@@ -68,7 +72,8 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
 ) -> Result<Concrete, Error>
     requires { KnowsAll nodes.old earlier.now }
     ensures step {
-        Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. (environment : Types.Environment)
+        Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. m.arch ≡ arch
+          → (environment : Types.Environment)
           → Agrees m earlier.now environment
           → Gives result
               (value_of m)
@@ -79,12 +84,13 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
 {
     let depth = max_type_depth(items);
     let mut known = KnownParts::new();
-    parts::evaluate(items, nodes, &mut known, earlier, term, depth)
+    parts::evaluate(arch, items, nodes, &mut known, earlier, term, depth)
 }
 
 /// A witness's associated type, or the witness of one of its supertraits.
 #[partial]
 pub(crate) fn part<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     witness: Concrete,
@@ -92,8 +98,8 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
 ) -> Result<Concrete, Error>
     requires { Knows nodes.old witness }
     ensures step {
-        Step S-Lookup.source items.old items.new nodes.old nodes.new λ m.
-          Gives result
+        Step S-Lookup.source items.old items.new nodes.old nodes.new λ m. m.arch ≡ arch
+          → Gives result
             (value_of m)
             (part_of m.program m.program.limits.max_type_depth (value_of m witness) index)
     }
@@ -102,7 +108,7 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
 {
     let depth = max_type_depth(items);
     let mut known = KnownParts::new();
-    parts::part(items, nodes, &mut known, witness, index, depth)
+    parts::part(arch, items, nodes, &mut known, witness, index, depth)
 }
 
 #[inline]
@@ -113,6 +119,7 @@ pub(crate) fn is_marked(marks: &[bool], index: TermIndex) -> bool {
 /// A witness's method, as a function and its first generic arguments.
 #[partial]
 pub(crate) fn method<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     witness: Concrete,
@@ -122,7 +129,7 @@ pub(crate) fn method<'a, S: Lookup<'a>>(
     requires { Knows nodes.old witness }
     ensures step {
         Step S-Lookup.source items.old items.new nodes.old nodes.new
-          λ m. IsMethod m (value_of m witness) trait_id index result
+          λ m. m.arch ≡ arch → IsMethod m (value_of m witness) trait_id index result
     }
     ensures known { IfOk result λ found. Each (Knows nodes.new) found.1 }
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
@@ -140,7 +147,7 @@ pub(crate) fn method<'a, S: Lookup<'a>>(
     }
 
     let arguments = nodes.unpack(arguments, Environment::new());
-    let environment = instantiate(items, nodes, &declaration.generics, arguments)?;
+    let environment = instantiate(arch, items, nodes, &declaration.generics, arguments)?;
     Ok((
         method.function,
         lookup_all(&environment, &method.arguments)?,
@@ -173,13 +180,15 @@ fn lookup_all(
 
 /// Evaluates a term that needs no declarations.
 pub(crate) fn build(
+    arch: Arch,
     nodes: &mut Interner,
     earlier: &Environment,
     term: &Term<'_>,
 ) -> Result<Concrete, Error>
     requires { KnowsAll nodes.old earlier.now }
     ensures step {
-        Grows nodes.old nodes.new λ m. (depth : ℕ) (environment : Types.Environment)
+        Grows nodes.old nodes.new λ m. m.arch ≡ arch
+          → (depth : ℕ) (environment : Types.Environment)
           → Agrees m earlier.now environment
           → Gives result (value_of m) (term_value m depth environment term.now)
     }
@@ -187,19 +196,25 @@ pub(crate) fn build(
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
 {
     match term {
-        Term::Type(ty) => earlier.resolve(*ty),
+        Term::Type(ty) => earlier.resolve_on(arch, *ty),
         _ => {
-            let node = node_for(nodes, earlier, term)?;
+            let node = node_for(arch, nodes, earlier, term)?;
             Ok(nodes.handle(node))
         }
     }
 }
 
 #[inline]
-fn node_for(nodes: &mut Interner, earlier: &Environment, term: &Term<'_>) -> Result<Node, Error>
+fn node_for(
+    arch: Arch,
+    nodes: &mut Interner,
+    earlier: &Environment,
+    term: &Term<'_>,
+) -> Result<Node, Error>
     requires { KnowsAll nodes.old earlier.now }
     ensures step {
-        Grows nodes.old nodes.new λ m. (depth : ℕ) (environment : Types.Environment)
+        Grows nodes.old nodes.new λ m. m.arch ≡ arch
+          → (depth : ℕ) (environment : Types.Environment)
           → Agrees m earlier.now environment
           → Relates result
               (λ node value. node_value m node ≡ some value)
@@ -209,10 +224,22 @@ fn node_for(nodes: &mut Interner, earlier: &Environment, term: &Term<'_>) -> Res
     ensures parts { IfOk result (IsValue nodes.new) }
 {
     match term {
-        Term::FixedArray(element, length) => Ok(Node::Array(earlier.resolve(*element)?, *length)),
-        Term::FixedSimd(lane, count) => Ok(Node::Simd(earlier.resolve(*lane)?, *count as u64)),
-        Term::MaybeUninit(inner) => Ok(Node::MaybeUninit(earlier.resolve(*inner)?)),
-        Term::Const(number) => Ok(Node::Const(*number)),
+        Term::FixedArray(element, length) => Ok(Node::Array(
+            earlier.resolve_on(arch, *element)?,
+            *length,
+        )),
+        Term::FixedSimd(lane, count) => Ok(Node::Simd(
+            earlier.resolve_on(arch, *lane)?,
+            *count as u64,
+        )),
+        Term::MaybeUninit(inner) => Ok(Node::MaybeUninit(earlier.resolve_on(arch, *inner)?)),
+        Term::Const(number) => {
+            if arch.fits_usize(*number) {
+                Ok(Node::Const(*number))
+            } else {
+                Err(Error::TooLarge)
+            }
+        }
         Term::Array(element, length) => Ok(Node::Array(
             earlier.lookup(*element)?,
             nodes.as_const(earlier.lookup(*length)?)?,

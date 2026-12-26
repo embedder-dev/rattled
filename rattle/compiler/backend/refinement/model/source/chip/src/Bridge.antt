@@ -1,0 +1,127 @@
+-- A chip's platform under a profile, as the device machine that the MIR semantics reads.
+-- The machine's state is the platform's state and the outputs that it has shown but the trace
+-- hasn't taken yet. Each access, tick or input runs the platform's tree under the profile, and
+-- the machine may be in any state that a way of ending gives.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.Nat use mod-lt, one-le-pow, zero-lt-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, map
+from std.Path use refl, ◌≡◌
+use Chip.Base.Word.{Size, Word, byte, half, word}
+use Chip.Config.Profile.{Profile}
+use Chip.Machine.Device.{Platform}
+use ChipBridge.Results.{and-false, has_any-map, may_stick, results, results-any, total_of}
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write
+from RattleBaremetal.Machine use DeviceMachine, false≢true, has_any
+
+-- The access widths that a bus access may have, in bytes.
+abbrev pub known_size : ℕ → Bool
+known_size z = eqb z 1 || eqb z 2 || eqb z 4
+
+abbrev pub size_of : ℕ → Size
+size_of z = cond (eqb z 1) byte (cond (eqb z 2) half word)
+
+-- What the chip adds to its platform and profile to become a device machine.
+pub record Wiring {C E P S : Type 0} (platform : Platform C E P S) (p : Profile C) : Type 0 where
+  -- The platform's states after reset, one for each silicon revision that a proof covers, say.
+  pub resets : List S
+  pub resets_any : has_any resets ≡ true
+  -- The code that the trace shows for each event, and the inputs that a code may mean.
+  pub encode : E → ℕ
+  pub decode : ℕ → List P
+
+mod _ {C E P S : Type 0} (platform : Platform C E P S) (p : Profile C) (wiring : Wiring platform p) where
+  abbrev pub State : Type 0
+  State = S × List ℕ
+
+  -- The platform takes the address modulo 2^32, so one that has no 32 bits is ruled out here.
+  abbrev pub owns : (address size : ℕ) → Bool
+  owns a z = platform.device a && (known_size z && ltb a 4294967296)
+
+  -- The states after each way that a tree ends, with the events it showed queued.
+  abbrev pub settle : List ℕ → List (List E × S) → List State
+  settle q [] = []
+  settle q (r ∷ rs) = (r.1, q ++ map wiring.encode r.0) ∷ settle q rs
+
+  -- The same for a load of `z` bytes, keeping only the ways that read `v` in those bytes.
+  abbrev pub reading : ℕ → ℕ → List ℕ → List (List E × (Word × S)) → List State
+  reading z v q [] = []
+  reading z v q (r ∷ rs) =
+    cond (eqb (r.1.0 % 256 ^ z) v) [ (r.1.1, q ++ map wiring.encode r.0) ] [] ++ reading z v q rs
+
+  abbrev pub inputs : S → List ℕ → List P → List State
+  inputs s q [] = []
+  inputs s q (x ∷ xs) = settle q (results p (platform.input s x)) ++ inputs s q xs
+
+  -- The trace takes the oldest output that is queued.
+  abbrev pub pop : S → ℕ → List ℕ → List State
+  pop s c [] = []
+  pop s c (h ∷ rest) = cond (eqb h c) [ (s, rest) ] []
+
+  abbrev pub after : State → DeviceEvent → List State
+  after st (device_read a z v) =
+    cond (owns a z) (reading z v st.1 (results p (platform.load st.0 a (size_of z)))) []
+  after st (device_write a z v) =
+    cond (owns a z) (settle st.1 (results p (platform.store st.0 a (size_of z) v))) []
+  after st device_tick = settle st.1 (results p (platform.step st.0))
+  after st (device_input c) = inputs st.0 st.1 (wiring.decode c)
+  after st (device_output c) = pop st.0 c st.1
+
+  -- The value that the first way of ending reads.
+  abbrev pub first_word : List (List E × (Word × S)) → ℕ
+  first_word [] = 0
+  first_word (r ∷ rs) = r.1.0
+
+  cond-any : {A : Type 0} (b : Bool) (x : A) (ys : List A) → b ≡ true
+      → has_any (cond b [ x ] [] ++ ys) ≡ true
+  cond-any true x ys h = refl
+  cond-any false x ys h = absurd (false≢true h)
+
+  cond-has : {A : Type 0} (b : Bool) (xs : List A) → b ≡ true → has_any xs ≡ true
+      → has_any (cond b xs []) ≡ true
+  cond-has true xs h some = some
+  cond-has false xs h some = absurd (false≢true h)
+
+  pub reading-first : (z : ℕ) (q : List ℕ) (rs : List (List E × (Word × S))) → has_any rs ≡ true
+      → has_any (reading z (first_word rs % 256 ^ z) q rs) ≡ true
+  reading-first z q [] h = absurd (false≢true h)
+  reading-first z q (r ∷ rs) h =
+    cond-any (eqb (r.1.0 % 256 ^ z) (r.1.0 % 256 ^ z)) (r.1.1, q ++ map wiring.encode r.0)
+      (reading z (r.1.0 % 256 ^ z) q rs)
+      ((eqb-eq-true_iff (r.1.0 % 256 ^ z) (r.1.0 % 256 ^ z)).1 refl)
+
+  -- An access refuses when a load of it may get stuck under the profile, such as a read of a
+  -- peripheral whose clock is off.
+  abbrev pub refuses : State → (address size : ℕ) → Bool
+  refuses st a z = owns a z && may_stick p (platform.load st.0 a (size_of z))
+
+  -- A write refuses when a store of that value may get stuck, such as a change to a running
+  -- PLL's configuration.
+  abbrev pub refuses_write : State → (address size value : ℕ) → Bool
+  refuses_write st a z v = owns a z && may_stick p (platform.store st.0 a (size_of z) v)
+
+  pub answers : (st : State) (a z : ℕ) → owns a z ≡ true → refuses st a z ≡ false
+      → (value : ℕ) × (value < 256 ^ z) × (has_any (after st (device_read a z value)) ≡ true)
+  answers st a z owned fine =
+    let rs = results p (platform.load st.0 a (size_of z)) in
+    let total = total_of p (platform.load st.0 a (size_of z))
+        (and-false (owns a z) (may_stick p (platform.load st.0 a (size_of z))) fine owned) in
+    let some = results-any p (platform.load st.0 a (size_of z)) total in
+    (first_word rs % 256 ^ z, mod-lt (first_word rs) (one-le-pow z 256 (zero-lt-suc 255)),
+     cond-has (owns a z) (reading z (first_word rs % 256 ^ z) st.1 rs) owned
+       (reading-first z st.1 rs some))
+
+  abbrev pub machine : DeviceMachine
+  machine = record {
+    State = State;
+    reset = map (λ s. (s, [])) wiring.resets;
+    reset_any = has_any-map (λ s. (s, [])) wiring.resets wiring.resets_any;
+    owns = owns;
+    after = after;
+    refuses = refuses;
+    refuses_write = refuses_write;
+    answers = answers;
+    raises = λ st line. platform.irq st.0 line;
+  }

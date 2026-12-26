@@ -1,0 +1,215 @@
+-- How making and binding a label changes the open labels: the assembler's `lemmas/Labels.antt`,
+-- for the core's listing.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Listing use Draft, Label, empty
+from Rattle.cm_backend.specs.Labels use
+    Closes, IsBoundIn, IsComplete, IsMade, IsOpen, Opens, Settles, is_among, is_unbound, open_labels,
+    unbound_below, without
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLists.Elements use at_front, is_below as slice_get_within
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, length, length-append, length-set, set
+from std.Bool use false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub slice_get-set : (xs : List A) (i j : ℕ) (old new : A)
+      → get_elem? xs i ≡ some old
+      → get_elem? (set xs i new) j ≡ (if eqb j i then some new else get_elem? xs j)
+  slice_get-set [] i j old new is_index = cc
+  slice_get-set (x ∷ xs) zero zero old new is_index = refl
+  slice_get-set (x ∷ xs) zero (suc j) old new is_index = grind_qf
+  slice_get-set (x ∷ xs) (suc i) zero old new is_index = grind_qf
+  slice_get-set (x ∷ xs) (suc i) (suc j) old new is_index =
+      grind_qf (slice_get-set xs i j old new is_index)
+
+abbrev pub bound_at : Draft → Label → (offset : ℕ) → Draft
+bound_at draft label offset = record draft { labels = set draft.labels label (some offset) }
+
+abbrev pub with_label_at : Draft → (offset : ℕ) → Draft
+with_label_at draft offset = record draft { labels = draft.labels ++ [ some offset ] }
+
+-- ## Lists of labels
+
+pub among-here : (label : Label) (rest : List Label) → is_among label (label ∷ rest) ≡ true
+among-here label rest = grind_qf
+
+pub among-later : (label first : Label) (rest : List Label)
+    → is_among label (first ∷ rest) ≡ (eqb label first || is_among label rest)
+among-later label first rest = refl
+
+pub without-first : (label first : Label) (rest : List Label)
+    → without label (first ∷ rest) ≡ (if eqb label first then rest else first ∷ without label rest)
+without-first label first rest = refl
+
+-- ## The open labels
+
+only_earlier : (labels other : List (Option ℕ)) (count : ℕ)
+    → ((label : Label) → label < count → get_elem? other label ≡ get_elem? labels label)
+    → unbound_below other count ≡ unbound_below labels count
+only_earlier labels other zero same = refl
+only_earlier labels other (suc count) same =
+    rw (same count omega, only_earlier labels other count λ label is_below. same label omega)
+
+among_is_unbound : (labels : List (Option ℕ)) (count : ℕ) (label : Label)
+    → is_among label (unbound_below labels count) ≡ true
+    → is_unbound (get_elem? labels label) ≡ true
+among_is_unbound labels zero label is_in = cc
+among_is_unbound labels (suc count) label is_in =
+    grind_qf
+      (among_is_unbound labels count label, among-later label count (unbound_below labels count))
+
+among_is_below : (labels : List (Option ℕ)) (count : ℕ) (label : Label)
+    → is_among label (unbound_below labels count) ≡ true
+    → label < count
+among_is_below labels zero label is_in = absurd cc
+among_is_below labels (suc count) label is_in =
+    grind_qf
+      (among_is_below labels count label, among-later label count (unbound_below labels count))
+
+among-without : (labels : List (Option ℕ)) (count : ℕ) (label other : Label)
+    → is_among other (without label (unbound_below labels count))
+      ≡ (not (eqb other label) && is_among other (unbound_below labels count))
+among-without labels zero label other = grind_qf
+among-without labels (suc count) label other =
+    let earlier = unbound_below labels count in
+    grind_qf (among-without labels count label other, among_is_below labels count other,
+      without-first label count earlier, among-later other count earlier,
+      among-later other count (without label earlier))
+
+none_is_unbound : (labels : List (Option ℕ)) (count : ℕ) (label : Label)
+    → unbound_below labels count ≡ []
+    → label < count
+    → is_unbound (get_elem? labels label) ≡ false
+none_is_unbound labels zero label nothing is_below = absurd omega
+none_is_unbound labels (suc count) label nothing is_below =
+    grind_qf (none_is_unbound labels count label)
+
+binding : (labels : List (Option ℕ)) (label : Label) (offset count : ℕ)
+    → get_elem? labels label ≡ some none
+    → label < count
+    → unbound_below (set labels label (some offset)) count
+      ≡ without label (unbound_below labels count)
+binding labels label offset zero is_there is_below = absurd omega
+binding labels label offset (suc count) is_there is_below =
+    let lookup = λ (other : Label). slice_get-set labels label other none (some offset) is_there in
+    let earlier : count ≤ label
+        → unbound_below (set labels label (some offset)) count ≡ unbound_below labels count =
+      λ is_last. only_earlier labels _ count λ other is_earlier. grind_qf (lookup other) in
+    grind_qf (lookup count, earlier, binding labels label offset count is_there,
+      without-first label count (unbound_below labels count))
+
+pub empty_is_complete : IsComplete empty
+unfolding open_labels
+empty_is_complete = refl
+
+pub among-middle : (front : List Label) (label : Label) (back : List Label)
+    → is_among label (front ++ label ∷ back) ≡ true
+among-middle [] label back = among-here label back
+among-middle (first ∷ front) label back =
+    grind_qf (among-middle front label back, among-later label first (front ++ label ∷ back))
+
+without-middle : (front : List Label) (label : Label) (back : List Label)
+    → is_among label (without label (front ++ label ∷ back)) ≡ false
+    → without label (front ++ label ∷ back) ≡ front ++ back
+without-middle [] label back _ = grind_qf (without-first label label back)
+without-middle (first ∷ front) label back is_gone =
+    let rest = front ++ label ∷ back in
+    grind_qf (without-middle front label back, among-middle front label back,
+      without-first label first rest, among-later label first (without label rest))
+
+pub ruleset labeling = (among-later, without-first)
+
+-- No label is open twice, so binding one leaves just the others.
+pub others_are_open : (old new : Draft) (label other : Label)
+    → Closes old new label
+    → is_among other (open_labels new.labels)
+      ≡ (not (eqb other label) && is_among other (open_labels old.labels))
+unfolding open_labels
+others_are_open old new label other closes =
+    ap (is_among other) closes.0 ∙ among-without old.labels _ label other
+
+pub none_is_open : (draft : Draft) → ((label : Label) → ¬ IsOpen draft label) → IsComplete draft
+none_is_open draft = by_list (open_labels draft.labels)
+  where
+    by_list :
+        (labels : List Label) → ((label : Label) → ¬ (is_among label labels ≡ true)) → labels ≡ []
+    by_list [] _ = refl
+    by_list (first ∷ rest) never = absurd (never first (among-here first rest))
+
+pub opens_label : (draft : Draft)
+    → Opens draft (record draft { labels = draft.labels ++ [ none ] }) (length draft.labels)
+unfolding open_labels
+opens_label draft =
+    let size : length (draft.labels ++ [ none ]) ≡ suc (length draft.labels) =
+      omega (length-append draft.labels [ none ]) in
+    (rw (size, get_elem?-push draft.labels none _ refl,
+        only_earlier draft.labels _ (length draft.labels) (at_front draft.labels [ none ])),
+      refl, omega only size)
+
+pub settles_bound_label : (draft : Draft) (offset : ℕ)
+    → Settles draft (with_label_at draft offset)
+      × IsMade (with_label_at draft offset) (length draft.labels)
+unfolding open_labels
+settles_bound_label draft offset =
+    let size : length (draft.labels ++ [ some offset ]) ≡ suc (length draft.labels) =
+      omega (length-append draft.labels [ some offset ]) in
+    ((rw (size, get_elem?-push draft.labels (some offset) _ refl,
+          only_earlier draft.labels _ (length draft.labels)
+            (at_front draft.labels [ some offset ])),
+        omega only size),
+      omega only size)
+
+pub open_is_unbound :
+    (draft : Draft) (label : Label) → IsOpen draft label → get_elem? draft.labels label ≡ some none
+unfolding open_labels
+open_is_unbound draft label is_open =
+    by_entry (get_elem? draft.labels label) (among_is_unbound draft.labels _ label is_open)
+  where
+    by_entry : (entry : Option (Option ℕ)) → is_unbound entry ≡ true → entry ≡ some none
+    by_entry (some none) _ = refl
+    by_entry (some (some _)) never = cc
+    by_entry none never = cc
+
+pub closes_label : (draft : Draft) (label : Label) (offset : ℕ)
+    → get_elem? draft.labels label ≡ some none
+    → Closes draft (bound_at draft label offset) label
+unfolding open_labels
+closes_label draft label offset is_there =
+    let is_made = slice_get_within draft.labels label {a = none} is_there in
+    let size = length-set draft.labels label (some offset) in
+    (rw size (binding draft.labels label offset _ is_there is_made), size)
+
+complete_is_bound : (draft : Draft) (label : Label)
+    → IsComplete draft
+    → IsMade draft label
+    → IsBoundIn draft.labels label
+unfolding open_labels
+complete_is_bound draft label is_complete is_made =
+    by_entry _ (get_elem?-eq-get_or draft.labels none {n = label} is_made)
+  where
+    by_entry : (entry : Option ℕ)
+        → get_elem? draft.labels label ≡ some entry
+        → IsBoundIn draft.labels label
+    by_entry (some offset) found = (offset, found)
+    by_entry none found =
+        absurd (grind_qf (none_is_unbound draft.labels _ label is_complete is_made))
+
+pub open_is_made : (draft : Draft) (label : Label) → IsOpen draft label → IsMade draft label
+open_is_made draft label is_open =
+    slice_get_within draft.labels label {a = none} (open_is_unbound draft label is_open)
+
+mod _ (old : Draft) (front : List Label) (label : Label) (back : List Label)
+    (are_open : open_labels old.labels ≡ front ++ label ∷ back) where
+  pub middle_is_open : IsOpen old label
+  middle_is_open = rw are_open (among-middle front label back)
+
+  pub closes_middle : (new : Draft) → Closes old new label → open_labels new.labels ≡ front ++ back
+  closes_middle new closes =
+      let is_gone = others_are_open old new label label closes in
+      let left = closes.0 ∙ ap (without label) are_open in
+      left ∙ without-middle front label back (grind_qf only (is_gone, ap (is_among label) left))

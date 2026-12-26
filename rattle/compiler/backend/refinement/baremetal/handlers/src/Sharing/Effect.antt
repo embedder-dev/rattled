@@ -1,0 +1,532 @@
+-- What the innermost context may change without disturbing those that it has preempted.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetalHandlers.Picture use Misses, touches
+from RattleBaremetalHandlers.Sharing.Replaced use replaced_each
+from RattleBaremetalHandlers.Sharing.Scene use
+    Formed, Global, IsFine, IsNested, Layout, Local, Present, RestsAbove, SamePlace, is_dead_for,
+    on_stack
+from RattleFunction.Agreement use
+    has_byte, is_own, is_private, is_real, is_visible, lies_on, limit_is_low, shadow
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test, unknown_block
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance, uninit
+from RattleMemory.Memory use Block, BlockKind, Memory, ThreadId, holds_static, is_stack
+from RattleThreads.Proofs.Landing.Facts use both_true, is_false, never_both
+from RattleThreads.Proofs.Sharing.Blocks use
+    Replaces, SameShape, block_at, in_holes, own_part_at, own_view, same_own_view, shape_has,
+    some_has, view_shape
+from native.List use length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ## Memory stays well formed
+
+mod _ (target : Target) (setting : Setting) where
+  -- The new block has the old one's place, or is the context's own and takes only private bytes.
+  abbrev pub FitsIn : Memory → (old new : Block) → Type 0
+  FitsIn memory old new =
+      SameShape old new
+      ⊎ ((is_own setting new ≡ true)
+          × (new.writable ≡ true)
+          × ((address : ℕ)
+              → has_byte address new ≡ true
+              → (in_range setting.stack address ≡ true)
+                × ((other : BlockId) → ¬ (has_byte address (block_at memory other) ≡ true))))
+
+  fine_reshaped :
+      (old new : Block) → SameShape old new → IsFine target setting old → IsFine target setting new
+  fine_reshaped old new same fine =
+      transport
+        (sym λ i. IsFine target setting (record new {
+          kind = same.kind i;
+          addresses = same.addresses i;
+          live = same.live i;
+          writable = same.writable i;
+          holes = same.holes i;
+        }))
+        (record {
+          is_low = fine.is_low;
+          is_apart = fine.is_apart;
+          is_uncached = fine.is_uncached;
+          as_static = fine.as_static;
+          is_owned = fine.is_owned;
+          on_stack_is_writable = fine.on_stack_is_writable;
+        })
+
+  fits_finely : (layout : Layout target setting) (memory : Memory) (old new : Block)
+      → IsFine target setting old
+      → FitsIn memory old new
+      → IsFine target setting new
+  fits_finely _ _ old new fine (inl same) = fine_reshaped old new same fine
+  fits_finely layout _ _ new _ (inr (is_mine, writable, private)) = record {
+    is_low = λ address has. layout.stack_is_low address (private address has).0;
+    is_apart = λ address outside both.
+        never_both (private address (both_true (has_byte address new) _ both).0).0
+          (layout.stack_is_apart address outside);
+    is_uncached = λ address cached has.
+        never_both (private address has).0 (layout.stack_is_apart address (grind_qf only cached));
+    as_static = λ _ holds. absurd (
+        grind_qf only
+          (holds, (both_true (is_stack new.kind) (lies_on setting.stack new.addresses) is_mine).0));
+    is_owned = λ _ _ _. is_mine;
+    on_stack_is_writable = λ _. writable;
+  }
+
+  pub formed_replaced :
+      (layout : Layout target setting) {memory after : Memory} {id : BlockId} {new : Block}
+      → Replaces memory id new after
+      → Formed target setting memory
+      → FitsIn memory (block_at memory id) new
+      → Formed target setting after
+  formed_replaced layout {memory} {after} {id} {new} replaces formed fits =
+      let origin : (address : ℕ) (other : BlockId)
+          → has_byte address (block_at after other) ≡ true
+          → (has_byte address (block_at memory other) ≡ true)
+            ⊎ ((other ≡ id)
+                × ((one : BlockId) → ¬ (has_byte address (block_at memory one) ≡ true))) =
+        λ address.
+          replaced_each replaces
+            (λ other block.
+              has_byte address block ≡ true
+              → (has_byte address (block_at memory other) ≡ true)
+                ⊎ ((other ≡ id)
+                    × ((one : BlockId) → ¬ (has_byte address (block_at memory one) ≡ true))))
+            (λ has. elim fits [
+              | inl same ↦ inl (sym (shape_has same address) ∙ has)
+              | inr (_, _, private) ↦ inr (refl, (private address has).1)
+            ])
+            λ _ _ has. inl has in
+      record {
+        fine =
+            replaced_each replaces (λ _. IsFine target setting)
+              (fits_finely layout memory (block_at memory id) new (formed.fine id) fits)
+              λ other _. formed.fine other;
+        disjoint = λ a b address one two. elim (origin address a one) [
+          | inl first ↦ elim (origin address b two) [
+            | inl second ↦ formed.disjoint a b address first second
+            | inr (_, free) ↦ absurd (free a first)
+          ]
+          | inr (first, free) ↦ elim (origin address b two) [
+            | inl second ↦ absurd (free b second)
+            | inr (second, _) ↦ first ∙ sym second
+          ]
+        ];
+      }
+
+  -- Neither do blocks that keep their shapes.
+  pub formed_reshaped : {memory after : Memory}
+      → ((id : BlockId) → SameShape (block_at memory id) (block_at after id))
+      → Formed target setting memory
+      → Formed target setting after
+  formed_reshaped {memory} shapes formed = record {
+    fine = λ id. fine_reshaped _ _ (shapes id) (formed.fine id);
+    disjoint = λ a b address one two.
+        formed.disjoint a b address (sym (shape_has (shapes a) address) ∙ one)
+          (sym (shape_has (shapes b) address) ∙ two);
+  }
+
+-- ## Stacks
+
+pub inside_shadow : (inner outer : Range)
+    → is_inside inner outer ≡ true
+    → is_inside (shadow inner) (shadow outer) ≡ true
+inside_shadow inner outer inside = grind only inside
+
+pub inside_itself : (a : Range) → is_inside a a ≡ true
+inside_itself _ = grind only tt
+
+pub inside_twice :
+    (a b c : Range) → is_inside a b ≡ true → is_inside b c ≡ true → is_inside a c ≡ true
+inside_twice a b c one two = grind_qf only (one, two)
+
+-- What lies on a nested context's stack lies on that of the context it preempted.
+pub lies_wider : (inner outer addresses : Range)
+    → is_inside inner outer ≡ true
+    → lies_on inner addresses ≡ true
+    → lies_on outer addresses ≡ true
+lies_wider inner outer addresses inside lies =
+    by_test (is_inside addresses inner)
+      (λ here. rw (inside_twice addresses inner outer here inside) refl)
+      λ elsewhere.
+        let there : is_inside addresses (shadow inner) ≡ true = grind_qf only (lies, elsewhere) in
+        grind_qf only (
+          inside_twice addresses (shadow inner) (shadow outer) there
+            (inside_shadow inner outer inside))
+
+-- Nothing lies both on a nested context's stack and from the outer one's `sp` up.
+pub stacks_apart : (inner addresses : Range) (sp ends : ℕ)
+    → end_of inner < sp
+    → sp ≤ ends
+    → ends ≤ 2 ^ 47
+    → lies_on inner addresses ≡ true
+    → ¬ (lies_on (range sp (ends - sp)) addresses ≡ true)
+stacks_apart inner addresses sp ends below above low one two =
+    grind only (below, above, low, one, two)
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  -- No other context could go on to use this byte without synchronizing.
+  abbrev pub IsTaken : Global → ThreadId → BlockId → (address : ℕ) → Type 0
+  IsTaken g me block address =
+      (other : ThreadId)
+      → ¬ (other ≡ me)
+      → Misses g.known.history other block address × (touches (g.held other) block address ≡ false)
+
+  pub data BlockChange (stack : Range) (old new : Block) : Type 0 where
+    is_untouched : new ≡ old → BlockChange stack old new
+    is_rewritten :
+        SameShape old new
+        → is_visible (on_stack setting stack) old ≡ true
+        → BlockChange stack old new
+    is_born :
+        old ≡ unknown_block
+        → new.live && is_own (on_stack setting stack) new ≡ true
+        → BlockChange stack old new
+    is_freed :
+        new ≡ record old { live = false }
+        → is_own (on_stack setting stack) old ≡ true
+        → BlockChange stack old new
+
+  -- Each block after a step of a context with this stack.
+  abbrev pub Reshapes : (stack : Range) (memory after : Memory) → Type 0
+  Reshapes stack memory after =
+      (block : BlockId) → BlockChange stack (block_at memory block) (block_at after block)
+
+  -- A step of context `me`, whose stack is `stack`.
+  pub record Effect (me : ThreadId) (stack : Range) (g after : Global) : Type 0 where
+    pub has_stack : g.stacks me ≡ some stack
+    pub same_stacks : after.stacks ≡ g.stacks
+    pub same_held : (other : ThreadId) → ¬ (other ≡ me) → after.held other ≡ g.held other
+    pub grows : length g.memory ≤ length after.memory
+    pub blocks : Reshapes stack g.memory after.memory
+    pub misses : (other : ThreadId) (block : BlockId) (address : ℕ)
+        → ¬ (other ≡ me)
+        → Misses g.known.history other block address
+        → Misses after.known.history other block address
+    pub in_blocks : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((has_byte address (block_at after.memory block) ≡ true)
+            × ((block_at after.memory block).contents address
+                ≡ (block_at g.memory block).contents address)
+            × (after.ram address ≡ g.ram address))
+          ⊎ (((block_at g.memory block).writable ≡ true) × IsTaken after me block address)
+    pub elsewhere : (address : ℕ)
+        → (after.ram address ≡ g.ram address)
+          ⊎ ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true))
+          ⊎ (in_range stack address ≡ true)
+    -- For every context whose stack contains this one's.
+    pub forms : (outer : Range)
+        → is_inside stack outer ≡ true
+        → Layout target (on_stack setting outer)
+        → Formed target (on_stack setting outer) g.memory
+        → Formed target (on_stack setting outer) after.memory
+
+  -- What a preempted context can tell of a block's change.
+  record Spared (outer : Setting) (old new : Block) : Type 0 where
+    place : is_visible outer old ≡ true → SamePlace old new
+    statics : (item : StaticId) → holds_static item old ≡ holds_static item new
+
+  change_spares : (stack : Range) (outer : Setting) (old new : Block)
+      → BlockChange stack old new
+      → Spared outer old new
+  change_spares _ outer old _ (is_untouched same) = subst (Spared outer old) (sym same) (record {
+    place = λ _. record {
+      kind = refl;
+      addresses = refl;
+      writable = refl;
+      live = λ it. it;
+      holes = λ _ it. it;
+    };
+    statics = λ _. refl;
+  })
+  change_spares _ _ old _ (is_rewritten same _) = record {
+    place = λ _. record {
+      kind = same.kind;
+      addresses = same.addresses;
+      writable = same.writable;
+      live = λ live. sym same.live ∙ live;
+      holes = λ address it. sym (λ i. in_holes (same.holes i) address) ∙ it;
+    };
+    statics = λ item. sym λ i. holds_static item (record old { kind = same.kind i });
+  }
+  change_spares stack outer _ new (is_born unknown mine) =
+      subst (λ old. Spared outer old new) (sym unknown)
+        (record { place = λ never. absurd (false≢true never); statics = λ _. grind_qf only mine })
+  change_spares _ outer old _ (is_freed freed _) = subst (Spared outer old) (sym freed) (record {
+    place = λ _. record {
+      kind = refl;
+      addresses = refl;
+      writable = refl;
+      live = λ never. absurd (false≢true never);
+      holes = λ _ it. it;
+    };
+    statics = λ _. refl;
+  })
+
+  abbrev is_shape_own : Range → (live : Bool) → BlockKind → Range → Bool
+  is_shape_own stack live kind addresses = live && (is_stack kind && lies_on stack addresses)
+
+  -- A context's own live block shows in its view.
+  pub viewed : (outer : Setting) (memory : Memory) (block : BlockId)
+      → (block_at memory block).live && is_own outer (block_at memory block) ≡ true
+      → (it : Block) × (own_view outer (block_at memory block) ≡ some it)
+        × (it.addresses ≡ (block_at memory block).addresses)
+  viewed outer memory block mine =
+      by_test (is_real (block_at memory block))
+        (λ real. (record (block_at memory block) { contents = λ _. uninit; exposed = false },
+          rw (mine, real) refl, refl))
+        λ hidden. (block_at memory block, rw (mine, hidden) refl, refl)
+
+  pub same_places : {seen before after : Block}
+      → SamePlace seen before
+      → SamePlace before after
+      → SamePlace seen after
+  same_places one two = record {
+    kind = two.kind ∙ one.kind;
+    addresses = two.addresses ∙ one.addresses;
+    writable = two.writable ∙ one.writable;
+    live = λ live. one.live (two.live live);
+    holes = λ address it. one.holes address (two.holes address it);
+  }
+
+  pub place_visible : (outer : Setting) {seen actual : Block}
+      → SamePlace seen actual
+      → is_visible outer seen ≡ true
+      → is_visible outer actual ≡ true
+  place_visible outer {seen} same visible =
+      (λ i. is_visible outer (record seen { kind = same.kind i; addresses = same.addresses i }))
+      ∙ visible
+
+  mod _ {me : ThreadId} {stack : Range} {g after : Global} (effect : Effect me stack g after)
+      (other : ThreadId) (own : Local) (is_below : other < me)
+      (before : Present target setting Describes g other own) where
+    abbrev outer : Setting
+    outer = on_stack setting own.stack
+
+    rests : RestsAbove target setting Describes g own stack
+    rests = before.rests me stack is_below effect.has_stack
+
+    differs : ¬ (other ≡ me)
+    differs = omega only is_below
+
+    stack_ends_low : end_of own.stack ≤ 2 ^ 47
+    stack_ends_low =
+        let last = end_of own.stack - 1 in
+        let on_it : in_range own.stack last ≡ true =
+          grind only (rests.same_start, rests.has_gap, rests.is_shielded.below) in
+        omega only (limit_is_low target, before.laid_out.stack_is_low last on_it)
+
+    is_wider : is_inside stack own.stack ≡ true
+    is_wider = grind only (rests.same_start, rests.has_gap, rests.is_shielded.below)
+
+    spared :
+        (block : BlockId) → Spared outer (block_at g.memory block) (block_at after.memory block)
+    spared block = change_spares stack outer _ _ (effect.blocks block)
+
+    -- A block on the nested stack is none of this context's.
+    not_viewed : (block : BlockId)
+        → lies_on stack (block_at own.memory block).addresses ≡ true
+        → own_view outer (block_at own.memory block) ≡ none
+    not_viewed block lies =
+        by_test ((block_at own.memory block).live && is_own outer (block_at own.memory block))
+          (λ mine.
+            let it = viewed outer own.memory block mine in
+            absurd (
+              stacks_apart stack it.0.addresses rests.top (end_of own.stack) rests.has_gap
+                rests.is_shielded.below stack_ends_low (ap (lies_on stack) it.2 ∙ lies)
+                (rests.is_shielded.blocks block it.0 (own_part_at outer own.memory block ∙ it.1))))
+          λ not_mine. rw not_mine refl
+
+    same_address : (block : BlockId)
+        → (block_at own.memory block).live && is_own outer (block_at own.memory block) ≡ true
+        → (block_at g.memory block).addresses ≡ (block_at own.memory block).addresses
+    same_address block mine = (before.places block (grind_qf only mine)).addresses
+
+    stays_viewed : (block : BlockId)
+        → (own_view outer (block_at after.memory block)
+            ≡ own_view outer (block_at own.memory block))
+          ⊎ ((own_view outer (block_at own.memory block) ≡ none)
+              × IsNested target setting Describes after other (block_at after.memory block))
+    stays_viewed block = elim (before.views block) [
+      | inl same ↦ after_same same (effect.blocks block)
+      | inr (hidden, (inner, theirs, nested, has, mine)) ↦
+          after_nested hidden inner theirs nested has mine (effect.blocks block)
+    ]
+      where
+        old : Block
+        old = block_at g.memory block
+
+        new : Block
+        new = block_at after.memory block
+
+        Goal : Type 0
+        Goal =
+            (own_view outer new ≡ own_view outer (block_at own.memory block))
+            ⊎ ((own_view outer (block_at own.memory block) ≡ none)
+                × IsNested target setting Describes after other new)
+
+        not_real_own :
+            own_view outer old ≡ own_view outer (block_at own.memory block)
+            → lies_on stack old.addresses ≡ true
+            → old.live && is_own outer old ≡ false
+        not_real_own same lies = is_false _ λ mine.
+            let it = viewed outer g.memory block mine in
+            stacks_apart stack it.0.addresses rests.top (end_of own.stack) rests.has_gap
+              rests.is_shielded.below stack_ends_low (ap (lies_on stack) it.2 ∙ lies)
+              (rests.is_shielded.blocks block it.0
+                (own_part_at outer own.memory block ∙ sym same ∙ it.1))
+
+        no_view : (it : Block) → it.live && is_own outer it ≡ false → own_view outer it ≡ none
+        no_view it not_mine = rw not_mine refl
+
+        after_same :
+            own_view outer old ≡ own_view outer (block_at own.memory block)
+            → BlockChange stack old new
+            → Goal
+        after_same same (is_untouched unchanged) = inl (ap (own_view outer) unchanged ∙ same)
+        after_same same (is_rewritten shape visible) = inl (
+            same_own_view outer old new shape (λ mine hidden.
+              let shown : is_own (on_stack setting stack) old ≡ true = rw hidden at visible in
+              absurd (never_both mine (not_real_own same (both_true _ _ shown).1)))
+            ∙ same)
+        after_same same (is_born unknown mine) = inr (sym same ∙ ap (own_view outer) unknown, (me,
+            stack, is_below, ap (λ table. table me) effect.same_stacks ∙ effect.has_stack, mine))
+        after_same same (is_freed freed mine) = inl (
+            ap (own_view outer) freed
+            ∙ sym (sym same ∙ no_view old (not_real_own same (both_true _ _ mine).1)))
+
+        after_nested :
+            own_view outer (block_at own.memory block) ≡ none
+            → (inner : ThreadId) (theirs : Range) → other < inner
+            → g.stacks inner ≡ some theirs
+            → old.live && is_own (on_stack setting theirs) old ≡ true
+            → BlockChange stack old new
+            → Goal
+        after_nested hidden inner theirs nested has mine change =
+            let still : g.stacks inner ≡ some theirs → after.stacks inner ≡ some theirs =
+              λ it. ap (λ table. table inner) effect.same_stacks ∙ it in
+            elim change [
+              | is_untouched unchanged ↦ inr (hidden, (inner, theirs, nested, still has,
+                  ap (λ (it : Block). it.live && is_own (on_stack setting theirs) it) unchanged
+                    ∙ mine))
+              | is_rewritten shape _ ↦ inr (hidden, (inner, theirs, nested, still has,
+                  (λ i. is_shape_own theirs (shape.live i) (shape.kind i) (shape.addresses i))
+                    ∙ mine))
+              | is_born unknown _ ↦ absurd (false≢true (
+                    sym
+                      (ap (λ (it : Block). it.live && is_own (on_stack setting theirs) it) unknown)
+                    ∙ mine))
+              | is_freed freed _ ↦ inl (ap (own_view outer) freed ∙ sym hidden)
+            ]
+
+    keeps_ram : (address : ℕ)
+        → is_private outer own.memory address ≡ true
+        → is_dead_for target setting Describes g own address ≡ false
+        → after.ram address ≡ g.ram address
+    keeps_ram address private alive =
+        let parts =
+          both_true (in_range own.stack address) (not (any (has_byte address) own.memory))
+            private in
+        let not_below : ¬ (address < own.sp) =
+          λ less. never_both (grind only (parts.0, less)) alive in
+        elim (effect.elsewhere address) [
+          | inl same ↦ same
+          | inr (inr on_nested) ↦ absurd (not_below (grind only (on_nested, rests.ends_below)))
+          | inr (inl (block, has)) ↦
+              let old = block_at g.memory block in
+              let has_it = both_true (is_real old) _ has in
+              let live : old.live ≡ true = grind_qf only has in
+              let mine : is_own outer old ≡ true =
+                (before.really_formed.fine block).is_owned address has_it.1
+                  (grind_qf only parts.0) in
+              elim (before.views block) [
+                | inl same ↦
+                    let shape =
+                      (view_shape outer old (block_at own.memory block) (sym same)
+                        (ap₂ ◌&&◌ live mine)).0 in
+                    absurd (
+                      never_both (some_has own.memory block address (shape_has shape address ∙ has))
+                        (grind_qf only parts.1))
+                | inr (_, (inner, theirs, nested, found, on_theirs)) ↦
+                    let lies =
+                      (both_true (is_stack old.kind) _ (both_true old.live _ on_theirs).1).1 in
+                    let below = (before.rests inner theirs nested found).ends_below in
+                    let low = stack_ends_low in
+                    absurd (not_below (grind only (has, lies, below, parts.0, low)))
+              ]
+        ]
+
+    pub stays_present : Present target setting Describes after other own
+    stays_present =
+        let held = effect.same_held other differs in
+        let untouched : (block : BlockId) (address : ℕ)
+            → IsTaken after me block address
+            → touches own.touched block address ≡ false =
+          λ block address taken.
+            ap (λ it. touches it block address) (sym (held ∙ before.has_held))
+            ∙ (taken other differs).1 in
+        record {
+          has_stack = ap (λ table. table other) effect.same_stacks ∙ before.has_stack;
+          has_held = held ∙ before.has_held;
+          formed = before.formed;
+          really_formed = effect.forms own.stack is_wider before.laid_out before.really_formed;
+          laid_out = before.laid_out;
+          has_bytes = before.has_bytes;
+          has_image = before.has_image;
+          shorter = omega only (before.shorter, effect.grows);
+          places = λ block visible.
+              let old = before.places block visible in
+              same_places old ((spared block).place (place_visible outer old visible));
+          views = stays_viewed;
+          same_private = λ address private alive.
+              keeps_ram address private alive ∙ before.same_private address private alive;
+          statics = λ block item. before.statics block item ∙ (spared block).statics item;
+          contents = λ block address has real.
+              let seen = before.places block (rw real refl) in
+              let same = (spared block).place (place_visible outer seen (rw real refl)) in
+              let had : has_byte address (block_at g.memory block) ≡ true =
+                grind_qf only (has, same.addresses, same.live, same.holes address) in
+              elim (effect.in_blocks block address had) [
+                | inr (writable, taken) ↦ inl ((taken other differs).0, same.writable ∙ writable,
+                    untouched block address taken)
+                | inl (_, same_contents, same_ram) ↦ elim (before.contents block address had real) [
+                  | inl (missed, writable, not_touched) ↦
+                      inl (effect.misses other block address differs missed,
+                        same.writable ∙ writable, not_touched)
+                  | inr (seen_contents, inl dead) ↦
+                      inr (seen_contents ∙ sym same_contents, inl dead)
+                  | inr (seen_contents, inr seen_byte) ↦
+                      inr (seen_contents ∙ sym same_contents, inr (seen_byte ∙ sym same_ram))
+                ]
+              ];
+          constants = λ block address has read_only.
+              let place = before.places block (grind_qf only has) in
+              elim (effect.in_blocks block address (before.constants block address has read_only)) [
+                | inl (still, _, _) ↦ still
+                | inr (writable, _) ↦ absurd (never_both (sym place.writable ∙ writable) read_only)
+              ];
+          claimed = λ block address has touched.
+              let old = before.claimed block address has touched in
+              elim (effect.in_blocks block address old.0) [
+                | inl (still, _, _) ↦ (still, old.1, old.2)
+                | inr (_, taken) ↦ absurd (never_both old.1 (untouched block address taken))
+              ];
+          touched_visible = before.touched_visible;
+          rests = λ inner it nested has.
+              let was =
+                before.rests inner it nested
+                  (sym (ap (λ table. table inner) effect.same_stacks) ∙ has) in
+              record {
+                same_start = was.same_start;
+                ends_below = was.ends_below;
+                top = was.top;
+                has_gap = was.has_gap;
+                is_shielded = was.is_shielded;
+              };
+        }

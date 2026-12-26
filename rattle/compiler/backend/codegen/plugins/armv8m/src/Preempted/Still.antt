@@ -1,0 +1,248 @@
+-- Instructions that leave the stack pointer and memory alone. An op's expansion has only these
+-- before its last instruction, but for calls and returns. A handler between two of them could have
+-- come before the op.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleThumb.Encode use reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use
+    Inst, addw, b, b_cond, bl, blx, bx, clz, cmp_imm, cmp_reg, cpsid, cpsie, dp_imm, dp_reg, extend,
+    load, load_neg, mls, mov_imm, mov_reg, movt, movw, mrs_primask, msr_primask, mul, nop, pop,
+    push, rbit, sdiv, shift_imm, shift_reg, smull, store, store_neg, subw, udf, udiv, umull, wfi,
+    yield
+from RattleThumbMachine.Execute use Effect, Expanded, execute, is_sp, only
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+-- The first instructions of expansions.
+unfoldable pub is_still : Inst → Bool
+is_still (dp_reg op s d n m) = not (is_sp d)
+is_still (dp_imm op s d n imm12) = not (is_sp d)
+is_still (mov_reg d m) = not (is_sp d)
+is_still (cmp_reg n m) = true
+is_still (mov_imm d imm12) = not (is_sp d)
+is_still (movw d imm16) = not (is_sp d)
+is_still (movt d imm16) = not (is_sp d)
+is_still (udiv d n m) = not (is_sp d)
+is_still (sdiv d n m) = not (is_sp d)
+is_still (rbit d m) = not (is_sp d)
+is_still _ = false
+
+-- The instructions that expansions end with, other than branches: the next instruction follows.
+unfoldable pub falls_through : Inst → Bool
+falls_through (b _) = false
+falls_through (bl _) = false
+falls_through (b_cond _ _) = false
+falls_through (bx _) = false
+falls_through (blx _) = false
+falls_through (udf _) = false
+falls_through (push _) = false
+falls_through (pop _) = false
+falls_through _ = true
+
+mod _ (regs : Registers) (size : ℕ) (one two : ℕ → ℕ) where
+  -- If the first effect is of a still instruction from some memory, the second is of the same from
+  -- another.
+  unfoldable Still : (first second : Option Effect) → Type 0
+  Still none second = Unit {0}
+  Still (some e) second =
+      (some e ≡ only e.registers one)
+      × (second ≡ only e.registers two)
+      × (e.registers.pc ≡ regs.pc + size)
+      × (value e.registers T.sp ≡ value regs T.sp)
+
+  still-only : (after : Registers)
+      → after.pc ≡ regs.pc + size
+      → value after T.sp ≡ value regs T.sp
+      → Still (only after one) (only after two)
+  unfolding Still only
+  still-only after pc same = (refl, refl, pc, same)
+
+  still-cond : (ok : Bool) (first second : Option Effect)
+      → Still first second
+      → Still (cond ok first none) (cond ok second none)
+  unfolding Still
+  still-cond true first second h = h
+  still-cond false first second h = tt
+
+  still-expanded : (x : Option Expanded) (k l : Expanded → Option Effect)
+      → ((e : Expanded) → Still (k e) (l e))
+      → Still
+          ((elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            k)
+          ((elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            l)
+  unfolding Still
+  still-expanded none k l h = tt
+  still-expanded (some e) k l h = h e
+
+  assigns : (d : T.Reg) (now : Registers) (x : ℕ)
+      → not (is_sp d) ≡ true
+      → value now T.sp ≡ value regs T.sp
+      → value (assign now d x) T.sp ≡ value regs T.sp
+  unfolding value assign is_sp reg_number
+  assigns d now x other same = grind (other, same)
+
+  flagged : (s : Bool) (f : Flags) (d : T.Reg) (x : ℕ)
+      → not (is_sp d) ≡ true
+      → Still
+          (only
+            (assign
+              (cond s
+                (with_flags (with_pc regs (regs.pc + size)) f)
+                (with_pc regs (regs.pc + size)))
+              d x)
+            one)
+          (only
+            (assign
+              (cond s
+                (with_flags (with_pc regs (regs.pc + size)) f)
+                (with_pc regs (regs.pc + size)))
+              d x)
+            two)
+  unfolding with_pc with_flags assign
+  flagged true f d x other = still-only _ refl (assigns d _ x other unfold value in refl)
+  flagged false f d x other = still-only _ refl (assigns d _ x other unfold value in refl)
+
+  sets : (d : T.Reg) (x : ℕ)
+      → not (is_sp d) ≡ true
+      → Still
+          (only (assign (with_pc regs (regs.pc + size)) d x) one)
+          (only (assign (with_pc regs (regs.pc + size)) d x) two)
+  unfolding with_pc assign
+  sets d x other = still-only _ refl (assigns d _ x other unfold value in refl)
+
+  still-execute :
+      (i : Inst) → is_still i ≡ true → Still (execute i size regs one) (execute i size regs two)
+  unfolding execute is_still
+  still-execute (dp_reg op s d n m) h = still-cond _ _ _ (flagged s _ d _ h)
+  still-execute (dp_imm op s d n imm12) h =
+      still-cond _ _ _ (still-expanded _ _ _ λ e. flagged s _ d _ h)
+  still-execute (mov_reg d m) h = still-cond _ _ _ (sets d _ h)
+  still-execute (cmp_reg n m) h =
+      still-cond _ _ _
+        (still-only _ (unfold with_flags with_pc in refl) unfold value with_flags with_pc in refl)
+  still-execute (mov_imm d imm12) h = still-cond _ _ _ (still-expanded _ _ _ λ e. sets d _ h)
+  still-execute (movw d imm16) h = still-cond _ _ _ (sets d _ h)
+  still-execute (movt d imm16) h = still-cond _ _ _ (sets d _ h)
+  still-execute (udiv d n m) h = still-cond _ _ _ (sets d _ h)
+  still-execute (sdiv d n m) h = still-cond _ _ _ (sets d _ h)
+  still-execute (rbit d m) h = still-cond _ _ _ (sets d _ h)
+  still-execute _ h = absurd (false≢true h)
+
+-- What a still instruction does from one memory it does from every other.
+pub does-still : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) (e : Effect)
+    → is_still i ≡ true
+    → execute i size regs bytes ≡ some e
+    → ((other : ℕ → ℕ) → execute i size regs other ≡ only e.registers other)
+      × (e.registers.pc ≡ regs.pc + size)
+      × (value e.registers T.sp ≡ value regs T.sp)
+unfolding Still
+does-still i size regs bytes e still ran =
+    let at : (other : ℕ → ℕ) → Still regs size bytes other (some e) (execute i size regs other) =
+      λ other.
+        subst (λ x. Still regs size bytes other x (execute i size regs other)) ran
+          (still-execute regs size bytes other i still) in
+    (λ other. (at other).1, (at bytes).2, (at bytes).3)
+
+-- ## The program counter
+
+mod _ (next : ℕ) where
+  unfoldable Goes : Option Effect → Type 0
+  Goes none = Unit {0}
+  Goes (some e) = e.registers.pc ≡ next
+
+  goes-here : (e : Effect) → e.registers.pc ≡ next → Goes (some e)
+  unfolding Goes
+  goes-here e h = h
+
+  goes-cond : (ok : Bool) (it : Option Effect) → Goes it → Goes (cond ok it none)
+  unfolding Goes
+  goes-cond true it h = h
+  goes-cond false it h = tt
+
+  goes-expanded : (x : Option Expanded) (k : Expanded → Option Effect)
+      → ((e : Expanded) → Goes (k e))
+      → Goes (
+          (elim x as (λ x. (Expanded → Option Effect) → Option Effect) [
+            | none ↦ λ k. none
+            | some e ↦ λ k. k e
+          ])
+            k)
+  unfolding Goes
+  goes-expanded none k h = tt
+  goes-expanded (some e) k h = h e
+
+  goes-flagged : (s : Bool) (f : Flags) (regs : Registers) (d : T.Reg) (x : ℕ) (bytes : ℕ → ℕ)
+      → Goes
+          (only (assign (cond s (with_flags (with_pc regs next) f) (with_pc regs next)) d x) bytes)
+  unfolding Goes only assign with_flags with_pc
+  goes-flagged true f regs d x bytes = refl
+  goes-flagged false f regs d x bytes = refl
+
+goes-execute : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → falls_through i ≡ true
+    → Goes (regs.pc + size) (execute i size regs bytes)
+unfolding execute falls_through only assign with_pc with_flags RattleThumbMachine.State.with_primask
+goes-execute (dp_reg op s d n m) size regs bytes _ =
+    goes-cond _ _ _ (goes-flagged _ s _ regs d _ bytes)
+goes-execute (dp_imm op s d n imm12) size regs bytes _ =
+    goes-cond _ _ _ (goes-expanded _ _ _ λ e. goes-flagged _ s _ regs d _ bytes)
+goes-execute (mov_imm d imm12) size regs bytes _ =
+    goes-cond _ _ _ (goes-expanded _ _ _ λ e. goes-here _ _ refl)
+goes-execute (cmp_imm n imm12) size regs bytes _ =
+    goes-cond _ _ _ (goes-expanded _ _ _ λ e. goes-here _ _ refl)
+goes-execute (extend signed T.byte d m) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (extend signed T.half d m) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (extend signed T.word d m) size regs bytes _ = unfold Goes in tt
+goes-execute (b _) size regs bytes h = absurd (false≢true h)
+goes-execute (bl _) size regs bytes h = absurd (false≢true h)
+goes-execute (b_cond _ _) size regs bytes h = absurd (false≢true h)
+goes-execute (bx _) size regs bytes h = absurd (false≢true h)
+goes-execute (blx _) size regs bytes h = absurd (false≢true h)
+goes-execute (udf _) size regs bytes h = absurd (false≢true h)
+goes-execute (push _) size regs bytes h = absurd (false≢true h)
+goes-execute (pop _) size regs bytes h = absurd (false≢true h)
+goes-execute yield size regs bytes _ = goes-here _ _ refl
+goes-execute wfi size regs bytes _ = goes-here _ _ refl
+goes-execute nop size regs bytes _ = goes-here _ _ refl
+goes-execute cpsid size regs bytes _ = goes-here _ _ refl
+goes-execute cpsie size regs bytes _ = goes-here _ _ refl
+goes-execute (mov_reg _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (cmp_reg _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (shift_imm _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (addw _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (subw _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (movw _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (movt _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (shift_reg _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (mul _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (mls _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (umull _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (smull _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (udiv _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (sdiv _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (clz _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (rbit _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (load _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (load_neg _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (store _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (store_neg _ _ _ _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (mrs_primask _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+goes-execute (msr_primask _) size regs bytes _ = goes-cond _ _ _ (goes-here _ _ refl)
+
+pub goes-on : (i : Inst) (size : ℕ) (regs : Registers) (bytes : ℕ → ℕ) (e : Effect)
+    → falls_through i ≡ true
+    → execute i size regs bytes ≡ some e
+    → e.registers.pc ≡ regs.pc + size
+unfolding Goes
+goes-on i size regs bytes e falls ran =
+    subst (Goes (regs.pc + size)) ran (goes-execute i size regs bytes falls)

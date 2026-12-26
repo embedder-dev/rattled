@@ -1,0 +1,636 @@
+-- From reset to `main`'s entry: the start code copies `.data`, zeroes `.bss` and calls `main`, over
+-- the Core Machine of any plug-in whose words hold the addresses.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleBaremetalRuntime.Start use Placed, Settings, op, ops, nth, size
+from RattleBaremetalRuntime.Steps use
+    both, by-op, leads-then, machine, put-same, read-byte, read-word, runs-by-op, write-byte-above, write-byte-below, write-byte-here, write-inside,
+    write-outside
+from RattleCoreMachine.Isa use Leads, Runs, arrives, steps
+from RattleCoreMachine.Machine use
+    At, Listed, Listing, Performs, counter_after, popped, pushed, is_plain, memory_after, permits, program_counter,
+    readable_all,
+    put, registers_after, view
+from RattleCoreMachine.Ops use
+    Op, add, alu_imm, bits8, branch_if, call, constant, jump, load, mov, r0, r1, r2, r3, sp, store,
+    return, sub, uge, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Plugin
+from RattleFunction.Processor use Cpu, Image, plain
+from std.Bool use Bool, false, true
+from std.Option use some
+from native.Nat use add-mul-mod_self_left, eq-or-lt_of_le, mod-eq_of_lt, mod-mod
+from native.Bool use all_below_of_forall, leb, leb-eq-false_iff, leb-eq-true_iff
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the layout must give: `.data`'s initial values in flash below it, then `.bss`, then the
+-- stack, all with addresses that fit in a word, and the stack's top a whole number of words.
+pub record Fits (p : Plugin) (s : Settings) : Type 0 where
+  pub data_order : s.data_start ≤ s.data_end
+  pub bss_order : s.bss ≤ s.bss_end
+  pub apart : s.load + (s.data_end - s.data_start) ≤ s.data_start
+  pub after_data : s.data_end ≤ s.bss
+  pub below_stack : s.bss_end + word_bytes p.word ≤ s.stack_top
+  pub in_word : s.stack_top < W.modulus p.word
+  pub aligned : s.stack_top % word_bytes p.word ≡ 0
+
+-- The rights let the start code push its links at the stack's top.
+abbrev pub WritesSlot : Plugin → Settings → (writable : ℕ → Bool) → Type 0
+WritesSlot p s writable =
+    (a : ℕ) → s.stack_top - word_bytes p.word ≤ a → a < s.stack_top → writable a ≡ true
+
+-- What the rights must allow: reading `.data`'s initial values, and writing `.data`, `.bss` and the
+-- word that the call to `main` pushes.
+pub record Grants (p : Plugin) (s : Settings) (readable writable : ℕ → Bool) : Type 0 where
+  pub reads_flash : (i : ℕ) → i < s.data_end - s.data_start → readable (s.load + i) ≡ true
+  pub writes_data : (a : ℕ) → s.data_start ≤ a → a < s.data_end → writable a ≡ true
+  pub writes_bss : (a : ℕ) → s.bss ≤ a → a < s.bss_end → writable a ≡ true
+  pub writes_slot : WritesSlot p s writable
+
+-- Every address up to the stack's top is a word.
+pub small : (p : Plugin) (s : Settings) → Fits p s → (n : ℕ) → n ≤ s.stack_top → W.wrap p.word n ≡ n
+unfolding W.wrap
+small p s fits n le = mod-eq_of_lt (omega only (le, fits.in_word))
+
+-- The stack has room for a call's word below its top.
+pub has-word : (p : Plugin) (s : Settings) → Fits p s → (top : ℕ) → top ≡ s.stack_top
+    → leb (word_bytes p.word) top ≡ true
+has-word p s fits top is_top = grind_qf only (fits.below_stack, is_top)
+
+mod _ (p : Plugin) (listing : Listing) (image : Image) (at : ℕ → ℕ) (s : Settings)
+    (readable writable : ℕ → Bool) (placed : Placed p listing image at s) where
+
+  -- The `k`th op is listed at the program counter, and may run with plain rights if it needs no
+  -- memory.
+  pub listed-at :
+      (k : ℕ) → k < size → (o : Op) → op at s k ≡ some o → (c : Cpu p.chip.Registers)
+      → program_counter p c ≡ at k → Listed p listing image c o (at (k + 1))
+  listed-at k small o is c here =
+      subst (λ x. (listing x ≡ some o) × At p image x o (at (k + 1))) (sym here) (placed k small o is)
+
+  -- Runs the `k`th op, at the program counter.
+  pub run-op :
+      {Goal : Cpu p.chip.Registers → Type 0} (k : ℕ) → k < size → (o : Op) → op at s k ≡ some o
+      → (c : Cpu p.chip.Registers) → program_counter p c ≡ at k
+      → permits p (plain readable writable) o (view p c.registers) ≡ true
+      → ((after : Cpu p.chip.Registers) → Performs p (at (k + 1)) o c after
+          → Leads (machine p listing) image (plain readable writable) Goal after)
+      → Leads (machine p listing) image (plain readable writable) Goal c
+  run-op k small o is c here allowed go =
+      by-op p listing image (plain readable writable) o (at (k + 1)) (listed-at k small o is c here)
+        allowed go
+
+  -- The same, saying that it is a step.
+  pub runs-op :
+      {Goal : Cpu p.chip.Registers → Type 0} (k : ℕ) → k < size → (o : Op) → op at s k ≡ some o
+      → (c : Cpu p.chip.Registers) → program_counter p c ≡ at k
+      → permits p (plain readable writable) o (view p c.registers) ≡ true
+      → ((after : Cpu p.chip.Registers) → Performs p (at (k + 1)) o c after
+          → Leads (machine p listing) image (plain readable writable) Goal after)
+      → Runs (machine p listing) image (plain readable writable) Goal c
+  runs-op k small o is c here allowed go =
+      runs-by-op p listing image (plain readable writable) o (at (k + 1))
+        (listed-at k small o is c here) allowed go
+
+  -- Copying `.data`: `i` bytes are done.
+  abbrev pub Copy : (orig : ℕ → ℕ) → (i : ℕ) → Cpu p.chip.Registers → Type 0
+  Copy orig i c =
+      (program_counter p c ≡ at 5)
+        × (view p c.registers r0 ≡ s.load + i)
+        × (view p c.registers r1 ≡ s.data_start + i)
+        × (view p c.registers r2 ≡ s.data_end)
+        × (view p c.registers sp ≡ s.stack_top)
+        × (s.data_start + i ≤ s.data_end)
+        × ((j : ℕ) → j < i → c.bytes (s.data_start + j) ≡ orig (s.load + j) % 256)
+        × ((a : ℕ) → (a < s.data_start) ⊎ (s.data_start + i ≤ a) → c.bytes a ≡ orig a)
+
+  -- What is left of it once `r0` holds the stack's top, at `at 1`.
+  set-up : {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → (orig : ℕ → ℕ)
+      → (c1 : Cpu p.chip.Registers) → program_counter p c1 ≡ at 1
+      → view p c1.registers r0 ≡ s.stack_top % W.modulus p.word
+      → ((a : ℕ) → c1.bytes a ≡ orig a)
+      → ((c' : Cpu p.chip.Registers) → Copy orig 0 c'
+          → Leads (machine p listing) image (plain readable writable) Goal c')
+      → Leads (machine p listing) image (plain readable writable) Goal c1
+  unfolding op nth ops permits is_plain registers_after memory_after counter_after put W.wrap
+  set-up fits orig c1 here top same go =
+      run-op 1 omega (mov sp r0) refl c1 here
+        (rw (top ∙ mod-eq_of_lt (omega only (fits.in_word)), fits.aligned) refl) λ c2 e2.
+      run-op 2 omega (constant r0 s.load) refl c2 e2.2 refl λ c3 e3.
+      run-op 3 omega (constant r1 s.data_start) refl c3 e3.2 refl λ c4 e4.
+      run-op 4 omega (constant r2 s.data_end) refl c4 e4.2 refl λ c5 e5.
+      let small : (n : ℕ) → n ≤ s.stack_top → n % W.modulus p.word ≡ n =
+          λ n le. mod-eq_of_lt (omega only (le, fits.in_word)) in
+      go c5
+        ( e5.2
+        , e5.0 r0 ∙ e4.0 r0 ∙ e3.0 r0 ∙ small s.load (omega only (fits.apart, fits.data_order, fits.after_data, fits.bss_order, fits.below_stack)) ∙ omega
+        , e5.0 r1 ∙ e4.0 r1 ∙ small s.data_start (omega only (fits.data_order, fits.after_data, fits.bss_order, fits.below_stack)) ∙ omega
+        , e5.0 r2 ∙ small s.data_end (omega only (fits.after_data, fits.bss_order, fits.below_stack))
+        , e5.0 sp ∙ e4.0 sp ∙ e3.0 sp ∙ e2.0 sp ∙ top ∙ small s.stack_top (omega)
+        , omega only (fits.data_order)
+        , (λ j l. absurd (omega only (l)))
+        , λ a _. e5.1 a ∙ e4.1 a ∙ e3.1 a ∙ e2.1 a ∙ same a )
+
+  pub to-copy :
+      {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → (orig : ℕ → ℕ)
+      → (c : Cpu p.chip.Registers) → program_counter p c ≡ at 0 → ((a : ℕ) → c.bytes a ≡ orig a)
+      → ((c' : Cpu p.chip.Registers) → Copy orig 0 c'
+          → Leads (machine p listing) image (plain readable writable) Goal c')
+      → Runs (machine p listing) image (plain readable writable) Goal c
+  unfolding op nth ops permits is_plain registers_after memory_after counter_after put W.wrap
+  to-copy fits orig c here same go =
+      runs-op 0 omega (constant r0 s.stack_top) refl c here refl λ c1 e1.
+        set-up fits orig c1 e1.2 (e1.0 r0) (λ a. e1.1 a ∙ same a) go
+
+  -- `.data` is copied.
+  abbrev pub Copied : (orig : ℕ → ℕ) → Cpu p.chip.Registers → Type 0
+  Copied orig c =
+      (program_counter p c ≡ at 11)
+        × (view p c.registers sp ≡ s.stack_top)
+        × ((j : ℕ) → j < s.data_end - s.data_start → c.bytes (s.data_start + j) ≡ orig (s.load + j) % 256)
+        × ((a : ℕ) → (a < s.data_start) ⊎ (s.data_end ≤ a) → c.bytes a ≡ orig a)
+
+  pub copy-loop :
+      {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → Grants p s readable writable
+      → (orig : ℕ → ℕ) → (n i : ℕ) → s.data_end - (s.data_start + i) ≡ n
+      → (c : Cpu p.chip.Registers) → Copy orig i c
+      → ((c' : Cpu p.chip.Registers) → Copied orig c'
+          → Leads (machine p listing) image (plain readable writable) Goal c')
+      → Leads (machine p listing) image (plain readable writable) Goal c
+  unfolding
+      op nth ops permits is_plain registers_after memory_after counter_after put W.compare
+      readable_all W.alu
+  copy-loop fits grants orig zero i left c inv go =
+      run-op 5 omega (branch_if uge r1 r2 (at 11)) refl c inv.0 refl λ c1 e1.
+      let ends : s.data_start + i ≡ s.data_end = omega only (left, inv.5) in
+      let taken :
+          W.compare p.word uge (view p c.registers r1) (view p c.registers r2) ≡ true =
+          rw (inv.2, inv.3, small p s fits (s.data_start + i) (omega only (inv.5, fits.after_data, fits.bss_order, fits.below_stack)),
+              small p s fits s.data_end (omega only (fits.after_data, fits.bss_order, fits.below_stack)))
+            ((leb-eq-true_iff _ _).1 (omega only (ends))) in
+      go c1
+        ( e1.2 ∙ rw (taken) refl
+        , e1.0 sp ∙ inv.4
+        , (λ j l. e1.1 (s.data_start + j) ∙ inv.6 j (omega only (l, ends)))
+        , λ a h. e1.1 a ∙ inv.7 a (elim h [ inl below ↦ inl below | inr above ↦ inr (omega only (above, ends)) ]) )
+  copy-loop fits grants orig (suc m) i left c inv go =
+      let more : s.data_start + i < s.data_end = omega only (left, inv.5) in
+      let fits-word : (x : ℕ) → x ≤ s.stack_top → W.wrap p.word x ≡ x = small p s fits in
+      let low : s.load + i + 0 ≤ s.stack_top =
+          omega only (more, fits.apart, fits.after_data, fits.bss_order, fits.below_stack) in
+      let high : s.data_start + i + 1 ≤ s.stack_top =
+          omega only (more, fits.after_data, fits.bss_order, fits.below_stack) in
+      let not-taken :
+          W.compare p.word uge (view p c.registers r1) (view p c.registers r2) ≡ false =
+          rw (inv.2, inv.3, fits-word (s.data_start + i) (omega only (high)),
+              fits-word s.data_end (omega only (fits.after_data, fits.bss_order, fits.below_stack)))
+            ((leb-eq-false_iff _ _).1 more) in
+      run-op 5 omega (branch_if uge r1 r2 (at 11)) refl c inv.0 refl λ c1 e1.
+      let from : W.wrap p.word (view p c1.registers r0 + 0) ≡ s.load + i =
+          rw (e1.0 r0 ∙ inv.1) (fits-word (s.load + i + 0) low ∙ omega) in
+      let to : W.wrap p.word (view p c1.registers r1 + 0) ≡ s.data_start + i =
+          rw (e1.0 r1 ∙ inv.2) (fits-word (s.data_start + i + 0) (omega only (high)) ∙ omega) in
+      run-op 6 omega (load bits8 r3 r0 0) refl c1 (e1.2 ∙ rw (not-taken) refl)
+        (both _ _ (rw (from) ((leb-eq-true_iff _ _).1 (omega only (more, fits.data_order, fits.apart, fits.after_data, fits.bss_order, fits.below_stack, fits.in_word))))
+        (all_below_of_forall 1 (λ x. readable (W.wrap p.word (view p c1.registers r0 + 0) + x)) λ j l.
+           let zero-j : j ≡ 0 = omega only (l) in
+           rw (from, zero-j) (subst (λ x. readable x ≡ true) omega
+             (grants.reads_flash i (omega only (more))))))
+        λ c2 e2.
+      let to2 : W.wrap p.word (view p c2.registers r1 + 0) ≡ s.data_start + i = rw (e2.0 r1) to in
+      let value : view p c2.registers r3 ≡ orig (s.load + i) % 256 =
+          e2.0 r3 ∙ rw (from) (read-byte c1.bytes (s.load + i)
+            ∙ rw (e1.1 (s.load + i), inv.7 (s.load + i) (inl (omega only (more, fits.apart)))) refl) in
+      run-op 7 omega (store bits8 r1 0 r3) refl c2 e2.2
+        (both _ _ (rw (to2) ((leb-eq-true_iff _ _).1 (omega only (more, fits.data_order, fits.apart, fits.after_data, fits.bss_order, fits.below_stack, fits.in_word))))
+        (all_below_of_forall 1 (λ x. writable (W.wrap p.word (view p c2.registers r1 + 0) + x)) λ j l.
+           let zero-j : j ≡ 0 = omega only (l) in
+           rw (to2, zero-j) (subst (λ x. writable x ≡ true) omega
+             (grants.writes_data (s.data_start + i) (omega) more))))
+        λ c3 e3.
+      let written : (a : ℕ) → c3.bytes a ≡ W.write c2.bytes (s.data_start + i) 1 (view p c2.registers r3) a =
+          λ a. e3.1 a ∙ rw (to2) refl in
+      run-op 8 omega (alu_imm add r0 1) refl c3 e3.2 refl λ c4 e4.
+      run-op 9 omega (alu_imm add r1 1) refl c4 e4.2 refl λ c5 e5.
+      run-op 10 omega (jump (at 5)) refl c5 e5.2 refl λ c6 e6.
+      let same : (a : ℕ) → c6.bytes a ≡ c3.bytes a = λ a. e6.1 a ∙ e5.1 a ∙ e4.1 a in
+      let before : (a : ℕ) → c2.bytes a ≡ c.bytes a = λ a. e2.1 a ∙ e1.1 a in
+      copy-loop fits grants orig m (i + 1) (omega only (left)) c6
+        ( e6.2
+        , e6.0 r0 ∙ e5.0 r0 ∙ e4.0 r0 ∙ rw (e3.0 r0, e2.0 r0, e1.0 r0, inv.1)
+            (fits-word (s.load + i + 1) (omega only (more, fits.apart, fits.after_data, fits.bss_order, fits.below_stack)) ∙ omega)
+        , e6.0 r1 ∙ e5.0 r1 ∙ rw (e4.0 r1, e3.0 r1, e2.0 r1, e1.0 r1, inv.2) (fits-word (s.data_start + i + 1) high ∙ omega)
+        , e6.0 r2 ∙ e5.0 r2 ∙ e4.0 r2 ∙ e3.0 r2 ∙ e2.0 r2 ∙ e1.0 r2 ∙ inv.3
+        , e6.0 sp ∙ e5.0 sp ∙ e4.0 sp ∙ e3.0 sp ∙ e2.0 sp ∙ e1.0 sp ∙ inv.4
+        , omega only (more)
+        , (λ j l.
+             let upto : j ≤ i = omega only (l) in
+             elim (eq-or-lt_of_le upto) [
+               inl here ↦
+                 rw (here) (same (s.data_start + i) ∙ written (s.data_start + i)
+                   ∙ write-byte-here c2.bytes (s.data_start + i) (view p c2.registers r3)
+                   ∙ rw (value) (mod-mod _ 256))
+             | inr earlier ↦
+                 same (s.data_start + j) ∙ written (s.data_start + j)
+                   ∙ write-byte-below c2.bytes (s.data_start + i) (view p c2.registers r3) (s.data_start + j)
+                       (omega only (earlier))
+                   ∙ before (s.data_start + j) ∙ inv.6 j earlier ])
+        , λ a h. same a ∙ written a ∙
+            elim h [
+              inl below ↦
+                write-byte-below c2.bytes (s.data_start + i) (view p c2.registers r3) a (omega only (below))
+                  ∙ before a ∙ inv.7 a (inl below)
+            | inr above ↦
+                write-byte-above c2.bytes (s.data_start + i) (view p c2.registers r3) a (omega only (above))
+                  ∙ before a ∙ inv.7 a (inr (omega only (above))) ] )
+        go
+
+  -- Zeroing `.bss`: `i` bytes are done.
+  abbrev pub Zero : (orig : ℕ → ℕ) → (i : ℕ) → Cpu p.chip.Registers → Type 0
+  Zero orig i c =
+      (program_counter p c ≡ at 14)
+        × (view p c.registers r1 ≡ s.bss + i)
+        × (view p c.registers r2 ≡ s.bss_end)
+        × (view p c.registers r3 ≡ 0)
+        × (view p c.registers sp ≡ s.stack_top)
+        × (s.bss + i ≤ s.bss_end)
+        × ((j : ℕ) → j < s.data_end - s.data_start → c.bytes (s.data_start + j) ≡ orig (s.load + j) % 256)
+        × ((j : ℕ) → j < i → c.bytes (s.bss + j) ≡ 0)
+        × ((a : ℕ) → (a < s.data_start) ⊎ (s.data_end ≤ a) → (a < s.bss) ⊎ (s.bss + i ≤ a) → c.bytes a ≡ orig a)
+
+  pub to-zero :
+      {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → (orig : ℕ → ℕ)
+      → (c : Cpu p.chip.Registers) → Copied orig c
+      → ((c' : Cpu p.chip.Registers) → Zero orig 0 c'
+          → Leads (machine p listing) image (plain readable writable) Goal c')
+      → Leads (machine p listing) image (plain readable writable) Goal c
+  unfolding op nth ops permits is_plain registers_after memory_after counter_after put
+  to-zero fits orig c done go =
+      run-op 11 omega (constant r1 s.bss) refl c done.0 refl λ c1 e1.
+      run-op 12 omega (constant r2 s.bss_end) refl c1 e1.2 refl λ c2 e2.
+      run-op 13 omega (constant r3 0) refl c2 e2.2 refl λ c3 e3.
+      let fits-word : (x : ℕ) → x ≤ s.stack_top → W.wrap p.word x ≡ x = small p s fits in
+      let same : (a : ℕ) → c3.bytes a ≡ c.bytes a = λ a. e3.1 a ∙ e2.1 a ∙ e1.1 a in
+      go c3
+        ( e3.2
+        , e3.0 r1 ∙ e2.0 r1 ∙ e1.0 r1 ∙ fits-word s.bss (omega only (fits.bss_order, fits.below_stack)) ∙ omega
+        , e3.0 r2 ∙ e2.0 r2 ∙ fits-word s.bss_end (omega only (fits.below_stack))
+        , e3.0 r3 ∙ fits-word 0 (omega)
+        , e3.0 sp ∙ e2.0 sp ∙ e1.0 sp ∙ done.1
+        , omega only (fits.bss_order)
+        , (λ j l. same (s.data_start + j) ∙ done.2 j l)
+        , (λ j l. absurd (omega only (l)))
+        , λ a outside _. same a ∙ done.3 a outside )
+
+  -- `.bss` is zero too.
+  abbrev pub Zeroed : (orig : ℕ → ℕ) → Cpu p.chip.Registers → Type 0
+  Zeroed orig c =
+      (program_counter p c ≡ at 18)
+        × (view p c.registers sp ≡ s.stack_top)
+        × ((j : ℕ) → j < s.data_end - s.data_start → c.bytes (s.data_start + j) ≡ orig (s.load + j) % 256)
+        × ((j : ℕ) → j < s.bss_end - s.bss → c.bytes (s.bss + j) ≡ 0)
+        × ((a : ℕ) → (a < s.data_start) ⊎ (s.data_end ≤ a) → (a < s.bss) ⊎ (s.bss_end ≤ a) → c.bytes a ≡ orig a)
+
+  pub zero-loop :
+      {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → Grants p s readable writable
+      → (orig : ℕ → ℕ) → (n i : ℕ) → s.bss_end - (s.bss + i) ≡ n
+      → (c : Cpu p.chip.Registers) → Zero orig i c
+      → ((c' : Cpu p.chip.Registers) → Zeroed orig c'
+          → Leads (machine p listing) image (plain readable writable) Goal c')
+      → Leads (machine p listing) image (plain readable writable) Goal c
+  unfolding
+      op nth ops permits is_plain registers_after memory_after counter_after put W.compare
+      readable_all W.alu
+  zero-loop fits grants orig zero i left c inv go =
+      run-op 14 omega (branch_if uge r1 r2 (at 18)) refl c inv.0 refl λ c1 e1.
+      let ends : s.bss + i ≡ s.bss_end = omega only (left, inv.5) in
+      let taken :
+          W.compare p.word uge (view p c.registers r1) (view p c.registers r2) ≡ true =
+          rw (inv.1, inv.2, small p s fits (s.bss + i) (omega only (inv.5, fits.below_stack)),
+              small p s fits s.bss_end (omega only (fits.below_stack)))
+            ((leb-eq-true_iff _ _).1 (omega only (ends))) in
+      go c1
+        ( e1.2 ∙ rw (taken) refl
+        , e1.0 sp ∙ inv.4
+        , (λ j l. e1.1 (s.data_start + j) ∙ inv.6 j l)
+        , (λ j l. e1.1 (s.bss + j) ∙ inv.7 j (omega only (l, ends)))
+        , λ a outside h. e1.1 a ∙ inv.8 a outside
+            (elim h [ inl below ↦ inl below | inr above ↦ inr (omega only (above, ends)) ]) )
+  zero-loop fits grants orig (suc m) i left c inv go =
+      let more : s.bss + i < s.bss_end = omega only (left, inv.5) in
+      let fits-word : (x : ℕ) → x ≤ s.stack_top → W.wrap p.word x ≡ x = small p s fits in
+      let high : s.bss + i + 1 ≤ s.stack_top = omega only (more, fits.below_stack) in
+      let not-taken :
+          W.compare p.word uge (view p c.registers r1) (view p c.registers r2) ≡ false =
+          rw (inv.1, inv.2, fits-word (s.bss + i) (omega only (high)),
+              fits-word s.bss_end (omega only (fits.below_stack)))
+            ((leb-eq-false_iff _ _).1 more) in
+      run-op 14 omega (branch_if uge r1 r2 (at 18)) refl c inv.0 refl λ c1 e1.
+      let to : W.wrap p.word (view p c1.registers r1 + 0) ≡ s.bss + i =
+          rw (e1.0 r1 ∙ inv.1) (fits-word (s.bss + i + 0) (omega only (high)) ∙ omega) in
+      run-op 15 omega (store bits8 r1 0 r3) refl c1 (e1.2 ∙ rw (not-taken) refl)
+        (both _ _ (rw (to) ((leb-eq-true_iff _ _).1 (omega only (more, fits.data_order, fits.apart, fits.after_data, fits.bss_order, fits.below_stack, fits.in_word))))
+        (all_below_of_forall 1 (λ x. writable (W.wrap p.word (view p c1.registers r1 + 0) + x)) λ j l.
+           let zero-j : j ≡ 0 = omega only (l) in
+           rw (to, zero-j) (subst (λ x. writable x ≡ true) omega
+             (grants.writes_bss (s.bss + i) (omega) more))))
+        λ c2 e2.
+      let written : (a : ℕ) → c2.bytes a ≡ W.write c1.bytes (s.bss + i) 1 (view p c1.registers r3) a =
+          λ a. e2.1 a ∙ rw (to) refl in
+      run-op 16 omega (alu_imm add r1 1) refl c2 e2.2 refl λ c3 e3.
+      run-op 17 omega (jump (at 14)) refl c3 e3.2 refl λ c4 e4.
+      let same : (a : ℕ) → c4.bytes a ≡ c2.bytes a = λ a. e4.1 a ∙ e3.1 a in
+      let unwritten :
+          (a : ℕ) → (a < s.bss + i) ⊎ (s.bss + i < a) → c4.bytes a ≡ c.bytes a =
+          λ a h. same a ∙ written a ∙
+            elim h [
+              inl below ↦ write-byte-below c1.bytes (s.bss + i) (view p c1.registers r3) a below ∙ e1.1 a
+            | inr above ↦ write-byte-above c1.bytes (s.bss + i) (view p c1.registers r3) a above ∙ e1.1 a ] in
+      zero-loop fits grants orig m (i + 1) (omega only (left)) c4
+        ( e4.2
+        , e4.0 r1 ∙ rw (e3.0 r1, e2.0 r1, e1.0 r1, inv.1) (fits-word (s.bss + i + 1) high ∙ omega)
+        , e4.0 r2 ∙ e3.0 r2 ∙ e2.0 r2 ∙ e1.0 r2 ∙ inv.2
+        , e4.0 r3 ∙ e3.0 r3 ∙ e2.0 r3 ∙ e1.0 r3 ∙ inv.3
+        , e4.0 sp ∙ e3.0 sp ∙ e2.0 sp ∙ e1.0 sp ∙ inv.4
+        , omega only (more)
+        , (λ j l. unwritten (s.data_start + j) (inl (omega only (l, fits.after_data))) ∙ inv.6 j l)
+        , (λ j l.
+             let upto : j ≤ i = omega only (l) in
+             elim (eq-or-lt_of_le upto) [
+               inl here ↦
+                 rw (here) (same (s.bss + i) ∙ written (s.bss + i)
+                   ∙ write-byte-here c1.bytes (s.bss + i) (view p c1.registers r3)
+                   ∙ rw (e1.0 r3, inv.3) refl)
+             | inr earlier ↦
+                 unwritten (s.bss + j) (inl (omega only (earlier))) ∙ inv.7 j earlier ])
+        , λ a outside h.
+            elim h [
+              inl below ↦ unwritten a (inl (omega only (below))) ∙ inv.8 a outside (inl below)
+            | inr above ↦ unwritten a (inr (omega only (above))) ∙ inv.8 a outside (inr (omega only (above))) ] )
+        go
+
+  -- At `main`'s entry: `.data` holds its initial values, `.bss` is zero, the call's link is on the
+  -- stack just below its top, and nothing else in memory has changed.
+  abbrev pub Entered : (orig : ℕ → ℕ) → Cpu p.chip.Registers → Type 0
+  Entered orig c =
+      (program_counter p c ≡ s.main)
+        × (view p c.registers sp ≡ s.stack_top - word_bytes p.word)
+        × ((j : ℕ) → j < s.data_end - s.data_start → c.bytes (s.data_start + j) ≡ orig (s.load + j) % 256)
+        × ((j : ℕ) → j < s.bss_end - s.bss → c.bytes (s.bss + j) ≡ 0)
+        × ((k : ℕ) → k < word_bytes p.word
+            → c.bytes (s.stack_top - word_bytes p.word + k) ≡ p.link (at 19) / 2 ^ (8 * k) % 256)
+        × ((a : ℕ) → (a < s.data_start) ⊎ (s.data_end ≤ a) → (a < s.bss) ⊎ (s.bss_end ≤ a)
+            → (a < s.stack_top - word_bytes p.word) ⊎ (s.stack_top ≤ a) → c.bytes a ≡ orig a)
+
+  pub pushed-top :
+      Fits p s → (c : Cpu p.chip.Registers) → view p c.registers sp ≡ s.stack_top
+      → pushed p (view p c.registers) ≡ s.stack_top - word_bytes p.word
+  unfolding pushed W.wrap
+  pushed-top fits c top =
+      let shifted :
+          s.stack_top + W.modulus p.word - word_bytes p.word
+            ≡ s.stack_top - word_bytes p.word + W.modulus p.word * 1 =
+          omega only (fits.below_stack) in
+      rw (top, shifted) (add-mul-mod_self_left _ _ 1 ∙ mod-eq_of_lt (omega only (fits.in_word)))
+
+  pub enter-main :
+      {Goal : Cpu p.chip.Registers → Type 0} → Fits p s → Grants p s readable writable
+      → (orig : ℕ → ℕ) → (c : Cpu p.chip.Registers) → Zeroed orig c
+      → ((c' : Cpu p.chip.Registers) → Entered orig c'
+          → Leads (machine p listing) image (plain readable writable) Goal c')
+      → Leads (machine p listing) image (plain readable writable) Goal c
+  unfolding op nth ops permits registers_after memory_after counter_after put readable_all
+  enter-main fits grants orig c done go =
+      let slot : pushed p (view p c.registers) ≡ s.stack_top - word_bytes p.word =
+          pushed-top fits c done.1 in
+      run-op 18 omega (call s.main) refl c done.0
+        (rw (has-word p s fits (view p c.registers sp) done.1)
+          (all_below_of_forall (word_bytes p.word) (λ k. writable (pushed p (view p c.registers) + k))
+             λ k l. rw (slot) (grants.writes_slot _ (omega) (omega only (l, fits.below_stack)))))
+        λ c1 e1.
+      let written :
+          (a : ℕ) → c1.bytes a
+            ≡ W.write c.bytes (s.stack_top - word_bytes p.word) (word_bytes p.word) (p.link (at 19)) a =
+          λ a. e1.1 a ∙ rw (slot) refl in
+      let kept :
+          (a : ℕ) → (a < s.stack_top - word_bytes p.word) ⊎ (s.stack_top ≤ a) → c1.bytes a ≡ c.bytes a =
+          λ a h. written a ∙ write-outside c.bytes _ _ _ a
+            (elim h [ inl below ↦ inl below | inr above ↦ inr (omega only (above, fits.below_stack)) ]) in
+      go c1
+        ( e1.2
+        , e1.0 sp ∙ slot
+        , (λ j l. kept (s.data_start + j) (inl (omega only (l, fits.after_data, fits.bss_order, fits.below_stack)))
+             ∙ done.2 j l)
+        , (λ j l. kept (s.bss + j) (inl (omega only (l, fits.below_stack))) ∙ done.3 j l)
+        , (λ k l.
+             written (s.stack_top - word_bytes p.word + k)
+               ∙ write-inside c.bytes (s.stack_top - word_bytes p.word) (word_bytes p.word) (p.link (at 19)) k l)
+        , λ a d b h. kept a h ∙ done.4 a d b )
+
+  -- From the start code's first op, whatever the registers, the Core Machine gets to `main`'s
+  -- entry with `.data` and `.bss` set up and the rest of memory as it was. That takes a step, even
+  -- where `main` lies at the first op.
+  pub boot-runs :
+      Fits p s → Grants p s readable writable → (c : Cpu p.chip.Registers)
+      → program_counter p c ≡ at 0
+      → Runs (machine p listing) image (plain readable writable) (Entered c.bytes) c
+  boot-runs fits grants c here =
+      to-copy fits c.bytes c here (λ a. refl) λ c1 inv1.
+      copy-loop fits grants c.bytes _ 0 refl c1 inv1 λ c2 done2.
+      to-zero fits c.bytes c2 done2 λ c3 inv3.
+      zero-loop fits grants c.bytes _ 0 refl c3 inv3 λ c4 done4.
+      enter-main fits grants c.bytes c4 done4 λ c5 entered.
+      arrives entered
+
+  pub boot :
+      Fits p s → Grants p s readable writable → (c : Cpu p.chip.Registers)
+      → program_counter p c ≡ at 0
+      → Leads (machine p listing) image (plain readable writable) (Entered c.bytes) c
+  boot fits grants c here = let runs = boot-runs fits grants c here in steps runs.0 runs.1
+
+  -- At `mask_interrupts`' entry, called from the start code at `under`: a word reserved below
+  -- `under` for its answer, the link back to `at back` below that, at `sp`, and memory otherwise as
+  -- `left` has it.
+  abbrev pub Masking : (back under : ℕ) → (left : ℕ → ℕ) → Cpu p.chip.Registers → Type 0
+  Masking back under left c =
+      (program_counter p c ≡ s.mask)
+        × (view p c.registers sp ≡ under - 4 - word_bytes p.word)
+        × ((k : ℕ) → k < word_bytes p.word
+            → c.bytes (under - 4 - word_bytes p.word + k) ≡ p.link (at back) / 2 ^ (8 * k) % 256)
+        × ((a : ℕ) → (a < under - 4 - word_bytes p.word) ⊎ (under - 4 ≤ a) → c.bytes a ≡ left a)
+
+  -- What a call of `mask_interrupts` from `under` needs: room for the answer's word and the link
+  -- below `under`, which is a whole number of words and may be written there.
+  pub record Room (under : ℕ) : Type 0 where
+    pub whole : (under - 4) % word_bytes p.word ≡ 0
+    pub low : 4 + word_bytes p.word ≤ under
+    pub in_word : under < W.modulus p.word
+    pub writes : (a : ℕ) → under - 4 - word_bytes p.word ≤ a → a < under - 4 → writable a ≡ true
+
+  pub dropped : (n : ℕ) → 4 ≤ n → n < W.modulus p.word → W.alu p.word sub n 4 ≡ n - 4
+  unfolding W.alu W.wrap
+  dropped n le lt =
+      let shifted : n % W.modulus p.word + (W.modulus p.word - 4 % W.modulus p.word)
+            ≡ n - 4 + W.modulus p.word * 1 =
+          rw (mod-eq_of_lt lt, mod-eq_of_lt (omega only (le, lt))) (omega only (le, lt)) in
+      rw (shifted) (add-mul-mod_self_left _ _ 1 ∙ mod-eq_of_lt (omega only (lt)))
+
+  pub raised : (n : ℕ) → n + 4 < W.modulus p.word → W.alu p.word add n 4 ≡ n + 4
+  unfolding W.alu W.wrap
+  raised n lt = mod-eq_of_lt lt
+
+  -- The `k`th op and the next drop `sp` by a word for the answer and call `mask_interrupts`.
+  pub call-mask :
+      (k : ℕ) → k + 1 < size → op at s k ≡ some (alu_imm sub sp 4)
+      → op at s (k + 1) ≡ some (call s.mask)
+      → (under : ℕ) → Room under → (c : Cpu p.chip.Registers) → program_counter p c ≡ at k
+      → view p c.registers sp ≡ under
+      → Leads (machine p listing) image (plain readable writable) (Masking (k + 1 + 1) under c.bytes) c
+  unfolding permits is_plain registers_after memory_after counter_after put readable_all pushed W.wrap
+  call-mask k fits_k is_sub is_call under room c here at_under =
+      let below : W.alu p.word sub (view p c.registers sp) 4 ≡ under - 4 =
+          rw (at_under) (dropped under (omega only (room.low)) room.in_word) in
+      run-op k (omega only (fits_k)) (alu_imm sub sp 4) is_sub c here
+        (rw (below, room.whole) refl)
+        λ c1 e1.
+      let sp1 : view p c1.registers sp ≡ under - 4 = e1.0 sp ∙ below in
+      let slot : W.wrap p.word (under - 4 + W.modulus p.word - word_bytes p.word)
+            ≡ under - 4 - word_bytes p.word =
+          let shifted :
+              under - 4 + W.modulus p.word - word_bytes p.word
+                ≡ under - 4 - word_bytes p.word + W.modulus p.word * 1 =
+              omega only (room.low) in
+          rw (shifted) (add-mul-mod_self_left _ _ 1 ∙ mod-eq_of_lt (omega only (room.in_word, room.low))) in
+      let has_word : leb (word_bytes p.word) (under - 4) ≡ true = grind_qf only (room.low) in
+      run-op (k + 1) fits_k (call s.mask) is_call c1 e1.2
+        (rw (sp1, has_word) (all_below_of_forall (word_bytes p.word)
+           (λ j. writable (W.wrap p.word (under - 4 + W.modulus p.word - word_bytes p.word) + j))
+           λ j l. rw (slot) (room.writes _ (omega) (omega only (l, room.low)))))
+        λ c2 e2.
+      let written :
+          (a : ℕ) → c2.bytes a
+            ≡ W.write c1.bytes (under - 4 - word_bytes p.word) (word_bytes p.word) (p.link (at (k + 1 + 1))) a =
+          λ a. e2.1 a ∙ rw (sp1, slot) refl in
+      arrives
+        ( e2.2
+        , e2.0 sp ∙ rw (sp1) slot
+        , (λ j l.
+             written (under - 4 - word_bytes p.word + j)
+               ∙ write-inside c1.bytes (under - 4 - word_bytes p.word) (word_bytes p.word) (p.link (at (k + 1 + 1))) j l)
+        , λ a h. written a ∙ write-outside c1.bytes _ _ _ a
+            (elim h [ inl lower ↦ inl lower | inr upper ↦ inr (omega only (upper, room.low)) ]) ∙ e1.1 a )
+
+  -- At the hook's entry, after `main` has returned to the start code and interrupts are masked: the
+  -- link back to the final loop is on the stack, and memory below it is as the mask left it.
+  abbrev pub Hooked : (left : ℕ → ℕ) → Cpu p.chip.Registers → Type 0
+  Hooked left c =
+      (program_counter p c ≡ s.hook)
+        × (view p c.registers sp ≡ s.stack_top - word_bytes p.word)
+        × ((k : ℕ) → k < word_bytes p.word
+            → c.bytes (s.stack_top - word_bytes p.word + k) ≡ p.link (at 23) / 2 ^ (8 * k) % 256)
+        × ((a : ℕ) → (a < s.stack_top - word_bytes p.word) ⊎ (s.stack_top ≤ a) → c.bytes a ≡ left a)
+
+  -- With interrupts masked and `sp` back at the stack's top, the start code calls the hook.
+  pub call-hook :
+      Fits p s → Grants p s readable writable → (c : Cpu p.chip.Registers)
+      → program_counter p c ≡ at 22 → view p c.registers sp ≡ s.stack_top
+      → Leads (machine p listing) image (plain readable writable) (Hooked c.bytes) c
+  unfolding op nth ops permits registers_after memory_after counter_after put readable_all
+  call-hook fits grants c here top =
+      let slot : pushed p (view p c.registers) ≡ s.stack_top - word_bytes p.word = pushed-top fits c top in
+      run-op 22 omega (call s.hook) refl c here
+        (rw (has-word p s fits (view p c.registers sp) top)
+          (all_below_of_forall (word_bytes p.word) (λ k. writable (pushed p (view p c.registers) + k))
+             λ k l. rw (slot) (grants.writes_slot _ (omega) (omega only (l, fits.below_stack)))))
+        λ c1 e1.
+      let written :
+          (a : ℕ) → c1.bytes a
+            ≡ W.write c.bytes (s.stack_top - word_bytes p.word) (word_bytes p.word) (p.link (at 23)) a =
+          λ a. e1.1 a ∙ rw (slot) refl in
+      arrives
+        ( e1.2
+        , e1.0 sp ∙ slot
+        , (λ k l.
+             written (s.stack_top - word_bytes p.word + k)
+               ∙ write-inside c.bytes (s.stack_top - word_bytes p.word) (word_bytes p.word) (p.link (at 23)) k l)
+        , λ a h. written a ∙ write-outside c.bytes _ _ _ a
+            (elim h [ inl below ↦ inl below | inr above ↦ inr (omega only (above, fits.below_stack)) ]) )
+
+  -- Once `main` has returned to the start code, with `sp` back at the stack's top, the start code
+  -- reserves the answer's word and calls `mask_interrupts`.
+  pub to-mask :
+      Room s.stack_top → (c : Cpu p.chip.Registers)
+      → program_counter p c ≡ at 19 → view p c.registers sp ≡ s.stack_top
+      → Leads (machine p listing) image (plain readable writable) (Masking 21 s.stack_top c.bytes) c
+  unfolding op nth ops
+  to-mask room c here top = call-mask 19 omega refl refl s.stack_top room c here top
+
+  -- Back from `mask_interrupts`, which popped its link: the start code drops the answer's word and
+  -- calls the hook.
+  pub mask-done :
+      Fits p s → Grants p s readable writable → (c : Cpu p.chip.Registers)
+      → program_counter p c ≡ at 21 → view p c.registers sp ≡ s.stack_top - 4 → 4 ≤ s.stack_top
+      → Leads (machine p listing) image (plain readable writable) (Hooked c.bytes) c
+  unfolding op nth ops permits is_plain registers_after memory_after counter_after put
+  mask-done fits grants c here low four =
+      let back : s.stack_top - 4 + 4 ≡ s.stack_top = omega only (four) in
+      let up0 : W.alu p.word add (s.stack_top - 4) 4 ≡ s.stack_top =
+          subst (λ x. W.alu p.word add (s.stack_top - 4) 4 ≡ x) back
+            (raised (s.stack_top - 4) (omega only (four, fits.in_word))) in
+      let up : W.alu p.word add (view p c.registers sp) 4 ≡ s.stack_top = rw (low) up0 in
+      run-op 21 omega (alu_imm add sp 4) refl c here (rw (up, fits.aligned) refl) λ c1 e1.
+      leads-then (machine p listing) image (plain readable writable)
+        (λ c2 h. arrives (h.0, h.1, h.2, λ a o. h.3 a o ∙ e1.1 a))
+        (call-hook fits grants c1 e1.2 (e1.0 sp ∙ up))
+
+  -- When `main` returns, from wherever its `return` lies, with `sp` where the call to `main` left it
+  -- and the link still there, it gets back to the start code, which calls `mask_interrupts`.
+  pub main-returns :
+      Fits p s → Room s.stack_top → p.link (at 19) < W.modulus p.word → at 19 % 2 ≡ 0
+      → (c : Cpu p.chip.Registers) (next : ℕ) → Listed p listing image c return next
+      → permits p (plain readable writable) return (view p c.registers) ≡ true
+      → view p c.registers sp ≡ s.stack_top - word_bytes p.word
+      → ((k : ℕ) → k < word_bytes p.word
+          → c.bytes (s.stack_top - word_bytes p.word + k) ≡ p.link (at 19) / 2 ^ (8 * k) % 256)
+      → Leads (machine p listing) image (plain readable writable) (Masking 21 s.stack_top c.bytes) c
+  unfolding registers_after memory_after counter_after popped
+  main-returns fits room link_fits even c next listed allowed low link =
+      by-op p listing image (plain readable writable) return next listed allowed λ c1 e1.
+      let back : W.read c.bytes (view p c.registers sp) (word_bytes p.word) ≡ p.link (at 19) =
+          rw (low) (read-word p.word c.bytes _ _ link ∙ mod-eq_of_lt link_fits) in
+      let here : program_counter p c1 ≡ at 19 = e1.2 ∙ rw (back) (p.links_back (at 19) even) in
+      let sum : s.stack_top - word_bytes p.word + word_bytes p.word ≡ s.stack_top =
+          omega only (fits.below_stack) in
+      let top : view p c1.registers sp ≡ s.stack_top =
+          e1.0 sp ∙ put-same _ sp _ ∙ rw (low, sum) (small p s fits s.stack_top (omega)) in
+      leads-then (machine p listing) image (plain readable writable)
+        (λ c2 h. arrives (h.0, h.1, h.2, λ a o. h.3 a o ∙ e1.1 a))
+        (to-mask room c1 here top)
+
+  -- A panic: the panic routine, at `at 25`, reserves the answer's word below `sp`, wherever the
+  -- program left it, and calls `mask_interrupts`, before it moves `sp`.
+  pub panics :
+      (c : Cpu p.chip.Registers) → program_counter p c ≡ at 25
+      → Room (view p c.registers sp)
+      → Leads (machine p listing) image (plain readable writable)
+          (Masking 27 (view p c.registers sp) c.bytes) c
+  unfolding op nth ops
+  panics c here room = call-mask 25 omega refl refl (view p c.registers sp) room c here refl
+
+  -- Back from `mask_interrupts` in the panic routine: it puts `sp` back at the stack's top and goes
+  -- to the start code's call of the hook.
+  pub panic-masked :
+      Fits p s → Grants p s readable writable → (c : Cpu p.chip.Registers) → program_counter p c ≡ at 27
+      → Leads (machine p listing) image (plain readable writable) (Hooked c.bytes) c
+  unfolding op nth ops permits is_plain registers_after memory_after counter_after put W.wrap
+  panic-masked fits grants c here =
+      run-op 27 omega (constant r0 s.stack_top) refl c here refl λ c1 e1.
+      run-op 28 omega (mov sp r0) refl c1 e1.2
+        (rw (e1.0 r0 ∙ mod-eq_of_lt (omega only (fits.in_word)), fits.aligned) refl) λ c2 e2.
+      run-op 29 omega (jump (at 22)) refl c2 e2.2 refl λ c3 e3.
+      let top : view p c3.registers sp ≡ s.stack_top =
+          e3.0 sp ∙ e2.0 sp ∙ e1.0 r0 ∙ mod-eq_of_lt (omega only (fits.in_word)) in
+      leads-then (machine p listing) image (plain readable writable)
+        (λ c4 h. arrives (h.0, h.1, h.2, λ a o. h.3 a o ∙ e3.1 a ∙ e2.1 a ∙ e1.1 a))
+        (call-hook fits grants c3 e3.2 top)

@@ -1,0 +1,669 @@
+-- The layout and the start code, for what the build makes (`start_facts`): part 2 of the chip
+-- theorem's facts, from what the linker's crates give (`RattleBaremetalMade.Linked`) and what the
+-- statics need of the chip's memory (`StaticsLinked`).
+
+use ChipThumb.Memory.{in_flash, in_sram, readable_mem, writable_mem}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalBuilt.Parts use StartFacts, build_of
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalChip.Routine use RoutineCode
+from RattleBaremetalH5.Boot use CodeInFlash, Flashed
+from RattleBaremetalH5.Ends use Masks
+from RattleBaremetalH5.Start use Laid, Left, flash-not-sram
+from RattleBaremetalInterrupted.Build use StartCode
+from RattleBaremetalMade.Linked use
+    LaidOut, Linked, flashed, laid, little_endian, read_only, resized
+from RattleBaremetalMade.Made use Made, image_of, setting_of
+from RattleBaremetalRoutines.Interrupts use mask_insts
+from RattleBaremetalRuntime.Boot use Fits, Grants
+use RattleBaremetalRuntime.Start as S
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleCoreMachine.Machine use At, Holds, append, bytes_of, count_bytes
+use RattleCoreMachine.Ops as Ops
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Convention use PointsToCode
+from RattleFunction.Agreement use Encodes, has_byte
+from RattleFunction.Processor use Image, system_call
+use RattleInterrupts.Core as Mir
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use Block
+use RattleThumb.Encode as E
+use RattleThumb.Inst as T
+from RattleThumb.RoundTrip use lies_at
+from RattleThumbMachine.Step use code_bytes
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use all_below, all_below_of_forall, eqb, leb, leb-eq-true_iff, ltb-eq-true_iff
+from native.Decide use dec_le
+from native.List use
+    get_elem?, length, length-append, length-replicate, length-take, replicate, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The start code's bytes
+
+-- One op more: the bytes so far, the op, and its expansion, which ends where the next op starts.
+pub record Step (at : ℕ → ℕ) (s : Settings) (k : ℕ) (all : List ℕ) : Type 0 where
+  pub sofar : List ℕ
+  pub o : Ops.Op
+  pub bytes : List ℕ
+  pub before : laid at s k ≡ some sofar
+  pub is_op : S.op at s k ≡ some o
+  pub expands : X.expansion_bytes (at k) o ≡ some bytes
+  pub next : at (suc k) ≡ at k + length bytes
+  pub joined : all ≡ sofar ++ bytes
+
+pub laid-step : (at : ℕ → ℕ) (s : Settings) (k : ℕ) (all : List ℕ)
+    → laid at s (suc k) ≡ some all
+    → Step at s k all
+laid-step at s k all h = first (laid at s k) refl
+  where
+    first : (x : Option (List ℕ)) → laid at s k ≡ x → Step at s k all
+    first none e = absurd (cc only (rw e at h))
+    first (some sofar) e = second (S.op at s k) refl
+      where
+        second : (y : Option Ops.Op) → S.op at s k ≡ y → Step at s k all
+        second none f = absurd (cc only (rw (e, f) at h))
+        second (some o) f = third (X.expansion_bytes (at k) o) refl
+          where
+            third : (z : Option (List ℕ)) → X.expansion_bytes (at k) o ≡ z → Step at s k all
+            third none g = absurd (cc only (rw (e, f, g) at h))
+            third (some bytes) g = fourth (eqb (at (suc k)) (at k + length bytes)) refl
+              where
+                fourth : (t : Bool) → eqb (at (suc k)) (at k + length bytes) ≡ t → Step at s k all
+                fourth false q = absurd (cc only (rw (e, f, g, q) at h))
+                fourth true q = record {
+                  sofar = sofar;
+                  o = o;
+                  bytes = bytes;
+                  before = e;
+                  is_op = f;
+                  expands = g;
+                  next = grind only q;
+                  joined = sym (cc only (rw (e, f, g, q) at h));
+                }
+
+-- ## Even lengths
+
+append-length : (xs ys : List ℕ) → length (X.append_bytes xs ys) ≡ length xs + length ys
+unfolding X.append_bytes
+append-length [] ys = omega
+append-length (x ∷ xs) ys = grind (append-length xs ys)
+
+encode-even : (i : T.Inst) → length (E.encode i) % 2 ≡ 0
+unfolding E.encode E.bytes_of
+encode-even i = grind_qf
+
+concat-even : (insts : List T.Inst) → length (X.concat_bytes insts) % 2 ≡ 0
+unfolding X.concat_bytes
+concat-even [] = refl
+concat-even (i ∷ is) =
+    grind (append-length (E.encode i) (X.concat_bytes is), encode-even i, concat-even is)
+
+pub expansion-even : (at : ℕ) (o : Ops.Op) (bytes : List ℕ)
+    → X.expansion_bytes at o ≡ some bytes
+    → length bytes % 2 ≡ 0
+unfolding X.expansion_bytes
+expansion-even at o bytes h = go (X.expand at o) refl
+  where
+    go : (x : Option (List T.Inst)) → X.expand at o ≡ x → length bytes % 2 ≡ 0
+    go none e = absurd (cc only (rw e at h))
+    go (some insts) e =
+        let same : X.concat_bytes insts ≡ bytes = cc only (rw e at h) in
+        rw same at (concat-even insts)
+
+-- ## Where each op is
+
+-- The `n`th op starts after the bytes of those before it, an even number of them.
+pub laid-end : (at : ℕ → ℕ) (s : Settings) (n : ℕ) (all : List ℕ)
+    → laid at s n ≡ some all
+    → (at n ≡ at 0 + length all) × (length all % 2 ≡ 0)
+laid-end at s zero all h = let empty : all ≡ [] = sym (cc only h) in rw empty (omega, refl)
+laid-end at s (suc k) all h =
+    let st = laid-step at s k all h in
+    let before = laid-end at s k st.sofar st.before in
+    let even = expansion-even (at k) st.o st.bytes st.expands in
+    let total : length all ≡ length st.sofar + length st.bytes =
+      rw st.joined (length-append st.sofar st.bytes) in
+    (omega only (st.next, before.0, total), omega only (before.1, even, total))
+
+get-append : (xs ys : List ℕ) (j : ℕ) → j < length xs → get_elem? (xs ++ ys) j ≡ get_elem? xs j
+get-append [] ys j h = absurd omega
+get-append (x ∷ xs) ys zero h = refl
+get-append (x ∷ xs) ys (suc j) h = get-append xs ys j omega
+
+get-after : (xs ys : List ℕ) (j : ℕ) → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
+get-after [] ys j = ap (get_elem? ys) omega
+get-after (x ∷ xs) ys j =
+    rw (let step : length (x ∷ xs) + j ≡ suc (length xs + j) = omega in step) (get-after xs ys j)
+
+-- The bytes of the first `k` ops begin the bytes of the first `n`.
+pub laid-prefix : (at : ℕ → ℕ) (s : Settings) (n : ℕ) (all : List ℕ) (k : ℕ)
+    → laid at s n ≡ some all
+    → k ≤ n
+    → (sofar : List ℕ) × (laid at s k ≡ some sofar)
+      × (length sofar ≤ length all)
+      × ((j : ℕ) → j < length sofar → get_elem? all j ≡ get_elem? sofar j)
+laid-prefix at s zero all k h le =
+    let zero_k : k ≡ 0 = omega in (all, rw zero_k h, omega, λ j _. refl)
+laid-prefix at s (suc n) all k h le = elim (dec_le k n) [
+  | yes below ↦
+      let st = laid-step at s n all h in
+      let (sofar, found, shorter, same) = laid-prefix at s n st.sofar k st.before below in
+      let total : length all ≡ length st.sofar + length st.bytes =
+        rw st.joined (length-append st.sofar st.bytes) in
+      (sofar, found, omega only (shorter, total),
+        λ j inside.
+          rw st.joined (get-append st.sofar st.bytes j (omega only (shorter, inside)))
+          ∙ same j inside)
+  | no above ↦ let is_n : k ≡ suc n = omega in (all, rw is_n h, omega, λ j _. refl)
+]
+
+-- The `k`th op's expansion is in the bytes, from its address on.
+pub record OpAt (at : ℕ → ℕ) (s : Settings) (all : List ℕ) (k : ℕ) : Type 0 where
+  pub o : Ops.Op
+  pub bytes : List ℕ
+  pub is_op : S.op at s k ≡ some o
+  pub expands : X.expansion_bytes (at k) o ≡ some bytes
+  pub next : at (suc k) ≡ at k + length bytes
+  pub inside : at (suc k) ≤ at 0 + length all
+  pub after : at 0 ≤ at k
+  pub held : (j : ℕ) → j < length bytes → get_elem? all (at k - at 0 + j) ≡ get_elem? bytes j
+  pub even : at k % 2 ≡ at 0 % 2
+
+pub op-at : (at : ℕ → ℕ) (s : Settings) (n : ℕ) (all : List ℕ) (k : ℕ)
+    → laid at s n ≡ some all
+    → k < n
+    → OpAt at s all k
+op-at at s n all k h lt =
+    let (upto, found, shorter, same) = laid-prefix at s n all (suc k) h lt in
+    let st = laid-step at s k upto found in
+    let here = laid-end at s k st.sofar st.before in
+    let total : length upto ≡ length st.sofar + length st.bytes =
+      rw st.joined (length-append st.sofar st.bytes) in
+    record {
+      o = st.o;
+      bytes = st.bytes;
+      is_op = st.is_op;
+      expands = st.expands;
+      next = st.next;
+      inside = omega only (st.next, here.0, total, shorter);
+      after = omega only here.0;
+      held = λ j below.
+          let index : at k - at 0 + j ≡ length st.sofar + j = omega only here.0 in
+          rw index (
+            same (length st.sofar + j) (omega only (total, below))
+            ∙ rw st.joined (get-after st.sofar st.bytes j));
+      even = grind only (here.0, here.1);
+    }
+
+-- ## What flash holds
+
+get-take : (n : ℕ) (xs : List ℕ) (j : ℕ) → j < n → get_elem? (take n xs) j ≡ get_elem? xs j
+get-take zero xs j h = absurd omega
+get-take (suc n) [] j h = refl
+get-take (suc n) (x ∷ xs) zero h = refl
+get-take (suc n) (x ∷ xs) (suc j) h = get-take n xs j omega
+
+resized-length : (xs : List ℕ) (n : ℕ) → length (resized xs n) ≡ n
+resized-length xs n = grind (length-append, length-take, length-replicate)
+
+resized-get :
+    (xs : List ℕ) (n j : ℕ) → j < n → j < length xs → get_elem? (resized xs n) j ≡ get_elem? xs j
+resized-get xs n j below inside =
+    get-append (take n xs) (replicate (n - length xs) 0) j
+      (grind only (length-take n xs, below, inside))
+    ∙ get-take n xs j below
+
+get-some : (xs : List ℕ) (j : ℕ) → j < length xs → is_some (get_elem? xs j) ≡ true
+get-some [] j h = absurd omega
+get-some (x ∷ xs) zero h = refl
+get-some (x ∷ xs) (suc j) h = get-some xs j omega
+
+get-long : (xs : List ℕ) (j n : ℕ) → get_elem? xs j ≡ some n → j < length xs
+get-long [] j n h = absurd (cc only h)
+get-long (x ∷ xs) zero n h = omega
+get-long (x ∷ xs) (suc j) n h = omega only (get-long xs j n h)
+
+get-at : (xs ys : List ℕ) (i j : ℕ) → i ≡ length xs + j → get_elem? (xs ++ ys) i ≡ get_elem? ys j
+get-at xs ys i j is = ap (get_elem? (xs ++ ys)) is ∙ get-after xs ys j
+
+le-length : (n : ℕ) → length (little_endian 4 n) ≡ 4
+le-length n = refl
+
+mod _ (l : LaidOut) where
+  abbrev rom : List ℕ
+  rom = read_only l ++ l.«data»
+
+  rom-length : length rom ≡ l.load - l.flash + length l.«data»
+  rom-length =
+      length-append (read_only l) l.«data»
+      ∙ ap (λ x. x + length l.«data») (resized-length _ (l.load - l.flash))
+
+  -- Before `.rodata`, flash holds the stack pointer, the vectors and `.text`.
+  rom-head : (i : ℕ)
+      → i < 4 + length l.vectors + length l.text
+      → get_elem? rom i ≡ get_elem? (little_endian 4 l.stack_top ++ l.vectors ++ l.text) i
+  rom-head i below =
+      let head = little_endian 4 l.stack_top ++ l.vectors ++ l.text in
+      let head_length : length head ≡ 4 + length l.vectors + length l.text = grind length-append in
+      let middle = resized head (l.rodata_at - l.flash) ++ l.rodata in
+      let middle_length : length middle ≡ l.rodata_at - l.flash + length l.rodata =
+        length-append _ l.rodata ∙ ap (λ x. x + length l.rodata) (resized-length head _) in
+      let in_head : i < l.rodata_at - l.flash = omega only (below, l.after_vectors, l.after_text) in
+      get-append (read_only l) l.«data» i (
+        omega only (resized-length middle (l.load - l.flash), in_head, l.after_rodata, l.after_text,
+          l.after_vectors, below))
+      ∙ resized-get middle (l.load - l.flash) i (omega only (in_head, l.after_rodata))
+          (omega only (middle_length, in_head))
+      ∙ get-append (resized head (l.rodata_at - l.flash)) l.rodata i
+          (omega only (resized-length head (l.rodata_at - l.flash), in_head))
+      ∙ resized-get head (l.rodata_at - l.flash) i in_head (omega only (head_length, below))
+
+  -- `.text`'s bytes, at their addresses.
+  pub text-flashed : (j : ℕ) → j < length l.text → flashed l (l.text_at + j) ≡ get_elem? l.text j
+  text-flashed j below =
+      let at : leb l.flash (l.text_at + j) ≡ true = grind only l.after_vectors in
+      let index : l.text_at + j - l.flash ≡ 4 + length l.vectors + j = omega only l.after_vectors in
+      rw (at, index)
+        (rom-head (4 + length l.vectors + j) omega
+          ∙ get-at (little_endian 4 l.stack_top) (l.vectors ++ l.text) _ (length l.vectors + j)
+              (omega only (le-length l.stack_top))
+          ∙ get-after l.vectors l.text j)
+
+  -- The vector table's bytes, at their addresses.
+  pub vector-flashed :
+      (k : ℕ) → k < length l.vectors → flashed l (l.flash + 4 + k) ≡ get_elem? l.vectors k
+  vector-flashed k below =
+      let at : leb l.flash (l.flash + 4 + k) ≡ true = grind in
+      let index : l.flash + 4 + k - l.flash ≡ 4 + k = omega in
+      rw (at, index)
+        (rom-head (4 + k) omega
+          ∙ get-at (little_endian 4 l.stack_top) (l.vectors ++ l.text) _ k
+              (omega only (le-length l.stack_top))
+          ∙ get-append l.vectors l.text k below)
+
+  -- What flash holds lies in the chip's flash.
+  pub flashed-in-flash : (a n : ℕ) → flashed l a ≡ some n → in_flash a ≡ true
+  flashed-in-flash a n h = go (leb l.flash a) refl
+    where
+      go : (t : Bool) → leb l.flash a ≡ t → in_flash a ≡ true
+      go false e = absurd (cc only (rw e at h))
+      go true e =
+          let found : get_elem? rom (a - l.flash) ≡ some n = rw e at h in
+          let inside : a - l.flash < length rom = get-long rom (a - l.flash) n found in
+          let above : l.flash ≤ a = (leb-eq-true_iff l.flash a).0 e in
+          let lo : 134217728 ≤ a = omega only (above, l.at_flash) in
+          let hi : a < 136314880 = omega only (inside, rom-length, above, l.flash_fits, l.at_flash,
+            l.after_vectors, l.after_text, l.after_rodata) in
+          rw ((leb-eq-true_iff 134217728 a).1 lo, (ltb-eq-true_iff a 136314880).1 hi) refl
+
+  -- Flash holds every byte from `flash` to `load`.
+  pub flashed-some : (a : ℕ) → l.flash ≤ a → a < l.load → is_some (flashed l a) ≡ true
+  flashed-some a above below =
+      let at : leb l.flash a ≡ true = grind only above in
+      rw at (get-some rom (a - l.flash) (omega only (rom-length, above, below)))
+
+-- ## The statics
+
+-- What `Laid` asks of the statics that needs the chip's memory map, which `Linked` can't state.
+-- `link/baremetal/statics` proves it of the images that pass its check.
+pub record StaticsLinked (m : Made) : Type 0 where
+  pub statics_in_memory : (a : ℕ) → any (has_byte a) m.statics ≡ true → readable_mem a ≡ true
+  pub writable_in_sram : (a : ℕ)
+      → any (λ (it : Block). has_byte a it && it.writable) m.statics ≡ true
+      → in_sram a ≡ true
+  pub statics_left : (id : BlockId) (block : Block) (a : ℕ)
+      → get_elem? m.statics id ≡ some block
+      → has_byte a block ≡ true
+      → (n : ℕ) × Left m.settings m.flash a n
+        × Encodes (PointsToCode (image_of m)) m.statics (block.contents a) n
+
+some-of : (x : Option ℕ) → is_some x ≡ true → (n : ℕ) × (x ≡ some n)
+some-of none h = absurd (cc only h)
+some-of (some n) h = (n, refl)
+
+in-range :
+    (start size a : ℕ) → in_range (range start size) a ≡ true → (start ≤ a) × (a < start + size)
+in-range start size a h = grind only h
+
+mod _ (m : Made) (linked : Linked m) where
+  abbrev out : LaidOut
+  out = linked.out
+
+  pub in-code : (a : ℕ) → in_range m.code a ≡ true → (out.text_at ≤ a) × (a < m.settings.hook)
+  in-code a h =
+      let inside = in-range (m.at 0) (m.settings.hook - m.at 0) a (rw linked.code_is at h) in
+      (omega only (inside.0, linked.base), omega only (inside.1, linked.start_in_code))
+
+  pub in-stack :
+      (a : ℕ) → in_range m.stack a ≡ true → (out.bss_at + out.bss ≤ a) × (a < out.stack_top + 4)
+  in-stack a h =
+      let inside = in-range _ _ a (rw linked.stack_is at h) in
+      (inside.0, omega only (inside.1, out.after_bss))
+
+  pub sram : (a : ℕ) → 536870912 ≤ a → a < 537526272 → in_sram a ≡ true
+  sram a lo hi = rw ((leb-eq-true_iff 536870912 a).1 lo, (ltb-eq-true_iff a 537526272).1 hi) refl
+
+  pub flash-code : (a k : ℕ) → in_range m.code a ≡ true → k < 4 → is_some (m.flash (a + k)) ≡ true
+  flash-code a k h small =
+      let inside = in-code a h in
+      rw (linked.flash_is (a + k)) (
+        flashed-some out (a + k) (omega only (inside.0, out.after_vectors))
+          (omega only (inside.1, small, linked.stub_in_text, out.after_text, out.after_rodata)))
+
+  pub layout : Layout (setting_of m)
+  layout = record {
+    stack_in_sram = λ a h.
+        let inside = in-stack a h in
+        sram a (omega only (inside.0, out.data_in_sram, out.after_data))
+          (omega only (inside.1, out.top_in_sram));
+    stack_start =
+        let start : m.stack.start ≡ out.bss_at + out.bss = ap (λ r. r.start) linked.stack_is in
+        omega only (start, out.data_in_sram, out.after_data);
+    image_in_flash = λ a h.
+        let (n, is) = some-of (m.flash a) h in
+        let rom = flashed-in-flash out a n (sym (linked.flash_is a) ∙ is) in
+        (rw rom refl, flash-not-sram a rom);
+    no_cache = λ a. grind;
+    code_window = flash-code;
+  }
+
+-- ## The start code's ops, in the image
+
+append-is : (xs ys : List ℕ) → append xs ys ≡ X.append_bytes xs ys
+unfolding append X.append_bytes
+append-is [] ys = refl
+append-is (x ∷ xs) ys = ap (λ rest. x ∷ rest) (append-is xs ys)
+
+bytes-is : (insts : List thumb.Inst) → bytes_of thumb insts ≡ X.concat_bytes insts
+unfolding bytes_of X.concat_bytes
+bytes-is [] = refl
+bytes-is (i ∷ is) = rw (bytes-is is) (append-is _ (X.concat_bytes is))
+
+count-is : (bytes : List ℕ) → count_bytes bytes ≡ length bytes
+unfolding count_bytes
+count-is [] = refl
+count-is (_ ∷ rest) = ap suc (count-is rest)
+
+holds-of : (image : ℕ → Option ℕ) (at : ℕ) (piece : List ℕ)
+    → ((j : ℕ) → j < length piece → image (at + j) ≡ get_elem? piece j)
+    → Holds image at piece
+unfolding Holds
+holds-of image at [] _ = grind
+holds-of image at (b ∷ rest) each = (rw (let z : at + 0 ≡ at = omega in z) at (each 0 omega),
+    holds-of image (suc at) rest
+      λ j below. rw (let step : at + suc j ≡ suc at + j = omega in step) at (each (suc j) omega))
+
+expansion-of : (at : ℕ) (op : Ops.Op) (bytes : List ℕ)
+    → X.expansion_bytes at op ≡ some bytes
+    → (insts : List thumb.Inst) × (X.expand at op ≡ some insts) × (X.concat_bytes insts ≡ bytes)
+unfolding X.expansion_bytes
+expansion-of at op bytes found = go (X.expand at op) refl
+  where
+    go : (expanded : Option (List thumb.Inst))
+        → X.expand at op ≡ expanded
+        → (insts : List thumb.Inst) × (X.expand at op ≡ some insts) × (X.concat_bytes insts ≡ bytes)
+    go none is = absurd (cc only (rw is at found))
+    go (some insts) is = (insts, is, cc only (rw is at found))
+
+mod _ (m : Made) (linked : Linked m) where
+  -- The start code's bytes, where `.text` begins.
+  pub start-flashed :
+      (j : ℕ) → j < length linked.start → m.flash (m.at 0 + j) ≡ get_elem? linked.start j
+  start-flashed j below =
+      let same = linked.begins j below in
+      let (n, found) = some-of (get_elem? linked.start j) (get-some linked.start j below) in
+      let long : j < length linked.out.text = get-long linked.out.text j n (same ∙ found) in
+      rw (linked.flash_is (m.at 0 + j), linked.base) (text-flashed linked.out j long ∙ same)
+
+  pub start-code :
+      (a : ℕ) → m.at 0 ≤ a → a < m.at 0 + length linked.start → in_range m.code a ≡ true
+  start-code a lo hi = rw linked.code_is (grind only (lo, hi, linked.start_in_code))
+
+  pub op-in : (k : ℕ) → k < 30 → OpAt m.at m.settings linked.start k
+  op-in k lt = op-at m.at m.settings 30 linked.start k linked.laid lt
+
+  pub placed : Placed thumb m.start (image_of m) m.at m.settings
+  placed k lt o is =
+      let oa = op-in k lt in
+      let same : oa.o ≡ o = cc only (sym oa.is_op ∙ is) in
+      let (insts, expands, concat) = expansion-of (m.at k) oa.o oa.bytes oa.expands in
+      let encoded : bytes_of thumb insts ≡ oa.bytes = bytes-is insts ∙ concat in
+      let counted : count_bytes (bytes_of thumb insts) ≡ length oa.bytes =
+        ap count_bytes encoded ∙ count-is oa.bytes in
+      let shifted : (j : ℕ) → m.at 0 + (m.at k - m.at 0 + j) ≡ m.at k + j =
+        λ j. omega only oa.after in
+      let at : At thumb (image_of m) (m.at k) oa.o (m.at (suc k)) = (insts, expands,
+        subst (λ piece. Holds m.flash (m.at k) piece) (sym encoded)
+          (holds-of m.flash (m.at k) oa.bytes λ j below.
+            rw (shifted j) at (
+              start-flashed (m.at k - m.at 0 + j)
+                (omega only (oa.next, oa.inside, oa.after, below)))
+            ∙ oa.held j below),
+        omega only (oa.next, counted),
+        subst (λ n. all_below n (λ i. in_range m.code (m.at k + i)) ≡ true) (sym counted)
+          (all_below_of_forall (length oa.bytes) (λ i. in_range m.code (m.at k + i))
+            λ i below.
+              start-code (m.at k + i) (omega only oa.after)
+                (omega only (oa.next, oa.inside, below)))) in
+      subst (λ x. (m.start (m.at k) ≡ some x) × At thumb (image_of m) (m.at k) x (m.at (k + 1)))
+        same (linked.listed k lt oa.o oa.is_op, rw (let one : k + 1 ≡ suc k = omega in one) at)
+
+-- ## Addresses in the start code
+
+mod _ (m : Made) (linked : Linked m) where
+  -- The start code begins at an even address, since the vector table has whole halfwords.
+  pub base-even : m.at 0 % 2 ≡ 0
+  base-even =
+      omega only (linked.base, linked.out.after_vectors, linked.out.at_flash, linked.vectors_even)
+
+  -- An op's address is even, and a word's link to it fits.
+  pub op-even : (k : ℕ) → k < 30 → m.at k % 2 ≡ 0
+  op-even k lt = omega only ((op-in m linked k lt).even, base-even)
+
+  pub op-fits : (k : ℕ) → k < 30 → thumb.link (m.at k) < W.modulus thumb.word
+  unfolding RattleArmv8m.Plugin.link W.modulus
+  op-fits k lt =
+      let oa = op-in m linked k lt in
+      omega only (oa.next, oa.inside, oa.after, linked.base, linked.start_in_code,
+        linked.stub_in_text, linked.out.after_text, linked.out.after_rodata, linked.out.in_word)
+
+-- ## The layout and the start code
+
+holds-lies : (image : Image) (at : ℕ) (xs : List ℕ)
+    → lies_at (code_bytes image) at xs
+    → ((j : ℕ) → j < length xs → is_some (image.bytes (at + j)) ≡ true)
+    → Holds image.bytes at xs
+unfolding Holds lies_at code_bytes
+holds-lies image at [] lies present = grind
+holds-lies image at (x ∷ xs) lies present =
+    let zero : at + 0 ≡ at = omega in
+    let (n, found) = some-of (image.bytes at) (rw zero at (present 0 omega)) in
+    let is_x : n ≡ x = rw found at lies.0 in
+    (found ∙ ap some is_x,
+      holds-lies image (suc at) xs lies.1 λ j below.
+        rw (let step : at + suc j ≡ suc at + j = omega in step) at (present (suc j) omega))
+
+mod _ (rev : Revision) (chip : Mir.Chip) (m : Made) (linked : Linked m)
+    (statics : StaticsLinked m) where
+  abbrev laid_out : LaidOut
+  laid_out = linked.out
+
+  pub fits : Fits thumb m.settings
+  unfolding W.modulus
+  fits = record {
+    data_order = omega only (linked.data_start, linked.data_end);
+    bss_order = omega only (linked.bss_start, linked.bss_end);
+    apart = omega only (linked.load, linked.data_start, linked.data_end, laid_out.flash_fits,
+        laid_out.data_in_sram);
+    after_data = omega only (linked.data_end, linked.bss_start, laid_out.after_data);
+    below_stack = omega only (linked.bss_end, linked.top, laid_out.reserves, linked.spare_below);
+    in_word = omega only (linked.top, laid_out.top_in_sram);
+    aligned = grind only (linked.top, laid_out.top_aligned);
+  }
+
+  pub flash-at : (a : ℕ) → 134217728 ≤ a → a < 136314880 → in_flash a ≡ true
+  flash-at a lo hi =
+      rw ((leb-eq-true_iff 134217728 a).1 lo, (ltb-eq-true_iff a 136314880).1 hi) refl
+
+  -- The facts about `.data`, `.bss` and the stack's top that SRAM's bounds need.
+  abbrev Order : Type 0
+  Order =
+      (134217728 ≤ laid_out.load)
+      × (laid_out.load + length laid_out.«data» ≤ 136314880)
+      × (536870912 ≤ laid_out.data_at)
+      × (laid_out.data_at + length laid_out.«data» ≤ laid_out.bss_at)
+      × (laid_out.bss_at + laid_out.bss + 4 ≤ laid_out.stack_top)
+      × (laid_out.stack_top + 4 ≤ 537526272)
+
+  order : Order
+  order =
+      (omega only
+          (laid_out.at_flash, laid_out.after_vectors, laid_out.after_text, laid_out.after_rodata),
+        laid_out.flash_fits, laid_out.data_in_sram, laid_out.after_data,
+        omega only (laid_out.reserves, linked.spare_below), laid_out.top_in_sram)
+
+  pub grants : Grants thumb m.settings readable_mem writable_mem
+  unfolding W.modulus
+  grants =
+      let o = order in
+      record {
+        reads_flash = λ i below.
+            rw
+              (flash-at (m.settings.load + i) (omega only (o.0, linked.load))
+                (omega only (o.1, linked.load, linked.data_start, linked.data_end, below)))
+              refl;
+        writes_data = λ a lo hi.
+            sram m linked a (omega only (o.2, lo, linked.data_start))
+              (omega only (o.3, o.4, o.5, hi, linked.data_end));
+        writes_bss = λ a lo hi.
+            sram m linked a (omega only (o.2, o.3, lo, linked.bss_start))
+              (omega only (o.4, o.5, hi, linked.bss_end));
+        writes_slot = λ a lo hi.
+            sram m linked a (omega only (o.2, o.3, o.4, lo, linked.top))
+              (omega only (o.5, hi, linked.top));
+      }
+
+  pub rights : InMemory readable_mem writable_mem
+  rights = record { reads = λ a h. h; writes = λ a h. h }
+
+  pub code-flash : (a k : ℕ)
+      → in_range m.code a ≡ true
+      → k < 4
+      → (n : ℕ) × (m.flash (a + k) ≡ some n) × (in_flash (a + k) ≡ true)
+  code-flash a k h small =
+      let (n, found) = some-of (m.flash (a + k)) (flash-code m linked a k h small) in
+      (n, found, flashed-in-flash laid_out (a + k) n (sym (linked.flash_is (a + k)) ∙ found))
+
+  pub inside : CodeInFlash (image_of m)
+  inside a k h small = (code-flash a k h small).2
+
+  pub flashed_ : Flashed (image_of m) m.flash (m.at 0)
+  unfolding code_bytes
+  flashed_ = record {
+    code = λ a k h small. let (n, found, _) = code-flash a k h small in rw found refl;
+    vector = λ k small.
+        let (n, found) = some-of (get_elem? laid_out.vectors k) (rw (linked.reset k small) refl) in
+        let long : k < length laid_out.vectors = get-long laid_out.vectors k n found in
+        let address : 134217732 + k ≡ laid_out.flash + 4 + k = omega only laid_out.at_flash in
+        rw (address, linked.flash_is (laid_out.flash + 4 + k))
+          (vector-flashed laid_out k long ∙ linked.reset k small);
+    vector_fits = omega only (linked.base, linked.start_in_code, linked.stub_in_text,
+        laid_out.after_text, laid_out.after_rodata, laid_out.in_word);
+  }
+
+  stack-start : m.stack.start ≡ laid_out.bss_at + laid_out.bss
+  stack-start = ap (λ r. r.start) linked.stack_is
+
+  pub top-is : m.settings.stack_top + 4 ≡ end_of m.stack
+  top-is =
+      let size : m.stack.size ≡ laid_out.stack_top + 4 - (laid_out.bss_at + laid_out.bss) =
+        ap (λ r. r.size) linked.stack_is in
+      omega only (stack-start, size, linked.top, laid_out.after_bss)
+
+  pub laid_ : Laid m.settings (setting_of m) m.main m.flash m.statics
+  laid_ =
+      let o = order in
+      record {
+        on_target = linked.on_target;
+        placement = linked.placement;
+        places = linked.places;
+        has_statics = linked.has_statics;
+        statics_off_stack = linked.statics_off_stack;
+        statics_in_memory = statics.statics_in_memory;
+        writable_in_sram = statics.writable_in_sram;
+        statics_left = statics.statics_left;
+        no_instances = refl;
+        enters_main = linked.enters_main;
+        link_in_stack = omega only (stack-start, o.4, linked.top);
+        result_in_stack = omega only top-is;
+        stack_in_sram = (layout m linked).stack_in_sram;
+        data_in_sram = λ a lo hi.
+            sram m linked a (omega only (o.2, lo, linked.data_start))
+              (omega only (o.3, o.4, o.5, hi, linked.data_end));
+        bss_in_sram = λ a lo hi.
+            sram m linked a (omega only (o.2, o.3, lo, linked.bss_start))
+              (omega only (o.4, o.5, hi, linked.bss_end));
+        image_flashed = λ a n h. (flashed-in-flash laid_out a n (sym (linked.flash_is a) ∙ h), h);
+        code_in_flash =
+            λ a h. rw (let zero : a + 0 ≡ a = omega in zero) at (code-flash a 0 h omega).2;
+        no_cache_words = refl;
+        no_table_space = refl;
+      }
+
+  mod _
+      (mask_code : (entry : ℕ)
+        → (setting_of m).image.entry (system_call "mask_interrupts") ≡ some entry
+        → RoutineCode (setting_of m) entry (bytes_of thumb mask_insts) 24) where
+    pub masks : Masks m.start (image_of m) m.at m.settings
+    masks =
+        let rc = mask_code m.settings.mask linked.mask_at in
+        let counted : count_bytes (bytes_of thumb mask_insts) ≡ 24 =
+          count-is (bytes_of thumb mask_insts) ∙ rc.length_is in
+        record {
+          holds =
+              holds-lies (image_of m) m.settings.mask (bytes_of thumb mask_insts) rc.lies λ j below.
+                rw (let zero : m.settings.mask + j + 0 ≡ m.settings.mask + j = omega in zero) at (
+                  flash-code m linked (m.settings.mask + j) 0
+                    (rc.in_code j (omega only (below, rc.length_is))) omega);
+          in_code =
+              subst (λ n. all_below n (λ k. in_range m.code (m.settings.mask + k)) ≡ true)
+                (sym counted)
+                (all_below_of_forall 24 (λ k. in_range m.code (m.settings.mask + k)) rc.in_code);
+          fits_main = op-fits m linked 21 omega;
+          even_main = op-even m linked 21 omega;
+          fits_panic = op-fits m linked 27 omega;
+          even_panic = op-even m linked 27 omega;
+        }
+
+    pub start_code : StartCode (build_of rev chip m)
+    start_code = record {
+      readable = readable_mem;
+      writable = writable_mem;
+      placed = placed m linked;
+      fits = fits;
+      grants = grants;
+      rights = rights;
+      inside = inside;
+      flashed = flashed_;
+      laid = laid_;
+      masks = masks;
+      panic_at = linked.panic_at;
+      link_fits = op-fits m linked 19 omega;
+      even = op-even m linked 19 omega;
+      hook_is = refl;
+      top_is = top-is;
+      main_room = omega only (stack-start, laid_out.reserves, linked.needs, linked.top);
+      enough = linked.spare;
+      main_spare = omega only (stack-start, laid_out.reserves, linked.spare_below, linked.top);
+    }
+
+    pub start_facts : StartFacts rev chip m
+    start_facts = record { layout = layout m linked; start_code = start_code }

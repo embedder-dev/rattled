@@ -1,0 +1,474 @@
+-- A function's return: the code writes the result into the caller's place and leaves, and so
+-- reaches the exit that `function_ends` waits for. The core's counterpart of baseline's
+-- `Lemmas/Prologue/Return.antt`.
+--
+-- `Leave` undoes the prologue: `sp` goes back to `fp`, `fp` gets the caller's back from the word
+-- that the prologue saved there, `sp` steps over that word, and the return pops the link. The
+-- result's place is above the arguments, lent by the caller, so writing it keeps the frame.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use IsShieldedOver, arrives, is_dead_below
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, popped, put, readable_all, registers_after
+from RattleCoreMachine.Ops use WordSize, fp, sp, word32, word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, At, DescribedIn, Heap, HoldsIn, Shared, along, at_fault, entry_core, frame_base,
+    past_reserves, the_context, the_declarations, the_runner, word
+from RattleCoreRefinement.Addresses use above_address
+from RattleCoreRefinement.Call use Leave
+from RattleCoreRefinement.Changes use in_part, is_unreachable, of_in_part, read_same, scope_order
+from RattleCoreRefinement.Codegen use WriteAs, at_home, operand_repr
+from RattleCoreRefinement.Continuations use Returns, aiming, at, goal_in
+from RattleCoreRefinement.Convention use bytes_from, link_word, padded, type_size
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use no_repr, parameter_offset, result_home
+from RattleCoreRefinement.Function use after_body
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Homes use frame_order, same_word
+from RattleCoreRefinement.Invariant use IsOwn, Ready, Scope, arguments_top, result_part, the_start
+from RattleCoreRefinement.Moves use Moves, operand_room
+from RattleCoreRefinement.Preempting use above_is_live, freed_shields, in_frame_stands, known_of
+from RattleCoreRefinement.Running use
+    Core, From, Goal, World, assume_valid, forget_instruction, is_live_from, may_read, read-agrees,
+    run_is, run_raising, same_address, the_processor
+from RattleCoreRefinement.Stores use frame_is_addressable, word_is_positive, word_width_bytes
+from RattleCoreRefinement.Top use
+    aligned_of, fits_of_le, frame_base_whole, whole_plus, word_whole, wrap_whole
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use or_fault, returning
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use
+    Encodes, IsWellFormedOn, address_limit, has_byte, is_private, is_real
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame
+from RattleFunction.Function use CallSite
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use
+    InFrame, Slots, byte_is_in_range, frame_at_exit, own_found, private_unless_owned, same_place,
+    whose_block
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use only_if
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Thread use at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.Bool use all_below_of_forall, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub wrap_small : (w : WordSize) (n : ℕ) → n < W.modulus w → W.wrap w n ≡ n
+unfolding W.wrap
+wrap_small w n is_word = mod-eq_of_lt is_word
+
+mod _ {this : Activation} {goal : Goal (the_runner this)} {w : World (the_runner this)}
+    {base : this.host.plugin.chip.Registers} where
+  pub run_leave : (labels : Label → ℕ) {pc end : ℕ} {s : Core}
+      → Leave {p = this.host.plugin} (at labels this) pc end
+      → s.view fp ≡ frame_base this
+      → word this ≤ (entry_core this).view sp
+      → (entry_core this).view sp + word this < W.modulus this.host.plugin.word
+      → ((i : ℕ) → i < 2 * word this → may_read w (frame_base this + i) ≡ true)
+      → s.view sp ≤ frame_base this
+      → ((top : ℕ)
+          → frame_base this ≤ top
+          → top ≤ frame_base this + 2 * word this
+          → IsShieldedOver this.host.setting this.spare w.memory top)
+      → ((t : Core)
+          → t.bytes ≡ s.bytes
+          → t.view sp ≡ (entry_core this).view sp + word this
+          → t.view fp ≡ W.read s.bytes (frame_base this) (word this)
+          → From goal w base
+              (this.host.plugin.code_address
+                (W.read s.bytes (frame_base this + word this) (word this)))
+              t)
+      → From goal w base pc s
+  unfolding permits is_plain readable_all registers_after memory_after counter_after put popped
+      W.alu
+  run_leave labels {pc} {end} {s} code at_fp low high readable is_low shields rest =
+      let p = this.host.plugin in
+      let setting = this.host.setting in
+      let fb = frame_base this in
+      let wb = word this in
+      let size_is = word_width_bytes p.word in
+      let at_base : W.wrap p.word (s.view fp + 0) ≡ fb =
+        ap (λ a. W.wrap p.word (a + 0)) at_fp
+        ∙ wrap_small p.word (fb + 0) (omega only (low, high))
+        ∙ omega in
+      let at_link : W.wrap p.word (s.view fp + wb) ≡ fb + wb =
+        ap (λ a. W.wrap p.word (a + wb)) at_fp
+        ∙ wrap_small p.word (fb + wb) (omega only (low, high)) in
+      let to_entry : fb + wb ≡ (entry_core this).view sp = omega only low in
+      let at_top : W.wrap p.word (W.wrap p.word (s.view fp + wb) + wb)
+          ≡ (entry_core this).view sp + wb =
+        ap (λ a. W.wrap p.word (a + wb)) (at_link ∙ to_entry) ∙ wrap_small p.word _ high in
+      let fb_whole = frame_base_whole this low in
+      let wb_whole = word_whole p.word in
+      let fits = fits_of_le {this = this} fb wb (omega only (to_entry, high)) in
+      let live_from : (top a : ℕ)
+          → top ≤ a
+          → may_read w a ≡ true
+          → (is_live_from setting top a && may_read w a) ≡ true =
+        λ top a is_above can_read. grind_qf only (can_read, above_is_live setting top a is_above) in
+      run_raising code.first (rw at_fp (aligned_of p.word fb fb_whole)) (λ _ _. (refl, refl))
+        (rw at_fp is_low)
+        (subst⁻¹ (IsShieldedOver setting this.spare w.memory) at_fp (shields fb (omega only) (omega only)))
+        (forget_instruction (
+          run_is code.rest.first refl
+            (rw (at_base, size_is, fits)
+              (all_below_of_forall wb _ λ i is_in.
+                live_from (s.view fp) (fb + i) (omega only at_fp) (readable i (omega only is_in))))
+            (forget_instruction (
+              run_raising code.rest.rest.first
+                (rw at_fp (
+                  aligned_of p.word _
+                    (wrap_whole p.word (fb + wb) (whole_plus p.word fb wb fb_whole wb_whole))))
+                (λ _ _. (refl, refl)) (omega only (at_link, at_fp))
+                (subst⁻¹ (IsShieldedOver setting this.spare w.memory) at_link
+                  (shields (fb + wb) (omega only) (omega only)))
+                (forget_instruction
+                  let link_is_live : (i : ℕ)
+                        → i < wb
+                        → (is_live_from setting (W.wrap p.word (s.view fp + wb)) (fb + wb + i)
+                            && may_read w (fb + wb + i))
+                          ≡ true =
+                      λ i is_in.
+                        live_from _ (fb + wb + i) (omega only at_link)
+                          (ap (may_read w) omega ∙ readable (wb + i) (omega only is_in)) in
+                    run_raising code.rest.rest.rest
+                      (rw at_link (all_below_of_forall wb _ (rw at_link at link_is_live)))
+                      (λ bytes stands. (refl,
+                        ap p.code_address (
+                          read-agrees bytes s.bytes _ wb λ i is_in.
+                            stands.agrees (W.wrap p.word (s.view fp + wb) + i) (
+                              subst⁻¹
+                                (λ a.
+                                  is_dead_below setting (W.wrap p.word (s.view fp + wb)) (a + i)
+                                  ≡ false)
+                                at_link (grind_qf only (link_is_live i is_in))))))
+                      (omega only (at_top, at_link, to_entry))
+                      (subst⁻¹ (IsShieldedOver setting this.spare w.memory) at_top
+                        (shields _ (omega only to_entry) (omega only to_entry)))
+                      (forget_instruction (
+                        same_address (ap (λ a. p.code_address (W.read s.bytes a wb)) (sym at_link))
+                          (rest _ refl at_top (rw (at_base, size_is) refl)))))))))
+
+-- What holds as the code starts to leave: the result is in the caller's place, and the frame is
+-- as the prologue made it, with no blocks left.
+pub record Leaving (this : Activation) (slots : Slots) (shared : Shared) (value : Value) (s : Core)
+    : Type 0 where
+  pub in_frame : InFrame (the_start this) (DescribedIn this) slots shared.memory s.bytes
+  pub all_freed : (id : BlockId) → slots id ≡ none
+  pub has_fp : s.view fp ≡ frame_base this
+  pub saves_fp : W.read s.bytes (frame_base this) (word this) ≡ (entry_core this).view fp
+  pub has_link :
+      W.read s.bytes (frame_base this + word this) (word this)
+      ≡ link_word this.host.plugin this.host.setting this.start.cpu
+  pub is_private : (i : ℕ)
+      → i < 2 * word this
+      → is_private this.host.setting shared.memory (frame_base this + i) ≡ true
+  pub low : word this ≤ (entry_core this).view sp
+  pub high : (entry_core this).view sp + word this < W.modulus this.host.plugin.word
+  pub is_low : s.view sp ≤ frame_base this
+  pub is_inside :
+      (this.host.setting.stack.start + this.spare ≤ frame_base this)
+      × (frame_base this + 2 * word this ≤ arguments_top this)
+  pub has_result : HoldsIn this shared value (bytes_from (result_part this).start s.bytes)
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) where
+  -- `Leave` reaches the function's exit.
+  pub leaves_function :
+      {frames : List Frame} {slots : Slots} {h : Heap} {pc end : ℕ} {s : Core} (value : Value)
+      → frames ≡ this.start.frames
+      → Leave {p = this.host.plugin} (at labels this) pc end
+      → Leaving this slots h.shared value s
+      → At (aiming this (goal_in labels this Allowed origin) frames) (pure value) h pc s
+  leaves_function {frames} {slots} {h} {pc} {end} {s} value has_frames code leaving =
+      past_reserves (record {
+        from =
+            run_leave {this = this} labels code leaving.has_fp leaving.low leaving.high
+              (λ i is_in. grind_qf only (leaving.is_private i is_in)) leaving.is_low
+              (λ top is_above is_below.
+                freed_shields {this = this} leaving.in_frame leaving.all_freed top
+                  (omega only (is_above, is_below, leaving.is_inside)))
+              λ t same_bytes at_sp at_fp. assume_valid λ valid. record {
+                reaches = λ registers bytes steps count shows keeps _ stands.
+                    let known = known_of {this = this} valid in
+                    let is_low : t.view sp ≤ arguments_top this =
+                      omega only (at_sp, leaving.low, leaving.is_inside) in
+                    let in_frame =
+                      in_frame_stands {this = this} {shared = h.shared} {s = t}
+                        (rw same_bytes leaving.in_frame) known is_low bytes stands.agrees in
+                    arrives (inl (record {
+                      result = value;
+                      is_returning = ap (λ n. at_node n this.site.callers) (root-node (ret value));
+                      is_return = record {
+                        in_sync = in_frame.agree;
+                        returns = record {
+                          has_result = holds_moves _ leaving.has_result λ i _.
+                              stands.agrees ((result_part this).start + i) (
+                                grind_qf only (
+                                  above_is_live this.host.setting (t.view sp)
+                                    ((result_part this).start + i)
+                                    (omega only (is_low,
+                                      this.is_entry.is_call.passes.has_result_place.is_above))))
+                              ∙ ap (λ b. b ((result_part this).start + i)) same_bytes;
+                          is_back = shows.is_at ∙ ap this.host.plugin.code_address leaving.has_link;
+                          pops =
+                              ap (λ v. v sp) shows.view
+                              ∙ at_sp
+                              ∙ sym (wrap_small this.host.plugin.word _ leaving.high);
+                          keeps_frame = ap (λ v. v fp) shows.view ∙ at_fp ∙ leaving.saves_fp;
+                          keeps = keeps;
+                        };
+                        memory = frame_at_exit in_frame leaving.all_freed;
+                        tables = no_updates;
+                      };
+                      same_frames = has_frames;
+                    }));
+              };
+      })
+
+-- ## The caller's place for the result
+
+pub limit_is_low : (target : Target) → address_limit target ≤ 2 ^ 47
+limit_is_low target = by_size target.pointer_size refl
+  where
+    by_size : (size : PointerSize) → target.pointer_size ≡ size → address_limit target ≤ 2 ^ 47
+    by_size bits32 is = rw is omega
+    by_size bits64 is = rw is omega
+
+mod _ {this : Activation} {slots : Slots} {memory : Memory} {bytes : ℕ → ℕ}
+    (frame : InFrame (the_start this) (DescribedIn this) slots memory bytes) where
+  -- The caller lent it, and MIR has no block there.
+  pub lent_stays_private : {some_bytes : ℕ → ℕ}
+      → IsWellFormedOn this.host.plugin.target this.host.setting memory some_bytes
+      → (address : ℕ) → in_range (result_part this) address ≡ true
+      → is_private this.host.setting memory address ≡ true
+  lent_stays_private well_formed address is_lent =
+      let setting = this.host.setting in
+      let was_private = this.is_entry.is_call.passes.has_result_place.each address is_lent in
+      let on_stack : in_range setting.stack address ≡ true = grind_qf only was_private in
+      let above : arguments_top this ≤ address =
+        omega only (this.is_entry.is_call.passes.has_result_place.is_above,
+          in_part (result_part this) address is_lent) in
+      let mapped = well_formed.is_mapped address (grind_qf only on_stack) in
+      let low : address < 2 ^ 47 = omega only (mapped, limit_is_low this.host.plugin.target) in
+      private_unless_owned setting memory _ address well_formed on_stack λ id part found has.
+        elim (whose_block frame id part found) [
+          | inl is_slot ↦ grind_qf only ((frame.are_new id part is_slot).1,
+              byte_is_in_range part address has, above, on_stack, low)
+          | inr is_old ↦
+              let old = own_found setting this.start.memory id part is_old in
+              let same = (same_place setting (is_real old.0) old.0 part old.3).1 address in
+              grind_qf only
+                (any_at (has_byte address) this.start.memory id old.0 old.1 (same ∙ has),
+                  was_private)
+        ]
+
+  -- Code that writes only there keeps the frame.
+  pub in_frame_after_lent : (new : ℕ → ℕ)
+      → ((address : ℕ)
+          → (new address ≡ bytes address)
+            ⊎ ((in_range (result_part this) address ≡ true)
+                × (is_private this.host.setting memory address ≡ true)))
+      → InFrame (the_start this) (DescribedIn this) slots memory new
+  in_frame_after_lent new changes = record {
+    agree = λ id it address is_at has_it. elim (changes address) [
+      | inl same ↦
+          subst⁻¹ (Encodes (DescribedIn this) memory (it.contents address)) same
+            (frame.agree id it address is_at has_it)
+      | inr (_, is_hidden) ↦
+          absurd (grind_qf only (is_hidden, any_at (has_byte address) memory id it is_at has_it))
+    ];
+    grows = frame.grows;
+    blocks = frame.blocks;
+    are_new = frame.are_new;
+    keeps_callers = λ address is_above is_theirs. elim (changes address) [
+      | inl same ↦ same ∙ frame.keeps_callers address is_above is_theirs
+      | inr (is_lent, _) ↦ absurd (grind_qf only (is_lent, is_theirs))
+    ];
+  }
+
+-- ## The return
+
+pub padded_grows : (w : WordSize) (a b : ℕ) → a ≤ b → padded w a ≤ padded w b
+padded_grows word32 a b is_less = omega only is_less
+padded_grows word64 a b is_less = omega only is_less
+
+pub padded_empty : (w : WordSize) (a : ℕ) → padded w a ≡ 0 → a ≡ 0
+padded_empty word32 a is_empty = omega only is_empty
+padded_empty word64 a is_empty = omega only is_empty
+
+mod _ {this : Activation} {scope : Scope this} {at_sp : ℕ} {locals : Locals} {shared : Shared}
+    {s : Core} (ready : Ready scope at_sp locals shared s) where
+  -- Nothing at or above the arguments' top is the function's own.
+  pub above_is_not_own : (address : ℕ) → arguments_top this ≤ address → ¬ (IsOwn scope address)
+  above_is_not_own address is_above own = elim own [
+    | inl in_homes ↦ omega only (in_homes, is_above)
+    | inr (n, is_pinned) ↦
+        omega only ((ready.frame.is_scope.has_pinned address n is_pinned).0, is_above,
+          scope_order ready.frame)
+  ]
+
+  -- The code's address for the result is the caller's place, when that has bytes.
+  pub result_address_is :
+      0 < (result_part this).size
+      → W.wrap this.host.plugin.word (
+          s.view fp
+          + W.wrap this.host.plugin.word (
+              2 * word_bytes this.plan.word
+              + parameter_offset this.plan (length this.plan.f.parameters)))
+        ≡ arguments_top this
+  result_address_is has_bytes =
+      let setting = this.host.setting in
+      let place = this.is_entry.is_call.passes.has_result_place in
+      let last = arguments_top this + (result_part this).size - 1 in
+      let on_stack : in_range setting.stack last ≡ true = of_in_part setting.stack last (
+        omega only (place.is_above, has_bytes, this.is_entry.is_call.passes.is_in_stack,
+          frame_order scope.prepared, same_word scope.prepared)) in
+      let mapped = this.is_valid.is_mapped last (grind_qf only on_stack) in
+      let order = frame_order scope.prepared in
+      ap
+        (λ base. W.wrap this.host.plugin.word (
+          base
+          + W.wrap this.host.plugin.word (
+              2 * word_bytes this.plan.word
+              + parameter_offset this.plan (length this.plan.f.parameters))))
+        ready.has_fp
+      ∙ above_address this.host.plugin.word (frame_base this) _
+          (omega only (order, same_word scope.prepared, mapped, has_bytes, this.host.fits_word))
+      ∙ omega only (order, same_word scope.prepared)
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (moves : Moves this) where
+  -- The code returns the value that MIR does: `FunctionLeaves.returns`, given the places leaf's
+  -- moves.
+  pub returns_exit :
+      (origin : State (the_processor (the_runner this))) (value : Value) (h : Heap) (pc : ℕ)
+      (s : Core) (blocks : Slots)
+      → Returns labels this blocks value h.shared pc s
+      → ((id : BlockId) → blocks id ≡ none)
+      → At
+          (aiming this (goal_in labels this Allowed origin) this.start.frames)
+          (after_body labels this (returning value))
+          h pc s
+  returns_exit origin value h pc s blocks about all_freed =
+      by_test (has_type (the_context this) value this.plan.f.result)
+        (λ is_typed. along (ap (λ b. or_fault (only_if b value)) is_typed) (writes is_typed))
+        λ not_typed. along (ap (λ b. or_fault (only_if b value)) not_typed) at_fault
+    where
+      writes :
+          has_type (the_context this) value this.plan.f.result ≡ true
+          → At
+              (aiming this (goal_in labels this Allowed origin) this.start.frames)
+              (pure value)
+              h pc s
+      writes is_typed = record {
+        from = assume_valid λ valid.
+            let ready = about.ready in
+            let prepared = about.scope.prepared in
+            let code = about.code in
+            let has_repr : ¬ (
+                operand_repr {p = this.host.plugin} this.plan about.source ≡ no_repr) =
+              λ is_none.
+                subst
+                  (λ repr.
+                    WriteAs {p = this.host.plugin} this.plan repr
+                      (at_home this.host.plugin.word (result_home this.plan)) about.source
+                      (at labels this) pc code.middle)
+                  is_none code.first in
+            let room_fits : operand_room this about.source ≤ (result_part this).size =
+              subst⁻¹ (λ room. room ≤ (result_part this).size)
+                (moves.has_room about.source value ready about.reads has_repr)
+                (padded_grows this.host.plugin.word _ _ (
+                  moves.fits_type value this.plan.f.result this.site.result_type is_typed
+                    prepared.has_result)) in
+            let fits =
+              moves.fits_type value this.plan.f.result this.site.result_type is_typed
+                prepared.has_result in
+            let in_place : (a : ℕ)
+                → W.wrap this.host.plugin.word (
+                    s.view fp
+                    + W.wrap this.host.plugin.word (
+                        2 * word_bytes this.plan.word
+                        + parameter_offset this.plan (length this.plan.f.parameters)))
+                  ≤ a
+                → a < W.wrap this.host.plugin.word (
+                      s.view fp
+                      + W.wrap this.host.plugin.word (
+                          2 * word_bytes this.plan.word
+                          + parameter_offset this.plan (length this.plan.f.parameters)))
+                    + operand_room this about.source
+                → (arguments_top this ≤ a) × (in_range (result_part this) a ≡ true) =
+              λ a is_above is_below.
+                let top = result_address_is ready (omega only (is_above, is_below, room_fits)) in
+                (omega only (top, is_above),
+                  of_in_part (result_part this) a
+                    (omega only (top, is_above, is_below, room_fits))) in
+            let is_lent_private =
+              lent_stays_private {this = this} ready.frame.in_frame valid.well_formed in
+            (moves.writes_out labels (at_home this.host.plugin.word (result_home this.plan))
+              about.source value _ code.first ready about.reads (λ e. cc only e) refl
+              (λ a is_above is_below.
+                let inside = in_place a is_above is_below in
+                (is_lent_private a inside.1, above_is_not_own ready a inside.0))
+              λ t sp_kept fp_kept changes holds.
+                let unchanged : (a : ℕ) → a < arguments_top this → t.bytes a ≡ s.bytes a =
+                  λ a is_below. elim (changes a) [
+                    | inl same ↦ same
+                    | inr (is_above, is_in) ↦
+                        absurd (omega only ((in_place a is_above is_in).0, is_below))
+                  ] in
+                let order = scope_order ready.frame in
+                let w = this.host.plugin.word in
+                leaves_function labels this Allowed origin value refl code.rest (record {
+                  in_frame = in_frame_after_lent {this = this} ready.frame.in_frame t.bytes λ a.
+                      elim (changes a) [
+                        | inl same ↦ inl same
+                        | inr (is_above, is_in) ↦
+                            let inside = in_place a is_above is_in in
+                            inr (inside.1, is_lent_private a inside.1)
+                      ];
+                  all_freed = λ id. ap (λ slots. slots id) about.has_blocks ∙ all_freed id;
+                  has_fp = fp_kept ∙ ready.has_fp;
+                  saves_fp =
+                      read_same s.bytes t.bytes (frame_base this) (word this)
+                        (λ a inside. unchanged a (omega only (inside, order)))
+                      ∙ ready.frame.saves_fp;
+                  has_link =
+                      read_same s.bytes t.bytes (frame_base this + word this) (word this)
+                        (λ a inside. unchanged a (omega only (inside, order)))
+                      ∙ ready.frame.has_link;
+                  is_private = λ i is_in.
+                      is_unreachable ready.frame valid.well_formed (frame_base this + i)
+                        (inl (inl (omega only (is_in, order))));
+                  low = omega only prepared.fits;
+                  high =
+                      omega only (frame_is_addressable ready, frame_order prepared,
+                        word_is_positive w, order);
+                  is_low = omega only (sp_kept, ready.has_sp, order);
+                  is_inside = omega only order;
+                  has_result =
+                      by_test (ltb 0 (result_part this).size)
+                        (λ has_bytes.
+                          subst (λ a. HoldsIn this h.shared value (bytes_from a t.bytes))
+                            (result_address_is ready (grind_qf only has_bytes)) holds)
+                        λ no_bytes. holds_moves _ holds λ i is_in. absurd (
+                          omega only (is_in, fits,
+                            padded_empty w (type_size (the_declarations this) this.site.result_type)
+                              (grind_qf only no_bytes)));
+                })).from;
+      }

@@ -1,0 +1,224 @@
+//! Symbols and DWARF for a bare-metal image, for debuggers: `.symtab`, `.debug_info`, `.debug_line`,
+//! `.debug_frame` and `.debug_aranges`. `add_debug` takes the file that `link_baremetal::write_elf`
+//! wrote and gives a copy with these sections after its end. The segments, and the bytes they load,
+//! stay as they were. The claim doesn't read any of this, so the crate is tested and not proved.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod armv8m;
+mod bytes;
+mod elf;
+mod frame;
+mod info;
+mod lines;
+mod symbols;
+
+pub use frame::{Rule, Row, rows};
+
+/// The program's functions, and the source files that their lines are in.
+pub struct Debug {
+    /// The folder that relative paths in `files` start from.
+    pub directory: String,
+    pub files: Vec<String>,
+    pub functions: Vec<Function>,
+    pub producer: String,
+}
+
+/// A function, as the plug-in placed it.
+pub struct Function {
+    pub name: String,
+    /// Where its first instruction is, without the Thumb bit.
+    pub address: u32,
+    /// Where its definition is.
+    pub position: Position,
+    /// Its Core Machine ops, in the order that they are placed, from `address` on.
+    pub ops: Vec<Placed>,
+    /// The calls that were inlined in it, in the order of their code.
+    pub inlined: Vec<Inlined>,
+    /// Nothing calls it, as with the reset handler, so a backtrace stops here.
+    pub outermost: bool,
+}
+
+/// The code of a call that was inlined, from `start` to `end`.
+pub struct Inlined {
+    /// The function that was called, and where its definition is.
+    pub name: String,
+    pub position: Position,
+    /// Where it was called from.
+    pub call: Position,
+    pub start: u32,
+    pub end: u32,
+    /// The calls that were inlined in that function's code.
+    pub inlined: Vec<Inlined>,
+}
+
+/// One op's expansion: from `start` to `end`, what it does to the frame, and the source it came from
+/// if that is known.
+pub struct Placed {
+    pub start: u32,
+    pub end: u32,
+    pub effect: Effect,
+    pub position: Option<Position>,
+}
+
+/// A place in `Debug::files`. Lines and columns count from 1, and column 0 means the whole line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Position {
+    pub file: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// What an op does to the frame, as the core's frame works. A call has pushed the link, so the
+/// frame's base (DWARF's CFA) is a word above `sp` on entry. Then the prologue takes a word and saves
+/// the caller's `fp` in it, and sets `fp` to `sp`, so the base is two words above `fp` until a
+/// return's epilogue. Each effect holds from the op's `end`.
+///
+/// | Core Machine op               | Effect         |
+/// |-------------------------------|----------------|
+/// | `alu_imm sub sp n`            | `Push(n)`      |
+/// | `alu_imm add sp n`            | `Pop(n)`       |
+/// | `store word sp offset fp`     | `SaveFp(offset)` |
+/// | `mov fp sp`                   | `FpIsSp`       |
+/// | `mov sp fp`                   | `SpIsFp`       |
+/// | `load word fp sp 0`           | `RestoreFp`    |
+/// | `return`                      | `Return`       |
+/// | anything else                 | `None`         |
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Effect {
+    None,
+    Push(u32),
+    Pop(u32),
+    SaveFp(u32),
+    FpIsSp,
+    SpIsFp,
+    RestoreFp,
+    Return,
+}
+
+/// What the plug-in's expansions do that the frame's rules depend on, with the registers as DWARF
+/// numbers them.
+#[derive(Clone, Copy)]
+pub struct Conventions {
+    pub sp: u8,
+    pub fp: u8,
+    /// The column that holds where a frame returns to.
+    pub link: u8,
+    pub word: u32,
+    /// Instructions are a multiple of this many bytes.
+    pub instruction: u32,
+    /// How far into a return's expansion the link has left the stack, and the register it is in
+    /// from there until the return's end.
+    pub link_popped_at: u32,
+    pub scratch: u8,
+}
+
+/// The Armv8-M plug-in: `fp` is `r7`, and a return is `ldr ip, [sp]`, `add sp, sp, #4`,
+/// `orr ip, ip, #1` and `bx ip`.
+pub const ARMV8M: Conventions = Conventions {
+    sp: 13,
+    fp: 7,
+    link: 14,
+    word: 4,
+    instruction: 2,
+    link_popped_at: 8,
+    scratch: 12,
+};
+
+/// Why the file or the functions can't be described.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// The file isn't a 32-bit little-endian ELF file with section headers and `.text`.
+    NotElf,
+    /// The function has no ops, an op ends before it starts or overlaps the one before, or an
+    /// address is odd.
+    BadOps(String),
+    /// The function isn't inside `.text`, or `.data` for code that runs from RAM.
+    Outside(String),
+    /// A position names a file that isn't in `Debug::files`.
+    NoFile(String),
+    /// An inlined call has no code, or isn't inside the one that it is in, or isn't after the one before.
+    BadInlined(String),
+}
+
+pub fn add_debug(file: &[u8], debug: &Debug, conventions: &Conventions) -> Result<Vec<u8>, Error> {
+    let elf = elf::Elf::read(file).ok_or(Error::NotElf)?;
+    let code = elf.code().ok_or(Error::NotElf)?;
+    let mut sections = Vec::new();
+    for function in &debug.functions {
+        sections.push(check(function, debug, conventions, &code)?);
+    }
+
+    let symbols = symbols::Symbols::new(&elf, &debug.functions, &sections);
+    let info = info::write(debug);
+    let lines = lines::write(debug, conventions);
+    let frames = frame::write(&debug.functions, conventions);
+    Ok(elf.with_sections(&[
+        elf::Added::symbols(&symbols),
+        elf::Added::strings(".strtab", &symbols.names.bytes),
+        elf::Added::debug(".debug_abbrev", &info.abbreviations.bytes),
+        elf::Added::debug(".debug_info", &info.entries.bytes),
+        elf::Added::debug(".debug_aranges", &info.ranges.bytes),
+        elf::Added::debug(".debug_line", &lines.bytes),
+        elf::Added::debug(".debug_frame", &frames.bytes),
+    ]))
+}
+
+/// The index of the section that holds the function, once its ops are checked.
+fn check(function: &Function, debug: &Debug, conventions: &Conventions, code: &[elf::Text]) -> Result<u32, Error> {
+    let bad = || Error::BadOps(function.name.clone());
+    let aligned = |address: u32| address % conventions.instruction == 0;
+    let (Some(first), Some(last)) = (function.ops.first(), function.ops.last()) else {
+        return Err(bad());
+    };
+    if first.start != function.address {
+        return Err(bad());
+    }
+    let mut at = function.address;
+    for op in &function.ops {
+        if op.start < at || op.end < op.start || !aligned(op.start) || !aligned(op.end) {
+            return Err(bad());
+        }
+        if op.effect == Effect::Return && op.end - op.start < conventions.link_popped_at {
+            return Err(bad());
+        }
+        at = op.end;
+    }
+    if last.end == function.address {
+        return Err(bad());
+    }
+    let inside = |section: &&elf::Text| {
+        function.address >= section.address && last.end as u64 <= section.address as u64 + section.size as u64
+    };
+    let Some(section) = code.iter().find(inside) else {
+        return Err(Error::Outside(function.name.clone()));
+    };
+    let mut positions = vec![function.position];
+    positions.extend(function.ops.iter().filter_map(|op| op.position));
+    if !are_nested(&function.inlined, function.address, last.end, &mut positions) {
+        return Err(Error::BadInlined(function.name.clone()));
+    }
+    let files = debug.files.len() as u64;
+    if positions.iter().any(|it| it.file as u64 >= files) {
+        return Err(Error::NoFile(function.name.clone()));
+    }
+    Ok(section.index)
+}
+
+/// Whether the calls are in order between these addresses, and those inlined in each are too. It
+/// collects their positions.
+fn are_nested(calls: &[Inlined], start: u32, end: u32, positions: &mut Vec<Position>) -> bool {
+    let mut at = start;
+    for it in calls {
+        if it.start < at || it.end <= it.start || it.end > end {
+            return false;
+        }
+        positions.extend([it.position, it.call]);
+        if !are_nested(&it.inlined, it.start, it.end, positions) {
+            return false;
+        }
+        at = it.end;
+    }
+    true
+}

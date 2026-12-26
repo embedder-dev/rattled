@@ -1,0 +1,443 @@
+//! Scalar operators and casts, and two-word numbers: the core's `Number.antt`. A scalar's value
+//! ends in `r0`, a two-word number's in `r0` and `r1`, low first.
+
+ghost { from Rattle.cm_backend.specs.Emits use Agrees, Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Listing use alu_of, condition_of, pair_of, register_of };
+ghost { from Rattle.cm_backend.specs.Meaning use repr_from, scalar_from, word_of };
+ghost { from Rattle.cm_backend.specs.Values use address_from };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, operand_of, ty_of, unary_op_of };
+ghost { use RattleCoreRefinement.Number as spec };
+ghost { from RattleCoreRefinement.Fragments use Is, ◌▹◌ };
+ghost { from RattleCoreRefinement.Frame use Plan, repr_of, scalar_repr };
+ghost { from RattleCoreRefinement.Statement use AssignCode };
+ghost { use RattleCoreMachine.Ops as Ops };
+ghost { use RattleCoreMachine.Words as W };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { from std.Bool use cond };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+use crate::codegen::Codegen;
+use crate::frame::{Repr, Scalar, Word};
+use crate::codegen::word_width;
+use crate::listing::{AluOp, Condition, DivideOp, Op, PairOp, Register, ShiftOp};
+use crate::refusal::Refusal;
+use mir::{BinaryOp, Local, Mode, Operand, Ty, UnaryOp};
+
+impl Word {
+    /// The word with every bit set: -1.
+    fn ones(self) -> u64
+        ensures { result ≡ W.modulus (word_of self) - 1 }
+    {
+        (self.modulus() - 1) as u64
+    }
+}
+
+/// The signed condition for a signed scalar, else the unsigned one.
+fn compare(signed: bool, unsigned_condition: Condition, signed_condition: Condition) -> Condition
+    ensures {
+      condition_of result
+      ≡ cond signed (condition_of signed_condition) (condition_of unsigned_condition)
+    }
+{
+    if signed { signed_condition } else { unsigned_condition }
+}
+
+fn divide(signed: bool, unsigned_op: DivideOp, signed_op: DivideOp) -> DivideOp
+    ensures { result ≡ cond signed signed_op unsigned_op }
+{
+    if signed { signed_op } else { unsigned_op }
+}
+
+impl<'a> Codegen<'a> {
+    /// A scalar type's kind. Any other type is refused.
+    pub(crate) fn scalar(&self, ty: Ty) -> Result<Scalar, Refusal>
+        ensures {
+            IfOk result λ kind. (plan : Plan) → Agrees plan self.now
+              → repr_of plan.word plan.shapes (ty_of ty) ≡ scalar_repr (scalar_from kind)
+        }
+    {
+        let Repr::Scalar(kind) = self.constant_repr(ty) else {
+            return Err(Refusal::IllTyped);
+        };
+        Ok(kind)
+    }
+
+    /// Makes `r0` the word that a value of this kind has, once its low bits are right.
+    fn extend_kind<level l>(&mut self, kind: Scalar)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new (λ p plan. spec.Extend {p = p} (scalar_from kind))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let Scalar::Int(_) = kind else {
+            return;
+        };
+        if kind.bits() < self.word.bits() {
+            self.op(Op::Extend(kind.has_sign(), kind.width(), Register::R0));
+        }
+    }
+
+    /// With the left operand in `r0` and the right one in `r1`. Refuses what the spec does.
+    fn word_operator<level l>(&mut self, kind: Scalar, operator: BinaryOp) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.WordOperator {p = p} (scalar_from kind) (binary_op_of operator)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let signed = kind.has_sign();
+        match operator {
+            BinaryOp::Add(Mode::Wrapping) => {
+                self.op(Op::Alu(AluOp::Add, Register::R0, Register::R1));
+                self.extend_kind(kind);
+            }
+            BinaryOp::Sub(Mode::Wrapping) => {
+                self.op(Op::Alu(AluOp::Sub, Register::R0, Register::R1));
+                self.extend_kind(kind);
+            }
+            BinaryOp::Mul(Mode::Wrapping) => {
+                self.op(Op::Alu(AluOp::Mul, Register::R0, Register::R1));
+                self.extend_kind(kind);
+            }
+            BinaryOp::Add(Mode::Strict) => self.op(Op::Alu(AluOp::Add, Register::R0, Register::R1)),
+            BinaryOp::Sub(Mode::Strict) => self.op(Op::Alu(AluOp::Sub, Register::R0, Register::R1)),
+            BinaryOp::Mul(Mode::Strict) => self.op(Op::Alu(AluOp::Mul, Register::R0, Register::R1)),
+            BinaryOp::Div(Mode::Strict) => {
+                let op = divide(signed, DivideOp::Udiv, DivideOp::Sdiv);
+                self.op(Op::Divide(op, Register::R0, Register::R1));
+            }
+            BinaryOp::Rem(Mode::Strict) => {
+                let op = divide(signed, DivideOp::Urem, DivideOp::Srem);
+                self.op(Op::Divide(op, Register::R0, Register::R1));
+            }
+            BinaryOp::Shl(Mode::Strict) => {
+                self.op(Op::Shift(ShiftOp::Shl, Register::R0, Register::R1));
+                self.extend_kind(kind);
+            }
+            BinaryOp::Shr(Mode::Strict) => {
+                let op = if signed { ShiftOp::Sar } else { ShiftOp::Shr };
+                self.op(Op::Shift(op, Register::R0, Register::R1));
+            }
+            BinaryOp::BitAnd => self.op(Op::Alu(AluOp::And, Register::R0, Register::R1)),
+            BinaryOp::BitOr => self.op(Op::Alu(AluOp::Or, Register::R0, Register::R1)),
+            BinaryOp::BitXor => self.op(Op::Alu(AluOp::Xor, Register::R0, Register::R1)),
+            BinaryOp::Eq => self.op(Op::Set(Condition::Eq, Register::R0, Register::R0, Register::R1)),
+            BinaryOp::Ne => self.op(Op::Set(Condition::Ne, Register::R0, Register::R0, Register::R1)),
+            BinaryOp::Lt => self.set(compare(signed, Condition::Ult, Condition::Slt)),
+            BinaryOp::Le => self.set(compare(signed, Condition::Ule, Condition::Sle)),
+            BinaryOp::Gt => self.set(compare(signed, Condition::Ugt, Condition::Sgt)),
+            BinaryOp::Ge => self.set(compare(signed, Condition::Uge, Condition::Sge)),
+            _ => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+
+    /// `r0` is 1 if the condition holds between `r0` and `r1`, else 0.
+    fn set<level l>(&mut self, condition: Condition)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. Is {p = p} (Ops.set (condition_of condition) Ops.r0 Ops.r0 Ops.r1))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Set(condition, Register::R0, Register::R0, Register::R1));
+    }
+
+    /// On the operand in `r0`. Refuses what the spec does.
+    fn unary_operator<level l>(&mut self, kind: Scalar, operator: UnaryOp) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.UnaryOperator {p = p} (scalar_from kind) (unary_op_of operator)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let ones = self.word.ones();
+        match operator {
+            UnaryOp::Not => match kind {
+                Scalar::Bool => self.op(Op::AluImm(AluOp::Xor, Register::R0, 1)),
+                Scalar::Int(_) => {
+                    self.op(Op::AluImm(AluOp::Xor, Register::R0, ones));
+                    self.extend_kind(kind);
+                }
+            },
+            UnaryOp::Neg => match kind {
+                Scalar::Bool => return Err(Refusal::IllTyped),
+                Scalar::Int(_) => self.op(Op::AluImm(AluOp::Mul, Register::R0, ones)),
+            },
+            _ => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+
+    pub fn unary<level l>(
+        &mut self,
+        local: Local,
+        operator: UnaryOp,
+        ty: Ty,
+        source: Operand,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local
+                  (Written.unary (unary_op_of operator) (ty_of ty) (operand_of source))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let kind = self.scalar(ty)?;
+        self.load_scalar(Register::R0, source)?;
+        self.unary_operator(kind, operator)?;
+        self.store_scalar(local, Register::R0)
+    }
+
+    pub fn binary<level l>(
+        &mut self,
+        local: Local,
+        operator: BinaryOp,
+        ty: Ty,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local
+                  (Written.binary (binary_op_of operator) (ty_of ty) (operand_of left)
+                    (operand_of right))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        match self.constant_repr(ty) {
+            Repr::Scalar(kind) => {
+                self.load_scalar(Register::R0, left)?;
+                self.load_scalar(Register::R1, right)?;
+                self.word_operator(kind, operator)?;
+                self.store_scalar(local, Register::R0)
+            }
+            Repr::Long(_) => {
+                self.load_long(Register::R0, Register::R1, left)?;
+                self.load_long(Register::R2, Register::R3, right)?;
+                self.long_operator(operator)?;
+                self.store_long(local)
+            }
+            _ => Err(Refusal::IllTyped),
+        }
+    }
+
+    /// Loads a two-word operand's low and high words.
+    fn load_long<level l>(&mut self, low: Register, high: Register, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.LoadLong {p = p} plan (register_of low) (register_of high)
+                  (operand_of source)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        match source {
+            Operand::Copy(local) => {
+                let (home, repr) = self.home(local)?;
+                let Repr::Long(_) = repr else {
+                    return Err(Refusal::IllTyped);
+                };
+                let width = word_width(self.word);
+                let upper = home.plus(self.word, self.word.bytes());
+                self.op(Op::Load(width, low, home.base, home.offset));
+                self.op(Op::Load(width, high, upper.base, upper.offset));
+            }
+            Operand::Constant(ty, bits) => self.load_long_constant(low, high, ty, bits as u128)?,
+            Operand::WideConstant(ty, bits) => self.load_long_constant(low, high, ty, bits)?,
+        }
+        Ok(())
+    }
+
+    fn load_long_constant<level l>(
+        &mut self,
+        low: Register,
+        high: Register,
+        ty: Ty,
+        bits: u128,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. spec.LoadLong {p = p} plan (register_of low) (register_of high)
+                  (Written.constant (ty_of ty) bits)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let Repr::Long(_) = self.constant_repr(ty) else {
+            return Err(Refusal::IllTyped);
+        };
+        let low_word = self.word.low_word(bits);
+        let high_word = self.word.high_word(bits);
+        self.op(Op::Constant(low, low_word));
+        self.op(Op::Constant(high, high_word));
+        Ok(())
+    }
+
+    /// Stores `r0` and `r1` in a two-word local's home, low first.
+    fn store_long<level l>(&mut self, local: Local) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (Emits self.old self.new (λ p plan. spec.StoreLong {p = p} plan local))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (home, repr) = self.home(local)?;
+        let Repr::Long(_) = repr else {
+            return Err(Refusal::IllTyped);
+        };
+        let width = word_width(self.word);
+        let upper = home.plus(self.word, self.word.bytes());
+        self.op(Op::Store(width, home.base, home.offset, Register::R0));
+        self.op(Op::Store(width, upper.base, upper.offset, Register::R1));
+        Ok(())
+    }
+
+    /// With the left operand in `r0` and `r1` and the right one in `r2` and `r3`. Refuses what the
+    /// spec does.
+    fn long_operator<level l>(&mut self, operator: BinaryOp) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. spec.LongOperator {p = p} (binary_op_of operator)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        match operator {
+            BinaryOp::Add(Mode::Wrapping) => self.alu_pair(PairOp::AddPair),
+            BinaryOp::Add(Mode::Strict) => self.alu_pair(PairOp::AddPair),
+            BinaryOp::Sub(Mode::Wrapping) => self.alu_pair(PairOp::SubPair),
+            BinaryOp::Sub(Mode::Strict) => self.alu_pair(PairOp::SubPair),
+            BinaryOp::Mul(Mode::Wrapping) => self.multiply_long(),
+            BinaryOp::Mul(Mode::Strict) => self.multiply_long(),
+            BinaryOp::BitAnd => self.both_words(AluOp::And),
+            BinaryOp::BitOr => self.both_words(AluOp::Or),
+            BinaryOp::BitXor => self.both_words(AluOp::Xor),
+            _ => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+
+    fn alu_pair<level l>(&mut self, op: PairOp)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. Is {p = p} (Ops.alu_pair (pair_of op) Ops.r1 Ops.r0 Ops.r3 Ops.r2))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::AluPair(op, Register::R1, Register::R0, Register::R3, Register::R2));
+    }
+
+    fn both_words<level l>(&mut self, op: AluOp)
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan.
+                Is {p = p} (Ops.alu (alu_of op) Ops.r0 Ops.r2)
+                ▹ Is {p = p} (Ops.alu (alu_of op) Ops.r1 Ops.r3))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Alu(op, Register::R0, Register::R2));
+        self.op(Op::Alu(op, Register::R1, Register::R3));
+    }
+
+    /// The low words' full product, and the cross products added to its high word. `r4` is
+    /// scratch.
+    fn multiply_long<level l>(&mut self)
+    where
+        l >= 1,
+        logic l
+        ensures emits { Emits self.old self.new (λ p plan. spec.MultiplyLong {p = p}) }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Mov(Register::R4, Register::R0));
+        self.op(Op::Alu(AluOp::Mul, Register::R4, Register::R3));
+        self.op(Op::Alu(AluOp::Mul, Register::R1, Register::R2));
+        self.op(Op::Alu(AluOp::Add, Register::R1, Register::R4));
+        self.op(Op::MultiplyWide(false, Register::R4, Register::R0, Register::R2));
+        self.op(Op::Alu(AluOp::Add, Register::R1, Register::R4));
+    }
+
+    /// A cast that loses nothing keeps the word.
+    pub fn cast<level l>(&mut self, local: Local, from: Ty, to: Ty, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local
+                  (Written.cast (ty_of from) (ty_of to) (operand_of source))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.scalar(from)?;
+        self.scalar(to)?;
+        self.load_scalar(Register::R0, source)?;
+        self.store_scalar(local, Register::R0)
+    }
+
+    /// Keeps the low bits, as the new type extends them.
+    pub fn truncating_cast<level l>(
+        &mut self,
+        local: Local,
+        from: Ty,
+        to: Ty,
+        source: Operand,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AssignCode {p = p} plan local
+                  (Written.truncating_cast (ty_of from) (ty_of to) (operand_of source))))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.scalar(from)?;
+        let kind = self.scalar(to)?;
+        self.load_scalar(Register::R0, source)?;
+        self.extend_kind(kind);
+        self.store_scalar(local, Register::R0)
+    }
+}

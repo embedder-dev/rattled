@@ -1,0 +1,171 @@
+-- Exception entry and return, checked by computing them. A handler is taken with the stack pointer
+-- at 0x20001004, so the frame skips a word to stay 8-byte aligned; popping it gives back every
+-- register that entry stacked, the flags and the stack pointer.
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb
+from std.Bool use cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from RattleBaremetal.Device use DeviceEvent, device_write
+from RattleInterrupts.Nvic use configured, level_of, nvic_owns, pending_from
+from std.Option use some
+from std.Path use refl, ◌≡◌
+from RattleThumb.Inst use bx, lr
+from RattleThumbMachine.State use Flags, Registers
+use ChipThumb.Exceptions.{
+    Exc, branch_of, exc_number, may_enter, exc_return, frame_base, frame_ok, frame_words, put_words, stacked_xpsr,
+    unstacked, vector_address}
+use ChipThumb.Nvic.{h5_nvic}
+use ChipBridge.H5.{h5}
+from Stm32h5Lean.Stm32h5.Config use Revision-x-con
+
+abbrev flags : Flags
+flags = record { n = true; z = false; c = true; v = false }
+
+-- r0 to r12 hold 100 + their number, sp is 0x20001004, and lr a return address in flash.
+abbrev before : Registers
+before = record {
+  r = λ k. cond (eqb k 13) 536875012 (cond (eqb k 14) 134218001 (100 + k));
+  pc = 134218240;
+  flags = flags;
+  primask = false;
+}
+
+abbrev blank : ℕ → ℕ
+blank _ = 0
+
+-- The frame of IRQ60 (USART3) taken from thread mode.
+abbrev stacked : ℕ → ℕ
+stacked = put_words blank (frame_base before) (frame_words before 0)
+
+-- The handler's registers when it returns: the stack pointer back at the frame.
+abbrev handler : Registers
+handler = record {
+  r = λ k. cond (eqb k 13) (frame_base before) (cond (eqb k 14) (exc_return true) 7);
+  pc = 134219000;
+  flags = record { n = false; z = true; c = false; v = true };
+  primask = false;
+}
+
+abbrev after : Registers
+after = unstacked handler stacked
+
+pub frame_skips_a_word : frame_base before ≡ 536874976
+unfolding RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+frame_skips_a_word = refl
+
+pub usart3_vector : vector_address 60 ≡ 134218032
+usart3_vector = refl
+
+pub nmi_number : exc_number 65536 ≡ 2
+nmi_number = refl
+
+-- xPSR: N and C, EPSR.T, the alignment bit, IPSR 0.
+pub xpsr_stacked : stacked_xpsr before 0 ≡ 2701132288
+unfolding RattleThumbMachine.State.value RattleThumb.Encode.reg_number
+xpsr_stacked = refl
+
+pub frame_sound : frame_ok handler stacked 0 ≡ true
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+frame_sound = refl
+
+pub not_from_a_handler : frame_ok handler stacked 76 ≡ false
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+not_from_a_handler = refl
+
+pub r0_back : after.r 0 ≡ 100
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+r0_back = refl
+
+pub r3_back : after.r 3 ≡ 103
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+r3_back = refl
+
+pub r12_back : after.r 12 ≡ 112
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+r12_back = refl
+
+pub lr_back : after.r 14 ≡ 134218001
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+lr_back = refl
+
+pub r4_kept : after.r 4 ≡ 7
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+r4_kept = refl
+
+pub sp_back : after.r 13 ≡ 536875012
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+sp_back = refl
+
+pub pc_back : after.pc ≡ 134218240
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+pc_back = refl
+
+pub flags_back : after.flags ≡ flags
+unfolding RattleThumbMachine.Execute.read RattleThumbMachine.Execute.write RattleThumbMachine.Execute.wrap RattleThumbMachine.State.value RattleThumb.Encode.reg_number RattleThumbMachine.Execute.inverted
+flags_back = refl
+
+pub bx_lr_branches :
+    branch_of (bx lr) 2 handler stacked
+      ≡ some (record { registers = handler; target = 4294967224; reads = [] })
+unfolding RattleThumbMachine.Execute.general RattleThumb.Encode.reg_number RattleThumbMachine.State.value
+bx_lr_branches = refl
+
+
+-- IRQ60 (USART3) enabled by a write to ISER1, and both it and the NMI pending, in thread mode.
+abbrev waiting : Exc
+waiting = record {
+  active = [];
+  pending = λ line. eqb line 60 || eqb line 65536;
+  accesses = [ device_write 3758153988 4 268435456 ];
+}
+
+pub irq_taken_unmasked : may_enter waiting false 60 ≡ true
+irq_taken_unmasked = refl
+
+pub irq_masked : may_enter waiting true 60 ≡ false
+irq_masked = refl
+
+pub nmi_ignores_primask : may_enter waiting true 65536 ≡ true
+nmi_ignores_primask = refl
+
+pub irq_not_enabled : may_enter waiting false 59 ≡ false
+irq_not_enabled = refl
+
+-- ## The NVIC's registers
+
+-- ISER1 is the NVIC's, not the H5's: the H5 owns only the peripheral region.
+pub iser1_is_nvic : nvic_owns 3758153988 4 ≡ true
+iser1_is_nvic = refl
+
+pub iser1_not_h5 : (h5 Revision-x-con).owns 3758153988 4 ≡ false
+iser1_not_h5 = refl
+
+-- A program that enables IRQ60 through ISER1 and then pends it through ISPR1, from nothing
+-- pending: the core may take it.
+abbrev written : List DeviceEvent
+written = [ device_write 3758153988 4 268435456, device_write 3758154244 4 268435456 ]
+
+abbrev pended : Exc
+pended = record {
+  active = [];
+  pending = pending_from h5_nvic (λ _. false) written;
+  accesses = written;
+}
+
+pub ispr_pends : pended.pending 60 ≡ true
+ispr_pends = refl
+
+pub pended_taken : may_enter pended false 60 ≡ true
+pended_taken = refl
+
+-- ICPR1 clears it again, and STIR pends a line by its number.
+pub icpr_clears :
+    pending_from h5_nvic pended.pending [ device_write 3758154372 4 268435456 ] 60 ≡ false
+icpr_clears = refl
+
+pub stir_pends : pending_from h5_nvic (λ _. false) [ device_write 3758157568 4 37 ] 37 ≡ true
+stir_pends = refl
+
+-- A byte write of 0x57 to IPR60 sets its priority to 0x50: the H5 keeps the four high bits.
+pub ipr_sets : level_of h5_nvic [ device_write 3758154812 1 87 ] 60 ≡ configured 80
+ipr_sets = refl

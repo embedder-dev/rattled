@@ -1,0 +1,45 @@
+//! The executor's critical sections, for a program whose handlers wake its tasks. `main`'s loop
+//! takes the next task, and a handler wakes one, each inside a critical section over the chip's interrupt
+//! mask (the `device` crate). On the core, a flag taken that way is neither lost nor seen twice, and one read
+//! outside a critical section races with the handler's write
+//! (`logic/baremetal/interrupts/tests/src/Wakes.antt`).
+//!
+//! Each function's `io` clause says that its calls are a critical section around no device access: a mask,
+//! then a restore of what the mask answered.
+//!
+//! A handler doesn't use these: it wakes a task through `executor::Wakes`, which needs no critical section.
+
+#![targets("x86_64-linux", "thumbv8m.main-none")]
+
+ghost { from native.List use set };
+ghost { from Rattle.executor.specs use FirstFrom, Next };
+
+use executor::ReadySet;
+
+/// Queues `task`, with interrupts masked.
+#[partial]
+pub fn wake<const N: usize>(queue: &mut ReadySet<N>, task: usize)
+    requires { task < N }
+    ensures { queue.new.ready ≡ set queue.old.ready task true }
+    ensures { queue.new.cursor ≡ queue.old.cursor }
+    ensures io { specs.DoesMasked io.old io.new [] }
+{
+    let masked = device::mask();
+    queue.wake(task);
+    device::restore_interrupts(masked);
+}
+
+/// Takes the next queued task, as `ReadySet::next` does, with interrupts masked.
+#[partial]
+pub fn next<const N: usize>(queue: &mut ReadySet<N>) -> Option<usize>
+    requires { queue.old.cursor < N }
+    ensures { queue.new.cursor < N }
+    ensures { Next N queue.old.ready queue.new.ready result }
+    ensures { FirstFrom N queue.old.cursor queue.old.ready queue.new.cursor result }
+    ensures io { specs.DoesMasked io.old io.new [] }
+{
+    let masked = device::mask();
+    let task = queue.next();
+    device::restore_interrupts(masked);
+    task
+}

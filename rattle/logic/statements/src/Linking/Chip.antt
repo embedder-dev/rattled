@@ -1,0 +1,222 @@
+-- The table of a program on a chip (`logic/baremetal/src/Verified.antt`) has the report that
+-- `core` asks for, as the bare table does, and the chip's own four calls, with the signatures
+-- that a crate gives them.
+
+mod Chip {𝓁} where
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Interrupts use mask_footprint, mask_row, restore_footprint, restore_row
+from RattleBaremetal.Platform use read_footprint, read_row, write_footprint, write_row
+from RattleBaremetal.Verified use chip_calls, is_zero, its_text, silent_report
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleDescriptions.Linking.HostFacts {𝓁} use
+    Has32BitPointers, HasSystemCall, HasTarget, Supports, SupportsAtomicPointers, fact_for_call
+from RattleDescriptions.Use {𝓁} use Host
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Target use Target, thumbv8m_main
+from RattleLinuxSignatures.Signatures use named
+from RattleOwnership.Values use IsValidTarget
+from RattleStatements.Linking.Launching {𝓁} use no_loader
+from RattleStatements.Linking.Programs {𝓁} use HostFact, KnownHost, nothing_foreign
+from Prim.Native.String use String
+from RattleSep.Operations.Reports {𝓁} use report_signature
+from RattleSpecs.SystemCalls use
+    Argument, CallSignature, HasCallAs, IsAnswer, footprint_of, is_defined, operands_of,
+    parameter_of, sending, sends_bytes, takes_usize, with_usize
+from RattleSpecs.ThisTarget use targeting
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+has_its_text : (target : Target) (arguments : List Argument)
+    → map parameter_of arguments ≡ [ sends_bytes ]
+    → its_text (operands_of target arguments) ≡ some (footprint_of arguments)
+has_its_text _ [ sending _ _ ] _ = refl
+has_its_text _ _ fits = absurd (cc only fits)
+
+counts_none :
+    (call : Exchange) (result : ℤ) → is_zero result ≡ true → IsAnswer report_signature call result
+counts_none _ (pos _) it = (grind only it, tt)
+counts_none _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
+
+-- The host's fact that `core` asks for.
+pub reports_on_chip : (model : DeviceModel) (target : Target)
+    → HasCallAs true target (chip_calls model) "report" report_signature
+reports_on_chip model target = record {
+  row = silent_report;
+  listed = refl;
+  kind = refl;
+  loads = λ _ _. (refl, refl);
+  has_footprint = λ arguments fits _ _ _ _. has_its_text target arguments fits;
+  accepts = λ _ _. refl;
+  stops = refl;
+  answers = λ _ call. counts_none call call.result;
+}
+
+-- ---- The chip's own calls, as a crate describes them
+
+-- A crate's signatures of these calls are the shared ones (`RattleLinuxSignatures.Signatures`),
+-- the same on every chip: an access of 1, 2 or 4 bytes, a write's value that fits it, and a
+-- restore of 0 or 1. Which registers exist is the model's, and the claim rules out the rest.
+abbrev pub device_read_signature : CallSignature
+device_read_signature = named "device_read"
+
+abbrev pub device_write_signature : CallSignature
+device_write_signature = named "device_write"
+
+abbrev pub mask_signature : CallSignature
+mask_signature = named "mask_interrupts"
+
+abbrev pub restore_signature : CallSignature
+restore_signature = named "restore_interrupts"
+
+read_footprint-fits : (arguments : List Argument)
+    → map parameter_of arguments ≡ [ takes_usize, takes_usize ]
+    → is_defined device_read_signature (footprint_of arguments) ≡ true
+    → read_footprint (operands_of thumbv8m_main arguments) ≡ some (footprint_of arguments)
+read_footprint-fits [ with_usize address, with_usize size ] _ defined =
+    rw defined refl
+read_footprint-fits _ fits _ = absurd (cc only fits)
+
+write_footprint-fits : (arguments : List Argument)
+    → map parameter_of arguments ≡ [ takes_usize, takes_usize, takes_usize ]
+    → is_defined device_write_signature (footprint_of arguments) ≡ true
+    → write_footprint (operands_of thumbv8m_main arguments) ≡ some (footprint_of arguments)
+write_footprint-fits [ with_usize address, with_usize size, with_usize value ] _
+    defined = rw defined refl
+write_footprint-fits _ fits _ = absurd (cc only fits)
+
+mask_footprint-fits : (target : Target) (arguments : List Argument)
+    → map parameter_of arguments ≡ []
+    → mask_footprint (operands_of target arguments) ≡ some (footprint_of arguments)
+mask_footprint-fits _ [] _ = refl
+mask_footprint-fits _ _ fits = absurd (cc only fits)
+
+restore_footprint-fits : (arguments : List Argument)
+    → map parameter_of arguments ≡ [ takes_usize ]
+    → is_defined restore_signature (footprint_of arguments) ≡ true
+    → restore_footprint (operands_of thumbv8m_main arguments) ≡ some (footprint_of arguments)
+restore_footprint-fits [ with_usize value ] _ defined = rw defined refl
+restore_footprint-fits _ fits _ = absurd (cc only fits)
+
+-- The facts that a crate's description of these calls asks of a chip's host. A chip's `usize` fits
+-- one register, as the devices' rows ask.
+pub reads_devices : (model : DeviceModel)
+    → HasCallAs false thumbv8m_main (chip_calls model) "device_read" device_read_signature
+reads_devices model = record {
+  row = read_row model;
+  listed = refl;
+  kind = refl;
+  loads = λ _ _. (refl, refl);
+  has_footprint = λ arguments fits _ defined _ _.
+      read_footprint-fits arguments fits defined;
+  accepts = λ _ _. refl;
+  stops = refl;
+  answers = λ _ _ _. tt;
+}
+
+pub writes_devices : (model : DeviceModel)
+    → HasCallAs false thumbv8m_main (chip_calls model) "device_write" device_write_signature
+writes_devices model = record {
+  row = write_row model;
+  listed = refl;
+  kind = refl;
+  loads = λ _ _. (refl, refl);
+  has_footprint = λ arguments fits _ defined _ _.
+      write_footprint-fits arguments fits defined;
+  accepts = λ _ _. refl;
+  stops = refl;
+  answers = λ _ _ _. tt;
+}
+
+pub masks_interrupts : (model : DeviceModel) (target : Target)
+    → HasCallAs false target (chip_calls model) "mask_interrupts" mask_signature
+masks_interrupts model target = record {
+  row = mask_row;
+  listed = refl;
+  kind = refl;
+  loads = λ _ _. (refl, refl);
+  has_footprint = λ arguments fits _ _ _ _. mask_footprint-fits target arguments fits;
+  accepts = λ _ _. refl;
+  stops = refl;
+  answers = λ _ _ _. tt;
+}
+
+pub restores_interrupts : (model : DeviceModel)
+    → HasCallAs false thumbv8m_main (chip_calls model) "restore_interrupts" restore_signature
+restores_interrupts model = record {
+  row = restore_row;
+  listed = refl;
+  kind = refl;
+  loads = λ _ _. (refl, refl);
+  has_footprint = λ arguments fits _ defined _ _.
+      restore_footprint-fits arguments fits defined;
+  accepts = λ _ _. refl;
+  stops = refl;
+  answers = λ _ _ _. tt;
+}
+
+-- ---- The host
+
+pub thumbv8m_main_is_valid : IsValidTarget thumbv8m_main
+thumbv8m_main_is_valid = record {
+  pointer_align = (2, refl);
+  int_max_align = (3, refl);
+  max_atomic_size = (2, refl);
+  page_size = (12, refl);
+  pointers_fit = omega;
+  has_futexes = omega;
+}
+
+abbrev pub chip_host : DeviceModel → CompilationConfig → Host
+chip_host model limits =
+    record { target = thumbv8m_main; limits = limits; system_calls = chip_calls model }
+
+abbrev call_fact : (model : DeviceModel) (limits : CompilationConfig) (name : String)
+    (signature : CallSignature)
+    → HasSystemCall name signature (chip_host model limits)
+    → HostFact (chip_host model limits)
+call_fact model limits name signature proof = record {
+  id = fact_for_call name;
+  Holds = HasSystemCall name signature;
+  proof = proof;
+}
+
+pub supports_core : (model : DeviceModel) (limits : CompilationConfig)
+    → Supports (chip_host model limits)
+supports_core _ _ = record { aligns_atomics = omega; aligns_pages = refl }
+
+pub supports_atomic_pointers : (model : DeviceModel) (limits : CompilationConfig)
+    → SupportsAtomicPointers (chip_host model limits)
+supports_atomic_pointers _ _ = record { aligned = refl; wide = omega; aligns_words = omega }
+
+-- What the link knows of a chip: its target, no loader and no foreign code, the facts that every
+-- function asks for, and its five calls. It has no `SupportsSystemCalls`, since
+-- `thumbv8m_main.has_system_calls` is false.
+abbrev pub known_chip : (model : DeviceModel) (limits : CompilationConfig)
+    → KnownHost (chip_host model limits)
+known_chip model limits = record {
+  valid = thumbv8m_main_is_valid;
+  foreign = nothing_foreign;
+  loading = no_loader;
+  facts = [
+    record { id = 0; Holds = Supports; proof = supports_core model limits },
+    record {
+      id = 1;
+      Holds = SupportsAtomicPointers;
+      proof = supports_atomic_pointers model limits;
+    },
+    record { id = 3; Holds = HasTarget (targeting thumbv8m_main); proof = record { it = refl } },
+    record { id = 7; Holds = Has32BitPointers; proof = record { size = refl } },
+    call_fact model limits "report" report_signature (reports_on_chip model thumbv8m_main),
+    call_fact model limits "device_read" device_read_signature
+      (reads_devices model),
+    call_fact model limits "device_write" device_write_signature
+      (writes_devices model),
+    call_fact model limits "mask_interrupts" mask_signature
+      (masks_interrupts model thumbv8m_main),
+    call_fact model limits "restore_interrupts" restore_signature
+      (restores_interrupts model),
+  ];
+}

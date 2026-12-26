@@ -1,0 +1,151 @@
+use crate::functions::{TEXT, end, image, number, program};
+use link_baremetal::write_elf;
+use link_baremetal_debug::{ARMV8M, Error, Inlined, Position, add_debug};
+
+/// Each section's name, type, address, file offset, size, link and info.
+fn sections(file: &[u8]) -> Vec<(String, u64, u64, u64, u64, u64, u64)> {
+    let (table, count) = (number(file, 32, 4) as usize, number(file, 48, 2) as usize);
+    let header = |k: usize| &file[table + 40 * k..table + 40 * (k + 1)];
+    let names = header(number(file, 50, 2) as usize);
+    let names = &file[number(names, 16, 4) as usize..][..number(names, 20, 4) as usize];
+    (0..count)
+        .map(|k| {
+            let h = header(k);
+            let start = number(h, 0, 4) as usize;
+            let length = names[start..].iter().position(|&byte| byte == 0).unwrap();
+            let name = String::from_utf8(names[start..start + length].to_vec()).unwrap();
+            let field = |at: usize| number(h, at, 4);
+            (name, field(4), field(12), field(16), field(20), field(24), field(28))
+        })
+        .collect()
+}
+
+fn contents<'a>(file: &'a [u8], sections: &[(String, u64, u64, u64, u64, u64, u64)], name: &str) -> &'a [u8] {
+    let section = sections.iter().find(|section| section.0 == name).unwrap();
+    &file[section.3 as usize..][..section.4 as usize]
+}
+
+#[test]
+fn the_loaded_bytes_and_the_old_sections_stay() {
+    let image = image(400);
+    let plain = write_elf(&image);
+    let file = add_debug(&plain, &program(), &ARMV8M).unwrap();
+    let old_headers = number(&plain, 32, 4) as usize;
+    assert_eq!(&file[52..old_headers], &plain[52..old_headers]);
+    assert_eq!(&file[..32], &plain[..32]);
+    assert_eq!(&file[36..48], &plain[36..48]);
+    assert_eq!(&file[50..52], &plain[50..52]);
+
+    let (old, new) = (sections(&plain), sections(&file));
+    assert_eq!(new[..old.len() - 1], old[..old.len() - 1]);
+    let names: Vec<&str> = new[old.len()..].iter().map(|section| section.0.as_str()).collect();
+    assert_eq!(
+        names,
+        [".symtab", ".strtab", ".debug_abbrev", ".debug_info", ".debug_aranges", ".debug_line", ".debug_frame"]
+    );
+    assert_eq!(new[old.len() - 1].0, ".shstrtab");
+    assert_eq!(number(&file, 32, 4) % 4, 0);
+}
+
+#[test]
+fn symbols_name_each_function_with_the_thumb_bit() {
+    let image = image(400);
+    let debug = program();
+    let file = add_debug(&write_elf(&image), &debug, &ARMV8M).unwrap();
+    let sections = sections(&file);
+    let table = sections.iter().position(|section| section.0 == ".symtab").unwrap();
+    let (link, first_global) = (sections[table].5 as usize, sections[table].6 as usize);
+    assert_eq!(sections[link].0, ".strtab");
+    let (symbols, names) = (contents(&file, &sections, ".symtab"), contents(&file, &sections, ".strtab"));
+    let text = sections.iter().position(|section| section.0 == ".text").unwrap() as u64;
+
+    let name = |at: usize| {
+        let start = number(symbols, at, 4) as usize;
+        let length = names[start..].iter().position(|&byte| byte == 0).unwrap();
+        String::from_utf8(names[start..start + length].to_vec()).unwrap()
+    };
+    let symbol = |k: usize| {
+        let field = |at: usize, size: usize| number(symbols, 16 * k + at, size);
+        (name(16 * k), field(4, 4), field(8, 4), symbols[16 * k + 12], field(14, 2))
+    };
+    let globals: Vec<(String, u64, u64, u8, u64)> = (first_global..symbols.len() / 16).map(symbol).collect();
+    let expected: Vec<(String, u64, u64, u8, u64)> = debug
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), (f.address | 1) as u64, (end(f) - f.address) as u64, 0x12, text))
+        .collect();
+    assert_eq!(globals, expected);
+
+    let locals: Vec<(String, u64)> = (1..first_global).map(|k| (symbol(k).0, symbol(k).1)).collect();
+    assert_eq!(
+        locals,
+        vec![
+            (String::from("$d"), image.flash as u64),
+            (String::from("$d"), image.rodata as u64),
+            (String::from("$t"), TEXT as u64),
+            (String::from("$t"), debug.functions[1].address as u64),
+        ]
+    );
+}
+
+#[test]
+fn it_refuses_what_it_cannot_describe() {
+    let plain = write_elf(&image(400));
+    assert_eq!(add_debug(&plain[..40], &program(), &ARMV8M), Err(Error::NotElf));
+
+    let mut debug = program();
+    debug.functions[1].ops[2].end -= 6;
+    assert_eq!(add_debug(&plain, &debug, &ARMV8M), Err(Error::BadOps(String::from("app::leaf"))));
+
+    let mut debug = program();
+    debug.functions[0].ops[1].start += 1;
+    assert_eq!(add_debug(&plain, &debug, &ARMV8M), Err(Error::BadOps(String::from("app::main"))));
+
+    let small = write_elf(&image(100));
+    assert_eq!(add_debug(&small, &program(), &ARMV8M), Err(Error::Outside(String::from("app::leaf"))));
+
+    let mut debug = program();
+    debug.functions[0].ops[5].position = Some(Position { file: 1, line: 3, column: 1 });
+    assert_eq!(add_debug(&plain, &debug, &ARMV8M), Err(Error::NoFile(String::from("app::main"))));
+}
+
+/// A call inlined at line 30, of a function on line 40.
+fn call(name: &str, start: u32, end: u32, inlined: Vec<Inlined>) -> Inlined {
+    let position = |line| Position { file: 0, line, column: 1 };
+    Inlined { name: String::from(name), position: position(40), call: position(30), start, end, inlined }
+}
+
+#[test]
+fn inlined_calls_are_named_once() {
+    let plain = write_elf(&image(400));
+    let mut debug = program();
+    let ops: Vec<(u32, u32)> = debug.functions[0].ops.iter().map(|op| (op.start, op.end)).collect();
+    let inner = call("app::inner", ops[5].0, ops[5].1, Vec::new());
+    debug.functions[0].inlined = vec![call("app::outer", ops[4].0, ops[5].1, vec![inner]), call("app::outer", ops[6].0, ops[6].1, Vec::new())];
+    let file = add_debug(&plain, &debug, &ARMV8M).unwrap();
+    let info = contents(&file, &sections(&file), ".debug_info");
+    for name in [&b"app::outer\0"[..], b"app::inner\0"] {
+        assert_eq!(info.windows(name.len()).filter(|it| *it == name).count(), 1);
+    }
+}
+
+#[test]
+fn it_refuses_inlined_calls_out_of_place() {
+    let plain = write_elf(&image(400));
+    let first = end(&program().functions[0]);
+    let one = |start, end| call("app::outer", start, end, Vec::new());
+    for inlined in [
+        vec![one(TEXT, TEXT)],
+        vec![one(TEXT, first + 2)],
+        vec![one(TEXT, TEXT + 12), one(TEXT + 8, TEXT + 20)],
+        vec![call("app::outer", TEXT + 8, TEXT + 12, vec![one(TEXT + 8, TEXT + 14)])],
+    ] {
+        let mut debug = program();
+        debug.functions[0].inlined = inlined;
+        assert_eq!(add_debug(&plain, &debug, &ARMV8M), Err(Error::BadInlined(String::from("app::main"))));
+    }
+    let mut debug = program();
+    debug.functions[0].inlined = vec![one(TEXT, TEXT + 12)];
+    debug.functions[0].inlined[0].call.file = 1;
+    assert_eq!(add_debug(&plain, &debug, &ARMV8M), Err(Error::NoFile(String::from("app::main"))));
+}

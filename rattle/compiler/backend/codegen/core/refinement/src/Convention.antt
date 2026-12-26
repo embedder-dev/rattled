@@ -1,0 +1,167 @@
+-- The shared core's calling convention, for any plug-in. A plug-in's processor takes it as its `Abi`
+-- (`machine_of p (core_abi p)`), and so does the Core Machine (`cm p listing (core_abi p)`).
+--
+-- Everything goes on the stack, since the core keeps every value in its frame. As a routine starts,
+-- `sp` points at the link that the call pushed. Above it are the arguments in order, each padded to
+-- whole words, a scalar extended to its whole word (`AsWord`), and above them the place for the result, which the caller lends. Of the view, a
+-- callee keeps `fp` and pops the link off `sp`; the plug-in's `Keeps` says what it keeps of the
+-- rest of the processor.
+--
+-- There are no generic tables: on bare metal every function is specialized, so the cache is
+-- empty, and a function pointer is the address of the function's code. A direct call goes in by way
+-- 0 and a call through a pointer by way 1. Both are the same address, but an image has way 1 only
+-- for the functions that a pointer may hold, so that a caller through a pointer knows them all.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌%◌
+from RattleCoreMachine.Machine use view
+from RattleCoreMachine.Ops use WordSize, fp, sp, word_bytes
+from RattleCoreMachine.Plugin use Abi, Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Values use AsWord
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Cpu, Encoding, Image, Routine, Setting, function, system_call
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Syntax use Ty, raw_pointer
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Provenance, Value, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, to_function, unit
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ## Values
+
+abbrev pub type_of : Value → Concrete
+type_of unit = scalar Ty.unit
+type_of (bool _) = scalar Ty.bool
+type_of (int ty _) = scalar (Ty.int ty)
+type_of (float format _) = scalar (Ty.float format)
+type_of (maybe_nan format _) = scalar (Ty.maybe_nan format)
+type_of (ptr _) = scalar raw_pointer
+type_of (any_bytes ty _) = maybe_uninit_of ty
+type_of (aggregate ty _ _) = ty
+
+abbrev pub type_size : Declarations → Concrete → ℕ
+type_size declarations ty = elim (layout_of declarations ty) [
+  | some layout ↦ layout.size
+  | none ↦ 0
+]
+
+-- A size, rounded up to whole words.
+abbrev pub padded : WordSize → (size : ℕ) → ℕ
+padded w size = (size + word_bytes w - 1) / word_bytes w * word_bytes w
+
+-- `actual i` is the machine's copy of the value's byte `i`.
+pub record Holds (declarations : Declarations) (Stands : Encoding) (value : Value) (actual : ℕ → ℕ)
+    : Type 0 where
+  pub layout : Layout
+  pub nans : ℕ
+  pub bytes : Bytes
+  pub has_layout : layout_of declarations (type_of value) ≡ some layout
+  pub encodes : layout.encode nans value ≡ some bytes
+  pub each : (i : ℕ) → i < layout.size → Stands (bytes i) (actual i)
+
+abbrev pub bytes_from : (address : ℕ) (bytes : ℕ → ℕ) (i : ℕ) → ℕ
+bytes_from address bytes i = bytes (address + i)
+
+-- What a routine gives back. A system call answers with a signed word, as MIR's
+-- `routine_result_on` says, and the linker's other routines give nothing.
+abbrev pub result_of : Target → Routine → Concrete
+result_of _ (function _ result _) = result
+result_of target (system_call _) = scalar (Ty.int (signed_word target))
+result_of _ _ = scalar Ty.unit
+
+abbrev pub arguments_size : WordSize → Declarations → List Value → ℕ
+arguments_size w declarations [] = 0
+arguments_size w declarations (value ∷ rest) =
+    padded w (type_size declarations (type_of value)) + arguments_size w declarations rest
+
+-- ## One call, which starts with `start`
+
+mod _ (p : Plugin) (setting : Setting) (start : Cpu p.chip.Registers) where
+  abbrev pub declarations : Declarations
+  declarations = setting.program.declarations
+
+  abbrev pub stack_top : ℕ
+  stack_top = view p start.registers sp
+
+  -- The word that the call pushed, which says where to return.
+  abbrev pub link_word : ℕ
+  link_word = W.read start.bytes stack_top (word_bytes p.word)
+
+  abbrev pub arguments_start : ℕ
+  arguments_start = stack_top + word_bytes p.word
+
+  -- The callee may overwrite the stack below here, arguments included.
+  abbrev pub arguments_end : List Value → ℕ
+  arguments_end arguments = arguments_start + arguments_size p.word declarations arguments
+
+  abbrev pub result_place : Routine → List Value → Range
+  result_place routine arguments =
+      range (arguments_end arguments) (padded p.word (type_size declarations (result_of p.target routine)))
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) where
+    -- These bytes are in a caller's frame, where MIR can't reach them.
+    pub record IsInCaller (arguments : List Value) (part : Range) : Type 0 where
+      pub is_above : (arguments_end arguments ≤ part.start) × (end_of part ≤ end_of setting.stack)
+      pub each : (address : ℕ) → in_range part address ≡ true → is_private address ≡ true
+
+    abbrev pub HasArguments : (offset : ℕ) → List Value → Type 0
+    HasArguments offset [] = Unit
+    HasArguments offset (value ∷ rest) =
+        Holds declarations Stands value (bytes_from offset start.bytes)
+        × AsWord p.word (W.read start.bytes offset (word_bytes p.word)) value
+        × HasArguments (offset + padded p.word (type_size declarations (type_of value))) rest
+
+    pub record IsStart (routine : Routine) (arguments : List Value) : Type 0 where
+      pub has_arguments : HasArguments arguments_start arguments
+      pub has_result_place : IsInCaller arguments (result_place routine arguments)
+      pub is_aligned : stack_top % word_bytes p.word ≡ 0
+      pub is_in_stack : setting.stack.start ≤ stack_top
+      -- The caller's `fp`, which the callee saves as a word.
+      pub fp_is_word : view p start.registers fp < W.modulus p.word
+
+  pub record HasReturned (Stands : Encoding) (routine : Routine) (arguments : List Value)
+      (result : Value) (now : Cpu p.chip.Registers) : Type 0 where
+    pub has_result :
+        Holds declarations Stands result
+          (bytes_from (result_place routine arguments).start now.bytes)
+    pub is_back : p.chip.program_counter now.registers ≡ p.code_address link_word
+    pub pops : view p now.registers sp ≡ W.wrap p.word (stack_top + word_bytes p.word)
+    pub keeps_frame : view p now.registers fp ≡ view p start.registers fp
+    pub keeps : p.Keeps start.registers now.registers
+
+-- ## The convention as an `Abi`
+
+-- A function pointer is the address of its code, as its way in through a pointer.
+abbrev pub PointsToCode : Image → Provenance → Type 0
+PointsToCode image (to_function origin callee) =
+    (result : Concrete) → image.entry (function callee result 1) ≡ some origin
+PointsToCode _ _ = ⊥
+
+abbrev pub no_cache : Image → Cache (Unit {0})
+no_cache image = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _. PointsToCode image;
+  stays_fixed = λ _ _ _ _ never. absurd never;
+  stays_described = λ _ _ _ _ never. absurd never;
+}
+
+abbrev pub core_abi : (p : Plugin) → Abi p.chip.Registers
+core_abi p = record {
+  Tables = Unit {0};
+  cache = λ _ image. no_cache image;
+  Passes = λ setting _ Stands is_private routine arguments start.
+      IsStart p setting start Stands is_private routine arguments;
+  Returns = λ setting Stands routine arguments start result now.
+      HasReturned p setting start Stands routine arguments result now;
+  frame_top = λ setting routine arguments start. arguments_end p setting start arguments;
+  is_lent = λ setting routine arguments start.
+      in_range (result_place p setting start routine arguments);
+}

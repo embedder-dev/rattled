@@ -15,6 +15,8 @@ arena.reset();
 
 Code with no other allocator, such as a kernel, starts with `unsafe { Arena::from_block(start, size) }`. Its caller proves that it owns those bytes, and gives them up for good.
 
-`arena::local::Arena` is for a single thread, and has no `from_block`. It keeps its unused bytes in a `Cell`, so it can move to another thread but isn't `Sync`.
+`arena::local::Arena` is for a single thread. It keeps its unused bytes in a `Cell`, so it can move to another thread but isn't `Sync`. Its `from_block` needs no atomics, which suits a core with one thread (`tests/local_given`).
 
 It doesn't grow. An empty block takes no room, so even a full arena gives one, but no contract says when `allocate` succeeds.
+
+> Modified by Embedder, 2026: `local::Arena` gained `from_block`.

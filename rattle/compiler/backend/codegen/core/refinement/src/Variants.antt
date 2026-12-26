@@ -1,0 +1,709 @@
+-- Reading an aggregate's variant from its tag: the core's counterpart of baseline's
+-- `lemmas/Places/Variants.antt`.
+--
+-- `ReadVariant` loads the tag into `r3`, puts the untagged variant in `r0`, and then compares the
+-- tag with each variant's number, moving that variant into `r0` where they are equal. A tag stands
+-- for one variant only, so at most one comparison is equal, and `r0` ends as the variant that MIR
+-- reads. A tag with no bytes stands for the one variant there is.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    Register, Width, WordSize, eq, load, r0, r1, r2, r3, same_register, select, sp, width_bytes,
+    word32, word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, DescribedIn, Heap, PublicIn, along, at_address, at_fault, no_reserves,
+    the_context, the_declarations, the_runner, world_at
+from RattleCoreRefinement.Accesses use after_load
+from RattleCoreRefinement.Aggregates.Arrangement use tag_is_unique, tag_of_shape
+from RattleCoreRefinement.Aggregates.Digits use read-lt
+from RattleCoreRefinement.Aggregates.Laws use
+    encoded_int_fits, encoding_of, holds_variant, tag_fits, tag_is_inside, variant_cases,
+    variant_of_loaded
+from RattleCoreRefinement.Changes use local_is_own, of_in_part
+from RattleCoreRefinement.Codegen use Address, Load, LoadWord, home_of, plus
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Convention use type_size
+from RattleCoreRefinement.Copies use effective, effective-plus, width_positive
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fields use described_fixed
+from RattleCoreRefinement.Fitting use fixed_value
+from RattleCoreRefinement.Fragments use ForEach, Is, Label
+from RattleCoreRefinement.Frame use ShapeId, local_repr, local_ty
+from RattleCoreRefinement.Homes use place_size
+from RattleCoreRefinement.Invariant use CanHold, Ready, Scope, home_address
+from RattleCoreRefinement.Loads use finishing
+from RattleCoreRefinement.Locating use
+    KnownAs, Located, effective-plus-wrap, run_place, wrap-add, wrap-pos, wrap-wrap
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, private_of_frame, put-other, put-same, ready_loaded
+from RattleCoreRefinement.Place use
+    AtTag, CompareTags, Known, ReadVariant, TestTag, described, known_nothing, known_shape, or_zero,
+    place_address, place_known, tag_size, tag_width
+from RattleCoreRefinement.Preempting use known_of, live_is_small, own_is_live
+from RattleCoreRefinement.Representing use word_modulus
+from RattleCoreRefinement.Top use fits_of_each, read_below
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, is_live, may_read, placement_of, run_is,
+    same_core
+from RattleCoreRefinement.Shapes use tag_bytes, tag_for, variant_with
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use frame_is_addressable
+from RattleCoreRefinement.Transfers use CanRead, home_at
+from RattleCoreRefinement.Typing use by_option, is_well_typed
+from RattleCoreRefinement.Values use IsWordSized, Represents
+from RattleDenotation.Context use Action, Context, gives, performs, with_layout
+from RattleDenotation.Denotation use finish_with, run_action
+from RattleDenotation.Expressions use Locals, needed_align, offset_by, with_place
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use read_variant
+use RattleLanguage.MemoryOp as MemoryOp
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Place, copy, local_types, u32
+from RattleLanguage.Target use int_align
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Provenance, Value, Values, aggregate, int
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.Nat use mod-eq_of_lt, pow-le-pow_right
+from std.Bool use cond, false, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+step_cond : (variant v initial : ℕ)
+    → ¬ (v ≡ variant)
+    → cond (ltb variant v) variant initial ≡ cond (ltb variant (suc v)) variant initial
+step_cond variant v initial differ =
+    by_test (ltb variant v)
+      (λ before.
+        let after : ltb variant (suc v) ≡ true = grind_qf only before in rw (before, after) refl)
+      λ not_before.
+        let not_after : ltb variant (suc v) ≡ false = grind_qf only (not_before, differ) in
+        rw (not_before, not_after) refl
+
+at_cond : (variant initial : ℕ) → cond (ltb variant (suc variant)) variant initial ≡ variant
+at_cond variant initial =
+    let is_before : ltb variant (suc variant) ≡ true = grind_qf in rw is_before refl
+
+before_cond : (variant initial : ℕ) → cond (ltb variant variant) variant initial ≡ initial
+before_cond variant initial =
+    let not_before : ltb variant variant ≡ false = grind_qf in rw not_before refl
+
+start_cond : (variant initial : ℕ) → cond (ltb variant 0) variant initial ≡ initial
+start_cond variant initial = let not_before : ltb variant 0 ≡ false = grind_qf in rw not_before refl
+
+-- A number of the tag's bytes is its own word.
+small_wraps : (w : WordSize) (size n : ℕ) → size ≤ word_bytes w → n < 256 ^ size → W.wrap w n ≡ n
+unfolding W.wrap
+small_wraps w size n is_short is_small =
+    mod-eq_of_lt (omega only (is_small, pow-le-pow_right {n = 256} omega is_short, word_modulus w))
+
+compare_small : (w : WordSize) (size a b : ℕ)
+    → size ≤ word_bytes w
+    → a < 256 ^ size
+    → b < 256 ^ size
+    → W.compare w eq a (W.wrap w (W.wrap w b)) ≡ eqb a b
+unfolding W.compare
+compare_small w size a b is_short a_small b_small =
+    ap₂ eqb (small_wraps w size a is_short a_small)
+      (wrap-wrap w (W.wrap w b) ∙ wrap-wrap w b ∙ small_wraps w size b is_short b_small)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  abbrev word_of : ℕ → ℕ
+  word_of x = W.wrap this.host.plugin.word (W.wrap this.host.plugin.word x)
+
+  -- `LoadWord` puts its number in a scratch register.
+  run_constant : (r : Register) (x : ℕ) {pc next : ℕ} {t : Core}
+      → same_register r sp ≡ false
+      → LoadWord {p = this.host.plugin} r x (placement_of (the_runner this) labels) pc next
+      → At aim tree h next (loaded r (word_of x) t)
+      → At aim tree h pc t
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_constant r x {t = t} not_sp code rest = record {
+    from = run_is code (rw not_sp refl) (rw not_sp refl) (forget_instruction rest.from);
+  }
+
+  -- `select eq` moves `s` into `d` where `a` and `b` are equal.
+  run_select : (d s a b : Register) {pc next : ℕ} {t : Core}
+      → same_register d sp ≡ false
+      → Is (select eq d s a b) (placement_of (the_runner this) labels) pc next
+      → At aim tree h next (
+          loaded d
+            (cond (W.compare this.host.plugin.word eq (t.view a) (t.view b)) (t.view s) (t.view d))
+            t)
+      → At aim tree h pc t
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_select d s a b {t = t} not_sp code rest = record {
+    from = run_is code (rw not_sp refl) (rw not_sp refl) (forget_instruction rest.from);
+  }
+
+  -- `Load` puts the bytes at an address in a register, unextended.
+  run_load : (width : Width) (r : Register) (from : Address) (address : ℕ) {pc next : ℕ} {t : Core}
+      → same_register r sp ≡ false
+      → Load {p = this.host.plugin} width r from (placement_of (the_runner this) labels) pc next
+      → effective this.host.plugin.word from t.view ≡ address
+      → CanRead this h (t.view sp) address (width_bytes width)
+      → At aim tree h next (loaded r (W.read t.bytes address (width_bytes width)) t)
+      → At aim tree h pc t
+  unfolding permits readable_all registers_after memory_after counter_after is_plain
+  run_load width r from address {next = next} {t = t} not_sp code from_at can_read rest =
+      let k = width_bytes width in
+      let after_load : loaded r (W.read t.bytes address k) t
+          ≡ after_op this.host.plugin (load width r from.base from.offset) next t =
+        rw from_at refl in
+      let readable : (i : ℕ)
+          → i < k
+          → (is_live {runner = the_runner this} t.view (address + i)
+              && may_read (world_at this aim.frames tree h) (address + i))
+            ≡ true =
+        λ i is_inside. grind_qf only (can_read (address + i) (omega only) (omega only is_inside)) in
+      record {
+        from = assume_valid λ valid.
+            run_is code (rw not_sp refl)
+              (rw (not_sp, from_at,
+                  fits_of_each {this = this} _ address k (read_below {this = this} valid)
+                    (width_positive width) readable)
+                (all_below_of_forall k _ readable))
+              (forget_instruction (same_core after_load rest.from));
+      }
+
+  -- The tests of the tags of the variants before `count`, with the tag's number in `r3`.
+  mod _ (shape : ShapeId) (number variant : ℕ)
+      (is_counted : variant < this.plan.shapes.variant_count shape)
+      (when_none : this.plan.shapes.tag_of_variant shape variant ≡ none
+        → or_zero (this.plan.shapes.untagged shape) ≡ variant)
+      (matches : (v m : ℕ)
+        → v < this.plan.shapes.variant_count shape
+        → this.plan.shapes.tag_of_variant shape v ≡ some m
+        → W.compare this.host.plugin.word eq number (word_of m) ≡ eqb v variant) where
+    abbrev initial : ℕ
+    initial = or_zero (this.plan.shapes.untagged shape)
+
+    -- `r0` holds the variant once its test has run, and the untagged one before.
+    abbrev Tested : ℕ → Core → Type 0
+    Tested i u =
+        Ready scope at_sp locals h.shared u
+        × (u.view r3 ≡ number)
+        × (u.view r0 ≡ W.wrap this.host.plugin.word (cond (ltb variant i) variant initial))
+
+    run_test : (v : ℕ) {pc next : ℕ} {t : Core}
+        → v < this.plan.shapes.variant_count shape
+        → TestTag {p = this.host.plugin} this.plan v
+            (this.plan.shapes.tag_of_variant shape v)
+            (placement_of (the_runner this) labels)
+            pc next
+        → Tested v t
+        → ((u : Core) → Tested (suc v) u → At aim tree h next u)
+        → At aim tree h pc t
+    run_test v {pc} {next} {t} is_early code tested rest =
+        by_tag (this.plan.shapes.tag_of_variant shape v) refl code
+      where
+        by_tag : (found : Option ℕ)
+            → this.plan.shapes.tag_of_variant shape v ≡ found
+            → TestTag {p = this.host.plugin} this.plan v found
+                (placement_of (the_runner this) labels)
+                pc next
+            → At aim tree h pc t
+        by_tag none is_none code' =
+            let w = this.host.plugin.word in
+            let r0_is : t.view r0 ≡ W.wrap w (cond (ltb variant (suc v)) variant initial) =
+              by_test (eqb v variant)
+                (λ is_same.
+                  let same : v ≡ variant = grind_qf only is_same in
+                  let initial_is : initial ≡ variant =
+                    when_none
+                      (subst (λ x. this.plan.shapes.tag_of_variant shape x ≡ none) same is_none) in
+                  let before : cond (ltb variant v) variant initial ≡ initial =
+                    rw same (before_cond variant initial) in
+                  let after : cond (ltb variant (suc v)) variant initial ≡ variant =
+                    rw same (at_cond variant initial) in
+                  tested.2 ∙ ap (W.wrap w) (before ∙ initial_is ∙ sym after))
+                λ differ.
+                  tested.2
+                  ∙ ap (W.wrap w) (step_cond variant v initial λ e. grind_qf only (e, differ)) in
+            at_address code' (rest t (tested.0, tested.1, r0_is))
+        by_tag (some m) has_m code' =
+            let w = this.host.plugin.word in
+            let t1 = loaded r2 (word_of v) t in
+            let t2 = loaded r1 (word_of m) t1 in
+            let r3_t2 : t2.view r3 ≡ number =
+              put-other t1.view r1 (word_of m) r3 (λ e. cc only e)
+              ∙ put-other t.view r2 (word_of v) r3 (λ e. cc only e)
+              ∙ tested.1 in
+            let r1_t2 : t2.view r1 ≡ word_of m = put-same t1.view r1 (word_of m) in
+            let r2_t2 : t2.view r2 ≡ word_of v =
+              put-other t1.view r1 (word_of m) r2 (λ e. cc only e)
+              ∙ put-same t.view r2 (word_of v) in
+            let r0_t2 : t2.view r0 ≡ t.view r0 =
+              put-other t1.view r1 (word_of m) r0 (λ e. cc only e)
+              ∙ put-other t.view r2 (word_of v) r0 λ e. cc only e in
+            let compare : W.compare w eq (t2.view r3) (t2.view r1) ≡ eqb v variant =
+              rw (r3_t2, r1_t2) (matches v m is_early has_m) in
+            let picked =
+              cond (W.compare w eq (t2.view r3) (t2.view r1)) (t2.view r2) (t2.view r0) in
+            let u = loaded r0 picked t2 in
+            let picked_is : picked ≡ W.wrap w (cond (ltb variant (suc v)) variant initial) =
+              by_test (eqb v variant)
+                (λ is_same.
+                  let same : v ≡ variant = grind_qf only is_same in
+                  let after : cond (ltb variant (suc v)) variant initial ≡ v =
+                    rw same (at_cond variant initial) in
+                  rw (compare, is_same) (r2_t2 ∙ wrap-wrap w v ∙ ap (W.wrap w) (sym after)))
+                λ differ.
+                  rw (compare, differ)
+                    (r0_t2
+                      ∙ tested.2
+                      ∙ ap (W.wrap w)
+                          (step_cond variant v initial λ e. grind_qf only (e, differ))) in
+            let ready_u =
+              ready_loaded r0 picked (λ e. cc only e, λ e. cc only e)
+                (ready_loaded r1 (word_of m) (λ e. cc only e, λ e. cc only e)
+                  (ready_loaded r2 (word_of v) (λ e. cc only e, λ e. cc only e) tested.0)) in
+            let r3_u : u.view r3 ≡ number =
+              put-other t2.view r0 picked r3 (λ e. cc only e) ∙ r3_t2 in
+            let r0_u = put-same t2.view r0 picked ∙ picked_is in
+            run_constant r2 v refl code'.first (
+              run_constant r1 m refl code'.rest.first
+                (run_select r0 r2 r3 r1 refl code'.rest.rest (rest u (ready_u, r3_u, r0_u))))
+
+    run_tests : (i : ℕ) {pc next : ℕ} {t : Core}
+        → i ≤ this.plan.shapes.variant_count shape
+        → ForEach {p = this.host.plugin} i
+            (λ v.
+              TestTag {p = this.host.plugin} this.plan v (this.plan.shapes.tag_of_variant shape v))
+            (placement_of (the_runner this) labels)
+            pc next
+        → Tested 0 t
+        → ((u : Core) → Tested i u → At aim tree h next u)
+        → At aim tree h pc t
+    run_tests zero {t = t} _ code tested rest = at_address code (rest t tested)
+    run_tests (suc i) is_inside code tested rest =
+        run_tests i (omega only is_inside) code.first tested
+          λ u tested_u. run_test i (omega only is_inside) code.rest tested_u rest
+
+    -- With the tag's number at `from`, `r0` ends as the variant.
+    run_compare : (width : Width) (from : Address) (address : ℕ) {pc next : ℕ} {t : Core}
+        → CompareTags {p = this.host.plugin} this.plan shape width from
+            (placement_of (the_runner this) labels)
+            pc next
+        → effective this.host.plugin.word from t.view ≡ address
+        → CanRead this h (t.view sp) address (width_bytes width)
+        → W.read t.bytes address (width_bytes width) ≡ number
+        → Ready scope at_sp locals h.shared t
+        → ((u : Core)
+            → Ready scope at_sp locals h.shared u
+            → u.view r0 ≡ W.wrap this.host.plugin.word variant
+            → At aim tree h next u)
+        → At aim tree h pc t
+    run_compare width from address {t = t} code from_at can_read read_is ready rest =
+        let w = this.host.plugin.word in
+        let t1 = loaded r3 number t in
+        let t2 = loaded r0 (word_of initial) t1 in
+        let ready_t2 =
+          ready_loaded r0 (word_of initial) (λ e. cc only e, λ e. cc only e)
+            (ready_loaded r3 number (λ e. cc only e, λ e. cc only e) ready) in
+        let r3_t2 : t2.view r3 ≡ number =
+          put-other t1.view r0 (word_of initial) r3 (λ e. cc only e) ∙ put-same t.view r3 number in
+        let r0_t2 : t2.view r0 ≡ W.wrap w (cond (ltb variant 0) variant initial) =
+          put-same t1.view r0 (word_of initial)
+          ∙ wrap-wrap w initial
+          ∙ ap (W.wrap w) (sym (start_cond variant initial)) in
+        let is_last : ltb variant (this.plan.shapes.variant_count shape) ≡ true =
+          grind_qf only is_counted in
+        run_load width r3 from address refl code.first from_at can_read (
+          rw read_is (
+            run_constant r0 initial refl code.rest.first (
+              run_tests (this.plan.shapes.variant_count shape) omega code.rest.rest
+                (ready_t2, r3_t2, r0_t2)
+                λ u tested_u. rest u tested_u.0 (rw is_last at tested_u.2))))
+
+  -- `r0` ends as the variant that the tag at `address` stands for.
+  pub run_read_variant :
+      (start : Address) (ty : Concrete) (shape : ShapeId) (variant address : ℕ) {pc next : ℕ}
+      {t : Core}
+      → ReadVariant {p = this.host.plugin} this.plan start
+          (known_shape shape)
+          (placement_of (the_runner this) labels)
+          pc next
+      → this.Describes shape ty
+      → (0 < (tag_bytes (the_declarations this) ty).size
+          → effective this.host.plugin.word
+              (plus this.host.plugin.word start (tag_bytes (the_declarations this) ty).start)
+              t.view
+            ≡ address)
+      → CanRead this h (t.view sp) address (tag_bytes (the_declarations this) ty).size
+      → variant_with
+          (the_declarations this)
+          ty
+          (W.read t.bytes address (tag_bytes (the_declarations this) ty).size)
+        ≡ some variant
+      → Ready scope at_sp locals h.shared t
+      → ((u : Core)
+          → Ready scope at_sp locals h.shared u
+          → u.view r0 ≡ W.wrap this.host.plugin.word variant
+          → At aim tree h next u)
+      → At aim tree h pc t
+  run_read_variant start ty shape variant address {pc} {next} {t} code describes at_tag can_read
+        decodes ready rest =
+      let w = this.host.plugin.word in
+      let declarations = the_declarations this in
+      let place = tag_bytes declarations ty in
+      let number = W.read t.bytes address place.size in
+      let (is_variant, which) = variant_cases declarations ty variant number decodes in
+      let tags = this.has_shapes.tags shape ty describes (omega only is_variant) in
+      let has_size : (this.plan.shapes.tag shape).size ≡ place.size =
+        ap (λ (it : Range). it.size) tags.bytes in
+      let has_start : (this.plan.shapes.tag shape).start ≡ place.start =
+        ap (λ (it : Range). it.start) tags.bytes in
+      let is_counted : variant < this.plan.shapes.variant_count shape =
+        omega only (is_variant, tags.count) in
+      by_test (eqb (tag_size {p = this.host.plugin} this.plan shape) 0)
+        (λ is_empty.
+          let size_zero : place.size ≡ 0 = grind_qf only (is_empty, has_size) in
+          let is_zero : number ≡ 0 =
+            omega only (ap (W.read t.bytes address) size_zero, read-lt 0 address t.bytes) in
+          let only_one : or_zero (this.plan.shapes.variant_of_tag shape 0) ≡ variant =
+            ap or_zero
+              (tags.only_variant ∙ ap (variant_with declarations ty) (sym is_zero) ∙ decodes) in
+          let x = or_zero (this.plan.shapes.variant_of_tag shape 0) in
+          run_constant r0 x refl (rw is_empty at code) (
+            rest (loaded r0 (word_of x) t)
+              (ready_loaded r0 (word_of x) (λ e. cc only e, λ e. cc only e) ready)
+              (put-same t.view r0 (word_of x) ∙ wrap-wrap w x ∙ ap (W.wrap w) only_one)))
+        λ has_tag.
+          let parts : AtTag {p = this.host.plugin} this.plan start shape
+              (CompareTags {p = this.host.plugin} this.plan shape)
+              (placement_of (the_runner this) labels) pc next =
+            rw has_tag at code in
+          let positive : 0 < place.size = grind_qf only (has_tag, has_size) in
+          let width = tag_width (tag_size {p = this.host.plugin} this.plan shape) in
+          let k_is : width_bytes width ≡ place.size = parts.fact.0 ∙ has_size in
+          let is_short : place.size ≤ word_bytes w = omega only (parts.fact.1, has_size) in
+          let from_at : effective w (plus w start (this.plan.shapes.tag shape).start) t.view
+              ≡ address =
+            rw has_start (at_tag positive) in
+          let when_none : this.plan.shapes.tag_of_variant shape variant ≡ none
+              → or_zero (this.plan.shapes.untagged shape) ≡ variant =
+            λ is_none. elim which [
+              | inl has_own ↦
+                  absurd (cc only (sym is_none ∙ tags.number variant is_counted ∙ has_own))
+              | inr is_untagged ↦ ap or_zero (tags.untagged ∙ is_untagged)
+            ] in
+          let matches : (v m : ℕ)
+              → v < this.plan.shapes.variant_count shape
+              → this.plan.shapes.tag_of_variant shape v ≡ some m
+              → W.compare w eq number (word_of m) ≡ eqb v variant =
+            λ v m is_early has_m.
+              let has_for : tag_for declarations ty v ≡ some m =
+                sym (tags.number v is_early) ∙ has_m in
+              let (m_fits, m_gives) = tag_fits declarations ty v m has_for in
+              let compare_is =
+                compare_small w place.size number m is_short (read-lt place.size address t.bytes)
+                  m_fits in
+              by_test (eqb v variant)
+                (λ is_same.
+                  let same : v ≡ variant = grind_qf only is_same in
+                  let equal : number ≡ m =
+                    tag_is_unique declarations ty variant number m decodes
+                      (subst (λ x. tag_for declarations ty x ≡ some m) same has_for) in
+                  let is_true : eqb number m ≡ true = grind_qf only equal in
+                  compare_is ∙ is_true ∙ sym is_same)
+                λ differ.
+                  let not_equal : eqb number m ≡ false =
+                    by_test (eqb number m)
+                      (λ is_equal.
+                        let equal : number ≡ m = grind_qf only is_equal in
+                        let same : v ≡ variant = cc only (equal, m_gives, decodes) in
+                        absurd (grind_qf only (same, differ)))
+                      λ is_not. is_not in
+                  compare_is ∙ not_equal ∙ sym differ in
+          run_compare shape number variant is_counted when_none matches width
+            (plus w start (this.plan.shapes.tag shape).start) address parts.code from_at
+            (subst (CanRead this h (t.view sp) address) (sym k_is) can_read)
+            (ap (W.read t.bytes address) k_is) ready rest
+
+u32_is_word_sized : (w : WordSize) → IsWordSized w u32
+u32_is_word_sized word32 = refl
+u32_is_word_sized word64 = refl
+
+-- A variant that a local may hold is a `u32`.
+pub variant_represents :
+    (this : Activation) (local : Local) (variant word : ℕ) (Public : Provenance → Type 0)
+    → CanHold this local (int u32 (pos variant))
+    → word ≡ W.wrap this.plan.word variant
+    → Represents this.plan.word Public word (int u32 (pos variant))
+variant_represents this local variant word _ can_hold is_word =
+    let value = int u32 (pos variant) in
+    let (layout, bytes, has_layout, encodes) =
+      encoding_of (the_declarations this) value
+        (is_well_typed (the_context this) value (local_ty this.plan local) can_hold.is_typed) in
+    (encoded_int_fits (the_declarations this) u32 (pos variant) layout 0 bytes has_layout encodes,
+      is_word ∙ sym (wrap-pos this.plan.word variant), u32_is_word_sized this.plan.word)
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub variant_of_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (source : Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.variant_of source)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.variant_of source))
+  variant_of_performs _ _ _ _ _ (Mir.constant _ _) code _ _ _ _ _ _ = absurd code.first
+  variant_of_performs aim here from to local (copy whole) code locals h s rest ready after =
+      along (bind_assoc _ _ rest) (
+        by_option (locals whole) (λ is_none. rw is_none if_fault)
+          λ found has_whole. rw has_whole (by_value found has_whole))
+    where
+      next : Value → Computation
+      next value =
+          finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest
+
+      Goes : Option Action → Type 0
+      Goes action = At aim (run_action action >>= next) h from s
+
+      if_fault : Goes none
+      if_fault = along (fault-bind next) at_fault
+
+      by_described : {goal : Type 0} (known : Known)
+          → described (local_repr this.plan whole) ≡ known
+          → ((shape : ShapeId) → described (local_repr this.plan whole) ≡ known_shape shape → goal)
+          → goal
+      by_described (known_shape shape) is_known go = go shape is_known
+      by_described known_nothing is_known _ = absurd (
+          subst
+            (λ k.
+              ReadVariant {p = this.host.plugin} this.plan
+                (home_of {p = this.host.plugin} this.plan whole) k (at labels this) from
+                code.middle)
+            is_known code.first)
+
+      read_tag : (ty : Concrete) (variant : ℕ) (fields : Values)
+          → locals whole ≡ some (aggregate ty variant fields)
+          → (shape : ShapeId) → described (local_repr this.plan whole) ≡ known_shape shape
+          → At aim (next (int u32 (pos variant))) h from s
+      read_tag ty variant fields has_whole shape is_shape =
+          let w = this.host.plugin.word in
+          let declarations = the_declarations this in
+          let reading =
+            subst
+              (λ k.
+                ReadVariant {p = this.host.plugin} this.plan
+                  (home_of {p = this.host.plugin} this.plan whole) k (at labels this) from
+                  code.middle)
+              is_shape code.first in
+          let has = ready.frame.has_values whole (aggregate ty variant fields) has_whole in
+          let exists = has.can_hold.exists in
+          let (size, is_fixed) = described_fixed (local_repr this.plan whole) is_shape in
+          let (describes, _, _) =
+            fixed_value this whole (aggregate ty variant fields) size shape has.can_hold is_fixed in
+          let place = tag_bytes declarations ty in
+          let has_room : end_of place ≤ type_size declarations ty =
+            tag_is_inside declarations ty (ap is_some has.holds.has_layout) in
+          let home = home_address this whole in
+          let part = range home (place_size this whole) in
+          let address = home + place.start in
+          let limit = frame_is_addressable ready in
+          let at_tag : 0 < place.size
+              → effective w (plus w (home_of {p = this.host.plugin} this.plan whole) place.start)
+                  s.view
+                ≡ address =
+            λ positive.
+              let last = address + place.size - 1 in
+              let (_, last_below) =
+                local_is_own ready.frame whole last exists
+                  (of_in_part part last (omega only (positive, has_room, has.fits))) in
+              let at_home : effective w (home_of {p = this.host.plugin} this.plan whole) s.view
+                  ≡ home =
+                home_at whole exists (omega only (positive, has_room, has.fits)) ready in
+              effective-plus w (home_of {p = this.host.plugin} this.plan whole) s.view place.start
+                (omega only (at_home, last_below, limit, positive))
+              ∙ ap (λ e. e + place.start) at_home in
+          record {
+            from = assume_valid λ valid.
+                (run_read_variant {this = this} {scope = here.scope} {aim = aim}
+                  {tree = next (int u32 (pos variant))} {h = h} {at_sp = here.scope.bottom}
+                  {locals = locals} labels (home_of {p = this.host.plugin} this.plan whole) ty shape
+                  variant address reading describes at_tag
+                  (λ a low high.
+                    let is_own =
+                      (local_is_own ready.frame whole a exists
+                        (of_in_part part a (omega only (low, high, has_room, has.fits)))).0 in
+                    grind_qf only (private_of_frame ready.frame _ valid.well_formed a (inl is_own),
+                      own_is_live {this = this} ready a is_own))
+                  (holds_variant declarations (fit_of this).is_little (DescribedIn this) _ ty
+                    variant home fields s.bytes
+                    (λ i is_inside.
+                      live_is_small {this = this} (known_of {this = this} valid) (home + i) (
+                        own_is_live {this = this} ready (home + i)
+                          (local_is_own ready.frame whole (home + i) exists
+                            (of_in_part part (home + i) (omega only (is_inside, has.fits)))).0))
+                    has.holds)
+                  ready
+                  λ u ready_u r0_u.
+                    finishing labels this aim here local (int u32 (pos variant)) locals h u rest
+                      code.rest ready_u
+                      (λ can_hold.
+                        variant_represents this local variant (u.view r0) (PublicIn this h.shared)
+                          can_hold (r0_u ∙ ap (λ v. W.wrap v variant) (sym this.has_word)))
+                      after).from;
+          }
+
+      by_value : (found : Value)
+          → locals whole ≡ some found
+          → Goes (elim found [ aggregate _ variant _ ↦ gives (int u32 (pos variant)) | _ ↦ none ])
+      by_value (aggregate ty variant fields) has_whole =
+          along (pure-bind (int u32 (pos variant)) next) (
+            by_described (described (local_repr this.plan whole)) refl
+              (read_tag ty variant fields has_whole))
+      by_value _ _ = if_fault
+
+-- MIR finds the layout that the code knows.
+layout_known : {this : Activation} {ty : Concrete} {layout : Layout} {next : Layout → Option Action}
+    {a : Action}
+    → layout_of (the_declarations this) ty ≡ some layout
+    → with_layout (the_context this) ty next ≡ some a
+    → next layout ≡ some a
+layout_known has_layout found = rw has_layout at found
+
+r3_is_scratch : IsScratchRegister r3
+r3_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub variant_at_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (place : Place)
+      → AssignCode {p = this.host.plugin} this.plan local (Mir.variant_at place) (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.variant_at place))
+  variant_at_performs aim here from to local place code locals h s rest ready after =
+      along (bind_assoc _ _ rest) (
+        by_option action
+          (λ is_none.
+            along (ap (λ it. run_action it >>= next) is_none ∙ fault-bind next) at_fault)
+          λ a is_some.
+            along (ap (λ it. run_action it >>= next) is_some) (
+              run_place labels r3 place find a r3_is_scratch (λ same. cc only same)
+                (λ same. cc only same) code.first.first ready is_some
+                λ pointer ty t gives located.
+                  by_known (place_known {p = this.host.plugin} this.plan place) refl
+                    (read_at pointer ty t a gives located)))
+    where
+      context : Context
+      context = the_context this
+
+      declarations : Declarations
+      declarations = the_declarations this
+
+      next : Value → Computation
+      next value = finish_with context (local_types this.plan.f) locals local value >>= rest
+
+      by_shape : Pointer → Concrete → Option Action
+      by_shape pointer ty = bind (shape_of context.declarations ty) λ shape.
+          performs
+            (on_memory
+              (MemoryOp.load (offset_by pointer shape.tag.start) shape.tag.size
+                (needed_align place
+                  (max 1
+                    (min (int_align context.declarations.target shape.tag.size)
+                      context.declarations.target.pointer_align)))))
+            λ bytes.
+              bind (read_variant shape context.declarations.target bytes)
+                λ variant. some (int u32 (pos variant))
+
+      find : Pointer → Concrete → Option Action
+      find pointer ty = with_layout context ty λ _. by_shape pointer ty
+
+      action : Option Action
+      action = with_place context locals place find
+
+      Reading : Known → Type 0
+      Reading k =
+          ReadVariant {p = this.host.plugin} this.plan
+            (place_address {p = this.host.plugin} this.plan r3 place) k (at labels this)
+            code.first.middle code.middle
+
+      by_known : {goal : Type 0} (known : Known)
+          → place_known {p = this.host.plugin} this.plan place ≡ known
+          → ((id : ShapeId) → place_known {p = this.host.plugin} this.plan place ≡ known_shape id
+              → goal)
+          → goal
+      by_known (known_shape id) is_known go = go id is_known
+      by_known known_nothing is_known _ = absurd (subst Reading is_known code.first.rest)
+
+      read_at : (pointer : Pointer) (ty : Concrete) (t : Core) (a : Action)
+          → find pointer ty ≡ some a
+          → Located {this = this} {scope = here.scope} {aim = aim}
+              {tree = run_action (some a) >>= next} {h = h} {at_sp = here.scope.bottom}
+              {locals = locals} labels r3 place pointer ty t
+          → (id : ShapeId) → place_known {p = this.host.plugin} this.plan place ≡ known_shape id
+          → At aim (run_action (some a) >>= next) h code.first.middle t
+      read_at pointer ty t a gives located id is_known =
+          let w = this.host.plugin.word in
+          let describes : this.Describes id ty =
+            subst (λ k. KnownAs this k ty) is_known located.known in
+          let reading : Reading (known_shape id) = subst Reading is_known code.first.rest in
+          let (layout, has_layout, _, _) = this.has_shapes.layout id ty describes in
+          let (shape, has_shape, is_load) =
+            bind_found (shape_of declarations ty) _
+              (layout_known {this = this} {ty = ty} {next = λ _. by_shape pointer ty} has_layout
+                gives) in
+          let tag = tag_bytes declarations ty in
+          let tag_is : shape.tag ≡ tag = tag_of_shape declarations ty shape has_shape in
+          let start_is : shape.tag.start ≡ tag.start = ap (λ (part : Range). part.start) tag_is in
+          let size_is : shape.tag.size ≡ tag.size = ap (λ (part : Range). part.size) tag_is in
+          let address = W.wrap w (pointer.address + shape.tag.start) in
+          let at_tag : 0 < tag.size
+              → effective w (plus w (place_address {p = this.host.plugin} this.plan r3 place) tag.start)
+                  t.view
+                ≡ address =
+            λ _.
+              effective-plus-wrap w (place_address {p = this.host.plugin} this.plan r3 place) t.view
+                tag.start
+              ∙ ap (λ e. W.wrap w (e + tag.start)) located.address
+              ∙ wrap-add w pointer.address tag.start
+              ∙ ap (λ k. W.wrap w (pointer.address + k)) (sym start_is) in
+          along (ap (λ it. run_action it >>= next) (sym is_load)) (record {
+            from = assume_valid λ valid.
+                (after_load h t located.ready.frame (known_of {this = this} valid)
+                  (offset_by pointer shape.tag.start) located.is_public shape.tag.size _ next _
+                  λ loaded value touched decodes loaded_it can_read.
+                    let (variant, is_variant, is_value) =
+                      bind_found (read_variant shape declarations.target loaded) _ decodes in
+                    let same : int u32 (pos variant) ≡ value = some-injective _ _ is_value in
+                    let later : Heap = record h { touched = touched; reserves = no_reserves } in
+                    let found_variant : variant_with declarations ty
+                          (W.read t.bytes address tag.size)
+                        ≡ some variant =
+                      variant_of_loaded declarations (fit_of this).is_little (DescribedIn this)
+                        h.shared.memory ty shape loaded variant address t.bytes has_shape is_variant
+                        λ i inside. loaded_it.stands i (omega only (inside, size_is)) in
+                    subst (λ v. At aim (next v) later code.first.middle t) same
+                      (run_read_variant {this = this} {scope = here.scope} {aim = aim}
+                        {tree = next (int u32 (pos variant))} {h = later}
+                        {at_sp = here.scope.bottom} {locals = locals} labels
+                        (place_address {p = this.host.plugin} this.plan r3 place) ty id variant
+                        address reading describes at_tag
+                        (subst (CanRead this later (t.view sp) address) size_is can_read)
+                        found_variant located.ready
+                        λ u ready_u r0_u.
+                          finishing labels this aim here local (int u32 (pos variant)) locals later
+                            u rest code.rest ready_u
+                            (λ can_hold.
+                              variant_represents this local variant (u.view r0)
+                                (PublicIn this later.shared) can_hold
+                                (r0_u ∙ ap (λ v. W.wrap v variant) (sym this.has_word)))
+                            after)).from;
+          })

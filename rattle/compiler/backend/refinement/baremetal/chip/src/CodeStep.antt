@@ -1,0 +1,220 @@
+-- One step of the chip at an instruction of the code is the processor's step, with no access, and
+-- MIR's side stays beside it: memory is as it was, and the bytes that the step wrote were none of
+-- the image's. At an atomic access MIR's machine makes the operation in the same step.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from native.Bool use ltb, of_all_below
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalChip.Frame use step-tidy
+from RattleBaremetalChip.Atomics use atomic-covers, atomic-keeps
+from RattleBaremetalChip.InChip use InChip, Layout, in-memory, inchip-kept
+from RattleBaremetalChip.Keeps use Keeps
+from RattleBaremetalChip.Mirror use Mirrors
+from RattleBaremetalChip.Settle use Bare, Beside, P, after_atomic
+from RattleBaremetalChip.Valid use kept, kept-bytes
+from RattleCoreMachine.Rights use may_read, may_write
+from RattleFunction.Agreement use IsWellFormedOn, lies_on
+from RattleFunction.Processor use Access, Cpu, Image, Processor, Setting, atomic, in_cache, plain
+from RattleFunction.Operations use IsAtomic, is_readable, is_writable, perform_atomic
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.World use World
+from RattleThumbMachine.State use Registers
+from RattleFunction.Simulation use State, after_instruction, plain_rights, the_cache
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use all, is_some
+from RattleThumb.Encode use decode, table, word_at
+from RattleThumb.Format use Entry, decode_with, unpack
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Calm use any-allows, narrower-step, wider-may
+from RattleThumbMachine.Step use
+    MayRun, MayRunOf, applied, code_bytes, is_calm, permits, run_fetched, step, step_of
+from RattleBaremetal.Device use DeviceEvent
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, get_or, none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.Chip.{State as ChipState, Step as ChipStep}
+use ChipThumb.Memory.{readable-of-writable}
+use ChipThumb.View.{InMemory, as_processor, ran}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+pub sizes-positive : (es : List (Entry Inst)) (n : ℕ) (found : Inst × ℕ)
+    → all (λ (e : Entry Inst). ltb 0 e.size) es ≡ true → decode_with es n ≡ some found → 0 < found.1
+unfolding decode_with
+sizes-positive [] n found _ is = absurd (grind_qf (is))
+sizes-positive (e ∷ rest) n found h is =
+    elim (unpack e.format n) as (λ u. unpack e.format n ≡ u → 0 < found.1) [
+      | none ↦ λ u_is. sizes-positive rest n found (grind_qf (h)) (rw (u_is) at is)
+      | some vs ↦ λ u_is.
+          elim (e.build vs) as (λ b. e.build vs ≡ b → 0 < found.1) [
+            | none ↦ λ b_is. absurd (grind_qf (rw (u_is, b_is) at is))
+            | some a ↦ λ b_is.
+                let same : found ≡ (a, e.size) = sym (some-injective _ _ (rw (u_is, b_is) at is)) in
+                rw (same) (grind (h))
+          ] refl
+    ] refl
+
+pub table-sizes : all (λ (e : Entry Inst). ltb 0 e.size) table ≡ true
+unfolding
+    table RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.dp_imm_entry
+    RattleThumb.Encode.plain_entry RattleThumb.Encode.register_entry
+    RattleThumb.Encode.multiply_entry RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.push_pop_entry RattleThumb.Encode.bx_entry
+    RattleThumb.Encode.cps_entry
+table-sizes = refl
+
+pub decode-positive : (bytes : ℕ → ℕ) (at : ℕ) (found : Inst × ℕ) → decode bytes at ≡ some found → 0 < found.1
+unfolding decode
+decode-positive bytes at found is = sizes-positive table (word_at bytes at) found table-sizes is
+
+pub same-decode : (image : Image) (bytes : ℕ → ℕ) (pc : ℕ)
+    → ((k : ℕ) → k < 4 → get_or (image.bytes (pc + k)) 0 ≡ bytes (pc + k))
+    → decode (code_bytes image) pc ≡ decode bytes pc
+unfolding decode code_bytes
+same-decode image bytes pc each =
+    let z : pc + 0 ≡ pc = omega in
+    let e0 : get_or (image.bytes pc) 0 ≡ bytes pc = rw (z) at (each 0 omega) in
+    rw (e0, each 1 omega, each 2 omega, each 3 omega) refl
+
+pub image-byte : (o : Option ℕ) (b : ℕ) → is_some o ≡ true → ((n : ℕ) → o ≡ some n → b ≡ n)
+    → get_or o 0 ≡ b
+image-byte none b never _ = absurd (grind_qf (never))
+image-byte (some n) b _ held = sym (held n refl)
+
+mod _ (rev : Revision) (setting : Setting) (bare : Bare thumb setting) (layout : Layout setting) where
+  abbrev Q : Processor
+  Q = P thumb setting bare layout
+
+  -- One step of the chip, whose instruction may touch only these addresses, is the processor's
+  -- step, and it leaves the image's bytes as they were.
+  pub chip-step :
+      (readable writable : ℕ → Bool) → InMemory readable writable
+      → (now : Cpu Registers) (memory : Memory)
+      → IsWellFormedOn thumb.target setting memory now.bytes
+      → (s : ChipState rev) (accesses : List DeviceEvent) (t : ChipState rev)
+      → s.cpu ≡ now
+      → MayRunOf is_calm setting.image (plain readable writable) now
+      → ChipStep rev s accesses t
+      → (accesses ≡ [])
+        × (step_of is_calm setting.image (plain readable writable) now ≡ some t.cpu)
+        × IsWellFormedOn thumb.target setting memory t.cpu.bytes
+  chip-step readable writable rights now memory well_formed s accesses t cpu_is calm moved =
+      let rights_of = plain readable writable in
+      let may = wider-may (any-allows is_calm) setting.image rights_of now calm in
+      let r = ran setting.image readable writable now may.0 may.1 in
+      let pc = now.registers.pc in
+      let in_code : in_range setting.image.code pc ≡ true =
+          rw (let z : pc + 0 ≡ pc = omega in z) at
+            (of_all_below r.found.1 (λ i. in_range setting.image.code (pc + i)) r.in_code 0
+              (decode-positive (code_bytes setting.image) pc r.found r.decodes)) in
+      let same : decode (code_bytes setting.image) pc ≡ decode now.bytes pc =
+          same-decode setting.image now.bytes pc λ k lt.
+            image-byte (setting.image.bytes (pc + k)) (now.bytes (pc + k))
+              (layout.code_window pc k in_code lt)
+              (λ n at. well_formed.has_image (pc + k) n at) in
+      let went = as_processor setting.image readable writable rights s
+          (subst (λ (c : Cpu Registers). decode (code_bytes setting.image) c.registers.pc ≡ decode c.bytes c.registers.pc)
+            (sym cpu_is) same)
+          (subst (λ (c : Cpu Registers). MayRun setting.image (plain readable writable) c) (sym cpu_is) may)
+          accesses t moved in
+      let stepped : step setting.image (plain readable writable) now ≡ some t.cpu =
+          subst (λ (c : Cpu Registers). step setting.image (plain readable writable) c ≡ some t.cpu) cpu_is went.1 in
+      let tidy = step-tidy setting.image readable writable now t.cpu stepped in
+      (went.0,
+        narrower-step (any-allows is_calm) setting.image rights_of now t.cpu calm stepped,
+        kept-bytes thumb.target setting bare.no_cache now.bytes memory t.cpu.bytes
+          (tidy.1 well_formed.has_bytes)
+          (λ a n given.
+            tidy.0 a (by_test (writable a)
+              (λ can. absurd (grind_qf ((layout.image_in_flash a (grind_qf (given))).1, rights.writes a can)))
+              λ cannot. cannot))
+          well_formed)
+
+  pub code-step :
+      (here : State Q) (world : World) (s : ChipState rev) (accesses : List DeviceEvent) (t : ChipState rev)
+      → Beside thumb setting bare layout here world
+      → s.cpu ≡ here.cpu
+      → Q.MayRun setting.image (plain_rights Q setting here) here.cpu
+      → ChipStep rev s accesses t
+      → (accesses ≡ [])
+        × Q.Step setting.image (plain_rights Q setting here) here.cpu t.cpu
+        × Beside thumb setting bare layout (after_instruction Q setting here t.cpu) world
+  code-step here world s accesses t beside cpu_is may moved =
+      let rights = in-memory setting layout here.memory here.touched
+          (λ a. (the_cache Q setting).is_fixed here.tables a) beside.inside in
+      let (no_accesses, stepped, well_formed) =
+          chip-step
+            (λ a. is_readable setting here.memory here.touched a
+              || in_cache setting.image a && (the_cache Q setting).is_fixed here.tables a)
+            (is_writable setting here.memory here.touched)
+            rights here.cpu here.memory beside.well_formed s accesses t cpu_is may moved in
+      (no_accesses, stepped, record {
+        mirrors = record {
+          same_memory = beside.mirrors.same_memory;
+          alone = beside.mirrors.alone;
+          no_sleepers = beside.mirrors.no_sleepers };
+        well_formed = well_formed;
+        inside = beside.inside;
+        tables = beside.tables;
+      })
+
+  -- An atomic access's rights are plain rights to its own bytes.
+  pub as-plain : (access : Access) (now : Cpu Registers)
+      → step_of is_calm setting.image (atomic access) now
+        ≡ step_of is_calm setting.image (plain (may_read (atomic access)) (may_write (atomic access))) now
+  unfolding step_of run_fetched applied permits
+  as-plain access now = refl
+
+  -- One step of the chip at an atomic access's instruction, once MIR has made the operation: the
+  -- processor's step, and MIR's machine is beside it again.
+  pub atomic-step :
+      (here : State Q) (world after : World) {access : Access} (thread : Thread) (memory : Memory)
+      (s : ChipState rev) (accesses : List DeviceEvent) (t : ChipState rev)
+      → Beside thumb setting bare layout here world
+      → IsAtomic setting here.memory here.thread access
+      → perform_atomic here.thread here.memory ≡ done (thread, memory)
+      → ((then : State Q) → then.memory ≡ memory → Mirrors setting then after)
+      → s.cpu ≡ here.cpu
+      → Q.MayRun setting.image (atomic access) here.cpu
+      → ChipStep rev s accesses t
+      → (accesses ≡ [])
+        × Q.Step setting.image (atomic access) here.cpu t.cpu
+        × IsWellFormedOn thumb.target setting memory t.cpu.bytes
+        × Beside thumb setting bare layout (after_atomic thumb setting bare layout here thread memory t.cpu) after
+  atomic-step here world after {access} thread memory s accesses t beside atomic_at performed mirrors cpu_is may moved =
+      let covers = atomic-covers setting here.memory here.thread thread memory atomic_at performed in
+      let rights : InMemory (may_read (atomic access)) (may_write (atomic access)) = record {
+        reads = λ a covered. elim (covers.reads a covered) [
+          | inl real ↦ beside.inside.reads a real
+          | inr on_stack ↦ readable-of-writable a (layout.stack_in_sram a on_stack)
+        ];
+        writes = λ a covered. elim (covers.writes a covered) [
+          | inl real ↦ beside.inside.writes a real
+          | inr on_stack ↦ layout.stack_in_sram a on_stack
+        ];
+      } in
+      let keeps : Keeps (λ part. lies_on setting.stack part ≡ true) here.memory memory =
+          atomic-keeps setting here.memory here.thread thread memory atomic_at performed in
+      let plainly : MayRunOf is_calm setting.image (plain (may_read (atomic access)) (may_write (atomic access))) here.cpu =
+          (may.0, sym (as-plain access here.cpu) ∙ may.1) in
+      let (no_accesses, stepped, well_formed) =
+          chip-step (may_read (atomic access)) (may_write (atomic access)) rights here.cpu here.memory
+            beside.well_formed s accesses t cpu_is plainly moved in
+      let settled : IsWellFormedOn thumb.target setting memory t.cpu.bytes =
+          kept thumb.target setting bare.no_cache t.cpu.bytes here.memory memory keeps well_formed in
+      let untouched : InChip setting layout here.memory [] = record {
+        reads = beside.inside.reads;
+        writes = beside.inside.writes;
+        placed = beside.inside.placed;
+        touched_writes = λ _ never _. absurd (cc only never);
+      } in
+      (no_accesses, as-plain access here.cpu ∙ stepped, settled, record {
+        mirrors = mirrors (after_atomic thumb setting bare layout here thread memory t.cpu) refl;
+        well_formed = settled;
+        inside = inchip-kept setting layout here.memory memory [] keeps untouched;
+        tables = beside.tables;
+      })

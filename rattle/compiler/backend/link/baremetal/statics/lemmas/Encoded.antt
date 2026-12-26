@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A static that `check` found: its place is one that MIR allows, and its bytes there are MIR's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.cm_program_thumb.specs use static_at
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Soundness use AreSoundOn
+from Rattle.link_baremetal_made.types use Statics
+from Rattle.link_baremetal_statics.specs.Bytes use address_in, final_byte
+from Rattle.link_baremetal_statics.specs.Lemmas.Memory use
+    Fits, HasEnvironment, context_of, position_is_listed
+from Rattle.link_baremetal_statics.specs.Lemmas.Shapes use AreShapes, answers_are_shapes
+from Rattle.link_baremetal_statics.specs.Lemmas.Values use writes_value
+from Rattle.link_baremetal_statics.specs.Lemmas.Writing use same_at_once
+from Rattle.link_baremetal_statics.specs.Placed use IsPlaced, Starts
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Statics use holder_for, nothing_written
+from RattleCoreRefinement.Aggregates.Digits use HasDigits
+from RattleCoreRefinement.Aggregates.Leaves use from_some
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, block_is, is_real
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use Target, thumbv8m_main
+from RattleLanguage.Types use Concrete, Environment
+from RattleLanguage.Value use BlockId, Provenance, Value
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMemory.Memory use Memory
+from native.List use length
+from std.Bool use true
+from std.List use []
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (program : Program) (placement : Placement program.declarations.target)
+    (is_for_thumb : program.declarations.target ≡ thumbv8m_main) (statics : Statics)
+    (starts : Starts)
+    (is_there : (id : StaticId) → placement.of_static id ≡ static_at statics.places id) where
+  mod _ (item : Static) (span : Range)
+      (it : IsPlaced program.declarations statics starts item span) where
+    mod _ (environment : Environment)
+        (has_environment : HasEnvironment program placement item environment) where
+      are_shapes :
+          AreShapes
+            (shapes_of it.layouts)
+            (context_of program placement environment)
+            (StandsFor it.layouts program.declarations)
+      are_shapes =
+          answers_are_shapes (answers_of it.layouts) program.declarations environment
+            (StandsFor it.layouts program.declarations)
+            (subst⁻¹
+              (λ (target : Target).
+                AreSoundOn target (answers_of it.layouts) program.declarations environment
+                  (StandsFor it.layouts program.declarations))
+              is_for_thumb
+              (it.is_for.sound [] environment has_environment
+                (it.is_for.has_values [] environment has_environment it.has_values)))
+
+      pub record HasOwnLayout (layout : Layout) : Type 0 where
+        pub ty : Concrete
+        pub is_layout : layout_of program.declarations ty ≡ some layout
+        pub has_size : layout.size ≡ span.size
+        pub is_aligned : span.start % layout.align ≡ 0
+
+      pub own_layout : (layout : Layout)
+          → type_layout (context_of program placement environment) item.type ≡ some layout
+          → HasOwnLayout layout
+      own_layout layout has_layout =
+          let shape = it.is_static.shape in
+          let written = it.is_static.has_written in
+          let (ty, is_type, describes) = are_shapes.shape item.type shape it.is_static.has_shape in
+          let (own, is_own, has_size, has_align) = are_shapes.layout shape ty describes in
+          let is_layout =
+            sym (ap (λ found. bind found (layout_of program.declarations)) is_type) ∙ has_layout in
+          let same : own ≡ layout = cc only (sym is_own ∙ is_layout) in
+          record {
+            ty = ty;
+            is_layout = is_layout;
+            has_size =
+                ap (λ (layout : Layout). layout.size) (sym same)
+                ∙ has_size
+                ∙ sym written.has_shape.0
+                ∙ sym it.has_size;
+            is_aligned =
+                ap (λ (layout : Layout). span.start % layout.align) (sym same)
+                ∙ ap (λ align. span.start % align) (has_align ∙ sym written.has_shape.1)
+                ∙ it.is_aligned;
+          }
+
+      pub bytes_encode :
+          (Describes : Provenance → Type 0) (layout : Layout) (nans : ℕ) (bytes : Bytes)
+          (memory : Memory)
+          → type_layout (context_of program placement environment) item.type ≡ some layout
+          → bind
+              (value_of_constant program placement item.id
+                (context_of program placement environment)
+                item.initial)
+              (layout.encode nans)
+            ≡ some bytes
+          → HasDigits span.size nans (final_byte (address_in statics.places) it.is_static.written)
+          → ((id : BlockId) → id < length program.statics → block_is is_real memory id ≡ true)
+          → (i : ℕ) → i < span.size
+          → Encodes Describes memory
+              (bytes i)
+              (final_byte (address_in statics.places) it.is_static.written i)
+      bytes_encode Describes layout nans bytes memory has_layout has_bytes has_digits are_real i
+            inside =
+          let address = address_in statics.places in
+          let written = it.is_static.written in
+          let own = own_layout layout has_layout in
+          let (value, is_value, encodes) =
+            bind_found
+              (value_of_constant program placement item.id
+                (context_of program placement environment) item.initial)
+              (layout.encode nans) has_bytes in
+          let from_start : (j : ℕ)
+              → final_byte address written j ≡ final_byte address written (0 + j) =
+            λ j. let same : j ≡ 0 + j = omega only in ap (final_byte address written) same in
+          let (found, is_found, each) =
+            (writes_value address program placement item (shapes_of it.layouts)
+                (holder_for item it.needs) environment Describes is_for_thumb
+                (StandsFor it.layouts program.declarations) are_shapes is_there memory
+                (λ id position found.
+                  are_real position (position_is_listed id program.statics position found))
+                item.initial 0 nothing_written written value it.is_static.wrote is_value
+                it.are_to_statics own.ty layout nans bytes own.is_layout encodes
+                λ j _. same_at_once address nothing_written j).1
+              nans λ j early. has_digits j (omega only (early, own.has_size)) ∙ from_start j in
+          subst⁻¹ (Encodes Describes memory (bytes i)) (from_start i) (
+            from_some
+              (λ (them : Bytes).
+                Encodes Describes memory (them i) (final_byte address written (0 + i)))
+              (sym is_found ∙ encodes) (each i (omega only (inside, own.has_size))))
+
+    pub fits : Fits program placement item span
+    fits = record {
+      has_start = is_there item.id ∙ sym it.has_start;
+      is_above = it.is_above;
+      is_below = it.is_below;
+      has_shape = λ environment layout has_environment has_layout.
+          let own = own_layout environment has_environment layout has_layout in
+          (own.has_size, own.is_aligned);
+    }

@@ -1,0 +1,117 @@
+-- What holds again once the innermost context has accessed a block and changed it.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBaremetalHandlers.Picture use Misses, touches
+from RattleBaremetalHandlers.Sharing.Changes use Noted
+from RattleBaremetalHandlers.Sharing.Effect use
+    BlockChange, Effect, FitsIn, formed_replaced, is_untouched, stays_present
+from RattleBaremetalHandlers.Sharing.Recorded use with_history
+from RattleBaremetalHandlers.Sharing.Replaced use replaced_each
+from RattleBaremetalHandlers.Sharing.Scene use
+    Core, Formed, Global, Local, Present, Shared, on_stack
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleLanguage.Bytes use Range, is_inside
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Access, History
+from RattleMemory.Memory use Block, Memory, ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off
+from RattleThreads.Proofs.Sharing.Blocks use Replaces, block_at
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  abbrev pub Locals : Type 0
+  Locals = ThreadId → Option Local
+
+  -- The innermost context has taken a step.
+  pub shared_after : {me : ThreadId} {g after : Global} {locals : Locals} {own new : Local}
+      → Shared target setting Describes g me locals
+      → locals me ≡ some own
+      → Core target setting Describes after
+      → Effect target setting Describes me own.stack g after
+      → Present target setting Describes after me new
+      → Shared target setting Describes after me (assigned locals me (some new))
+  shared_after {me} {after} {locals} {own} {new} shared is_own core effect present = record {
+    core = core;
+    present = λ id it found.
+        by_equality id me
+          (λ same.
+            let is_new : new ≡ it =
+              some-injective new it (sym (assigned_at locals (some new) same) ∙ found) in
+            subst (λ index. Present target setting Describes after index it) (sym same)
+              (subst (Present target setting Describes after me) is_new present))
+          λ differs.
+            let was : locals id ≡ some it = sym (assigned_off locals (some new) differs) ∙ found in
+            let before = shared.present id it was in
+            let is_below : id < me =
+              omega only (differs, shared.is_innermost id it.stack before.has_stack) in
+            stays_present target setting Describes effect id it is_below before;
+    is_innermost = λ id stack has.
+        shared.is_innermost id stack (sym (ap (λ table. table id) effect.same_stacks) ∙ has);
+  }
+
+  mod _ {g : Global} {me : ThreadId} {stack : Range} {block : BlockId} {inside : ℕ → Bool}
+      {is_write : Bool} {old : List Access} {history : History} {touched : List Access}
+      {new : Block} {after : Memory}
+      (noted : Noted target setting Describes g me block inside is_write old history touched)
+      (has_stack : g.stacks me ≡ some stack) (replaces : Replaces g.memory block new after)
+      (change : BlockChange target setting Describes stack (block_at g.memory block) new)
+      (in_block : (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((has_byte address new ≡ true)
+            × (new.contents address ≡ (block_at g.memory block).contents address))
+          ⊎ (((block_at g.memory block).writable ≡ true)
+              × (is_write ≡ true)
+              × (inside address ≡ true)))
+      (fits : (outer : Range)
+        → is_inside stack outer ≡ true
+        → Formed target (on_stack setting outer) g.memory
+        → FitsIn target (on_stack setting outer) g.memory (block_at g.memory block) new) where
+    abbrev pub changed_global : Global
+    changed_global = record g {
+      memory = after;
+      known = with_history g.known history;
+      held = noted.held;
+    }
+
+    pub effect_of : Effect target setting Describes me stack g changed_global
+    effect_of = record {
+      has_stack = has_stack;
+      same_stacks = refl;
+      same_held = noted.same_held;
+      grows = replaces.grows;
+      blocks =
+          replaced_each replaces
+            (λ other. BlockChange target setting Describes stack (block_at g.memory other)) change
+            λ _ _. is_untouched refl;
+      misses = λ other missed address _. noted.misses other missed address;
+      in_blocks =
+          replaced_each replaces
+            (λ other (it : Block).
+              (address : ℕ)
+              → has_byte address (block_at g.memory other) ≡ true
+              → ((has_byte address it ≡ true)
+                  × (it.contents address ≡ (block_at g.memory other).contents address)
+                  × (g.ram address ≡ g.ram address))
+                ⊎ (((block_at g.memory other).writable ≡ true)
+                    × ((another : ThreadId)
+                        → ¬ (another ≡ me)
+                        → Misses history another other address
+                          × (touches (noted.held another) other address ≡ false))))
+            (λ address has. elim (in_block address has) [
+              | inl (still, same) ↦ inl (still, same, refl)
+              | inr (writable, writes, is_in) ↦ inr (writable, noted.taken address writes is_in)
+            ])
+            λ _ _ _ has. inl (has, refl, refl);
+      elsewhere = λ _. inl refl;
+      forms = λ outer inside_outer layout formed.
+          formed_replaced target (on_stack setting outer) layout replaces formed
+            (fits outer inside_outer formed);
+    }

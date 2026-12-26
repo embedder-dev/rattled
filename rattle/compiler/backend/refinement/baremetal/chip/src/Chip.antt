@@ -1,0 +1,139 @@
+-- The bare-metal claim's `explained` on the STM32H5, put together. Every run of the chip from a reset
+-- with the image flashed, up to the hook, is explained by a run of the program's MIR: the start code
+-- (`Boot`), the program's code beside the simulation (`Follow`), the device routines (`Routine`) and
+-- the start code's end (`Boot`, `End`).
+
+use ChipThumb.Chip.{State as ChipState, chip}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalChip.Boot use
+    Entry, DoneOf, EndingAt, Finish, PanicRoom, boot-explained, boot-reset, boot-step, end-done, end-panic, entry-of,
+    startOf
+use RattleBaremetalChip.Boot as B
+from RattleBaremetalChip.End use end-explained, end-step
+from RattleBaremetalChip.Follow use Phases, Rules, explained
+from RattleBaremetalChip.InChip use Layout
+from RattleBaremetalChip.Routine use
+    Devices, InRoutine, routine-enter, routine-explained, routine-step
+from RattleBaremetalChip.Settle use Bare, P
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalClaim.Claim use IsExplained
+from RattleBaremetalH5.Boot use CodeInFlash, Flashed
+from RattleBaremetalH5.Start use Laid, first, main_site
+from RattleBaremetalRuntime.Boot use Fits, Grants
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleBaremetalStack.Compose use functions_compose_within
+from RattleBaremetalStack.Frames use Frames
+from RattleBaremetalStack.Within use HasRoom, ImplementsWithin
+from RattleCoreMachine.Machine use Listing
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Compose use WholeSimulation
+from RattleLanguage.Syntax use FunctionId
+from RattleMemory.Memory use Memory
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+
+mod _ (rev : Revision) (setting : Setting) (bare : Bare thumb setting) (layout : Layout setting) where
+  abbrev Q : Processor
+  Q = P thumb setting bare layout
+
+  mod _ (main : FunctionId) (flash : ℕ → Option ℕ) (listing : Listing) (at : ℕ → ℕ)
+      (settings : Settings) (readable writable : ℕ → Bool)
+      (placed : Placed thumb listing setting.image at settings) (fits : Fits thumb settings)
+      (grants : Grants thumb settings readable writable) (rights : InMemory readable writable)
+      (inside : CodeInFlash setting.image) (flashed : Flashed setting.image flash (at 0))
+      (statics : Memory) (laid : Laid settings setting main flash statics) where
+    abbrev EntryHere : Type 0
+    EntryHere =
+        Entry rev setting bare layout main flash listing at settings readable writable placed fits grants
+          rights inside flashed statics laid
+
+    abbrev StartHere : EntryHere → RattleFunction.Simulation.State Q
+    StartHere =
+        startOf rev setting bare layout main flash listing at settings readable writable placed fits grants
+          rights inside flashed statics laid
+
+    abbrev DoneHere : EntryHere → RattleFunction.Simulation.State Q → Type 0
+    DoneHere =
+        DoneOf rev setting bare layout main flash listing at settings readable writable placed fits grants
+          rights inside flashed statics laid
+
+    mod _ (hook : ℕ) (rules : Rules rev setting bare layout setting.program main hook (first main statics))
+        (wholeOf : (entry : EntryHere) → WholeSimulation Q setting (StartHere entry) (DoneHere entry))
+        (finish : Finish rev setting bare layout main flash listing at settings readable writable placed fits
+          grants rights inside flashed statics laid hook)
+        (panic_room : PanicRoom rev setting bare layout main flash listing at settings readable writable placed
+          fits grants rights inside flashed statics laid hook)
+        (devices : Devices rev setting bare layout (first main statics)) where
+      -- The four phases of a run of the chip.
+      pub phases :
+          Phases rev setting bare layout setting.program main hook (first main statics) rules EntryHere StartHere
+            DoneHere wholeOf flash
+      phases = record {
+        Booting = B.Booting rev setting bare layout main flash listing at settings readable writable placed
+          fits grants rights inside flashed statics laid hook rules wholeOf;
+        InRoutine = InRoutine rev setting bare layout setting.program main hook (first main statics) rules EntryHere
+          StartHere DoneHere wholeOf flash devices;
+        Ending = EndingAt rev setting bare layout main flash listing at settings readable writable placed fits
+          grants rights inside flashed statics laid hook rules wholeOf;
+        boot_reset = boot-reset rev setting bare layout main flash listing at settings readable writable
+          placed fits grants rights inside flashed statics laid hook rules wholeOf;
+        boot_explained = boot-explained rev setting bare layout main flash listing at settings readable
+          writable placed fits grants rights inside flashed statics laid hook rules wholeOf;
+        boot_step = boot-step rev setting bare layout main flash listing at settings readable writable
+          placed fits grants rights inside flashed statics laid hook rules wholeOf;
+        routine_enter = routine-enter rev setting bare layout setting.program main hook (first main statics) rules
+          EntryHere StartHere DoneHere wholeOf flash devices;
+        routine_explained = routine-explained rev setting bare layout setting.program main hook (first main statics)
+          rules EntryHere StartHere DoneHere wholeOf flash devices;
+        routine_step = routine-step rev setting bare layout setting.program main hook (first main statics) rules
+          EntryHere StartHere DoneHere wholeOf flash devices;
+        end_done = end-done rev setting bare layout main flash listing at settings readable writable placed
+          fits grants rights inside flashed statics laid hook rules wholeOf finish panic_room;
+        end_panic = end-panic rev setting bare layout main flash listing at settings readable writable placed
+          fits grants rights inside flashed statics laid hook rules wholeOf finish panic_room;
+        end_explained = end-explained rev setting.program main hook (first main statics) rules.starts;
+        end_step = end-step rev setting.program main hook (first main statics) rules.starts;
+      }
+
+      -- Every state of every run of the chip from reset, up to the hook, is explained by a run of MIR.
+      pub chip-explained : (now : ChipState rev) (made : List DeviceEvent)
+          → RunsTo (chip rev) flash hook now made
+          → ∥ IsExplained setting.program main made (eqb now.cpu.registers.pc hook) ∥₁
+      chip-explained =
+          explained rev setting bare layout setting.program main hook (first main statics) rules EntryHere StartHere
+            DoneHere wholeOf flash phases
+
+    -- `main` entered with room for what it needs, and every function implemented within its frame: the
+    -- simulation of the whole thread from each entry, so the chip's runs are explained with no more.
+    mod _ (hook : ℕ) (rules : Rules rev setting bare layout setting.program main hook (first main statics))
+        (finish : Finish rev setting bare layout main flash listing at settings readable writable placed fits
+          grants rights inside flashed statics laid hook)
+        (panic_room : PanicRoom rev setting bare layout main flash listing at settings readable writable placed
+          fits grants rights inside flashed statics laid hook)
+        (devices : Devices rev setting bare layout (first main statics))
+        (frames : Frames) (need : FunctionId → ℕ)
+        (each : (id : FunctionId) → ImplementsWithin Q setting frames need id)
+        (room : setting.stack.start + need main ≤ settings.stack_top) where
+      pub has-room : (e : EntryHere) → HasRoom Q setting frames need (main_site main) (StartHere e)
+      has-room e =
+          let sp_is = e.entered.1 in
+          rw (sp_is) (omega only (room, laid.link_in_stack))
+
+      pub whole : (e : EntryHere) → WholeSimulation Q setting (StartHere e) (DoneHere e)
+      whole e =
+          functions_compose_within each (main_site main) (StartHere e)
+            (entry-of rev setting bare layout main flash listing at settings readable writable placed fits
+              grants rights inside flashed statics laid e)
+            (has-room e)
+
+      pub explained-in-room : (now : ChipState rev) (made : List DeviceEvent)
+          → RunsTo (chip rev) flash hook now made
+          → ∥ IsExplained setting.program main made (eqb ((chip rev).program_counter now) hook) ∥₁
+      explained-in-room =
+          chip-explained hook rules whole finish panic_room devices

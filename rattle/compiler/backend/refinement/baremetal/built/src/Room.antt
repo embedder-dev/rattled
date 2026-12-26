@@ -1,0 +1,249 @@
+-- `has_room` from one bound on `main`'s spare. No line is active twice, so the lines that a context
+-- may still be preempted by take no more than `main` left for all the lines with a handler, whatever
+-- priorities the program gives them. The build meets the bound when every line with a handler is
+-- below `n` and `spare_main` is 8 more than what those lines take (`Enough`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalHandlers.Awake use core_steps
+from RattleBaremetalInterrupted.Build use
+    Build, Reached, entry_bytes, program, spare_of, takes, vectors
+from RattleDenotation.Operations use Invocation
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInterrupts.Core use
+    Core, CoreStep, CoreSteps, Frame, enters, enters_unhandled, exits, first_core_step, is_active,
+    may_take_in, no_core_steps, pauses, pends, reply_after, runs
+from RattleInterrupts.Nvic use level_of
+from RattleInterrupts.Preemptive use handler_call
+from RattleInterrupts.Proofs.Core use after_step-active
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Machine use running
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Sums over the lines below `n`
+abbrev pub total : (ℕ → ℕ) → ℕ → ℕ
+total _ zero = 0
+total f (suc n) = f n + total f n
+
+pub total-mono : (f g : ℕ → ℕ) (n : ℕ) → ((l : ℕ) → l < n → f l ≤ g l) → total f n ≤ total g n
+total-mono f g zero _ = omega
+total-mono f g (suc n) le =
+    let here : f n ≤ g n = le n omega in
+    let rest : total f n ≤ total g n = total-mono f g n λ l below. le l (omega only below) in
+    omega only (here, rest)
+
+-- `f` is above `g` by at most `d` at `line`, and nowhere else.
+pub total-above : (f g : ℕ → ℕ) (line d n : ℕ)
+    → f line ≤ g line + d
+    → ((l : ℕ) → eqb l line ≡ false → f l ≤ g l)
+    → total f n ≤ total g n + d
+total-above f g line d zero _ _ = omega
+total-above f g line d (suc n) at others =
+    by_test (eqb n line)
+      (λ same.
+        let is : n ≡ line = grind_qf only same in
+        let here : f n ≤ g n + d = subst (λ k. f k ≤ g k + d) (sym is) at in
+        let rest : total f n ≤ total g n =
+          total-mono f g n λ l below. others l (grind_qf only (below, is)) in
+        omega only (here, rest))
+      λ differs.
+        let here : f n ≤ g n = others n differs in
+        let rest : total f n ≤ total g n + d = total-above f g line d n at others in
+        omega only (here, rest)
+
+-- `f` is above `g` by at least `d` at `line`, which is below `n`, and nowhere below it.
+pub total-below : (f g : ℕ → ℕ) (line d n : ℕ)
+    → line < n
+    → g line + d ≤ f line
+    → ((l : ℕ) → eqb l line ≡ false → g l ≤ f l)
+    → total g n + d ≤ total f n
+total-below f g line d zero below _ _ = absurd (omega only below)
+total-below f g line d (suc n) below at others =
+    by_test (eqb n line)
+      (λ same.
+        let is : n ≡ line = grind_qf only same in
+        let here : g n + d ≤ f n = subst (λ k. g k + d ≤ f k) (sym is) at in
+        let rest : total g n ≤ total f n =
+          total-mono g f n λ l under. others l (grind_qf only (under, is)) in
+        omega only (here, rest))
+      λ differs.
+        let under : line < n = grind_qf only (below, differs) in
+        let here : g n ≤ f n = others n differs in
+        let rest : total g n + d ≤ total f n = total-below f g line d n under at others in
+        omega only (here, rest)
+
+pub total-at : (f : ℕ → ℕ) (line n : ℕ) → line < n → f line ≤ total f n
+total-at f line zero below = absurd (omega only below)
+total-at f line (suc n) below =
+    by_test (eqb n line)
+      (λ same.
+        let is : n ≡ line = grind_qf only same in
+        let here : f line ≤ f n = subst (λ k. f line ≤ f k) (sym is) omega in omega only here)
+      λ differs.
+        let under : line < n = grind_qf only (below, differs) in
+        let rest : f line ≤ total f n = total-at f line n under in omega only rest
+
+pub cond-zero : (test : Bool) (x : ℕ) → cond test 0 x ≤ x
+cond-zero true x = omega
+cond-zero false x = omega
+
+mod _ (b : Build) where
+  -- What a line with a handler takes of the stack.
+  abbrev pub claim : (line : ℕ) → ℕ
+  claim line = elim (b.handlers line) [ none ↦ 0 | some handler ↦ entry_bytes + b.need handler ]
+
+  -- What a line not yet active may still take.
+  abbrev pub owed : List Frame → (line : ℕ) → ℕ
+  owed frames line = cond (is_active line frames) 0 (claim line)
+
+  -- The innermost context leaves what the lines not yet active may take, and 8 more.
+  abbrev pub Leaves : (n : ℕ) → List Frame → Type 0
+  Leaves n frames = 8 + total (owed frames) n ≤ spare_of b frames
+
+  -- What the build gives: the lines with a handler are below `n`, and `main` leaves all they take.
+  pub record Enough (n : ℕ) : Type 0 where
+    pub below : (line : ℕ) (handler : FunctionId) → b.handlers line ≡ some handler → line < n
+    pub spare : 8 + total claim n ≤ b.spare_main
+
+  pub owed-own : (frame : Frame) (rest : List Frame) → owed (frame ∷ rest) frame.line ≡ 0
+  owed-own frame rest =
+      let same : eqb frame.line frame.line ≡ true = grind_qf in
+      subst (λ test. cond (test || is_active frame.line rest) 0 (claim frame.line) ≡ 0) (sym same)
+        refl
+
+  pub owed-other : (frame : Frame) (rest : List Frame) (line : ℕ)
+      → eqb frame.line line ≡ false
+      → owed (frame ∷ rest) line ≡ owed rest line
+  owed-other frame rest line differs =
+      subst
+        (λ test.
+          cond (test || is_active line rest) 0 (claim line)
+          ≡ cond (is_active line rest) 0 (claim line))
+        (sym differs) refl
+
+  pub owed-free : (frames : List Frame) (line : ℕ)
+      → is_active line frames ≡ false
+      → owed frames line ≡ claim line
+  owed-free frames line free = subst (λ test. cond test 0 (claim line) ≡ claim line) (sym free) refl
+
+  -- A line with a handler claims what it takes.
+  pub claim-takes : (line : ℕ) (handler : FunctionId)
+      → b.handlers line ≡ some handler
+      → (claim line ≡ entry_bytes + b.need handler) × (takes b line ≡ entry_bytes + b.need handler)
+  claim-takes line handler handled =
+      (subst
+          (λ o.
+            elim o [ none ↦ 0 | some h ↦ entry_bytes + b.need h ] ≡ entry_bytes + b.need handler)
+          (sym handled) refl,
+        subst
+          (λ o.
+            entry_bytes + elim o [ none ↦ 0 | some h ↦ b.need h ] ≡ entry_bytes + b.need handler)
+          (sym handled) refl)
+
+  elim-most : (o : Option FunctionId)
+      → elim o [ none ↦ 0 | some h ↦ entry_bytes + b.need h ]
+        ≤ entry_bytes + elim o [ none ↦ 0 | some h ↦ b.need h ]
+  elim-most none = omega
+  elim-most (some h) = omega
+
+  -- And a line claims no more than it takes.
+  pub claim-most : (line : ℕ) → claim line ≤ takes b line
+  claim-most line = elim-most (b.handlers line)
+
+  -- A frame that starts for a line not yet active, which has a handler below `n`.
+  pub leaves-enter : {n : ℕ} (frames : List Frame) (frame : Frame) (handler : FunctionId)
+      → frame.line < n
+      → b.handlers frame.line ≡ some handler
+      → is_active frame.line frames ≡ false
+      → Leaves n frames
+      → Leaves n (frame ∷ frames)
+  leaves-enter {n} frames frame handler below handled free holds =
+      let is = claim-takes frame.line handler handled in
+      let more : total (owed (frame ∷ frames)) n + claim frame.line ≤ total (owed frames) n =
+        total-below (owed frames) (owed (frame ∷ frames)) frame.line (claim frame.line) n below
+          (omega only (owed-own frame frames, owed-free frames frame.line free))
+          λ l differs.
+            let flipped : eqb frame.line l ≡ false = grind_qf only differs in
+            omega only (owed-other frame frames l flipped) in
+      omega only (holds, more, is.0, is.1)
+
+  -- The innermost frame ends.
+  pub leaves-exit :
+      {n : ℕ} (frame : Frame) (rest : List Frame) → Leaves n (frame ∷ rest) → Leaves n rest
+  leaves-exit {n} frame rest holds =
+      let less : total (owed rest) n ≤ total (owed (frame ∷ rest)) n + takes b frame.line =
+        total-above (owed rest) (owed (frame ∷ rest)) frame.line (takes b frame.line) n
+          (let at_most : owed rest frame.line ≤ claim frame.line =
+              cond-zero (is_active frame.line rest) (claim frame.line) in
+            omega only (owed-own frame rest, at_most, claim-most frame.line))
+          λ l differs.
+            let flipped : eqb frame.line l ≡ false = grind_qf only differs in
+            omega only (owed-other frame rest l flipped) in
+      omega only (holds, less)
+
+  mod _ {n : ℕ} (enough : Enough n) where
+    -- A line whose vector names a handler.
+    called : (line : ℕ) (o : Option FunctionId) {call : Invocation}
+        → b.handlers line ≡ o
+        → elim o [ some handler ↦ some (handler_call handler) | none ↦ none ] ≡ some call
+        → (handler : FunctionId) × (b.handlers line ≡ some handler)
+    called line (some handler) is _ = (handler, is)
+    called line none _ calls = absurd (none-ne-some _ calls)
+
+    pub leaves-step : {a c : Core}
+        → CoreStep (program b) b.chip (vectors b) a c
+        → Leaves n a.active
+        → Leaves n c.active
+    leaves-step (runs core threads world thread after _ _ _ _) holds =
+        subst (Leaves n)
+          (sym (
+            after_step-active b.chip core (length core.active)
+              (reply_after world.trace after (length core.active)) after))
+          holds
+    leaves-step (pends _ _ _ _ _ _) holds = holds
+    leaves-step (enters core threads world line handler _ may handled) holds =
+        let free : is_active line core.active ≡ false = grind_qf only may in
+        let found = called line (b.handlers line) refl handled in
+        leaves-enter core.active
+          (record { line = line; level = level_of b.chip.nvic (device_view world.trace) line })
+          found.0 (enough.below line found.0 found.1) found.1 free holds
+    leaves-step (enters_unhandled _ _ _ _ _ _ _) holds = holds
+    leaves-step (exits core threads world frame rest value _ nested _) holds =
+        leaves-exit frame rest (subst (Leaves n) nested holds)
+    leaves-step (pauses _) holds = holds
+
+    pub leaves-steps : {a c : Core}
+        → CoreSteps (program b) b.chip (vectors b) a c
+        → Leaves n a.active
+        → Leaves n c.active
+    leaves-steps (no_core_steps _) holds = holds
+    leaves-steps (first_core_step step rest) holds = leaves-steps rest (leaves-step step holds)
+
+    pub leaves : (core : Core) → Reached b core → Leaves n core.active
+    leaves core reached =
+        let same : total (owed []) n ≤ total claim n = total-mono (owed []) claim n λ l _. omega in
+        leaves-steps (core_steps reached) (omega only (same, enough.spare))
+
+    -- `Facts.has_room`.
+    pub has_room :
+        (core : Core) (threads : List Thread) (world : World) (line : ℕ) (handler : FunctionId)
+        → Reached b core
+        → core.state ≡ running threads world
+        → may_take_in b.chip world core line ≡ true
+        → b.handlers line ≡ some handler
+        → 8 + entry_bytes + b.need handler ≤ spare_of b core.active
+    has_room core threads world line handler reached _ may handled =
+        let free : is_active line core.active ≡ false = grind_qf only may in
+        let left = leaves core reached in
+        let at : owed core.active line ≤ total (owed core.active) n =
+          total-at (owed core.active) line n (enough.below line handler handled) in
+        let is : owed core.active line ≡ entry_bytes + b.need handler =
+          owed-free core.active line free ∙ (claim-takes line handler handled).0 in
+        omega only (left, at, is)

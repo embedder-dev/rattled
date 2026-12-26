@@ -7,6 +7,7 @@
 //! inner witness's would take exponential time. `depth` is how many impls deep a part may be looked
 //! up.
 
+ghost { from Rattle.layout.specs.Arch use target_of };
 ghost { from Rattle.layout.specs.Errors use Gives, Relates };
 ghost { from Rattle.layout.specs.Handles use Agrees, Meaning, value_of };
 ghost { from Rattle.layout.specs.Internal.Nodes use Grows };
@@ -16,7 +17,6 @@ ghost { use Rattle.layout.specs.Internal.Steps as steps };
 ghost { from Rattle.layout.specs.Internal.Steps use term_value };
 ghost { from Rattle.layout.types use concrete-Node as Node };
 ghost { from Rattle.mir.specs.Items use generics_of };
-ghost { from RattleLanguage.Target use x86_64 };
 ghost { use RattleLanguage.Types };
 ghost { from RattleLanguage.Types use environment_by, part_of };
 ghost { from RattleLemmas.Options use IfSome };
@@ -26,6 +26,7 @@ ghost { from RattleUsable.Conditions use Each };
 ghost { from std.List use map };
 ghost { from std.Option use some };
 
+use crate::arch::Arch;
 use crate::concrete::Concrete;
 use crate::environment::Environment;
 use crate::error::Error;
@@ -57,6 +58,7 @@ pub(crate) struct Wanted {
 /// Adds the values of an item's terms to those of its parameters.
 #[partial]
 pub(crate) fn instantiate<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     known: &mut KnownParts,
@@ -67,20 +69,21 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
     requires known { KnowsAll nodes.old arguments }
     requires parts { KnowsParts nodes.old known.old }
     ensures step {
-        PartsStep S-Lookup.source items.old items.new nodes.old nodes.new known.old known.new λ m.
-          (values : List Types.Concrete)
+        PartsStep S-Lookup.source arch items.old items.new nodes.old nodes.new known.old known.new
+          λ m. (values : List Types.Concrete)
           → Agrees m arguments (map some values)
           → Relates result
               (Agrees m)
-              (environment_by x86_64 (part_of m.program depth) (generics_of generics.now) values)
+              (environment_by (target_of m.arch) (part_of m.program depth) (generics_of generics.now)
+                values)
     }
     ensures parts { KnowsParts nodes.new known.new }
     ensures known { IfOk result (KnowsAll nodes.new) }
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
 {
     let mut terms = Terms::new(generics, arguments, depth)?;
-    while let Some((witness, index)) = terms.advance(nodes, &[]) {
-        let value = part(items, nodes, known, witness, index, depth);
+    while let Some((witness, index)) = terms.advance(arch, nodes, &[]) {
+        let value = part(arch, items, nodes, known, witness, index, depth);
         terms.environment.push(value);
     }
     Ok(terms.environment)
@@ -89,6 +92,7 @@ pub(crate) fn instantiate<'a, S: Lookup<'a>>(
 #[inline]
 #[partial]
 pub(crate) fn evaluate<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     known: &mut KnownParts,
@@ -99,8 +103,8 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
     requires known { KnowsAll nodes.old earlier.now }
     requires parts { KnowsParts nodes.old known.old }
     ensures step {
-        PartsStep S-Lookup.source items.old items.new nodes.old nodes.new known.old known.new λ m.
-          (environment : Types.Environment)
+        PartsStep S-Lookup.source arch items.old items.new nodes.old nodes.new known.old known.new
+          λ m. (environment : Types.Environment)
           → Agrees m earlier.now environment
           → Gives result (value_of m) (term_value m depth environment term.now)
     }
@@ -110,6 +114,7 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
 {
     match term {
         Term::Part(witness, index) => part(
+            arch,
             items,
             nodes,
             known,
@@ -117,12 +122,13 @@ pub(crate) fn evaluate<'a, S: Lookup<'a>>(
             *index,
             depth,
         ),
-        _ => build(nodes, earlier, term),
+        _ => build(arch, nodes, earlier, term),
     }
 }
 
 #[partial]
 pub(crate) fn part<'a, S: Lookup<'a>>(
+    arch: Arch,
     items: &mut S,
     nodes: &mut Interner,
     known: &mut KnownParts,
@@ -133,7 +139,7 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
     requires known { Knows nodes.old witness }
     requires parts { KnowsParts nodes.old known.old }
     ensures step {
-        PartsStep S-Lookup.source items.old items.new nodes.old nodes.new known.old known.new
+        PartsStep S-Lookup.source arch items.old items.new nodes.old nodes.new known.old known.new
           λ m. Gives result (value_of m) (part_of m.program depth (value_of m witness) index)
     }
     ensures parts { KnowsParts nodes.new known.new }
@@ -141,6 +147,7 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
     ensures closed { unknowns_in nodes.new ≡ unknowns_in nodes.old }
 {
     let mut search = Search {
+        arch,
         items,
         nodes,
         known,
@@ -156,6 +163,7 @@ pub(crate) fn part<'a, S: Lookup<'a>>(
 
 /// Looks up a part, and first the parts that its value needs.
 struct Search<'s, 'a, S> {
+    arch: Arch,
     items: &'s mut S,
     nodes: &'s mut Interner,
     known: &'s mut KnownParts,
@@ -179,7 +187,7 @@ impl<'s, 'a, S: Lookup<'a>> Machine<Wanted> for Search<'s, 'a, S> {
 
     ghost contract = {
         borrowed {Names = _ × _ × _}
-          (λ it. record { items = it.items.old; nodes = it.nodes.old; known = it.known.old })
+          (λ it. record { arch = it.arch; items = it.items.old; nodes = it.nodes.old; known = it.known.old })
           (λ it. (it.items.new, it.nodes.new, it.known.new))
           (lifted (searching S-Lookup.source))
     };
@@ -193,7 +201,7 @@ impl<'s, 'a, S: Lookup<'a>> Machine<Wanted> for Search<'s, 'a, S> {
             return Step::Done(value);
         }
         match Open::new(self.items, self.nodes, task) {
-            Ok(waiting) => waiting.go_on(self.nodes, self.known),
+            Ok(waiting) => waiting.go_on(self.arch, self.nodes, self.known),
             Err(error) => Step::Done(remember(self.known, task, Err(error))),
         }
     }
@@ -205,7 +213,7 @@ impl<'s, 'a, S: Lookup<'a>> Machine<Wanted> for Search<'s, 'a, S> {
         value: Result<Concrete, Error>,
     ) -> Step<Wanted, Open<'a>, Result<Concrete, Error>> {
         frame.terms.environment.push(value);
-        frame.go_on(self.nodes, self.known)
+        frame.go_on(self.arch, self.nodes, self.known)
     }
 }
 
@@ -259,14 +267,15 @@ impl<'a> Open<'a> {
     #[partial]
     fn go_on(
         mut self,
+        arch: Arch,
         nodes: &mut Interner,
         known: &mut KnownParts,
     ) -> Step<Wanted, Self, Result<Concrete, Error>>
         requires known { KnowsAll nodes.old self.terms.environment }
         requires parts { KnowsParts nodes.old known.old }
-        ensures { GoesOn nodes.old nodes.new known.old known.new self result }
+        ensures { GoesOn arch nodes.old nodes.new known.old known.new self result }
     {
-        let Some((witness, index)) = self.terms.advance(nodes, &self.skipped) else {
+        let Some((witness, index)) = self.terms.advance(arch, nodes, &self.skipped) else {
             let value = self.terms.environment.lookup(self.term);
             return Step::Done(remember(known, self.wanted, value));
         };
@@ -297,7 +306,8 @@ impl<'b> Terms<'b> {
             → Agrees m arguments (map some values)
             → Relates result
                 (LeadTo m)
-                (environment_by x86_64 (part_of m.program depth) (generics_of generics.now) values)
+                (environment_by (target_of m.arch) (part_of m.program depth) (generics_of generics.now)
+                  values)
         }
         ensures fields { IfOk result λ it. (it.environment ≡ arguments) × (it.depth ≡ depth) }
     {
@@ -314,10 +324,16 @@ impl<'b> Terms<'b> {
     /// Evaluates terms up to the next part, whose value the caller adds. Gives its witness and index.
     #[inline(always)]
     #[partial]
-    fn advance(&mut self, nodes: &mut Interner, skipped: &[bool]) -> Option<(Concrete, u32)>
+    fn advance(
+        &mut self,
+        arch: Arch,
+        nodes: &mut Interner,
+        skipped: &[bool],
+    ) -> Option<(Concrete, u32)>
         requires { KnowsAll nodes.old self.old.environment }
         ensures step {
-            Grows nodes.old nodes.new λ m. (values : Types.Environment)
+            Grows nodes.old nodes.new λ m. m.arch ≡ arch
+              → (values : Types.Environment)
               → LeadTo m self.old values
               → StopAt m self.new result values
         }
@@ -332,7 +348,7 @@ impl<'b> Terms<'b> {
                 continue;
             }
             let Term::Part(witness, index) = term else {
-                let value = build(nodes, &self.environment, &term);
+                let value = build(arch, nodes, &self.environment, &term);
                 self.environment.push(value);
                 continue;
             };

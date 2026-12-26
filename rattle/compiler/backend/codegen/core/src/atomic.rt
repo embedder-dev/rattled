@@ -1,0 +1,98 @@
+//! Atomic loads and stores: the core's `Atomic.antt`. The pointer goes to `r3`, and one plain load
+//! or store through it does the access.
+
+ghost { from Rattle.cm_backend.specs.Emits use Emits, Uncounted };
+ghost { from Rattle.mir.specs.Meaning use operand_of, ty_of };
+ghost { from RattleCoreRefinement.Atomic use AtomicLoad, AtomicStore };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from std.List use map };
+ghost { from std.List use [], ◌∷◌ };
+
+use crate::codegen::Codegen;
+use crate::frame::Repr;
+use crate::listing::Register;
+use crate::refusal::Refusal;
+use crate::value::Address;
+use mir::{List, Local, Operand, Ty};
+
+impl<'a> Codegen<'a> {
+    pub fn atomic_load<level l>(
+        &mut self,
+        local: Local,
+        ty: Ty,
+        sources: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AtomicLoad {p = p} plan local (ty_of ty) (map operand_of sources)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let pointer = one(sources)?;
+        let kind = self.scalar(ty)?;
+        let (_, repr) = self.home(local)?;
+        if repr != Repr::Scalar(kind) {
+            return Err(Refusal::IllTyped);
+        }
+        self.load_scalar(Register::R3, pointer)?;
+        self.read(local, Address { base: Register::R3, offset: 0 })
+    }
+
+    pub fn atomic_store<level l>(
+        &mut self,
+        local: Local,
+        ty: Ty,
+        sources: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. AtomicStore {p = p} plan local (ty_of ty) (map operand_of sources)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let (pointer, value) = two(sources)?;
+        let kind = self.scalar(ty)?;
+        if self.operand_repr(value)? != Repr::Scalar(kind) {
+            return Err(Refusal::IllTyped);
+        }
+        let (_, repr) = self.home(local)?;
+        if repr != Repr::Unit {
+            return Err(Refusal::IllTyped);
+        }
+        self.load_scalar(Register::R3, pointer)?;
+        self.write(Address { base: Register::R3, offset: 0 }, value)
+    }
+}
+
+/// The list's only item.
+fn one(list: List<'_, Operand>) -> Result<Operand, Refusal>
+    ensures { IfOk result λ it. list ≡ [ it ] }
+{
+    let mut list = list;
+    let Some(first) = list.next() else {
+        return Err(Refusal::IllTyped);
+    };
+    if list.len() != 0 {
+        return Err(Refusal::IllTyped);
+    }
+    Ok(first)
+}
+
+/// The list's only two items.
+fn two(list: List<'_, Operand>) -> Result<(Operand, Operand), Refusal>
+    ensures { IfOk result λ it. list ≡ [ it.0, it.1 ] }
+{
+    let mut list = list;
+    let Some(first) = list.next() else {
+        return Err(Refusal::IllTyped);
+    };
+    Ok((first, one(list)?))
+}

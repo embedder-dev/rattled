@@ -1,0 +1,147 @@
+-- A machine: one core running trees of requests, and a platform that answers them. Twin of
+-- lean/Chip/Machine/Machine.lean.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Chip.Base.Lts.{Lts}
+use Chip.Base.Word.{Addr, Size, Word}
+use Chip.Config.Profile.{Policy-admits, Profile, allows}
+use Chip.Machine.Device.{Platform, Total, Yields}
+use Chip.Machine.Request.{Barrier, CoreReq, CoreTree}
+use Chip.Machine.Tree.{Extends, Unmodelled, ask, ret, stuck}
+
+-- A core with registers `R`: from the registers and the levels of the interrupt lines, the tree of
+-- one instruction, or of entering an exception.
+pub record Core (C R : Type 0) : Type 0 where
+  pub cycle : R → (ℕ → Bool) → CoreTree C R
+
+-- `small` runs as `large` does wherever it is not stuck.
+abbrev pub Core-Extends : {C R : Type 0} (small large : Core C R) → Type 0
+Core-Extends {R = R} small large = (r : R) (irq : ℕ → Bool) → Extends (small.cycle r irq) (large.cycle r irq)
+
+-- What is fixed when a machine starts.
+pub record Config (C E P R S : Type 0) : Type 0 where
+  pub core : Core C R
+  pub platform : Platform C E P S
+  pub profile : Profile C
+  -- The choice that lets a store to device memory land after later instructions.
+  pub lateWrite : C
+
+-- An entry of the queue of writes that have not landed.
+pub data Pending : Type 0 where
+  write : (a : Addr) (z : Size) (v : Word) → Pending
+  -- A DMB: what comes after waits for what came before.
+  fence : Pending
+
+-- Whether an access to `a` may go ahead of the queue.
+unfoldable pub Pending-clear : (block : Addr → ℕ) (q : List Pending) (a : Addr) → Bool
+Pending-clear block [] a = true
+Pending-clear block (fence ∷ _) a = false
+Pending-clear block (write b _ _ ∷ rest) a = not (eqb (block b) (block a)) && Pending-clear block rest a
+
+unfoldable pub isEmpty : {A : Type 0} → List A → Bool
+isEmpty [] = true
+isEmpty (_ ∷ _) = false
+
+pub record State (C R S : Type 0) : Type 0 where
+  pub regs : R
+  -- The rest of the instruction that the core is running, if any.
+  pub run : Option (CoreTree C R)
+  pub dev : S
+  -- Writes that have not landed yet, oldest first.
+  pub queue : List Pending
+
+-- What a step shows: an event that came in, and the events that went out.
+pub record Label (E P : Type 0) : Type 0 where
+  pub input : Option P
+  pub out : List E
+
+abbrev pub silent : {E P : Type 0} → Label E P
+silent = record { input = none; out = [] }
+
+abbrev pub shows : {E P : Type 0} → List E → Label E P
+shows es = record { input = none; out = es }
+
+-- After a DMB: a fence joins a queue that is not empty.
+abbrev pub fenced : List Pending → List Pending
+fenced [] = []
+fenced (x ∷ q) = (x ∷ q) ++ [ fence ]
+
+-- Every step rule.
+pub data Step {C E P R S : Type 0} (cfg : Config C E P R S) : State C R S → Label E P → State C R S
+    → Type 0 where
+  start : {s : State C R S} (idle : s.run ≡ none)
+      → Step cfg s silent (record s { run = some (cfg.core.cycle s.regs (cfg.platform.irq s.dev)) })
+  commit : {s : State C R S} {r : R} (done : s.run ≡ some (ret r))
+      → Step cfg s silent (record s { regs = r; run = none })
+  any : {s : State C R S} {bound n : ℕ} {k : ℕ → CoreTree C R}
+      (asks : s.run ≡ some (ask (CoreReq.any bound) k)) (le : n ≤ bound)
+      → Step cfg s silent (record s { run = some (k n) })
+  choice : {s : State C R S} {c : C} {b : Bool} {k : Bool → CoreTree C R}
+      (asks : s.run ≡ some (ask (CoreReq.choice c) k)) (ok : Policy-admits (cfg.profile c) b ≡ true)
+      → Step cfg s silent (record s { run = some (k b) })
+  load : {s : State C R S} {a : Addr} {z : Size} {k : Word → CoreTree C R} {es : List E} {v : Word}
+      {d : S} (asks : s.run ≡ some (ask (CoreReq.load a z) k))
+      (clear : Pending-clear cfg.platform.block s.queue a ≡ true)
+      (answer : Yields cfg.profile (cfg.platform.load s.dev a z) es (v, d))
+      → Step cfg s (shows es) (record s { run = some (k v); dev = d })
+  store : {s : State C R S} {a : Addr} {z : Size} {v : Word} {k : Unit → CoreTree C R}
+      {es : List E} {d : S} (asks : s.run ≡ some (ask (CoreReq.store a z v) k))
+      (clear : Pending-clear cfg.platform.block s.queue a ≡ true)
+      (answer : Yields cfg.profile (cfg.platform.store s.dev a z v) es d)
+      → Step cfg s (shows es) (record s { run = some (k tt); dev = d })
+  -- A store to device memory joins the queue and lands later.
+  storeLate : {s : State C R S} {a : Addr} {z : Size} {v : Word} {k : Unit → CoreTree C R}
+      (asks : s.run ≡ some (ask (CoreReq.store a z v) k)) (device : cfg.platform.device a ≡ true)
+      (late : allows cfg.profile cfg.lateWrite ≡ true)
+      → Step cfg s silent (record s { run = some (k tt); queue = s.queue ++ [ write a z v ] })
+  dmb : {s : State C R S} {k : Unit → CoreTree C R}
+      (asks : s.run ≡ some (ask (CoreReq.barrier Barrier.memory) k))
+      → Step cfg s silent (record s { run = some (k tt); queue = fenced s.queue })
+  dsb : {s : State C R S} {k : Unit → CoreTree C R}
+      (asks : s.run ≡ some (ask (CoreReq.barrier Barrier.sync) k)) (empty : s.queue ≡ [])
+      → Step cfg s silent (record s { run = some (k tt) })
+  -- The oldest write lands.
+  land : {s : State C R S} {a : Addr} {z : Size} {v : Word} {rest : List Pending} {es : List E}
+      {d : S} (oldest : s.queue ≡ write a z v ∷ rest)
+      (answer : Yields cfg.profile (cfg.platform.store s.dev a z v) es d)
+      → Step cfg s (shows es) (record s { dev = d; queue = rest })
+  unfence : {s : State C R S} {rest : List Pending} (oldest : s.queue ≡ fence ∷ rest)
+      → Step cfg s silent (record s { queue = rest })
+  platform : {s : State C R S} {es : List E} {d : S}
+      (step : Yields cfg.profile (cfg.platform.step s.dev) es d)
+      → Step cfg s (shows es) (record s { dev = d })
+  input : {s : State C R S} {x : P} {es : List E} {d : S}
+      (step : Yields cfg.profile (cfg.platform.input s.dev x) es d)
+      → Step cfg s (record { input = some x; out = es }) (record s { dev = d })
+
+abbrev pub machine : {C E P R S : Type 0} (cfg : Config C E P R S) → Lts (Label E P) (State C R S)
+machine cfg = Step cfg
+
+-- Nothing at `s` is stuck.
+pub record Live {C E P R S : Type 0} (cfg : Config C E P R S) (s : State C R S) : Type 0 where
+  pub run : (w : Unmodelled) → s.run ≢ some (stuck w)
+  pub load : (a : Addr) (z : Size) (k : Word → CoreTree C R)
+      → s.run ≡ some (ask (CoreReq.load a z) k) → Total cfg.profile (cfg.platform.load s.dev a z)
+  pub store : (a : Addr) (z : Size) (v : Word) (k : Unit → CoreTree C R)
+      → s.run ≡ some (ask (CoreReq.store a z v) k)
+      → Total cfg.profile (cfg.platform.store s.dev a z v)
+  pub land : (a : Addr) (z : Size) (v : Word) (rest : List Pending) → s.queue ≡ write a z v ∷ rest
+      → Total cfg.profile (cfg.platform.store s.dev a z v)
+  pub platform : Total cfg.profile (cfg.platform.step s.dev)
+  pub input : (x : P) → Total cfg.profile (cfg.platform.input s.dev x)
+
+-- Equal but for the rest of the instruction, where `small` may be stuck sooner.
+pub data RunExtends {C R : Type 0} : Option (CoreTree C R) → Option (CoreTree C R) → Type 0 where
+  idle : RunExtends none none
+  running : {t t' : CoreTree C R} → Extends t t' → RunExtends (some t) (some t')
+
+pub record State-Extends {C R S : Type 0} (small large : State C R S) : Type 0 where
+  pub regs : small.regs ≡ large.regs
+  pub dev : small.dev ≡ large.dev
+  pub queue : small.queue ≡ large.queue
+  pub run : RunExtends small.run large.run

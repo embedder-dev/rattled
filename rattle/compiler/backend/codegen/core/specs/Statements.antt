@@ -1,0 +1,90 @@
+-- What the generator's statements and bodies emit.
+
+from Prim.Native.Nat use max, ℕ, ◌≤◌
+from Rattle.cm_backend.specs.Emits use Agrees, Codegen, Piece
+from Rattle.cm_backend.specs.Labels use IsMade
+from Rattle.cm_backend.specs.Listing use Draft
+from Rattle.cm_backend.types use
+    listing-Callee as Callee, listing-Label as Label, statement-Nesting as Generic-Nesting
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Fragments use Fragment, Placement
+from RattleCoreRefinement.Frame use Plan
+from RattleCoreRefinement.Call use BodyListed, CallsListed, body_room, statement_room
+from RattleCoreRefinement.Statement use BodyCode, Nesting, StatementCode
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Quantifiers use All
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub RunNesting : Type 0
+RunNesting = Generic-Nesting
+
+abbrev pub nesting_of : RunNesting → Nesting
+nesting_of nesting = record {
+  depth = nesting.depth;
+  targets = map (λ (label : Label). label.index) nesting.targets;
+}
+
+-- Every label that an exit can name has been made.
+abbrev pub CanJump : Draft → RunNesting → Type 0
+CanJump draft nesting = All (λ (label : Label). IsMade draft label.index) nesting.targets
+
+abbrev pub StatementPiece : RunNesting → Mir.Statement → Piece
+StatementPiece nesting statement p plan = StatementCode {p = p} plan (nesting_of nesting) statement
+
+abbrev pub BodyPiece : RunNesting → Mir.Body → Piece
+BodyPiece nesting body p plan = BodyCode {p = p} plan (nesting_of nesting) body
+
+-- The code so far, followed by the rest's code, is the whole body's.
+abbrev pub Leads : RunNesting → (whole rest : Mir.Body) → Piece
+Leads nesting whole rest p plan at from middle =
+    (to : ℕ) → BodyPiece nesting rest p plan at middle to → BodyPiece nesting whole p plan at from to
+
+-- The callee is among these. `Pointers` says that every function that a pointer may hold is.
+abbrev pub IsListed : (lists : ℕ → Bool) (Pointers : Type 0) → Callee → Type 0
+IsListed lists _ (Callee.Function id) = lists id ≡ true
+IsListed _ Pointers Callee.Pointer = Pointers
+
+-- Every function that the code calls is among these.
+abbrev pub Lists : (lists : ℕ → Bool) (Pointers : Type 0) → List Callee → Type 0
+Lists _ _ [] = Unit
+Lists lists Pointers (first ∷ rest) = IsListed lists Pointers first × Lists lists Pointers rest
+
+-- What the code's calls take below the frame, and which functions they name.
+pub record Counts (old new : Codegen) (taken : (p : Plugin) → Plan → ℕ)
+    (Listed : (p : Plugin) → Plan → (ℕ → Bool) → (Pointers : Type 0) → ℕ → Type 0) : Type 1 where
+  pub room : (plan : Plan) → Agrees plan old → (p : Plugin) → p.word ≡ plan.word
+      → new.room ≡ max old.room (taken p plan)
+  pub more : (later : List Callee) × (new.calls ≡ old.calls ++ later)
+  pub listed : (lists : ℕ → Bool) (Pointers : Type 0) → Lists lists Pointers new.calls
+      → (plan : Plan) → Agrees plan old → (p : Plugin) → p.word ≡ plan.word
+      → (bound : ℕ) → taken p plan ≤ bound → Listed p plan lists Pointers bound
+
+-- An rvalue that calls nothing, so its assignment takes no room below the frame.
+abbrev pub is_call_free : Mir.Rvalue → Bool
+is_call_free (Mir.intrinsic (Mir.system_call _) _) = false
+is_call_free _ = true
+
+abbrev pub CountsStatement : (old new : Codegen) → Mir.Statement → Type 1
+CountsStatement old new statement =
+    Counts old new (λ p plan. statement_room {p = p} plan statement)
+      (λ p plan lists Pointers bound. CallsListed {p = p} plan lists Pointers bound statement)
+
+abbrev pub CountsBody : (old new : Codegen) → Mir.Body → Type 1
+CountsBody old new body =
+    Counts old new (λ p plan. body_room {p = p} plan body)
+      (λ p plan lists Pointers bound. BodyListed {p = p} plan lists Pointers bound body)
+
+-- The code so far, followed by the rest's, counts as the whole body.
+pub record CountsLead (old new : Codegen) (whole rest : Mir.Body) : Type 1 where
+  pub room : (plan : Plan) → Agrees plan old → (p : Plugin) → p.word ≡ plan.word
+      → max new.room (body_room {p = p} plan rest) ≡ max old.room (body_room {p = p} plan whole)
+  pub more : (later : List Callee) × (new.calls ≡ old.calls ++ later)
+  pub shrinks : (plan : Plan) → Agrees plan old → (p : Plugin) → p.word ≡ plan.word
+      → body_room {p = p} plan rest ≤ body_room {p = p} plan whole
+  pub listed : (lists : ℕ → Bool) (Pointers : Type 0) → Lists lists Pointers new.calls
+      → (plan : Plan) → Agrees plan old → (p : Plugin) → p.word ≡ plan.word
+      → (bound : ℕ) → body_room {p = p} plan whole ≤ bound
+      → BodyListed {p = p} plan lists Pointers bound rest
+      → BodyListed {p = p} plan lists Pointers bound whole

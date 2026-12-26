@@ -1,0 +1,356 @@
+-- A whole interrupt on the chip: entry, veneer, handler and return, with other interrupts nested in
+-- it. When it is over, the preempted code has its registers and `sp` back, and memory differs only
+-- in the stack below `sp` and where the handlers wrote (`Resumed`, `gives-back`).
+--
+-- `Interrupted` is what holds of the chip at each of the veneer's instructions. The lemmas about it
+-- take one step each, for an invariant of a whole run: `begins`, `goes-on`, `resumes` after a nested
+-- interrupt, `handled` once the handler has returned, and `ends`.
+
+use ChipBridge.H5.{h5}
+use ChipThumb.Chip.{Step}
+use ChipThumb.Exceptions.{Entry, XState, XStep, frame_base, ipsr_of, is_thread, vector_address}
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalException.Frame use base-below, entry-keeps, entry-small
+from RattleBaremetalException.Handler use comes-back, starts
+from RattleBaremetalException.Steps use core-does, does, goes, raised, taken
+from RattleBaremetalException.Veneer use
+    Fits, HasVeneer, Moves, Place, Stage, after, called, entered, gives_back, is_inside,
+    preempted_there, raised_sp, returned, sp-near, stage-kept, veneer-moves, veneer-returns,
+    waits_there
+from RattleCoreRefinement.Convention use HasReturned
+from RattleFunction.Processor use Cpu, Encoding, Routine, Setting
+from RattleInterrupts.Core use Frame
+from RattleLanguage.Value use Value
+use RattleThumb.Inst as T
+from RattleThumbMachine.Execute use read
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, value
+from Stm32h5Lean.Stm32h5.Config use Revision
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The code that ran at `s` goes on at `t`. `low` is where the stack starts, and `wrote` holds of
+-- the addresses that handlers may write outside of it.
+pub record Resumed {rev : Revision} (low : ℕ) (wrote : ℕ → Bool) (s t : XState rev) : Type 0 where
+  pub alike : Alike t.core.cpu.registers s.core.cpu.registers
+  pub same_active : t.exc.active ≡ s.exc.active
+  pub bytes : (a : ℕ)
+      → (a < low) ⊎ (value s.core.cpu.registers T.sp ≤ a)
+      → wrote a ≡ false
+      → t.core.cpu.bytes a ≡ s.core.cpu.bytes a
+  pub small : ((a : ℕ) → s.core.cpu.bytes a < 256) → (a : ℕ) → t.core.cpu.bytes a < 256
+
+-- The interrupt's frame and the veneer's words are in the stack, the veneer's code isn't, and no
+-- handler writes to them.
+pub record IsApart (before : Registers) (at low : ℕ) (wrote : ℕ → Bool) : Type 0 where
+  pub in_stack : low + 24 ≤ frame_base before
+  pub code_apart : (at + 32 ≤ low) ⊎ (frame_base before + 32 ≤ at)
+  pub frame : (a : ℕ) → frame_base before ≤ a + 24 → a < frame_base before + 32 → wrote a ≡ false
+  pub code : (a : ℕ) → at ≤ a → a < at + 32 → wrote a ≡ false
+
+abbrev length : List Frame → ℕ
+length [] = 0
+length (_ ∷ xs) = suc (length xs)
+
+mod _ {rev : Revision} (s : XState rev) (at offset handler low : ℕ) (wrote : ℕ → Bool)
+    (fits : Fits s.core.cpu.registers at offset handler)
+    (apart : IsApart s.core.cpu.registers at low wrote) where
+  abbrev before : Registers
+  before = s.core.cpu.registers
+
+  abbrev base : ℕ
+  base = frame_base before
+
+  abbrev ipsr : ℕ
+  ipsr = ipsr_of s.exc.active
+
+  abbrev to_thread : Bool
+  to_thread = is_thread s.exc.active
+
+  abbrev At : Place → Cpu Registers → Type 0
+  At = Stage before ipsr to_thread at offset handler
+
+  -- The interrupt that preempted `s` is at `place`.
+  pub record Interrupted (place : Place) (now : XState rev) : Type 0 where
+    pub stage : At place now.core.cpu
+    pub innermost : Frame
+    pub is_active : now.exc.active ≡ innermost ∷ s.exc.active
+    pub same_mask : now.core.cpu.registers.primask ≡ before.primask
+    pub bytes : (a : ℕ)
+        → (a < low) ⊎ (base + 32 ≤ a)
+        → wrote a ≡ false
+        → now.core.cpu.bytes a ≡ s.core.cpu.bytes a
+    pub small : ((a : ℕ) → s.core.cpu.bytes a < 256) → (a : ℕ) → now.core.cpu.bytes a < 256
+
+  facts : (24 ≤ base) × (base + 32 ≤ value before T.sp)
+  facts = let b = base-below before (omega fits.room) in (omega (b, fits.room), b.1)
+
+  -- ## One step at a time
+
+  pub begins : (line : ℕ) (t : XState rev)
+      → Entry rev s line t
+      → HasVeneer s.core.cpu.bytes at offset
+      → read s.core.cpu.bytes (vector_address line) 4 ≡ at + 1
+      → Interrupted entered t
+  begins line t en code vector = record {
+    stage = starts s t line at offset handler en fits code vector;
+    innermost = _;
+    is_active = ap (λ e. e.active) en.exc;
+    same_mask = en.primask;
+    bytes = λ a out _.
+        entry-keeps en (omega fits.room) a
+          (elim out [ inl l ↦ inl (omega (l, apart.in_stack)) | inr h ↦ inr h ]);
+    small = entry-small en;
+  }
+
+  -- One step at an instruction of the veneer.
+  pub data GoesOn (place : Place) (now t : XState rev) : Type 0 where
+    next : Interrupted (after place) t → t.exc ≡ now.exc → GoesOn place now t
+    waits : (line : ℕ)
+        → (h5 rev).raises now.core.dev line ≡ true
+        → t.core ≡ now.core
+        → Interrupted place t
+        → GoesOn place now t
+    preempted : (line : ℕ) → Entry rev now line t → GoesOn place now t
+
+  waiting : (place : Place) (now t : XState rev)
+      → t.core ≡ now.core
+      → t.exc.active ≡ now.exc.active
+      → Interrupted place now
+      → Interrupted place t
+  waiting place now t core active it = record {
+    stage = subst (λ c. At place c.cpu) (sym core) it.stage;
+    innermost = it.innermost;
+    is_active = active ∙ it.is_active;
+    same_mask = ap (λ c. c.cpu.registers.primask) core ∙ it.same_mask;
+    bytes = λ a out no. ap (λ c. c.cpu.bytes a) core ∙ it.bytes a out no;
+    small = λ h a. subst (λ c. c.cpu.bytes a < 256) (sym core) (it.small h a);
+  }
+
+  moved :
+      (place : Place) (now t : XState rev)
+      (m : Moves before ipsr to_thread at offset handler fits (after place) now.core.cpu)
+      → t.core.cpu ≡ after_effect m.effect
+      → t.exc.active ≡ now.exc.active
+      → Interrupted place now
+      → Interrupted (after place) t
+  moved place now t m is active it = record {
+    stage = subst (At (after place)) (sym is) m.then;
+    innermost = it.innermost;
+    is_active = active ∙ it.is_active;
+    same_mask = ap (λ c. c.registers.primask) is ∙ m.same_primask ∙ it.same_mask;
+    bytes = λ a out no.
+        ap (λ c. c.bytes a) is
+        ∙ m.keeps a (elim out [ inl l ↦ inl (omega (l, apart.in_stack)) | inr h ↦ inr (omega h) ])
+        ∙ it.bytes a out no;
+    small = λ h a. subst (λ c. c.bytes a < 256) (sym is) (m.small (it.small h) a);
+  }
+
+  pub goes-on : (place : Place)
+      → is_inside place ≡ true
+      → (now t : XState rev) (accesses : List DeviceEvent) → Interrupted place now
+      → XStep rev now accesses t
+      → (accesses ≡ []) × GoesOn place now t
+  goes-on place inside now t accesses it st =
+      let m =
+        veneer-moves before ipsr to_thread at offset handler fits place inside now.core.cpu
+          it.stage in
+      let g = goes now (m.inst, 4) m.effect m.decodes m.ran m.reads m.writes accesses t st in
+      (g.0,
+        elim (g.1) [
+          | does is exc ↦ next (moved place now t m is (ap (λ e. e.active) exc) it) exc
+          | raised line raises core exc ↦
+              waits line raises core (waiting place now t core (ap (λ e. e.active) exc) it)
+          | taken line en ↦ preempted line en
+        ])
+
+  -- Another interrupt came and went.
+  pub resumes : (place : Place) (now t : XState rev)
+      → Interrupted place now
+      → Resumed low wrote now t
+      → Interrupted place t
+  resumes place now t it back =
+      let near = sp-near before ipsr to_thread at offset handler fits place now.core.cpu it.stage in
+      record {
+        stage =
+            stage-kept before ipsr to_thread at offset handler fits place now.core.cpu t.core.cpu
+              (record {
+                alike = back.alike;
+                same = λ a lo hi. back.bytes a (inr lo) (apart.frame a (omega (near, lo)) hi);
+                same_code = λ a lo hi.
+                    back.bytes a
+                      (elim apart.code_apart [
+                        | inl under ↦ inl (omega (under, hi))
+                        | inr over ↦ inr (omega (over, lo, near))
+                      ])
+                      (apart.code a lo hi);
+              })
+              it.stage;
+        innermost = it.innermost;
+        is_active = back.same_active ∙ it.is_active;
+        same_mask = back.alike.same_primask ∙ it.same_mask;
+        bytes = λ a out no.
+            back.bytes a (elim out [ inl l ↦ inl l | inr h ↦ inr (omega (h, near)) ]) no
+            ∙ it.bytes a out no;
+        small = λ h. back.small (it.small h);
+      }
+
+  -- The handler, from its first instruction at `c` to its return at `now`: as the core's
+  -- convention says, with interrupts masked as it found them, and with nothing written but its own
+  -- stack and what `wrote` allows.
+  pub record Handles (setting : Setting) (Stands : Encoding) (routine : Routine) (result : Value)
+      (c now : XState rev) : Type 0 where
+    pub has_returned : HasReturned thumb setting c.core.cpu Stands routine [] result now.core.cpu
+    pub same_active : now.exc.active ≡ c.exc.active
+    pub same_mask : now.core.cpu.registers.primask ≡ c.core.cpu.registers.primask
+    pub bytes : (a : ℕ)
+        → (a < low) ⊎ (base ≤ a + 16)
+        → wrote a ≡ false
+        → now.core.cpu.bytes a ≡ c.core.cpu.bytes a
+    pub small : ((a : ℕ) → c.core.cpu.bytes a < 256) → (a : ℕ) → now.core.cpu.bytes a < 256
+
+  pub handled :
+      (setting : Setting) (Stands : Encoding) (routine : Routine) (result : Value)
+      (c now : XState rev)
+      → Interrupted called c
+      → Handles setting Stands routine result c now
+      → Interrupted returned now
+  handled setting Stands routine result c now it h = record {
+    stage =
+        comes-back before ipsr to_thread at offset handler fits setting Stands routine result
+          c.core.cpu now.core.cpu now.core.cpu.bytes it.stage h.has_returned
+          (λ a lo hi. h.bytes a (inr lo) (apart.frame a (omega lo) hi))
+          λ a lo hi.
+            h.bytes a
+              (elim apart.code_apart [
+                | inl under ↦ inl (omega (under, hi))
+                | inr over ↦ inr (omega (over, lo))
+              ])
+              (apart.code a lo hi);
+    innermost = it.innermost;
+    is_active = h.same_active ∙ it.is_active;
+    same_mask = h.same_mask ∙ it.same_mask;
+    bytes = λ a out no.
+        h.bytes a (elim out [ inl l ↦ inl l | inr hi ↦ inr (omega hi) ]) no ∙ it.bytes a out no;
+    small = λ e. h.small (it.small e);
+  }
+
+  -- One step at the veneer's last instruction.
+  pub data EndsAs (now t : XState rev) : Type 0 where
+    over :
+        Resumed low wrote s t
+        → t.core.cpu.bytes ≡ now.core.cpu.bytes
+        → t.exc ≡ record now.exc { active = s.exc.active }
+        → EndsAs now t
+    waits_still : (line : ℕ) → t.core ≡ now.core → Interrupted raised_sp t → EndsAs now t
+    preempted_still : (line : ℕ) → Entry rev now line t → EndsAs now t
+
+  pub ends : (now t : XState rev) (accesses : List DeviceEvent)
+      → before.pc < 4294967296
+      → Interrupted raised_sp now
+      → XStep rev now accesses t
+      → (accesses ≡ []) × EndsAs now t
+  ends now t accesses pc_small it st =
+      let e =
+        veneer-returns before ipsr to_thread at offset handler fits now t accesses it.innermost
+          s.exc.active it.stage it.is_active refl refl it.same_mask pc_small st in
+      (e.0,
+        elim (e.1) [
+          | gives_back alike same exc ↦
+              over
+                (record {
+                  alike = alike;
+                  same_active = ap (λ x. x.active) exc;
+                  bytes = λ a out no.
+                      ap (λ f. f a) same
+                      ∙ it.bytes a (elim out [ inl l ↦ inl l | inr h ↦ inr (omega (h, facts)) ]) no;
+                  small = λ h a. subst (λ f. f a < 256) (sym same) (it.small h a);
+                })
+                same exc
+          | waits_there line _ core exc ↦
+              waits_still line core (waiting raised_sp now t core (ap (λ x. x.active) exc) it)
+          | preempted_there line en ↦ preempted_still line en
+        ])
+
+  -- ## All of it
+
+  -- The chip goes through the veneer from one place to another: by the veneer's instructions, by
+  -- steps that leave the core alone, as a line that pends does, and by whole interrupts nested in
+  -- this one.
+  pub data Through : Place → XState rev → Place → XState rev → Type 0 where
+    arrives : {place : Place} {now : XState rev} → Through place now place now
+    runs_one : {place to : Place} {now t later : XState rev} {accesses : List DeviceEvent}
+        → is_inside place ≡ true
+        → Step rev now.core accesses t.core
+        → t.exc.active ≡ now.exc.active
+        → Through (after place) t to later
+        → Through place now to later
+    stays : {place to : Place} {now t later : XState rev}
+        → t.core ≡ now.core
+        → t.exc.active ≡ now.exc.active
+        → Through place t to later
+        → Through place now to later
+    nests : {place to : Place} {now t later : XState rev}
+        → Resumed low wrote now t
+        → Through place t to later
+        → Through place now to later
+
+  pub passes-through : {place to : Place} {now later : XState rev}
+      → Through place now to later
+      → Interrupted place now
+      → Interrupted to later
+  passes-through arrives it = it
+  passes-through {place} {to} {now} {later}
+        (runs_one {t = t} {accesses = accesses} inside st active more) it =
+      let m =
+        veneer-moves before ipsr to_thread at offset handler fits place inside now.core.cpu
+          it.stage in
+      let r =
+        core-does now.core.cpu st.settled (m.inst, 4) m.effect m.decodes m.ran m.reads m.writes
+          accesses t.core st.core in
+      passes-through more (moved place now t m r.1 active it)
+  passes-through {place} {to} {now} {later} (stays {t = t} core active more) it =
+      passes-through more (waiting place now t core active it)
+  passes-through {place} {to} {now} {later} (nests {t = t} back more) it =
+      passes-through more (resumes place now t it back)
+
+  -- An interrupt that preempted the code at `s`, from its entry to its return at `t`. The last step
+  -- is the one after which the contexts are those at `s` again.
+  pub record Interrupts (setting : Setting) (Stands : Encoding) (routine : Routine) (result : Value)
+      (t : XState rev) : Type 0 where
+    pub line : ℕ
+    pub started : XState rev
+    pub entry : Entry rev s line started
+    pub vector : read s.core.cpu.bytes (vector_address line) 4 ≡ at + 1
+    pub at_handler : XState rev
+    pub calls : Through entered started called at_handler
+    pub done : XState rev
+    pub handles : Handles setting Stands routine result at_handler done
+    pub last : XState rev
+    pub leaves : Through returned done raised_sp last
+    pub accesses : List DeviceEvent
+    pub return : XStep rev last accesses t
+    pub is_over : t.exc.active ≡ s.exc.active
+
+  pub gives-back :
+      (setting : Setting) (Stands : Encoding) (routine : Routine) (result : Value) (t : XState rev)
+      → HasVeneer s.core.cpu.bytes at offset
+      → before.pc < 4294967296
+      → Interrupts setting Stands routine result t
+      → Resumed low wrote s t
+  gives-back setting Stands routine result t code pc_small i =
+      let one = begins i.line i.started i.entry code i.vector in
+      let two = passes-through i.calls one in
+      let three = handled setting Stands routine result i.at_handler i.done two i.handles in
+      let four = passes-through i.leaves three in
+      elim ((ends i.last t i.accesses pc_small four i.return).1) [
+        | over back _ _ ↦ back
+        | waits_still _ _ it ↦ absurd (omega (ap length it.is_active, ap length i.is_over))
+        | preempted_still line en ↦ absurd (
+            omega (ap (λ e. length e.active) en.exc, ap length four.is_active, ap length i.is_over))
+      ]

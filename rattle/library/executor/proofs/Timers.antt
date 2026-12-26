@@ -1,0 +1,161 @@
+-- The timer queue's goals: `expire`'s loop handles one task a turn, and `ExpiredUpTo` grows by it.
+from RattleGenerated.Prelude use ThisTarget
+mod Timers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.executor.crate.needs use
+    impl-Timers-N-empty-returns-goal, impl-Timers-N-expire-loop-task-preserved-goal, impl-Timers-N-expire-returns-goal
+from Rattle.executor.crate.proofs.Ready use found
+from Rattle.executor.specs use Expired, ExpiredUpTo, due
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_or, get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-replicate, replicate, set
+from std.Bool use Bool, false, true, false≢true
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub expire-start : (now : ℕ) (old : List (Option ℕ)) (ready : List Bool) → ExpiredUpTo 0 now old old ready ready
+expire-start now old ready = (λ task lt _. absurd omega, λ task lt _. absurd omega, λ task _. (refl, refl))
+
+-- One turn of the loop: the task `t` was due, and is now queued with no deadline, or was not, and the
+-- turn changed nothing.
+abbrev pub Turn : ℕ → ℕ → List (Option ℕ) → List (Option ℕ) → List (Option ℕ) → List Bool → List Bool → Type 0
+Turn t now old ds next rs next_rs =
+    ((due now (get_or old t None) ≡ true) × (next ≡ set ds t None) × (next_rs ≡ set rs t true))
+    ⊎ ((due now (get_or old t None) ≡ false) × (next ≡ ds) × (next_rs ≡ rs))
+
+pub expire-step :
+    (t now : ℕ) (old ds next : List (Option ℕ)) (ready rs next_rs : List Bool)
+    → t < length ds → t < length rs
+    → ExpiredUpTo t now old ds ready rs → Turn t now old ds next rs next_rs
+    → ExpiredUpTo (suc t) now old next ready next_rs
+expire-step t now old ds next ready rs next_rs ds_lt rs_lt so_far turn =
+    elim turn [
+      inl was_due ↦
+        let d_is = was_due.1 in
+        let r_is = was_due.2 in
+        (λ i lt due_i.
+            elim (ℕ_discrete i t) [
+              yes here ↦
+                (ap (λ l. get_or l i None) d_is ∙ ap (λ j. get_or (set ds t None) j None) here
+                   ∙ get_or-set_same ds t None None ds_lt,
+                 ap (λ l. get_or l i false) r_is ∙ ap (λ j. get_or (set rs t true) j false) here
+                   ∙ get_or-set_same rs t true false rs_lt)
+            | no other ↦
+                let before = so_far.0 i (omega) due_i in
+                (ap (λ l. get_or l i None) d_is ∙ get_or-set-ne ds t i None None (λ e. other (sym e)) ∙ before.0,
+                 ap (λ l. get_or l i false) r_is ∙ get_or-set-ne rs t i true false (λ e. other (sym e)) ∙ before.1)
+            ],
+         λ i lt idle.
+            elim (ℕ_discrete i t) [
+              yes here ↦
+                absurd (false≢true (sym idle ∙ ap (λ j. due now (get_or old j None)) here ∙ was_due.0))
+            | no other ↦
+                let before = so_far.1 i (omega) idle in
+                (ap (λ l. get_or l i None) d_is ∙ get_or-set-ne ds t i None None (λ e. other (sym e)) ∙ before.0,
+                 ap (λ l. get_or l i false) r_is ∙ get_or-set-ne rs t i true false (λ e. other (sym e)) ∙ before.1)
+            ],
+         λ i le.
+            let before = so_far.2 i (omega) in
+            let other : t ≡ i → ⊥ = λ e. absurd omega in
+            (ap (λ l. get_or l i None) d_is ∙ get_or-set-ne ds t i None None other ∙ before.0,
+             ap (λ l. get_or l i false) r_is ∙ get_or-set-ne rs t i true false other ∙ before.1))
+    | inr idle_t ↦
+        let d_is = idle_t.1 in
+        let r_is = idle_t.2 in
+        (λ i lt due_i.
+            elim (ℕ_discrete i t) [
+              yes here ↦
+                absurd (false≢true (sym idle_t.0 ∙ ap (λ j. due now (get_or old j None)) (sym here) ∙ due_i))
+            | no other ↦
+                let before = so_far.0 i (omega) due_i in
+                (ap (λ l. get_or l i None) d_is ∙ before.0, ap (λ l. get_or l i false) r_is ∙ before.1)
+            ],
+         λ i lt idle.
+            elim (dec_lt i t) [
+              yes below ↦
+                let before = so_far.1 i below idle in
+                (ap (λ l. get_or l i None) d_is ∙ before.0, ap (λ l. get_or l i false) r_is ∙ before.1)
+            | no at ↦
+                let before = so_far.2 i (omega) in
+                (ap (λ l. get_or l i None) d_is ∙ before.0, ap (λ l. get_or l i false) r_is ∙ before.1)
+            ],
+         λ i le.
+            let before = so_far.2 i (omega) in
+            (ap (λ l. get_or l i None) d_is ∙ before.0, ap (λ l. get_or l i false) r_is ∙ before.1))
+    ]
+
+pub expire-end :
+    (n now : ℕ) (old new : List (Option ℕ)) (ready new_ready : List Bool)
+    → length old ≡ n → ExpiredUpTo n now old new ready new_ready → Expired now old new ready new_ready
+expire-end n now old new ready new_ready old_length done =
+    (λ task due_t.
+        elim (dec_lt task n) [
+          yes lt ↦ done.0 task lt due_t
+        | no ge ↦
+            let none : get_or old task None ≡ None = get_or-eq_default old None (omega) in
+            absurd (false≢true (ap (due now) (sym none) ∙ due_t))
+        ],
+     λ task idle.
+        elim (dec_lt task n) [
+          yes lt ↦ done.1 task lt idle
+        | no ge ↦ done.2 task (omega)
+        ])
+
+pub impl-Timers-N-empty-returns {𝓁} : impl-Timers-N-empty-returns-goal {𝓁}
+impl-Timers-N-empty-returns generics known = λ task.
+    elim (dec_lt task generics.N) [
+      yes lt ↦ get_or-replicate None None generics.N lt
+    | no ge ↦ get_or-eq_default (replicate generics.N None) None (omega (length-replicate generics.N None))
+    ]
+
+pub impl-Timers-N-expire-loop-task-preserved {𝓁} : impl-Timers-N-expire-loop-task-preserved-goal {𝓁}
+impl-Timers-N-expire-loop-task-preserved generics known =
+    let invariant = known.loop-task.invariant in
+    let t = known.loop-task.task in
+    let now = known.args.now in
+    let old = known.args.self.old.deadlines in
+    let ds = known.loop-task.self-deadlines in
+    let rs = known.loop-task.queue-ready in
+    let t_lt : t < generics.N = known.loop-task-test.is in
+    let read = found ds t known.element-self-deadlines.value None known.element-self-deadlines.is in
+    let same : get_or ds t None ≡ get_or old t None = (invariant.1.2 t (omega)).0 in
+    let current : get_or old t None ≡ known.element-self-deadlines.value = sym same ∙ read.1 in
+    let turn : Turn t now old ds known.after-match-deadlines.self-deadlines rs known.after-match-deadlines.queue-ready =
+        elim known.after-match-deadlines.branch [
+          inl w ↦
+            let at_is : get_or old t None ≡ Some w.in-Some.field-0 = current ∙ w.in-Some.is in
+            elim w.if-at-now.branch [
+              inl v ↦
+                inl (ap (due now) at_is ∙ grind (v.if-at-now.is),
+                     w.self-deadlines-is ∙ v.self-deadlines-is, w.queue-ready-is ∙ v.queue-ready-is)
+            | inr v ↦
+                inr (ap (due now) at_is ∙ grind (v.if-at-now.is),
+                     w.self-deadlines-is ∙ v.self-deadlines-is, w.queue-ready-is ∙ v.queue-ready-is)
+            ]
+        | inr w ↦ inr (ap (due now) (current ∙ w.in-None.is), w.self-deadlines-is, w.queue-ready-is)
+        ] in
+    let ds_lt : t < length ds = omega (known.ranges-loop-task.self-deadlines-length, t_lt) in
+    let rs_lt : t < length rs = omega (known.ranges-loop-task.queue-ready-length, t_lt) in
+    let step = expire-step t now old ds known.after-match-deadlines.self-deadlines known.args.queue.old.ready rs
+      known.after-match-deadlines.queue-ready ds_lt rs_lt invariant.1 turn in
+    let moved : suc t ≡ known.task.result = omega (known.task.is) in
+    (omega (known.task.is, t_lt),
+     subst (λ m. ExpiredUpTo m now old known.after-match-deadlines.self-deadlines known.args.queue.old.ready
+       known.after-match-deadlines.queue-ready) moved step)
+
+pub impl-Timers-N-expire-returns {𝓁} : impl-Timers-N-expire-returns-goal {𝓁}
+impl-Timers-N-expire-returns generics known =
+    let invariant = known.loop-task.invariant in
+    let now = known.args.now in
+    let old = known.args.self.old.deadlines in
+    let ready = known.args.queue.old.ready in
+    let ds = known.loop-task.self-deadlines in
+    let rs = known.loop-task.queue-ready in
+    let at_end : known.loop-task.task ≡ generics.N = omega (invariant.0, known.loop-task-test.is) in
+    let done = subst (λ m. ExpiredUpTo m now old ds ready rs) at_end invariant.1 in
+    let expired = expire-end generics.N now old ds ready rs known.ranges.self-deadlines-length done in
+    let new_ds : ds ≡ known.args.self.new.deadlines = sym (ap (λ s. s.deadlines) known.end-self) in
+    let new_rs : rs ≡ known.args.queue.new.ready = sym (ap (λ s. s.ready) known.end-queue) in
+    subst (λ l. Expired now old known.args.self.new.deadlines ready l) new_rs
+      (subst (λ l. Expired now old l ready rs) new_ds expired)

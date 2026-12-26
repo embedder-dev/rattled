@@ -1,0 +1,869 @@
+-- Running Core Machine code under `ReachesAnyway`, an op at a time: the Core Machine's counterpart of the
+-- assembler's `Running` and `Lemmas.Running`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use
+    Clobbers, IsShieldedOver, ReachesAnyway, aborts, assumes, by_instruction, by_memory, by_step, faults,
+    is_dead_below, panics
+use RattleCoreMachine.Machine as M
+from RattleCoreMachine.Machine use
+    At, Listed, Listing, Performs, View, cm, counter_after, memory_after, permits, program_counter,
+    put, readable_all, registers_after, view
+from RattleCoreMachine.Ops use
+    Op, Register, address, alu, alu_imm, alu_pair, branch_if, call, call_register, constant, count,
+    divide, extend, fp, hint, jump, jump_register, load, mov, multiply_wide, r0, r1, r2, r3, r4, r5,
+    return, same_register, select, set, shift, shift_imm, sp, store, trap, wfi, width_bytes
+from RattleCoreMachine.Plugin use Abi, Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Fragments use Is, IsWith, Label, Placement
+from RattleDenotation.Operations use Builtin, for_frame, for_tables, on_memory, reserve
+from RattleFunction.Agreement use IsWellFormedOn
+from RattleFunction.Cache use Updates
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Operations use
+    HasFaulted, IsLocal, IsOverflowing, IsPanicking, at_builtin, is_readable, is_writable,
+    perform_local_on, resumed, touched_after
+from RattleFunction.Processor use
+    Cpu, Image, Processor, Rights, Setting, overflow, panic, plain, program_in
+from RattleFunction.Simulation use HoldsTables, State, the_cache
+from RattleInstances.Thread use ThreadStep, chooses, reserves
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow, user_abort
+use RattleMachine.History
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleTrees.Node use choose, ω
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from RattleTrees.Node use choose, ω
+from native.Bool use of_all_below
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- One thread of a listed program, on the Core Machine over a plug-in.
+pub record Runner : Type 1 where
+  pub plugin : Plugin
+  pub listing : Listing
+  pub abi : Abi plugin.chip.Registers
+  pub setting : Setting
+  -- The bytes of the stack that it always leaves below `sp`, for handlers.
+  pub spare : ℕ
+
+mod _ (runner : Runner) where
+  abbrev pub the_processor : Processor
+  the_processor = cm runner.plugin runner.listing runner.abi
+
+  -- The goal is reached however handlers preempt the code.
+  abbrev pub Gets : (State the_processor → Type 0) → State the_processor → Type 0
+  Gets = ReachesAnyway the_processor runner.setting (λ registers. view runner.plugin registers sp)
+      runner.spare
+
+  -- All of a state but the processor's part and the counts.
+  pub record World : Type 0 where
+    pub thread : Thread
+    pub memory : Memory
+    pub frames : List Frame
+    pub touched : List History.Access
+    pub tables : runner.abi.Tables
+
+  -- The counts are at least these.
+  pub record Goal : Type 1 where
+    pub Holds : State the_processor → Type 0
+    pub steps : ℕ
+    pub instructions : ℕ
+
+-- The stack from `sp` up, and all that isn't stack.
+abbrev pub is_live_from : Setting → (top a : ℕ) → Bool
+is_live_from setting top a = not (is_dead_below setting top a)
+
+-- What the core sees of the processor: its registers and memory.
+pub record Core : Type 0 where
+  pub view : View
+  pub bytes : ℕ → ℕ
+
+-- What the core sees after an op.
+abbrev pub after_op : Plugin → Op → (next : ℕ) → Core → Core
+after_op p op next s = record {
+  view = registers_after p op s.view s.bytes;
+  bytes = memory_after p op s.view s.bytes next;
+}
+
+pub record Shows (runner : Runner) (registers : runner.plugin.chip.Registers) (pc : ℕ) (s : Core)
+    : Type 0 where
+  pub is_at : runner.plugin.chip.program_counter registers ≡ pc
+  pub view : view runner.plugin registers ≡ s.view
+
+mod _ {runner : Runner} where
+  abbrev pub state_of :
+      World runner
+      → runner.plugin.chip.Registers
+      → (bytes : ℕ → ℕ) (steps instructions : ℕ) → State (the_processor runner)
+  state_of w registers bytes steps instructions = record {
+    thread = w.thread;
+    memory = w.memory;
+    frames = w.frames;
+    touched = w.touched;
+    steps = steps;
+    cpu = record { registers = registers; bytes = bytes };
+    tables = w.tables;
+    instructions = instructions;
+  }
+
+  -- Memory agrees with the core's but for the stack below `sp`, where a handler may have written.
+  abbrev pub Agrees : Core → (bytes : ℕ → ℕ) → Type 0
+  Agrees s bytes =
+      (address : ℕ)
+      → is_dead_below runner.setting (s.view sp) address ≡ false
+      → bytes address ≡ s.bytes address
+
+  -- The processor's memory may stand for the core's.
+  pub record Stands (w : World runner) (s : Core) (bytes : ℕ → ℕ) : Type 0 where
+    pub agrees : Agrees s bytes
+    pub has_bytes : (address : ℕ) → bytes address < 256
+    pub is_shielded : IsShieldedOver runner.setting runner.spare w.memory (s.view sp)
+
+  pub record IsValidWorld (w : World runner) (s : Core) : Type 0 where
+    pub bytes : ℕ → ℕ
+    pub stands : Stands w s bytes
+    pub well_formed : IsWellFormedOn runner.plugin.target runner.setting w.memory bytes
+    pub is_reachable :
+        Updates
+          (the_cache (the_processor runner) runner.setting)
+          (λ _. true)
+          (the_cache (the_processor runner) runner.setting).empty
+          w.tables
+    pub holds_tables : HoldsTables (the_processor runner) runner.setting w.tables bytes
+
+  -- What MIR lets the code read. The code reads none of it below `sp`.
+  abbrev pub may_read : World runner → (a : ℕ) → Bool
+  may_read w a = is_readable runner.setting w.memory w.touched a
+
+  abbrev pub is_live : View → (a : ℕ) → Bool
+  is_live v = is_live_from runner.setting (v sp)
+
+  abbrev pub rights_of : World runner → View → Rights
+  rights_of w v =
+      plain (λ a. is_live v a && may_read w a) (is_writable runner.setting w.memory w.touched)
+
+
+  -- The goal is reached from any state with this world and core, at this address, whose registers
+  -- outside the view are as in `base`, and whose memory stands for the core's.
+  pub record From (goal : Goal runner) (w : World runner) (base : runner.plugin.chip.Registers)
+      (pc : ℕ) (s : Core) : Type 0 where
+    pub reaches :
+        (registers : runner.plugin.chip.Registers) (bytes : ℕ → ℕ) (steps instructions : ℕ)
+        → Shows runner registers pc s
+        → runner.plugin.Keeps base registers
+        → (goal.steps ≤ steps) × (goal.instructions ≤ instructions)
+        → Stands w s bytes
+        → Gets runner goal.Holds (state_of w registers bytes steps instructions)
+
+  abbrev pub after_an_instruction : Goal runner → Goal runner
+  after_an_instruction goal = record goal { instructions = suc goal.instructions }
+
+  abbrev pub after_a_step : Goal runner → Goal runner
+  after_a_step goal = record goal { steps = suc goal.steps }
+
+  -- The world after MIR's next step.
+  abbrev pub moved : World runner → Thread → Memory → World runner
+  moved w thread memory = record w {
+    thread = thread;
+    memory = memory;
+    frames = frames_after w.thread w.frames;
+  }
+
+abbrev pub world_of : (runner : Runner) → State (the_processor runner) → World runner
+world_of _ now = record {
+  thread = now.thread;
+  memory = now.memory;
+  frames = now.frames;
+  touched = now.touched;
+  tables = now.tables;
+}
+
+abbrev pub core_of : (runner : Runner) → Cpu runner.plugin.chip.Registers → Core
+core_of runner cpu = record { view = view runner.plugin cpu.registers; bytes = cpu.bytes }
+
+mod _ {runner : Runner} where
+  pub from_state : (goal : Goal runner) (now : State (the_processor runner))
+      → (goal.steps ≤ now.steps) × (goal.instructions ≤ now.instructions)
+      → From goal
+          (world_of runner now)
+          now.cpu.registers
+          (runner.plugin.chip.program_counter now.cpu.registers)
+          (core_of runner now.cpu)
+      → IsShieldedOver runner.setting runner.spare now.memory (view runner.plugin now.cpu.registers sp)
+      → Gets runner goal.Holds now
+  from_state goal now counts rest is_shielded = assumes λ valid.
+      rest.reaches now.cpu.registers now.cpu.bytes now.steps now.instructions
+        (record { is_at = refl; view = refl }) (runner.plugin.keeps_refl now.cpu.registers) counts
+        (record { agrees = λ _ _. refl; has_bytes = valid.0.has_bytes; is_shielded = is_shielded })
+
+mod _ {runner : Runner} {goal : Goal runner} {w : World runner}
+    {base : runner.plugin.chip.Registers} {pc : ℕ} {s : Core} where
+  pub forget_instruction : From goal w base pc s → From (after_an_instruction goal) w base pc s
+  forget_instruction rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands.
+        rest.reaches registers bytes steps count shows keeps (omega only counts) stands;
+  }
+
+  pub forget_step : From goal w base pc s → From (after_a_step goal) w base pc s
+  forget_step rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands.
+        rest.reaches registers bytes steps count shows keeps (omega only counts) stands;
+  }
+
+  pub assume_valid : (IsValidWorld w s → From goal w base pc s) → From goal w base pc s
+  assume_valid rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands. assumes λ valid.
+        (rest (record {
+          bytes = bytes;
+          stands = stands;
+          well_formed = valid.0;
+          is_reachable = valid.1;
+          holds_tables = valid.2;
+        })).reaches
+          registers bytes steps count shows keeps counts stands;
+  }
+
+  -- What holds of whatever memory stands for the core's holds of the core's.
+  pub however :
+      ((bytes : ℕ → ℕ) → Stands w s bytes → From goal w base pc (record s { bytes = bytes }))
+      → From goal w base pc s
+  however rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands.
+        (rest bytes stands).reaches registers bytes steps count
+          (record { is_at = shows.is_at; view = shows.view }) keeps counts
+          (record {
+            agrees = λ _ _. refl;
+            has_bytes = stands.has_bytes;
+            is_shielded = stands.is_shielded;
+          });
+  }
+
+  -- The core's memory below `sp` doesn't matter.
+  pub same_live : (bytes : ℕ → ℕ)
+      → Agrees {runner = runner} s bytes
+      → From goal w base pc s
+      → From goal w base pc (record s { bytes = bytes })
+  same_live bytes agrees rest = record {
+    reaches = λ registers actual steps count shows keeps counts stands.
+        rest.reaches registers actual steps count
+          (record { is_at = shows.is_at; view = shows.view }) keeps counts
+          (record {
+            agrees = λ a live. stands.agrees a live ∙ agrees a live;
+            has_bytes = stands.has_bytes;
+            is_shielded = stands.is_shielded;
+          });
+  }
+
+  pub same_address : {other : ℕ} → other ≡ pc → From goal w base other s → From goal w base pc s
+  same_address same rest = subst (λ address. From goal w base address s) same rest
+
+  pub same_core : {t : Core} → t ≡ s → From goal w base pc t → From goal w base pc s
+  same_core same rest = subst (From goal w base pc) same rest
+
+  -- ## MIR's moves
+
+  pub has_faulted : HasFaulted w.thread → From goal w base pc s
+  has_faulted it = record { reaches = λ _ _ _ _ _ _ _ _. faults it }
+
+  pub has_aborted :
+      runner.setting.image.entry overflow ≡ some pc
+      → IsOverflowing w.thread
+        ⊎ (runs_out w.thread ≡ some stack_overflow)
+        ⊎ (runs_out w.thread ≡ some table_overflow)
+      → From goal w base pc s
+  has_aborted is_at reason = record {
+    reaches = λ _ _ _ _ shows _ _ _. aborts (is_at ∙ ap some (sym shows.is_at)) reason;
+  }
+
+  pub has_trapped : (kind : AbortKind) {next : ⊥ → Computation} {callers : List Caller}
+      → w.thread ≡ at_builtin (Builtin.abort kind) next callers
+      → runner.setting.image.entry (elim kind [ user_abort ↦ panic | _ ↦ overflow ]) ≡ some pc
+      → From goal w base pc s
+  has_trapped user_abort is_there is_at = record {
+    reaches = λ _ _ _ _ shows _ _ stands.
+        panics
+          (subst⁻¹ (λ v. IsShieldedOver runner.setting runner.spare w.memory (v sp)) shows.view
+            stands.is_shielded)
+          (is_at ∙ ap some (sym shows.is_at)) (subst⁻¹ IsPanicking is_there tt);
+  }
+  has_trapped _ is_there is_at = has_aborted is_at (inl (subst⁻¹ IsOverflowing is_there tt))
+
+  pub take_step : (thread : Thread)
+      → ThreadStep (program_in runner.setting) w.thread thread
+      → From (after_a_step goal) (moved w thread w.memory) base pc s
+      → From goal w base pc s
+  take_step thread moves rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands. by_step moves (
+        rest.reaches registers bytes (suc steps) count shows keeps (omega only counts) (record {
+          agrees = stands.agrees;
+          has_bytes = stands.has_bytes;
+          is_shielded = stands.is_shielded;
+        }));
+  }
+
+  pub use_memory : (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+      → w.thread ≡ at_builtin (on_memory o) next callers
+      → (choice : MemoryChoice o) → IsLocal runner.setting w.memory o choice
+      → ((skipped : ℕ)
+          → ¬ (perform_local_on runner.plugin.target w.memory o choice skipped ≡ impossible))
+      → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+          → perform_local_on runner.plugin.target w.memory o choice skipped ≡ done (answer, memory)
+          → IsShieldedOver runner.setting runner.spare memory (s.view sp)
+            × From goal
+                (record (moved w (resumed (next answer) callers) memory) {
+                  touched = touched_after (plain_access o answer) w.touched;
+                })
+                base pc s)
+      → From goal w base pc s
+  use_memory o next callers is_at choice is_local is_possible rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands.
+        by_memory is_at choice is_local is_possible λ skipped answer memory gives.
+          let (is_shielded, later) = rest skipped answer memory gives in
+          later.reaches registers bytes (suc steps) count shows keeps (omega only counts) (record {
+            agrees = stands.agrees;
+            has_bytes = stands.has_bytes;
+            is_shielded = is_shielded;
+          });
+  }
+
+-- This holds of the thread once it has passed some reserves. MIR waits at a reserve for as long as
+-- the code may still run out.
+pub data AfterReserves (Holds : Thread → Type 0) : Thread → Type 0 where
+  already : {thread : Thread} → Holds thread → AfterReserves Holds thread
+  past_frame : (next : Unit {0} → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next tt) callers)
+      → AfterReserves Holds (at_builtin (reserve for_frame) next callers)
+  past_table : (next : Unit {0} → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next tt) callers)
+      → AfterReserves Holds (at_builtin (reserve for_tables) next callers)
+  -- A store chooses its NaNs before it finds that its type has no layout.
+  past_choice : (next : ℕ → Computation) (callers : List Caller)
+      → AfterReserves Holds (resumed (next 0) callers)
+      → AfterReserves Holds (at_node (choose ω next) callers)
+
+mod _ {runner : Runner} (goal : Goal runner) (w : World runner)
+    (base : runner.plugin.chip.Registers) (pc : ℕ) (s : Core) (Holds : Thread → Type 0)
+    (rest : (thread : Thread) → Holds thread → From goal (record w { thread = thread }) base pc s)
+    where
+  pub pass_reserves :
+      {thread : Thread} → AfterReserves Holds thread
+      → From goal (record w { thread = thread }) base pc s
+  pass_reserves {thread} (already holds) = rest thread holds
+  pass_reserves (past_frame next callers later) =
+      take_step _ (reserves for_frame next callers) (forget_step (pass_reserves later))
+  pass_reserves (past_table next callers later) =
+      take_step _ (reserves for_tables next callers) (forget_step (pass_reserves later))
+  pass_reserves (past_choice next callers later) =
+      take_step _ (chooses ω next callers 0) (forget_step (pass_reserves later))
+
+-- ## Ops
+
+pub same_listed : {A : Type 0} {listing : ℕ → Option A} {at : ℕ} {a b : A}
+    → listing at ≡ some a → listing at ≡ some b → b ≡ a
+same_listed one other = cc only (one, other)
+
+pub same_next : {p : Plugin} {image : Image} {at : ℕ} {op : Op} {next other : ℕ}
+    → At p image at op next → At p image at op other → other ≡ next
+same_next one two = cc only (one.1, two.1, one.3, two.3)
+
+-- A step from a listed op is that op's.
+pub step_performs : {runner : Runner} {image : Image} {rights : Rights}
+    {before after : Cpu runner.plugin.chip.Registers} {op : Op} {next : ℕ}
+    → Listed runner.plugin runner.listing image before op next
+    → M.Step runner.plugin runner.listing image rights before after
+    → Performs runner.plugin next op before after
+step_performs {runner} {image} {before = before} {after = after} {op = op} {next = next} here step =
+    let p = runner.plugin in
+    let pc = program_counter p before in
+    let same_op : step.0 ≡ op = same_listed {listing = runner.listing} {at = pc} here.0 step.2.0 in
+    let at_other : At p image pc op step.1 =
+      subst (λ o. At p image pc o step.1) same_op step.2.1 in
+    let same : step.1 ≡ next = same_next {p = p} {image = image} {at = pc} here.1 at_other in
+    subst (λ n. Performs p n op before after) same
+      (subst (λ o. Performs p step.1 o before after) same_op step.3)
+
+-- The op leaves `sp` as it is.
+abbrev pub keeps_sp : Op → Bool
+keeps_sp (mov d _) = not (same_register d sp)
+keeps_sp (constant d _) = not (same_register d sp)
+keeps_sp (address d _ _) = not (same_register d sp)
+keeps_sp (load _ d _ _) = not (same_register d sp)
+keeps_sp (store _ _ _ _) = true
+keeps_sp (extend _ _ d) = not (same_register d sp)
+keeps_sp (alu _ d _) = not (same_register d sp)
+keeps_sp (alu_imm _ d _) = not (same_register d sp)
+keeps_sp (alu_pair _ dh dl _ _) = not (same_register dh sp) && not (same_register dl sp)
+keeps_sp (multiply_wide _ dh dl _) = not (same_register dh sp) && not (same_register dl sp)
+keeps_sp (shift _ d _) = not (same_register d sp)
+keeps_sp (shift_imm _ d _) = not (same_register d sp)
+keeps_sp (divide _ d _) = not (same_register d sp)
+keeps_sp (count _ d) = not (same_register d sp)
+keeps_sp (set _ d _ _) = not (same_register d sp)
+keeps_sp (select _ d _ _ _) = not (same_register d sp)
+keeps_sp (jump _) = true
+keeps_sp (branch_if _ _ _ _) = true
+keeps_sp (jump_register _) = true
+keeps_sp (call _) = false
+keeps_sp (call_register _) = false
+keeps_sp return = false
+keeps_sp trap = true
+keeps_sp hint = true
+keeps_sp wfi = true
+
+put-sp : (v : View) (d : Register) (x : ℕ) → not (same_register d sp) ≡ true → put v d x sp ≡ v sp
+unfolding put
+put-sp v r0 x _ = refl
+put-sp v r1 x _ = refl
+put-sp v r2 x _ = refl
+put-sp v r3 x _ = refl
+put-sp v r4 x _ = refl
+put-sp v r5 x _ = refl
+put-sp v fp x _ = refl
+put-sp v sp x never = absurd (grind_qf only never)
+
+put-sp-twice : (v : View) (d e : Register) (x y : ℕ)
+    → (not (same_register d sp) && not (same_register e sp)) ≡ true
+    → put (put v e y) d x sp ≡ v sp
+put-sp-twice v d e x y keeps =
+    put-sp (put v e y) d x (grind_qf only keeps) ∙ put-sp v e y (grind_qf only keeps)
+
+pub sp-kept : (p : Plugin) (op : Op) (v : View) (bytes : ℕ → ℕ)
+    → keeps_sp op ≡ true
+    → registers_after p op v bytes sp ≡ v sp
+unfolding registers_after
+sp-kept p (mov d s) v bytes keeps = put-sp v d _ keeps
+sp-kept p (constant d n) v bytes keeps = put-sp v d _ keeps
+sp-kept p (address d b offset) v bytes keeps = put-sp v d _ keeps
+sp-kept p (load width d b offset) v bytes keeps = put-sp v d _ keeps
+sp-kept p (store width b offset s) v bytes keeps = refl
+sp-kept p (extend signed width d) v bytes keeps = put-sp v d _ keeps
+sp-kept p (alu op d s) v bytes keeps = put-sp v d _ keeps
+sp-kept p (alu_imm op d n) v bytes keeps = put-sp v d _ keeps
+sp-kept p (alu_pair op dh dl sh sl) v bytes keeps = put-sp-twice v dh dl _ _ keeps
+sp-kept p (multiply_wide signed dh dl s) v bytes keeps = put-sp-twice v dh dl _ _ keeps
+sp-kept p (shift op d s) v bytes keeps = put-sp v d _ keeps
+sp-kept p (shift_imm op d n) v bytes keeps = put-sp v d _ keeps
+sp-kept p (divide op d s) v bytes keeps = put-sp v d _ keeps
+sp-kept p (count op d) v bytes keeps = put-sp v d _ keeps
+sp-kept p (set c d a b) v bytes keeps = put-sp v d _ keeps
+sp-kept p (select c d s a b) v bytes keeps = put-sp v d _ keeps
+sp-kept p (jump target) v bytes keeps = refl
+sp-kept p (branch_if c a b target) v bytes keeps = refl
+sp-kept p (jump_register r) v bytes keeps = refl
+sp-kept p (call target) v bytes never = absurd (grind_qf only never)
+sp-kept p (call_register r) v bytes never = absurd (grind_qf only never)
+sp-kept p return v bytes never = absurd (grind_qf only never)
+sp-kept p trap v bytes keeps = refl
+sp-kept p hint v bytes keeps = refl
+sp-kept p wfi v bytes keeps = refl
+
+pub read-agrees : (some_bytes other : ℕ → ℕ) (start size : ℕ)
+    → ((i : ℕ) → i < size → some_bytes (start + i) ≡ other (start + i))
+    → W.read some_bytes start size ≡ W.read other start size
+unfolding W.read
+read-agrees some_bytes other start zero same = refl
+read-agrees some_bytes other start (suc size) same =
+    let first : some_bytes start ≡ other start =
+      subst (λ a. some_bytes a ≡ other a) omega (same 0 (omega only)) in
+    let rest =
+      read-agrees some_bytes other (suc start) size
+        λ i inside. subst (λ a. some_bytes a ≡ other a) omega (same (suc i) (omega only inside)) in
+    rw (first, rest) refl
+
+-- An op that keeps `sp` reads only what it has a right to, so it does the same from memories that
+-- agree there, and what it leaves agrees where they do.
+mod _ (p : Plugin) (readable writable : ℕ → Bool) (v : View) (one two : ℕ → ℕ)
+    (same : (address : ℕ) → readable address ≡ true → one address ≡ two address) where
+  pub registers-agree : (op : Op)
+      → keeps_sp op ≡ true
+      → permits p (plain readable writable) op v ≡ true
+      → registers_after p op v one ≡ registers_after p op v two
+  unfolding registers_after permits readable_all
+  registers-agree (load width d b offset) keeps permitted =
+      let start = W.wrap p.word (v b + offset) in
+      ap (put v d) (
+        read-agrees one two start (width_bytes width) λ i inside. same (start + i) (
+          of_all_below (width_bytes width) (λ i. readable (start + i)) (grind_qf only permitted) i
+            inside))
+  registers-agree (mov d s) _ _ = refl
+  registers-agree (constant d n) _ _ = refl
+  registers-agree (address d b offset) _ _ = refl
+  registers-agree (store width b offset s) _ _ = refl
+  registers-agree (extend signed width d) _ _ = refl
+  registers-agree (alu op d s) _ _ = refl
+  registers-agree (alu_imm op d n) _ _ = refl
+  registers-agree (alu_pair op dh dl sh sl) _ _ = refl
+  registers-agree (multiply_wide signed dh dl s) _ _ = refl
+  registers-agree (shift op d s) _ _ = refl
+  registers-agree (shift_imm op d n) _ _ = refl
+  registers-agree (divide op d s) _ _ = refl
+  registers-agree (count op d) _ _ = refl
+  registers-agree (set c d a b) _ _ = refl
+  registers-agree (select c d s a b) _ _ = refl
+  registers-agree (jump target) _ _ = refl
+  registers-agree (branch_if c a b target) _ _ = refl
+  registers-agree (jump_register r) _ _ = refl
+  registers-agree (call target) never _ = absurd (grind_qf only never)
+  registers-agree (call_register r) never _ = absurd (grind_qf only never)
+  registers-agree return never _ = absurd (grind_qf only never)
+  registers-agree trap _ _ = refl
+  registers-agree hint _ _ = refl
+  registers-agree wfi _ _ = refl
+
+pub counter-agrees : (p : Plugin) (op : Op) (v : View) (one two : ℕ → ℕ) (next : ℕ)
+    → keeps_sp op ≡ true
+    → counter_after p op v one next ≡ counter_after p op v two next
+unfolding counter_after
+counter-agrees p (mov d s) v one two next _ = refl
+counter-agrees p (constant d n) v one two next _ = refl
+counter-agrees p (address d b offset) v one two next _ = refl
+counter-agrees p (load width d b offset) v one two next _ = refl
+counter-agrees p (store width b offset s) v one two next _ = refl
+counter-agrees p (extend signed width d) v one two next _ = refl
+counter-agrees p (alu op d s) v one two next _ = refl
+counter-agrees p (alu_imm op d n) v one two next _ = refl
+counter-agrees p (alu_pair op dh dl sh sl) v one two next _ = refl
+counter-agrees p (multiply_wide signed dh dl s) v one two next _ = refl
+counter-agrees p (shift op d s) v one two next _ = refl
+counter-agrees p (shift_imm op d n) v one two next _ = refl
+counter-agrees p (divide op d s) v one two next _ = refl
+counter-agrees p (count op d) v one two next _ = refl
+counter-agrees p (set c d a b) v one two next _ = refl
+counter-agrees p (select c d s a b) v one two next _ = refl
+counter-agrees p (jump target) v one two next _ = refl
+counter-agrees p (branch_if c a b target) v one two next _ = refl
+counter-agrees p (jump_register r) v one two next _ = refl
+counter-agrees p (call target) v one two next _ = refl
+counter-agrees p (call_register r) v one two next _ = refl
+counter-agrees p trap v one two next _ = refl
+counter-agrees p hint v one two next _ = refl
+counter-agrees p wfi v one two next _ = refl
+counter-agrees p return v one two next never = absurd (grind_qf only never)
+
+write-agrees : (one two : ℕ → ℕ) (start size value a : ℕ)
+    → one a ≡ two a
+    → W.write one start size value a ≡ W.write two start size value a
+unfolding W.write
+write-agrees one two start size value a same = rw same refl
+
+pub memory-agrees : (p : Plugin) (op : Op) (v : View) (one two : ℕ → ℕ) (next a : ℕ)
+    → one a ≡ two a
+    → memory_after p op v one next a ≡ memory_after p op v two next a
+unfolding memory_after
+memory-agrees p (mov d s) v one two next at same = same
+memory-agrees p (constant d n) v one two next at same = same
+memory-agrees p (address d b offset) v one two next at same = same
+memory-agrees p (load width d b offset) v one two next at same = same
+memory-agrees p (store width b offset s) v one two next at same = write-agrees one two _ _ _ at same
+memory-agrees p (extend signed width d) v one two next at same = same
+memory-agrees p (alu op d s) v one two next at same = same
+memory-agrees p (alu_imm op d n) v one two next at same = same
+memory-agrees p (alu_pair op dh dl sh sl) v one two next at same = same
+memory-agrees p (multiply_wide signed dh dl s) v one two next at same = same
+memory-agrees p (shift op d s) v one two next at same = same
+memory-agrees p (shift_imm op d n) v one two next at same = same
+memory-agrees p (divide op d s) v one two next at same = same
+memory-agrees p (count op d) v one two next at same = same
+memory-agrees p (set c d a b) v one two next at same = same
+memory-agrees p (select c d s a b) v one two next at same = same
+memory-agrees p (jump target) v one two next at same = same
+memory-agrees p (branch_if c a b target) v one two next at same = same
+memory-agrees p (jump_register r) v one two next at same = same
+memory-agrees p (call target) v one two next at same = write-agrees one two _ _ _ at same
+memory-agrees p (call_register r) v one two next at same = write-agrees one two _ _ _ at same
+memory-agrees p return v one two next at same = same
+memory-agrees p trap v one two next at same = same
+memory-agrees p hint v one two next at same = same
+memory-agrees p wfi v one two next at same = same
+
+mod _ {runner : Runner} {goal : Goal runner} {w : World runner}
+    {base : runner.plugin.chip.Registers} {pc : ℕ} {s : Core} where
+  -- An op runs as the Core Machine says, from any state that shows `s`. If it lowers `sp`, what a
+  -- handler left below is the code's again.
+  pub run_op : (op : Op) (next : ℕ)
+      → runner.listing pc ≡ some op
+      → At runner.plugin runner.setting.image pc op next
+      → permits runner.plugin (rights_of w s.view) op s.view ≡ true
+      → ((bytes : ℕ → ℕ)
+          → Stands w s bytes
+          → IsShieldedOver runner.setting runner.spare w.memory
+              ((after_op runner.plugin op next (record s { bytes = bytes })).view sp)
+            × From
+                (after_an_instruction goal)
+                w base
+                (counter_after runner.plugin op s.view bytes next)
+                (after_op runner.plugin op next (record s { bytes = bytes })))
+      → From goal w base pc s
+  unfolding program_counter
+  run_op op next listed at permitted rest = record {
+    reaches = λ registers bytes steps count shows keeps counts stands.
+        let p = runner.plugin in
+        let listed_here : runner.listing (p.chip.program_counter registers) ≡ some op =
+          subst⁻¹ (λ a. runner.listing a ≡ some op) shows.is_at listed in
+        let at_here : At p runner.setting.image (p.chip.program_counter registers) op next =
+          subst⁻¹ (λ a. At p runner.setting.image a op next) shows.is_at at in
+        let sp_is : view p registers sp ≡ s.view sp = ap (λ v. v sp) shows.view in
+        let shielded : IsShieldedOver runner.setting runner.spare w.memory (view p registers sp) =
+          subst⁻¹ (IsShieldedOver runner.setting runner.spare w.memory) sp_is stands.is_shielded in
+        let may : permits p (rights_of w (view p registers)) op (view p registers) ≡ true =
+          subst⁻¹ (λ v. permits p (rights_of w v) op v ≡ true) shows.view permitted in
+        by_instruction shielded
+          (λ cpu clobbers.
+            subst⁻¹
+              (λ r.
+                M.MayRun p runner.listing runner.setting.image (rights_of w (view p registers))
+                  (record { registers = r; bytes = cpu.bytes }))
+              clobbers.same_registers (op, next, (listed_here, at_here), may))
+          (λ cpu after clobbers step.
+            let (performs, now) = goes registers bytes shows stands cpu after clobbers step in
+            subst⁻¹ (IsShieldedOver runner.setting runner.spare w.memory)
+              (ap (λ v. v sp) (view-after registers cpu.bytes after shows performs))
+              (rest cpu.bytes now).0)
+          λ cpu after left clobbers step again.
+            let (performs, now) = goes registers bytes shows stands cpu after clobbers step in
+            let (is_shielded, later) = rest cpu.bytes now in
+            let bytes_are : (a : ℕ) → after.bytes a ≡ memory_after p op s.view cpu.bytes next a =
+              λ a. performs.1 a ∙ ap (λ v. memory_after p op v cpu.bytes next a) shows.view in
+            let view_is = view-after registers cpu.bytes after shows performs in
+            let top_is : view p after.registers sp ≡ registers_after p op s.view cpu.bytes sp =
+              ap (λ v. v sp) view_is in
+            later.reaches left.registers left.bytes steps (suc count)
+              (subst⁻¹
+                (λ r. Shows runner r (counter_after p op s.view cpu.bytes next)
+                  (after_op p op next (record s { bytes = cpu.bytes })))
+                again.same_registers
+                (record {
+                  is_at = performs.2 ∙ ap (λ v. counter_after p op v cpu.bytes next) shows.view;
+                  view = view_is;
+                }))
+              (subst⁻¹ (p.Keeps base) again.same_registers (p.keeps_trans keeps performs.3))
+              (omega only counts)
+              (record {
+                agrees = λ a live.
+                    again.same_bytes a
+                      (subst⁻¹ (λ top. is_dead_below runner.setting top a ≡ false) top_is live)
+                    ∙ bytes_are a;
+                has_bytes = again.has_bytes;
+                is_shielded = is_shielded;
+              });
+  }
+    where
+      view-after : (registers : runner.plugin.chip.Registers) (bytes : ℕ → ℕ)
+          (after : Cpu runner.plugin.chip.Registers)
+          → Shows runner registers pc s
+          → Performs runner.plugin next op (record { registers = registers; bytes = bytes }) after
+          → view runner.plugin after.registers ≡ registers_after runner.plugin op s.view bytes
+      view-after registers bytes after shows performs =
+          fun_ext
+            λ r. performs.0 r ∙ ap (λ v. registers_after runner.plugin op v bytes r) shows.view
+      goes : (registers : runner.plugin.chip.Registers) (bytes : ℕ → ℕ)
+          → Shows runner registers pc s
+          → Stands w s bytes
+          → (cpu after : Cpu runner.plugin.chip.Registers)
+          → Clobbers (the_processor runner) runner.setting (λ r. view runner.plugin r sp)
+              (record { registers = registers; bytes = bytes }) cpu
+          → M.Step runner.plugin runner.listing runner.setting.image
+              (rights_of w (view runner.plugin registers)) cpu after
+          → Performs runner.plugin next op (record { registers = registers; bytes = cpu.bytes })
+              after
+            × Stands w s cpu.bytes
+      goes registers bytes shows stands cpu after clobbers step =
+          let p = runner.plugin in
+          let sp_is : view p registers sp ≡ s.view sp = ap (λ v. v sp) shows.view in
+          (step_performs {runner = runner} {image = runner.setting.image}
+              {rights = rights_of w (view p registers)}
+              (subst⁻¹ (λ a. runner.listing a ≡ some op) shows.is_at listed,
+                subst⁻¹ (λ a. At p runner.setting.image a op next) shows.is_at at)
+              (subst
+                (λ r.
+                  M.Step p runner.listing runner.setting.image (rights_of w (view p registers))
+                    (record { registers = r; bytes = cpu.bytes }) after)
+                clobbers.same_registers step),
+            record {
+              agrees = λ a live.
+                  clobbers.same_bytes a
+                    (subst⁻¹ (λ top. is_dead_below runner.setting top a ≡ false) sp_is live)
+                  ∙ stands.agrees a live;
+              has_bytes = clobbers.has_bytes;
+              is_shielded = stands.is_shielded;
+            })
+
+  -- An op that keeps `sp`: only the core's own bytes matter.
+  pub run_level : (op : Op) (next : ℕ)
+      → runner.listing pc ≡ some op
+      → At runner.plugin runner.setting.image pc op next
+      → keeps_sp op ≡ true
+      → permits runner.plugin (rights_of w s.view) op s.view ≡ true
+      → From
+          (after_an_instruction goal)
+          w base
+          (counter_after runner.plugin op s.view s.bytes next)
+          (after_op runner.plugin op next s)
+      → From goal w base pc s
+  run_level op next listed at keeps permitted rest =
+      run_op op next listed at permitted λ bytes stands.
+        let p = runner.plugin in
+        let same : (a : ℕ)
+            → (is_live {runner = runner} s.view a && may_read w a) ≡ true
+            → s.bytes a ≡ bytes a =
+          λ a readable. sym (stands.agrees a (grind_qf only readable)) in
+        let kept = sp-kept p op s.view bytes keeps in
+        let kept_there = sp-kept p op s.view s.bytes keeps in
+        let views : registers_after p op s.view s.bytes ≡ registers_after p op s.view bytes =
+          registers-agree p _ _ s.view s.bytes bytes same op keeps permitted in
+        (subst⁻¹ (IsShieldedOver runner.setting runner.spare w.memory) kept stands.is_shielded,
+          same_address (counter-agrees p op s.view s.bytes bytes next keeps) (
+            subst
+              (λ v.
+                From (after_an_instruction goal) w base (counter_after p op s.view s.bytes next)
+                  (record { view = v; bytes = memory_after p op s.view bytes next }))
+              views
+              (same_live (memory_after p op s.view bytes next)
+                (λ a live. memory-agrees p op s.view bytes s.bytes next a (
+                  stands.agrees a
+                    (subst (λ top. is_dead_below runner.setting top a ≡ false) kept_there live)))
+                rest)))
+
+  -- An op that raises `sp`, and does the same whatever is below it.
+  pub run_rising : (op : Op) (next : ℕ)
+      → runner.listing pc ≡ some op
+      → At runner.plugin runner.setting.image pc op next
+      → permits runner.plugin (rights_of w s.view) op s.view ≡ true
+      → ((bytes : ℕ → ℕ)
+          → Stands w s bytes
+          → (registers_after runner.plugin op s.view bytes
+              ≡ registers_after runner.plugin op s.view s.bytes)
+            × (counter_after runner.plugin op s.view bytes next
+                ≡ counter_after runner.plugin op s.view s.bytes next))
+      → s.view sp ≤ (after_op runner.plugin op next s).view sp
+      → IsShieldedOver runner.setting runner.spare w.memory ((after_op runner.plugin op next s).view sp)
+      → From
+          (after_an_instruction goal)
+          w base
+          (counter_after runner.plugin op s.view s.bytes next)
+          (after_op runner.plugin op next s)
+      → From goal w base pc s
+  run_rising op next listed at permitted same rises is_shielded rest =
+      run_op op next listed at permitted λ bytes stands.
+        let p = runner.plugin in
+        let (views, counters) = same bytes stands in
+        (subst⁻¹ (λ v. IsShieldedOver runner.setting runner.spare w.memory (v sp)) views is_shielded,
+          same_address (sym counters) (
+            subst⁻¹
+              (λ v.
+                From (after_an_instruction goal) w base (counter_after p op s.view s.bytes next)
+                  (record { view = v; bytes = memory_after p op s.view bytes next }))
+              views
+              (same_live (memory_after p op s.view bytes next)
+                (λ a live.
+                  memory-agrees p op s.view bytes s.bytes next a
+                    (stands.agrees a (grind_qf only (live, rises))))
+                rest)))
+
+-- ## Fragments
+
+-- Where the runner's code is, with these labels.
+abbrev pub placement_of : (runner : Runner) → (Label → ℕ) → Placement runner.plugin
+placement_of runner labels = record {
+  listing = runner.listing;
+  image = runner.setting.image;
+  address_of = labels;
+}
+
+-- The op pushes the link and goes to the code at `entry`, which it names or finds in a register.
+abbrev pub GoesTo : Plugin → View → (op : Op) (entry : ℕ) → Type 0
+GoesTo _ _ (call target) entry = target ≡ entry
+GoesTo p v (call_register r) entry = p.code_address (v r) ≡ entry
+GoesTo _ _ _ _ = ⊥
+
+mod _ {runner : Runner} {labels : Label → ℕ} {goal : Goal runner} {w : World runner}
+    {base : runner.plugin.chip.Registers} {pc next : ℕ} {s : Core} where
+  pub run_is : {op_at : Placement runner.plugin → Op}
+      → IsWith op_at (placement_of runner labels) pc next
+      → keeps_sp (op_at (placement_of runner labels)) ≡ true
+      → permits runner.plugin (rights_of w s.view) (op_at (placement_of runner labels)) s.view
+        ≡ true
+      → From
+          (after_an_instruction goal)
+          w base
+          (counter_after runner.plugin (op_at (placement_of runner labels)) s.view s.bytes next)
+          (after_op runner.plugin (op_at (placement_of runner labels)) next s)
+      → From goal w base pc s
+  run_is {op_at} is keeps permitted rest =
+      run_level (op_at (placement_of runner labels)) next is.is_listed is.is_expanded keeps
+        permitted rest
+
+  pub run_raising : {op_at : Placement runner.plugin → Op}
+      → IsWith op_at (placement_of runner labels) pc next
+      → permits runner.plugin (rights_of w s.view) (op_at (placement_of runner labels)) s.view
+        ≡ true
+      → (let op = op_at (placement_of runner labels) in
+          (bytes : ℕ → ℕ)
+          → Stands w s bytes
+          → (registers_after runner.plugin op s.view bytes
+              ≡ registers_after runner.plugin op s.view s.bytes)
+            × (counter_after runner.plugin op s.view bytes next
+                ≡ counter_after runner.plugin op s.view s.bytes next))
+      → s.view sp ≤ (after_op runner.plugin (op_at (placement_of runner labels)) next s).view sp
+      → IsShieldedOver runner.setting runner.spare w.memory
+          ((after_op runner.plugin (op_at (placement_of runner labels)) next s).view sp)
+      → From
+          (after_an_instruction goal)
+          w base
+          (counter_after runner.plugin (op_at (placement_of runner labels)) s.view s.bytes next)
+          (after_op runner.plugin (op_at (placement_of runner labels)) next s)
+      → From goal w base pc s
+  run_raising {op_at} is permitted same rises is_shielded rest =
+      run_rising (op_at (placement_of runner labels)) next is.is_listed is.is_expanded permitted
+        same rises is_shielded rest
+
+  -- An op that moves `sp`.
+  pub run_moving : {op_at : Placement runner.plugin → Op}
+      → IsWith op_at (placement_of runner labels) pc next
+      → permits runner.plugin (rights_of w s.view) (op_at (placement_of runner labels)) s.view
+        ≡ true
+      → ((bytes : ℕ → ℕ)
+          → Stands w s bytes
+          → let after =
+              after_op runner.plugin
+                (op_at (placement_of runner labels))
+                next
+                (record s { bytes = bytes }) in
+            IsShieldedOver runner.setting runner.spare w.memory (after.view sp)
+            × From
+                (after_an_instruction goal)
+                w base
+                (counter_after runner.plugin (op_at (placement_of runner labels)) s.view bytes next)
+                after)
+      → From goal w base pc s
+  run_moving {op_at} is permitted rest =
+      run_op (op_at (placement_of runner labels)) next is.is_listed is.is_expanded permitted rest
+
+  -- A call through a register runs as the direct one of the same code does.
+  pub run_calling : (op : Op) (entry : ℕ)
+      → GoesTo runner.plugin s.view op entry
+      → Is op (placement_of runner labels) pc next
+      → permits runner.plugin (rights_of w s.view) (call entry) s.view ≡ true
+      → ((bytes : ℕ → ℕ)
+          → Stands w s bytes
+          → let after = after_op runner.plugin (call entry) next (record s { bytes = bytes }) in
+            IsShieldedOver runner.setting runner.spare w.memory (after.view sp)
+            × From (after_an_instruction goal) w base entry after)
+      → From goal w base pc s
+  unfolding permits registers_after memory_after counter_after
+  run_calling (call target) entry goes is permitted rest =
+      run_moving is permitted λ bytes stands.
+        let (is_shielded, later) = rest bytes stands in
+        (is_shielded, same_address (sym goes) later)
+  run_calling (call_register r) entry goes is permitted rest =
+      run_moving is permitted λ bytes stands.
+        let (is_shielded, later) = rest bytes stands in
+        (is_shielded, same_address (sym goes) later)
+  run_calling _ _ never _ _ _ = absurd never

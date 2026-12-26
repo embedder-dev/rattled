@@ -14,6 +14,7 @@ Each library's `src/Lib.antt` lists its modules in reading order.
 | `glue` | What else the compiler's terms cite |
 | [`typing`](typing/README.md) | The rules that prove safe code |
 | [`coroutines`](coroutines/README.md), [`futures`](futures/README.md) | Proving a body that yields as straight-line code |
+| `preemption` | A program's theorem on one core, with its interrupt handlers |
 | [`checker`](checker/README.md) | Checking a generated derivation |
 | [`reordering`](reordering/README.md) | A claim also holds with each `close` counted at its request |
 | `floats` | A float's value in AnTT's reals, rounding, and bounds on rounding errors |
@@ -136,7 +137,7 @@ Each of these is argued, not tried.
 
 ### Termination and deadlock
 
-- Termination is always of fair runs: each thread gets its turns, and each write becomes visible. A claim lists the calls that it assumes to return, and any other may hang. It also assumes that the answers which it counts as setbacks are finitely many in the whole run. That last is too strong for a server that retries, which would need a count for each thread. The compiler's claims assume neither. A fair run is shown to exist only if no tree has an `await_reply` of its own, which is true of MIR's by reading, and only on a platform that can answer quietly.
+- Termination is always of fair runs: each thread gets its turns, and each write becomes visible. A claim lists the calls that it assumes to return, and any other may hang. It also assumes that the answers which it counts as setbacks are finitely many in the whole run. That last is too strong for a server that retries, which would need a count for each thread. The compiler's claims assume neither, except that a chip's device accesses return. A fair run is shown to exist only if no tree has an `await_reply` of its own, which is true of MIR's by reading, and only on a platform that can answer quietly.
 - A program that reads to the end of a file terminates only if it assumes that input to be finite. That is assumed of its reads, so a loop that rewinds the file passes too.
 - Under those assumptions a total call can't stay unreturned unless the program ends. The machine doesn't see which row a caller picked, so the theorem asks that every row of the function gives a total row's precondition. One declared row with a weaker precondition voids it, generic code has it only at total witnesses, and `statements` doesn't state it yet. By reading, `Mutex::lock` doesn't have it, since it has rows for a mutex with no level; a caller that requires a level can.
 - A thread may exit or abort while it owes a wake-up, and total code may sleep until then.

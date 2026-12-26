@@ -1,0 +1,143 @@
+//! `baremetal_debug ELF DESCRIPTION OUT` writes a copy of `ELF` with the symbols and DWARF that
+//! `DESCRIPTION` gives. It has one item a line, with addresses in hexadecimal:
+//!
+//! ```text
+//! directory /src
+//! producer rattle
+//! file src/main.rt
+//! function app::main 0x8000044 0 10 1 [outermost]
+//! op 0x8000044 0x800004c push 4 [0 11 5]
+//! ```
+//!
+//! A function gives its address and its file, line and column. `start BASE SETTINGS FILE LINE COLUMN`
+//! adds the linker's start code at `BASE`, as `rattle::start` and `rattle::panic`, from its placed ops;
+//! `SETTINGS` is `stack_top,load,data_start,data_end,bss,bss_end,main,hook`. Its ops follow it, each with its start,
+//! its end, its effect (`none`, `push N`, `pop N`, `save_fp N`, `fp_is_sp`, `sp_is_fp`, `restore_fp`
+//! or `return`) and then its file, line and column if it has them.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use link_baremetal_debug::armv8m::placed;
+use link_baremetal_debug::{ARMV8M, Debug, Effect, Function, Placed, Position, add_debug};
+use link_baremetal_start::{PANIC, Settings, start_code};
+use std::fs;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = match &arguments[..] {
+        [elf, description, out] => run(elf, description, out),
+        _ => Err(String::from("usage: baremetal_debug ELF DESCRIPTION OUT")),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(elf: &str, description: &str, out: &str) -> Result<(), String> {
+    let file = fs::read(elf).map_err(|error| format!("can't read {elf}: {error}"))?;
+    let text = fs::read_to_string(description).map_err(|error| format!("can't read {description}: {error}"))?;
+    let debug = parse(&text)?;
+    let written = add_debug(&file, &debug, &ARMV8M).map_err(|error| format!("{error:?}"))?;
+    fs::write(out, written).map_err(|error| format!("can't write {out}: {error}"))
+}
+
+fn parse(text: &str) -> Result<Debug, String> {
+    let mut debug = Debug {
+        directory: String::new(),
+        files: Vec::new(),
+        functions: Vec::new(),
+        producer: String::new(),
+    };
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match &words[..] {
+            [] => {}
+            ["directory", path] => debug.directory = String::from(*path),
+            ["producer", rest @ ..] => debug.producer = rest.join(" "),
+            ["file", path] => debug.files.push(String::from(*path)),
+            ["function", name, address, file, line, column, rest @ ..] => debug.functions.push(Function {
+                name: String::from(*name),
+                address: number(address)?,
+                position: position(file, line, column)?,
+                ops: Vec::new(),
+                inlined: Vec::new(),
+                outermost: rest == ["outermost"],
+            }),
+            ["start", base, settings, file, line, column] => {
+                let position = position(file, line, column)?;
+                let (start, panic) = start_functions(number(base)?, settings, position)?;
+                debug.functions.push(start);
+                debug.functions.push(panic);
+            }
+            ["op", start, end, rest @ ..] => {
+                let (effect, rest) = effect(rest)?;
+                let position = match rest {
+                    [] => None,
+                    [file, line, column] => Some(position(file, line, column)?),
+                    _ => return Err(format!("can't read {line:?}")),
+                };
+                let op = Placed { start: number(start)?, end: number(end)?, effect, position };
+                debug.functions.last_mut().ok_or("an op before any function")?.ops.push(op);
+            }
+            _ => return Err(format!("can't read {line:?}")),
+        }
+    }
+    Ok(debug)
+}
+
+fn start_functions(base: u32, settings: &str, position: Position) -> Result<(Function, Function), String> {
+    let parsed: Result<Vec<u32>, String> = settings.split(',').map(number).collect();
+    let [stack_top, load, data_start, data_end, bss, bss_end, main, hook, mask]: [u32; 9] =
+        parsed?.try_into().map_err(|_| String::from("expected 9 settings"))?;
+    let [stack_top, load, data_start, data_end, bss, bss_end, main, hook, mask] =
+        [stack_top, load, data_start, data_end, bss, bss_end, main, hook, mask].map(u64::from);
+    let s = Settings { stack_top, load, data_start, data_end, bss, bss_end, main, hook, mask };
+    let code = start_code(base as u64, &s).ok_or("the start code has no expansion there")?;
+    let mut ops = placed(&code.placements).ok_or("the start code is past 32 bits")?;
+    let panic = ops.split_off(PANIC);
+    let function = |name: &str, ops: Vec<Placed>| Function {
+        name: String::from(name),
+        address: ops.first().map_or(base, |op| op.start),
+        position,
+        ops,
+        inlined: Vec::new(),
+        outermost: true,
+    };
+    Ok((function("rattle::start", ops), function("rattle::panic", panic)))
+}
+
+fn effect<'a, 'b>(words: &'a [&'b str]) -> Result<(Effect, &'a [&'b str]), String> {
+    let with = |make: fn(u32) -> Effect| -> Result<(Effect, &'a [&'b str]), String> {
+        let n = words.get(1).ok_or("an effect without its number")?;
+        Ok((make(number(n)?), &words[2..]))
+    };
+    match words.first().copied() {
+        Some("none") => Ok((Effect::None, &words[1..])),
+        Some("push") => with(Effect::Push),
+        Some("pop") => with(Effect::Pop),
+        Some("save_fp") => with(Effect::SaveFp),
+        Some("fp_is_sp") => Ok((Effect::FpIsSp, &words[1..])),
+        Some("sp_is_fp") => Ok((Effect::SpIsFp, &words[1..])),
+        Some("restore_fp") => Ok((Effect::RestoreFp, &words[1..])),
+        Some("return") => Ok((Effect::Return, &words[1..])),
+        _ => Err(format!("no effect in {words:?}")),
+    }
+}
+
+fn position(file: &str, line: &str, column: &str) -> Result<Position, String> {
+    Ok(Position { file: number(file)?, line: number(line)?, column: number(column)? })
+}
+
+fn number(text: &str) -> Result<u32, String> {
+    let parsed = match text.strip_prefix("0x") {
+        Some(digits) => u32::from_str_radix(digits, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|_| format!("{text:?} isn't a number"))
+}

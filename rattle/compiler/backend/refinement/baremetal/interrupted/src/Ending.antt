@@ -1,0 +1,606 @@
+-- The end of a context, up to masked interrupts: `main` has returned to the start code, or a context
+-- has panicked, and the start code calls `mask_interrupts`. A handler may still preempt it. MIR's core
+-- waits, and what the code uses of memory is its own: the eight bytes of the stack below the `sp` that
+-- the context left.
+
+use ChipThumb.Exceptions.{XState, XStep}
+use ChipThumb.Memory.{readable-of-writable, writable_mem}
+use ChipThumb.View.{InMemory}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Memory use read-agrees
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalException.Alike use Alike, alike-sp, alike-sym, alike-trans
+use RattleBaremetalH5.Ends as Ends
+from RattleBaremetalHandlers.Reaching use IsShieldedAt, IsShieldedOver, shielded_at
+from RattleBaremetalHandlers.Sharing.Instructions use Moves, refreshed, shared_moved
+from RattleBaremetalHandlers.Sharing.Laws use AllKnow, moves_alone
+from RattleBaremetalHandlers.Sharing.Renewal use clear_below
+from RattleBaremetalHandlers.Sharing.Scene use Formed, Global, Local, Present, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use
+    Build, Describes, Facts, P, StartCode, low, program, vectors
+from RattleBaremetalInterrupted.Code use Exited, Origin, Panicked, local_of
+from RattleBaremetalInterrupted.Follow use
+    Followed, Holds, Near, follow, merges, starts-in-code, unshielded
+from RattleBaremetalInterrupted.Masked use
+    Back, Cause, Masked, has_result, masking, panicked, waits_still
+from RattleBaremetalInterrupted.Parts use IsMain, IsPart
+from RattleBaremetalInterrupted.Scene use
+    After, CarriesAt, Contexts, Pictures, Scene, goes, intervened, leaves
+from RattleBaremetalPreempted.Matches use Matches
+from RattleBaremetalRuntime.Start use nth, op, ops, size
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Ops use Op, word_bytes
+from RattleCoreMachine.Preempted use Anyway, Clobbers, anyway-map, arrives, is_dead_from, steps
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Convention use HasReturned, arguments_end
+from RattleFunction.Agreement use has_byte, is_private, lies_on, own_part
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use IsPanicking
+from RattleFunction.Processor use Cpu, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State, encoding
+from RattleInterrupts.Core use Core
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again, never_both
+from RattleThreads.Proofs.Sharing.Blocks use which_has
+from RattleThumbMachine.Calm use any-allows, masked-stays, wider-may
+from RattleThumbMachine.State use Registers, value
+from RattleThumbMachine.Step use MayRunOf, StepOf, chip_of, never_unmasks
+from RattleTrees.Node use ret
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) where
+  abbrev code : StartCode b
+  code = facts.start_code
+
+  -- What the end's code may read and write.
+  abbrev pub lent : Local → (address : ℕ) → Bool
+  lent own = is_private (on_stack b.setting own.stack) own.memory
+
+  -- Where a handler may come, which leaves it all but 8 bytes of what the context leaves.
+  abbrev pub Safe : Local → (spare top : ℕ) → Type 0
+  Safe own spare top =
+      (low b + spare ≤ top + 8) × IsShieldedAt (on_stack b.setting own.stack) own.memory top
+
+  abbrev pub Until : Local → (spare : ℕ) → Cpu Registers → Type 0
+  Until own spare =
+      Anyway (chip_of never_unmasks) (low b) thumb_sp b.setting.image (plain (lent own) (lent own))
+        (Safe own spare) (Back b facts)
+
+  -- `Until`, not there yet.
+  pub record Going (own : Local) (spare : ℕ) (now : Cpu Registers) : Type 0 where
+    pub safe : Safe own spare (thumb_sp now.registers)
+    pub may : (cpu : Cpu Registers)
+        → Clobbers (chip_of never_unmasks) (low b) thumb_sp now cpu
+        → MayRunOf never_unmasks b.setting.image (plain (lent own) (lent own)) cpu
+    pub go : (cpu next : Cpu Registers)
+        → Clobbers (chip_of never_unmasks) (low b) thumb_sp now cpu
+        → StepOf never_unmasks b.setting.image (plain (lent own) (lent own)) cpu next
+        → Until own spare next
+
+  not_there : {own : Local} {spare : ℕ} {now : Cpu Registers}
+      → ¬ Back b facts now
+      → Until own spare now
+      → Going own spare now
+  not_there away (arrives back) = absurd (away back)
+  not_there away (steps safe may go) = record { safe = safe; may = may; go = go }
+
+  pub record Ending (depth : ℕ) (stack : Range) (spare : ℕ) (thread : Thread) (own : Local)
+      (registers : Registers) : Type 0 where
+    pub mine : Registers
+    pub alike : Alike mine registers
+    pub same_stack : own.stack ≡ stack
+    pub has_sp : own.sp ≡ thumb_sp mine
+    pub cause : Cause depth thread
+    pub going : Going own spare (record { registers = mine; bytes = own.bytes })
+
+  -- ## Memory
+
+  mod _ {stack : Range} (is_part : IsPart b stack) {own : Local} (same : own.stack ≡ stack) where
+    lent_in_sram : (address : ℕ) → lent own address ≡ true → writable_mem address ≡ true
+    lent_in_sram address mine =
+        let starts : own.stack.start ≡ low b =
+          ap (λ (it : Range). it.start) same ∙ is_part.same_start in
+        let ends : end_of own.stack ≤ end_of b.setting.stack =
+          subst (λ (it : Range). end_of it ≤ end_of b.setting.stack) (sym same)
+            is_part.ends_inside in
+        let inside : in_range own.stack address ≡ true = grind_qf only mine in
+        facts.layout.stack_in_sram address (grind only (inside, starts, ends))
+
+    rights : InMemory (lent own) (lent own)
+    rights = record {
+      reads = λ address mine. readable-of-writable address (lent_in_sram address mine);
+      writes = lent_in_sram;
+    }
+
+    same_dead : {mine : Registers}
+        → own.sp ≡ thumb_sp mine
+        → (g : Global) (address : ℕ)
+        → is_dead_from (low b) (thumb_sp mine) address
+          ≡ is_dead_for (program b).declarations.target b.setting (Describes b) g own address
+    same_dead has_sp g address =
+        let starts : own.stack.start ≡ low b =
+          ap (λ (it : Range). it.start) same ∙ is_part.same_start in
+        rw (starts, has_sp) refl
+
+  -- ## The first step
+
+  aligned : (registers : Registers) → (thumb_sp registers - 4) % word_bytes thumb.word ≡ 0
+  unfolding RattleThumbMachine.State.value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+      RattleThumb.Encode.reg_number
+  aligned registers = omega
+
+  bounded : (registers : Registers) → thumb_sp registers < W.modulus thumb.word
+  unfolding RattleThumbMachine.State.value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+      W.modulus RattleThumb.Encode.reg_number
+  bounded registers = omega
+
+  -- Two addresses of the start code are apart if their ops are.
+  same_op : (j k : ℕ)
+      → j < size
+      → k < size
+      → (one two : Op) → op b.at b.settings j ≡ some one
+      → op b.at b.settings k ≡ some two
+      → b.at j ≡ b.at k
+      → one ≡ two
+  same_op j k j_less k_less one two is_one is_two same = some-injective one two (
+      sym (code.placed j j_less one is_one).0
+      ∙ ap b.listing same
+      ∙ (code.placed k k_less two is_two).0)
+
+  mod _ (g : Global) {stack : Range} {spare : ℕ} (is_part : IsPart b stack) (enough : 8 ≤ spare)
+      {own : Local} (same : own.stack ≡ stack) (mine : Registers)
+      (formed : Formed (program b).declarations.target (on_stack b.setting own.stack) own.memory)
+      (shielded : IsShieldedOver
+        (on_stack b.setting own.stack)
+        spare own.memory
+        (thumb_sp mine)) where
+    abbrev under : ℕ
+    under = thumb_sp mine
+
+    starts_low : own.stack.start ≡ low b
+    starts_low = ap (λ (it : Range). it.start) same ∙ is_part.same_start
+
+    -- None of MIR's blocks is below `sp`.
+    is_lent : (address : ℕ) → low b ≤ address → address < under → lent own address ≡ true
+    is_lent address above below =
+        by_test (any (has_byte address) own.memory)
+          (λ has.
+            let found = which_has own.memory address has in
+            absurd (
+              clear_below (program b).declarations.target b.setting (Describes b)
+                {memory = own.memory} {other = own.memory} {own = record own { sp = under }} formed
+                (λ _. refl) (shielded_at shielded) g found.0 address
+                (grind only (above, below, starts_low)) found.1))
+          λ none. grind only (none, above, below, starts_low, shielded.below)
+
+    shields : (top : ℕ) → under - 8 ≤ top → top ≤ under → Safe own spare top
+    shields top above below = (omega only (above, shielded.above, starts_low),
+        record {
+          above = omega only (above, shielded.above, enough);
+          below = omega only (below, shielded.below);
+          blocks = λ id block found.
+              let was = shielded.blocks id block found in grind only (was, below, shielded.below);
+        })
+
+    room_below : low b + 8 ≤ under
+    room_below = omega only (shielded.above, enough, starts_low)
+
+    lends :
+        Ends.Lends b.listing b.setting.image b.at b.settings (lent own) (lent own) code.placed under
+    lends = record {
+      room = record {
+        whole = aligned mine;
+        low = omega only (shielded.above, enough);
+        in_word = bounded mine;
+        writes = λ a above below.
+            is_lent a (omega only (above, room_below)) (omega only (below, room_below));
+      };
+      reads = λ a above below.
+          is_lent a (omega only (above, room_below)) (omega only (below, room_below));
+      answer = λ a above below.
+          is_lent a (omega only (above, room_below)) (omega only (below, room_below));
+    }
+
+    abbrev begun : Cpu Registers
+    begun = record { registers = mine; bytes = own.bytes }
+
+    begins_main : mine.pc ≡ b.at 19 → under ≡ b.settings.stack_top → Going own spare begun
+    unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter op
+        nth ops
+    begins_main is_at is_top =
+        not_there {own = own} {spare = spare} {now = begun}
+          (λ back. elim back.0 [
+            | inl main ↦
+                absurd (cc only (same_op 19 21 omega omega _ _ refl refl (sym is_at ∙ main.0)))
+            | inr panics ↦
+                absurd (cc only (same_op 19 27 omega omega _ _ refl refl (sym is_at ∙ panics.1.0)))
+          ])
+          (anyway-map (chip_of never_unmasks) (low b) thumb_sp b.setting.image
+            (plain (lent own) (lent own)) (Safe own spare) (λ c back. (inl back.0, back.1))
+            (Ends.main-masks b.listing b.setting.image b.at b.settings (lent own) (lent own)
+              code.placed (low b) (Safe own spare) code.masks
+              (subst
+                (Ends.Lends b.listing b.setting.image b.at b.settings (lent own) (lent own)
+                  code.placed)
+                is_top lends)
+              (subst (λ under. (top : ℕ) → under - 8 ≤ top → top ≤ under → Safe own spare top)
+                is_top shields)
+              begun (is_at, is_top)))
+
+    begins_panic : mine.pc ≡ b.at 25 → Going own spare begun
+    unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter op
+        nth ops
+    begins_panic is_at =
+        not_there {own = own} {spare = spare} {now = begun}
+          (λ back. elim back.0 [
+            | inl main ↦
+                absurd (cc only (same_op 25 21 omega omega _ _ refl refl (sym is_at ∙ main.0)))
+            | inr panics ↦
+                absurd (cc only (same_op 25 27 omega omega _ _ refl refl (sym is_at ∙ panics.1.0)))
+          ])
+          (anyway-map (chip_of never_unmasks) (low b) thumb_sp b.setting.image
+            (plain (lent own) (lent own)) (Safe own spare)
+            (λ c back. (inr (under - 4, back.0), back.1))
+            (Ends.panic-masks b.listing b.setting.image b.at b.settings (lent own) (lent own)
+              code.placed (low b) (Safe own spare) code.masks begun is_at lends shields))
+
+  -- ## One step
+
+  mod _ {depth : ℕ} {stack : Range} {spare : ℕ} (is_part : IsPart b stack) {s : XState b.rev}
+      {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+      (at_depth : length core.active ≡ depth) (scene : Scene b s core g contexts locals)
+      (is_own : locals (length core.active) ≡ some own)
+      (it : Ending depth stack spare (contexts (length core.active)) own s.core.cpu.registers) where
+    abbrev me : ℕ
+    me = length core.active
+
+    present : Present (program b).declarations.target b.setting (Describes b) g me own
+    present = scene.all.shared.present me own is_own
+
+    abbrev here : Cpu Registers
+    here = record { registers = it.mine; bytes = own.bytes }
+
+    in_memory : InMemory (lent own) (lent own)
+    in_memory = rights is_part {own = own} it.same_stack
+
+    near : Near b.setting facts.layout (lent own) (lent own) in_memory (low b) here s.core.cpu
+    near = record {
+      alike = it.alike;
+      agree = λ address mine alive.
+          sym (
+            present.same_private address mine
+              (sym (same_dead is_part {own = own} it.same_stack it.has_sp g address) ∙ alive))
+          ∙ ap (λ (bytes : ℕ → ℕ). bytes address) scene.same_bytes;
+      small = present.has_bytes;
+    }
+
+    small_there : (address : ℕ) → s.core.cpu.bytes address < 256
+    small_there address =
+        subst (λ (bytes : ℕ → ℕ). bytes address < 256) scene.same_bytes
+          (scene.all.shared.core.has_bytes address)
+
+    image_there : Holds b.setting s.core.cpu.bytes
+    image_there = subst (Holds b.setting) scene.same_bytes scene.all.shared.core.has_image
+
+    abbrev from : Cpu Registers
+    from = record {
+      registers = it.mine;
+      bytes =
+          λ a. cond (is_dead_from (low b) (thumb_sp it.mine) a) (s.core.cpu.bytes a) (own.bytes a);
+    }
+
+    comes : Clobbers (chip_of never_unmasks) (low b) thumb_sp here from
+    comes =
+        merges b.setting facts.layout (lent own) (lent own) in_memory (low b) {c = here}
+          {chip = s.core.cpu} present.has_bytes small_there
+
+    ending_in_code : in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+    ending_in_code =
+        subst (λ pc. in_range b.setting.image.code pc ≡ true) it.alike.same_pc
+          (starts-in-code b.setting facts.layout (lent own) (lent own) in_memory from (
+            wider-may (any-allows never_unmasks) b.setting.image (plain (lent own) (lent own)) from
+              (it.going.may from comes)))
+
+    ending_steps : (accesses : List DeviceEvent) (t : XState b.rev)
+        → XStep b.rev s accesses t
+        → After b s core contexts locals own (Ending depth stack spare) (Masked b facts) accesses t
+    ending_steps accesses t step =
+        let run =
+          follow b.setting facts.layout (lent own) (lent own) in_memory (low b) here s near
+            small_there image_there (it.going.may from comes) accesses t step in
+        elim (run.1) [
+          | inl by ↦ intervened run.0 by
+          | inr went ↦ by_mask went t.core.cpu.registers.primask refl
+        ]
+      where
+        still_unmasked :
+            Followed b.setting facts.layout (lent own) (lent own) in_memory (low b) here s t
+            → t.core.cpu.registers.primask ≡ false
+            → (masked : Bool) → s.core.cpu.registers.primask ≡ masked
+            → s.core.cpu.registers.primask ≡ false
+        still_unmasked went unmasked false is = is
+        still_unmasked went unmasked true is = absurd (
+            never_both
+              (sym went.near.alike.same_primask
+                ∙ masked-stays b.setting.image (plain (lent own) (lent own)) from went.after
+                    went.moved (it.alike.same_primask ∙ is))
+              unmasked)
+
+        refreshes : (address : ℕ)
+            → from.bytes address
+              ≡ refreshed
+                  (program b).declarations.target
+                  b.setting
+                  (Describes b)
+                  scene.all.shared is_own address
+        refreshes address =
+            rw (same_dead is_part {own = own} it.same_stack it.has_sp g address,
+                sym scene.same_bytes)
+              refl
+
+        moves :
+            (went : Followed b.setting facts.layout
+              (lent own)
+              (lent own)
+              in_memory
+              (low b)
+              here s t)
+            → Moves
+                (program b).declarations.target
+                b.setting
+                (Describes b)
+                scene.all.shared is_own went.after.bytes t.core.cpu.bytes
+        moves went address =
+            by_test (lent own address)
+              (λ mine. elim (went.together.bytes address) [
+                | inl same ↦ inr (rw mine refl, same)
+                | inr (one, other) ↦ inl (one ∙ refreshes address, other ∙ was_there)
+              ])
+              λ foreign. inl (went.together.first_keeps address foreign ∙ refreshes address,
+                went.together.second_keeps address foreign ∙ was_there)
+          where
+            was_there : s.core.cpu.bytes address ≡ g.ram address
+            was_there = ap (λ (bytes : ℕ → ℕ). bytes address) (sym scene.same_bytes)
+
+        by_mask :
+            Followed b.setting facts.layout (lent own) (lent own) in_memory (low b) here s t
+            → (masked : Bool) → t.core.cpu.registers.primask ≡ masked
+            → After b s core contexts locals own
+                (Ending depth stack spare)
+                (Masked b facts)
+                accesses t
+        by_mask went true masked = leaves (record {
+          waits = waits_still b facts {s = s} {t = t} went.same_exc (record {
+            core = core;
+            g = g;
+            contexts = contexts;
+            trace = scene.trace;
+            reached = scene.reached;
+            on = scene.all.on;
+            same_accesses = scene.matches.same_accesses;
+            same_pending = scene.matches.same_pending;
+            cause = subst (λ depth. Cause depth (contexts me)) (sym at_depth) it.cause;
+          });
+          masked = masked;
+          small = went.small;
+          holds = went.holds;
+          stage = masking (lent own) (lent own) in_memory went.after went.near (
+              unshielded b.setting.image (plain (lent own) (lent own)) (low b)
+                (it.going.go from went.after comes went.moved));
+        })
+        by_mask went false unmasked =
+            let after : Cpu Registers = went.after in
+            let was_unmasked = still_unmasked went unmasked s.core.cpu.registers.primask refl in
+            let own' : Local = record own { sp = thumb_sp after.registers; bytes = after.bytes } in
+            let shared =
+              shared_moved (program b).declarations.target b.setting (Describes b) scene.all.shared
+                is_own {bytes = after.bytes} {ram = t.core.cpu.bytes} (thumb_sp after.registers)
+                (moves went) went.near.small went.small in
+            let all =
+              moves_alone (program b) b.chip (vectors b) b.setting (Describes b) scene.all
+                t.core.cpu.bytes shared in
+            goes (record {
+              core' = core;
+              g' = record g { ram = t.core.cpu.bytes };
+              thread = contexts me;
+              own' = own';
+              same_active = refl;
+              same_stack = refl;
+              scene = record {
+                trace = scene.trace;
+                reached = scene.reached;
+                all =
+                    subst
+                      (λ contexts'.
+                        AllKnow (program b) b.chip (vectors b) b.setting (Describes b) core
+                          (record g { ram = t.core.cpu.bytes }) contexts'
+                          (assigned locals me (some own')) scene.trace)
+                      (fun_ext (assigned_again contexts me)) all;
+                same_bytes = refl;
+                matches =
+                    subst (λ exc. Matches t.core.cpu.registers.primask exc core) (sym went.same_exc)
+                      (subst (λ masked. Matches masked s.exc core) (was_unmasked ∙ sym unmasked)
+                        scene.matches);
+                placed = scene.placed;
+              };
+              doing = record {
+                mine = after.registers;
+                alike = went.near.alike;
+                same_stack = it.same_stack;
+                has_sp = refl;
+                cause = it.cause;
+                going =
+                    not_there {own = own'} {spare = spare} {now = after}
+                      (λ back. never_both back.1 (went.near.alike.same_primask ∙ unmasked))
+                      (it.going.go from after comes went.moved);
+              };
+            })
+
+  pub carries : (depth : ℕ) {stack : Range} {spare : ℕ}
+      → IsPart b stack
+      → CarriesAt b depth stack spare
+          (Ending depth stack spare)
+          (Ending depth stack spare)
+          (Masked b facts)
+  unfolding RattleThumbMachine.State.value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+  carries depth {stack} {spare} is_part = record {
+    rests = λ it. record {
+      same_stack = it.same_stack;
+      has_sp = it.has_sp ∙ alike-sp it.alike;
+      has_spare = omega only (it.going.safe.0, it.has_sp);
+      shielded =
+          subst (λ stack. IsShieldedAt (on_stack b.setting stack) _ _) it.same_stack
+            (subst (IsShieldedAt _ _) (sym it.has_sp) it.going.safe.1);
+    };
+    stays = λ alike it. record {
+      mine = it.mine;
+      alike = alike-trans it.alike (alike-sym alike);
+      same_stack = it.same_stack;
+      has_sp = it.has_sp;
+      cause = it.cause;
+      going = it.going;
+    };
+    in_code = λ at_depth scene is_own it. ending_in_code is_part at_depth scene is_own it;
+    steps = λ at_depth scene is_own it accesses t _ step.
+        ending_steps is_part at_depth scene is_own it accesses t step;
+  }
+
+  -- ## How a context gets there
+
+  mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local} (scene : Scene b s core g contexts locals) {id : ThreadId}
+      (is_own : locals id ≡ some own) where
+    formed_as : {stack : Range} {now : _}
+        → own ≡ local_of stack now
+        → Formed (program b).declarations.target (on_stack b.setting stack) now.memory
+    formed_as same =
+        subst
+          (λ (own : Local).
+            Formed (program b).declarations.target (on_stack b.setting own.stack) own.memory)
+          same (scene.all.shared.present id own is_own).formed
+
+    pub panics : {stack : Range} {spare : ℕ}
+        → IsPart b stack
+        → 8 ≤ spare
+        → Panicked b facts stack spare (contexts id) own s.core.cpu.registers
+        → Ending id stack spare (contexts id) own s.core.cpu.registers
+    unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+    panics {stack} {spare} is_part enough it =
+        let now = it.now in
+        subst (λ own. Ending id stack spare (contexts id) own s.core.cpu.registers)
+          (sym it.stands.same_local)
+          (record {
+            mine = now.cpu.registers;
+            alike = it.stands.alike;
+            same_stack = refl;
+            has_sp = refl;
+            cause = panicked (subst IsPanicking (sym it.stands.same_thread) it.is_panicking);
+            going =
+                begins_panic g is_part enough refl now.cpu.registers
+                  (formed_as {now = it.now} it.stands.same_local) it.shielded
+                  (some-injective _ _ (sym it.is_at ∙ code.panic_at));
+          })
+
+    pub ends : (origin : Origin b facts b.setting.stack b.spare_main)
+        → IsMain b facts origin
+        → Exited b facts b.setting.stack b.spare_main origin (contexts id) own s.core.cpu.registers
+        → Ending 0 b.setting.stack b.spare_main (contexts id) own s.core.cpu.registers
+    unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+        W.wrap W.modulus
+    ends origin is_main it =
+        subst (λ own. Ending 0 b.setting.stack b.spare_main (contexts id) own s.core.cpu.registers)
+          (sym it.stands.same_local)
+          (record {
+            mine = now.cpu.registers;
+            alike = it.stands.alike;
+            same_stack = refl;
+            has_sp = refl;
+            cause = has_result it.exits.result refl (
+                it.stands.same_thread
+                ∙ it.exits.is_returning
+                ∙ ap (λ (site : CallSite). at_node (ret it.exits.result) site.callers)
+                    is_main.site_is);
+            going =
+                begins_main g is_part code.enough refl now.cpu.registers
+                  (formed_as {now = it.now} it.stands.same_local) shielded pc top;
+          })
+      where
+        now : State P
+        now = it.now
+
+        is_part : IsPart b b.setting.stack
+        is_part = record { same_start = refl; ends_inside = omega }
+
+        no_arguments : origin.site.arguments ≡ []
+        no_arguments = ap (λ (site : CallSite). site.arguments) is_main.site_is
+
+        returned :
+            HasReturned thumb
+              (on_stack b.setting b.setting.stack)
+              origin.start.cpu
+              (encoding P (on_stack b.setting b.setting.stack) now)
+              (routine_of origin.site)
+              origin.site.arguments it.exits.result now.cpu
+        returned = it.exits.is_return.returns
+
+        link :
+            W.read origin.start.cpu.bytes (thumb_sp origin.start.cpu.registers) 4
+            ≡ thumb.link (b.at 19)
+        link =
+            ap (λ top. W.read origin.start.cpu.bytes top 4) is_main.has_sp
+            ∙ sym (
+                read-agrees origin.start.cpu.bytes (b.settings.stack_top - 4) 4
+                  (omega only (code.main_spare, code.fits.in_word)))
+            ∙ is_main.has_link
+
+        pc : now.cpu.registers.pc ≡ b.at 19
+        pc = returned.is_back ∙ ap thumb.code_address link ∙ thumb.links_back (b.at 19) code.even
+
+        top : thumb_sp now.cpu.registers ≡ b.settings.stack_top
+        top =
+            returned.pops
+            ∙ ap (λ at. W.wrap thumb.word (at + 4)) is_main.has_sp
+            ∙ (omega only (code.main_spare, code.fits.in_word))
+
+        free : (id block : _)
+            → own_part (on_stack b.setting b.setting.stack) now.memory id ≡ some block
+            → lies_on
+                (range b.settings.stack_top (end_of b.setting.stack - b.settings.stack_top))
+                block.addresses
+              ≡ true
+        free id block found =
+            subst
+              (λ from. lies_on (range from (end_of b.setting.stack - from)) block.addresses ≡ true)
+              (ap
+                  (λ arguments.
+                    arguments_end thumb (on_stack b.setting b.setting.stack) origin.start.cpu
+                      arguments)
+                  no_arguments
+                ∙ (omega only (code.main_spare, is_main.has_sp)))
+              (origin.is_entry.is_call.stack_is_free id block
+                (sym (it.exits.is_return.memory.same_stack_blocks id) ∙ found))
+
+        shielded :
+            IsShieldedOver
+              (on_stack b.setting b.setting.stack)
+              b.spare_main now.memory
+              (thumb_sp now.cpu.registers)
+        shielded =
+            subst (IsShieldedOver (on_stack b.setting b.setting.stack) b.spare_main now.memory)
+              (sym top)
+              (record {
+                above = omega only code.main_spare;
+                below = omega only code.top_is;
+                blocks = free;
+              })

@@ -1,0 +1,466 @@
+-- A program that keeps to a protocol with the H5 never makes the joint model fault. The protocol
+-- is the program's own: a small record of what it has done so far (`Bus`), which accesses it
+-- allows next (`ok`), and how each one changes the record (`track`). An invariant on the H5's
+-- Lean state (`Inv`) ties the record to the registers. If the invariant holds after a power-on
+-- reset, survives the H5's own steps and inputs, and makes every allowed access one that the H5
+-- owns, can't get stuck on, and leaves the invariant holding of the next record, then no
+-- sequence of allowed accesses faults (`no_faults`). This covers the clouds of `Model.model`, the
+-- drift before each access and the NVIC's half of `Nvic.xmodel`, so a protocol speaks only of the
+-- Lean model's trees.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌^◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, Bool-set, cond, false, not, true, ◌&&◌, ◌||◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write, is_access
+from RattleBaremetal.Machine use
+    DeviceMachine, any_refuses, any_refuses_write, both_true, false≢true, of_machine, possible,
+    run_from-snoc, step, with_right
+from RattleBaremetal.Platform use access_faults, accesses_fault
+use Chip.Config.Profile.{Policy-admits}
+use ChipBridge.Bridge.{inputs, reading, settle, size_of}
+use ChipBridge.Drift.{
+  Among, Cloud, Drifts, Near, Next, done, event, false_of, holds, holds-elim, holds-intro, moved,
+}
+use ChipBridge.H5.{h5, wiring, zeros}
+use ChipBridge.Nmi.{
+  Ensures, Lean-Profile, admitted, among-append, among-cond, ensured, of_lean, popped, settled,
+}
+use ChipBridge.Results.{any_upto, may_stick, results}
+use ChipThumb.Model.{model}
+use ChipThumb.Nvic.{xmodel}
+use Stm32h5.Platform.{Lean-Tree, of_size, of_tree, platform, power_on, profile, to_word}
+from Stm32h5Lean.Base.Data use Bool-coded
+from Stm32h5Lean.Base.Explicit use ≡ᵖ_elim, ≡ᵖ_intro
+from Stm32h5Lean.Base.Logic use Eqᵖ
+from Stm32h5Lean.Base.Prop use El, Ω
+from Stm32h5Lean.Chip.Machine.Device use DevTree-Total, DevTree-Total-rec
+from Stm32h5Lean.Init.Prelude use BitVec, BitVec-to_nat, Nat-Le, Nat-Le-refl, Nat-Le-step
+from Stm32h5Lean.Stm32h5.Config use Choice, Choice-coded, Revision, Revision-profile-nat
+from Stm32h5Lean.Stm32h5.Platform.Platform use
+    State-input, State-input-nat, State-input-nat_eq, State-load, State-load-nat,
+    State-load-nat_eq, State-step, State-step-nat, State-step-nat_eq, State-store, State-store-nat,
+    State-store-nat_eq
+from Stm32h5Lean.Stm32h5.Platform.State use Event, Event-coded, Input, Stm32h5-State
+
+-- What a program promises the H5, and why the H5 keeps up with it.
+pub record Protocol (rev : Revision) : Type 1 where
+  pub Bus : Type 0
+  pub start : Bus
+  pub ok : Bus → DeviceEvent → Bool
+  pub track : Bus → DeviceEvent → Bus
+  pub Inv : Bus → Stm32h5-State → Type 0
+  pub inv_prop : (b : Bus) (s : Stm32h5-State) → IsProp (Inv b s)
+  pub inv_start : Inv start (power_on rev zeros zeros)
+  -- The H5's own steps and the inputs from outside keep it, whatever the program has done.
+  pub inv_step : (b : Bus) (s : Stm32h5-State) → Inv b s
+      → (r : List Event × Stm32h5-State) → Among r (results (profile rev) (platform.step s))
+      → Inv b r.1
+  pub inv_input : (b : Bus) (s : Stm32h5-State) (x : Input) → Inv b s
+      → (r : List Event × Stm32h5-State) → Among r (results (profile rev) (platform.input s x))
+      → Inv b r.1
+  -- The program allows only reads and writes.
+  pub accesses_only : (b : Bus) (e : DeviceEvent) → ok b e ≡ true → is_access e ≡ true
+  pub read_owned : (b : Bus) (a z v : ℕ) → ok b (device_read a z v) ≡ true
+      → (h5 rev).owns a z ≡ true
+  pub read_safe : (b : Bus) (a z v : ℕ) (s : Stm32h5-State) → ok b (device_read a z v) ≡ true
+      → Inv b s → may_stick (profile rev) (platform.load s a (size_of z)) ≡ false
+  -- Each way that the load ends and reads `v` leaves the invariant holding of the next record.
+  pub read_keeps : (b : Bus) (a z v : ℕ) (s : Stm32h5-State) → ok b (device_read a z v) ≡ true
+      → Inv b s
+      → (r : List Event × (ℕ × Stm32h5-State))
+      → Among r (results (profile rev) (platform.load s a (size_of z)))
+      → r.1.0 % 256 ^ z ≡ v
+      → Inv (track b (device_read a z v)) r.1.1
+  pub write_owned : (b : Bus) (a z v : ℕ) → ok b (device_write a z v) ≡ true
+      → (h5 rev).owns a z ≡ true
+  -- A write must not get stuck as a load either: the model refuses a write that it would refuse
+  -- as a read.
+  pub write_safe : (b : Bus) (a z v : ℕ) (s : Stm32h5-State) → ok b (device_write a z v) ≡ true
+      → Inv b s
+      → (may_stick (profile rev) (platform.load s a (size_of z)) ≡ false)
+        × (may_stick (profile rev) (platform.store s a (size_of z) v) ≡ false)
+  pub write_keeps : (b : Bus) (a z v : ℕ) (s : Stm32h5-State) → ok b (device_write a z v) ≡ true
+      → Inv b s
+      → (r : List Event × Stm32h5-State)
+      → Among r (results (profile rev) (platform.store s a (size_of z) v))
+      → Inv (track b (device_write a z v)) r.1
+
+among-cond-true : {A : Type 0} {x : A} (b : Bool) (xs ys : List A) → b ≡ true
+    → Among x (cond b xs ys) → Among x xs
+among-cond-true true xs ys _ h = h
+among-cond-true false xs ys bad h = absurd (false≢true bad)
+
+among-with_right :
+    {A B : Type 0} {y : A × B} (t : B) (xs : List A) → Among y (with_right t xs) → Among y.0 xs
+among-with_right t [] h = absurd h
+among-with_right t (x ∷ xs) (inl e) = inl (ap (λ y. y.0) e)
+among-with_right t (x ∷ xs) (inr h) = inr (among-with_right t xs h)
+
+among-step : (M : DeviceMachine) (xs : List M.State) (e : DeviceEvent) (y : M.State)
+    → Among y (step M xs e) → (x : M.State) × Among x xs × Among y (M.after x e)
+among-step M [] e y h = absurd h
+among-step M (x ∷ rest) e y h = elim (among-append (M.after x e) (step M rest e) h) [
+  | inl a ↦ (x, inl refl, a)
+  | inr b ↦ let it = among-step M rest e y b in (it.0, inr it.1, it.2)
+]
+
+-- A cloud after an access is the moved one, and only if some state may take the access.
+among-access : {A : Type 0} {y : A} (a b : Bool) (m x : A) → a ≡ true
+    → Among y (cond a (cond b [ m ] []) [ x ]) → (b ≡ true) × (m ≡ y)
+among-access true true m x _ (inl e) = (refl, e)
+among-access true true m x _ (inr none) = absurd none
+among-access true false m x _ h = absurd h
+among-access false b m x bad h = absurd (false≢true bad)
+
+and-false-right : (x : Bool) {y : Bool} → y ≡ false → (x && y) ≡ false
+and-false-right true h = h
+and-false-right false h = refl
+
+neither : {a b : Bool} → a ≡ false → b ≡ false → (a || b) ≡ false
+neither none none' = rw (none, none') refl
+
+not-true : {x : Bool} → x ≡ true → not x ≡ false
+not-true is = rw is refl
+
+not-or : (x y : Bool) → x ≡ true → not (x || y) ≡ false
+not-or true y _ = refl
+not-or false y bad = absurd (false≢true bad)
+
+cond-pick : (c : Bool) {x y : Bool} → c ≡ true → cond c x y ≡ x
+cond-pick true _ = refl
+cond-pick false bad = absurd (false≢true bad)
+
+-- A load's way of ending that reads `v`.
+read-v : {rev : Revision} (z v : ℕ) (q : List ℕ) (rs : List (List Event × (ℕ × Stm32h5-State)))
+    (t : (h5 rev).State)
+    → Among t (reading platform (profile rev) (wiring rev) z v q rs)
+    → (r : List Event × (ℕ × Stm32h5-State)) × Among r rs × (r.1.1 ≡ t.0) × (r.1.0 % 256 ^ z ≡ v)
+read-v z v q [] t h = absurd h
+read-v {rev} z v q (r ∷ rs) t h =
+    elim (among-append
+      (cond (eqb (r.1.0 % 256 ^ z) v) [ (r.1.1, q ++ map (wiring rev).encode r.0) ] [])
+      (reading platform (profile rev) (wiring rev) z v q rs) h) [
+        | inl a ↦
+            let it = among-cond (eqb (r.1.0 % 256 ^ z) v)
+              [ (r.1.1, q ++ map (wiring rev).encode r.0) ] a in
+            (r, inl refl,
+              elim it.1 [ inl e ↦ ap (λ x. x.0) e | inr none ↦ absurd none ],
+              (eqb-eq-true_iff (r.1.0 % 256 ^ z) v).0 it.0)
+        | inr b ↦ let it = read-v {rev = rev} z v q rs t b in (it.0, inr it.1, it.2, it.3)
+      ]
+
+mod _ (rev : Revision) (P : Protocol rev) where
+  -- Whether every access of a list keeps to the protocol, from record `b` on.
+  abbrev pub all_ok : P.Bus → List DeviceEvent → Bool
+  all_ok b [] = true
+  all_ok b (e ∷ es) = P.ok b e && all_ok (P.track b e) es
+
+  -- ## The H5
+
+  input-keeps : (b : P.Bus) (s : Stm32h5-State) (q : List ℕ) (xs : List Input)
+      (t : (h5 rev).State) → P.Inv b s
+      → Among t (inputs platform (profile rev) (wiring rev) s q xs)
+      → P.Inv b t.0
+  input-keeps b s q [] t inv h = absurd h
+  input-keeps b s q (x ∷ xs) t inv h =
+      elim (among-append
+        (settle platform (profile rev) (wiring rev) q (results (profile rev) (platform.input s x)))
+        (inputs platform (profile rev) (wiring rev) s q xs) h) [
+          | inl a ↦
+              let it = settled {rev = rev} q _ t a in
+              subst (P.Inv b) it.2 (P.inv_input b s x inv it.0 it.1)
+          | inr c ↦ input-keeps b s q xs t inv c
+        ]
+
+  -- The H5's own events keep the invariant.
+  quiet-keeps : (b : P.Bus) (d t : (h5 rev).State) (e : DeviceEvent) → is_access e ≡ false
+      → P.Inv b d.0 → Among t ((h5 rev).after d e) → P.Inv b t.0
+  quiet-keeps b d t (device_read a z v) quiet inv h = absurd (false≢true (sym quiet))
+  quiet-keeps b d t (device_write a z v) quiet inv h = absurd (false≢true (sym quiet))
+  quiet-keeps b d t device_tick quiet inv h =
+      let it = settled {rev = rev} d.1 _ t h in
+      subst (P.Inv b) it.2 (P.inv_step b d.0 inv it.0 it.1)
+  quiet-keeps b d t (device_input c) quiet inv h =
+      input-keeps b d.0 d.1 ((wiring rev).decode c) t inv h
+  quiet-keeps b d t (device_output c) quiet inv h = subst (P.Inv b) (popped rev d.0 c d.1 t h) inv
+
+  drifts-keep : (b : P.Bus) (d t : (h5 rev).State) → Drifts (h5 rev) d t → P.Inv b d.0
+      → P.Inv b t.0
+  drifts-keep b d t done inv = inv
+  drifts-keep b d t (event {mid = mid} e quiet among rest) inv =
+      drifts-keep b mid t rest (quiet-keeps b d mid e quiet inv among)
+
+  -- An access that keeps to the protocol leaves the invariant holding of the next record.
+  access-keeps : (b : P.Bus) (d t : (h5 rev).State) (e : DeviceEvent) → P.ok b e ≡ true
+      → P.Inv b d.0 → Among t ((h5 rev).after d e) → P.Inv (P.track b e) t.0
+  access-keeps b d t (device_read a z v) ok inv h =
+      let it = read-v {rev = rev} z v d.1 _ t (among-cond _ _ h).1 in
+      subst (P.Inv (P.track b (device_read a z v))) it.2
+        (P.read_keeps b a z v d.0 ok inv it.0 it.1 it.3)
+  access-keeps b d t (device_write a z v) ok inv h =
+      let it = settled {rev = rev} d.1 _ t (among-cond _ _ h).1 in
+      subst (P.Inv (P.track b (device_write a z v))) it.2
+        (P.write_keeps b a z v d.0 ok inv it.0 it.1)
+  access-keeps b d t device_tick ok inv h = absurd (false≢true (P.accesses_only b device_tick ok))
+  access-keeps b d t (device_input c) ok inv h =
+      absurd (false≢true (P.accesses_only b (device_input c) ok))
+  access-keeps b d t (device_output c) ok inv h =
+      absurd (false≢true (P.accesses_only b (device_output c) ok))
+
+  -- ## The clouds
+
+  -- A cloud keeps to record `b` when the invariant holds of each of its states, and it has one
+  -- that the device may have idled to.
+  abbrev pub Good : P.Bus → Cloud (h5 rev) → Type 0
+  Good b X =
+      ((d : (h5 rev).State) → X d ≡ true → P.Inv b d.0)
+      × (holds ((d : (h5 rev).State) × Near (h5 rev) X d) ≡ true)
+
+  near-inv : (b : P.Bus) (X : Cloud (h5 rev)) (d : (h5 rev).State) → Good b X
+      → Near (h5 rev) X d → P.Inv b d.0
+  near-inv b X d good near = drifts-keep b near.0 d near.2 (good.0 near.0 near.1)
+
+  cloud-reads : (b : P.Bus) (X : Cloud (h5 rev)) (a z v : ℕ) → Good b X
+      → P.ok b (device_read a z v) ≡ true → (model rev).refuses X a z ≡ false
+  cloud-reads b X a z v good ok =
+      neither (not-true good.1) (false_of _ λ up.
+        ∥∥₁_rec ⊥_prop
+          (λ w. false≢true (
+            sym (and-false-right ((h5 rev).owns a z)
+              (P.read_safe b a z v w.0.0 ok (near-inv b X w.0 good w.1)))
+            ∙ w.2))
+          (holds-elim up))
+
+  cloud-writes : (b : P.Bus) (X : Cloud (h5 rev)) (a z v : ℕ) → Good b X
+      → P.ok b (device_write a z v) ≡ true
+      → ((model rev).refuses X a z ≡ false) × ((model rev).refuses_write X a z v ≡ false)
+  cloud-writes b X a z v good ok =
+      (neither (not-true good.1) (false_of _ λ up.
+        ∥∥₁_rec ⊥_prop
+          (λ w. false≢true (
+            sym (and-false-right ((h5 rev).owns a z)
+              (P.write_safe b a z v w.0.0 ok (near-inv b X w.0 good w.1)).0)
+            ∙ w.2))
+          (holds-elim up)),
+       false_of _ λ up.
+        ∥∥₁_rec ⊥_prop
+          (λ w. false≢true (
+            sym (and-false-right ((h5 rev).owns a z)
+              (P.write_safe b a z v w.0.0 ok (near-inv b X w.0 good w.1)).1)
+            ∙ w.2))
+          (holds-elim up))
+
+  moved-good : (b : P.Bus) (X : Cloud (h5 rev)) (e : DeviceEvent) → Good b X → P.ok b e ≡ true
+      → holds ((t : (h5 rev).State) × Next (h5 rev) X e t) ≡ true
+      → Good (P.track b e) (moved (h5 rev) X e)
+  moved-good b X e good ok some =
+      (λ t held.
+        ∥∥₁_rec (P.inv_prop (P.track b e) t.0)
+          (λ next. access-keeps b next.0 t e ok (near-inv b X next.0 good next.1) next.2)
+          (holds-elim held),
+       ∥∥₁_rec (Bool-set _ true)
+         (λ w. holds-intro (w.0, (w.0, holds-intro w.1, done)))
+         (holds-elim some))
+
+  cloud-after : (b : P.Bus) (X Y : Cloud (h5 rev)) (e : DeviceEvent) → Good b X
+      → P.ok b e ≡ true → Among Y ((model rev).after X e) → Good (P.track b e) Y
+  cloud-after b X Y e good ok h =
+      let it = among-access (is_access e) (holds ((t : (h5 rev).State) × Next (h5 rev) X e t))
+        (moved (h5 rev) X e) X (P.accesses_only b e ok) h in
+      subst (Good (P.track b e)) it.1 (moved-good b X e good ok it.0)
+
+  -- ## The joint model
+
+  abbrev pub AllGood : P.Bus → List (xmodel rev).State → Type 0
+  AllGood b xs = (x : (xmodel rev).State) → Among x xs → Good b x.0
+
+  joint-after : (b : P.Bus) (x y : (xmodel rev).State) (e : DeviceEvent) → Good b x.0
+      → P.ok b e ≡ true → Among y ((xmodel rev).after x e) → Good (P.track b e) y.0
+  joint-after b x y (device_read a z v) good ok h =
+      cloud-after b x.0 y.0 (device_read a z v) good ok
+        (among-with_right x.1 ((model rev).after x.0 (device_read a z v))
+          (among-cond-true ((h5 rev).owns a z) _ _ (P.read_owned b a z v ok) h))
+  joint-after b x y (device_write a z v) good ok h =
+      cloud-after b x.0 y.0 (device_write a z v) good ok
+        (among-with_right x.1 ((model rev).after x.0 (device_write a z v))
+          (among-cond-true ((h5 rev).owns a z) _ _ (P.write_owned b a z v ok) h))
+  joint-after b x y device_tick good ok h = absurd (false≢true (P.accesses_only b device_tick ok))
+  joint-after b x y (device_input c) good ok h =
+      absurd (false≢true (P.accesses_only b (device_input c) ok))
+  joint-after b x y (device_output c) good ok h =
+      absurd (false≢true (P.accesses_only b (device_output c) ok))
+
+  step-good : (b : P.Bus) (xs : List (xmodel rev).State) (e : DeviceEvent) → AllGood b xs
+      → P.ok b e ≡ true → AllGood (P.track b e) (step (xmodel rev) xs e)
+  step-good b xs e good ok y h =
+      let it = among-step (xmodel rev) xs e y h in joint-after b it.0 y e (good it.0 it.1) ok it.2
+
+  reads-fine : (b : P.Bus) (xs : List (xmodel rev).State) (a z v : ℕ) → AllGood b xs
+      → P.ok b (device_read a z v) ≡ true → any_refuses (xmodel rev) xs a z ≡ false
+  reads-fine b [] a z v good ok = refl
+  reads-fine b (x ∷ xs) a z v good ok =
+      neither
+        (cond-pick ((h5 rev).owns a z) (P.read_owned b a z v ok)
+          ∙ cloud-reads b x.0 a z v (good x (inl refl)) ok)
+        (reads-fine b xs a z v (λ y h. good y (inr h)) ok)
+
+  writes-fine : (b : P.Bus) (xs : List (xmodel rev).State) (a z v : ℕ) → AllGood b xs
+      → P.ok b (device_write a z v) ≡ true
+      → (any_refuses (xmodel rev) xs a z ≡ false) × (any_refuses_write (xmodel rev) xs a z v ≡ false)
+  writes-fine b [] a z v good ok = (refl, refl)
+  writes-fine b (x ∷ xs) a z v good ok =
+      let here = cloud-writes b x.0 a z v (good x (inl refl)) ok in
+      let rest = writes-fine b xs a z v (λ y h. good y (inr h)) ok in
+      (neither (cond-pick ((h5 rev).owns a z) (P.write_owned b a z v ok) ∙ here.0) rest.0,
+       neither (cond-pick ((h5 rev).owns a z) (P.write_owned b a z v ok) ∙ here.1) rest.1)
+
+  event-fine : (b : P.Bus) (seen : List DeviceEvent) (e : DeviceEvent)
+      → AllGood b (possible (xmodel rev) seen) → P.ok b e ≡ true
+      → access_faults (of_machine (xmodel rev)) seen e ≡ false
+  event-fine b seen (device_read a z v) good ok =
+      neither (not-or ((h5 rev).owns a z) _ (P.read_owned b a z v ok))
+        (reads-fine b (possible (xmodel rev) seen) a z v good ok)
+  event-fine b seen (device_write a z v) good ok =
+      let fine = writes-fine b (possible (xmodel rev) seen) a z v good ok in
+      neither (neither (not-or ((h5 rev).owns a z) _ (P.write_owned b a z v ok)) fine.0) fine.1
+  event-fine b seen device_tick good ok = refl
+  event-fine b seen (device_input c) good ok = refl
+  event-fine b seen (device_output c) good ok = refl
+
+  faults-from : (b : P.Bus) (seen events : List DeviceEvent)
+      → AllGood b (possible (xmodel rev) seen) → all_ok b events ≡ true
+      → accesses_fault (of_machine (xmodel rev)) seen events ≡ false
+  faults-from b seen [] good ok = refl
+  faults-from b seen (e ∷ rest) good ok =
+      let both = both_true (P.ok b e) (all_ok (P.track b e) rest) ok in
+      neither (event-fine b seen e good both.0)
+        (faults-from (P.track b e) (seen ++ [ e ]) rest
+          (subst (AllGood (P.track b e))
+            (sym (run_from-snoc (xmodel rev) (xmodel rev).reset seen e))
+            (step-good b (possible (xmodel rev) seen) e good both.0))
+          both.1)
+
+  start-at : (d : (h5 rev).State) → Among d (h5 rev).reset → P.Inv P.start d.0
+  start-at d (inl e) = subst (P.Inv P.start) (ap (λ x. x.0) e) P.inv_start
+  start-at d (inr none) = absurd none
+
+  reset-cloud : Good P.start (λ d. holds (Among d (h5 rev).reset))
+  reset-cloud =
+      (λ d held. ∥∥₁_rec (P.inv_prop P.start d.0) (start-at d) (holds-elim held),
+       holds-intro
+         ((power_on rev zeros zeros, []),
+          ((power_on rev zeros zeros, []), holds-intro (inl refl), done)))
+
+  reset-good : AllGood P.start (xmodel rev).reset
+  reset-good x (inl e) = subst (λ y. Good P.start y.0) e reset-cloud
+  reset-good x (inr none) = absurd none
+
+  -- No sequence of accesses that keeps to the protocol from its start faults.
+  pub no_faults : (events : List DeviceEvent) → all_ok P.start events ≡ true
+      → accesses_fault (of_machine (xmodel rev)) [] events ≡ false
+  no_faults events ok = faults-from P.start [] events reset-good ok
+
+-- ## From the Lean model's facts
+-- A protocol's fields speak of the platform's trees. These turn what Lean proves of its own
+-- trees, `Total` (it can't get stuck) and `Ensures` (each way of ending satisfies a property),
+-- into those fields' terms.
+
+guard : (g : Bool) {m : Bool} → (g ≡ true → m ≡ false) → (g && m) ≡ false
+guard true h = h refl
+guard false h = refl
+
+any-false : (bound : ℕ) (g : ℕ → Bool) → ((n : ℕ) → Nat-Le n bound → g n ≡ false)
+    → any_upto bound g ≡ false
+any-false zero g h = h zero Nat-Le-refl
+any-false (suc n) g h =
+    neither (any-false n g (λ m le. h m (Nat-Le-step le))) (h (suc n) Nat-Le-refl)
+
+abbrev pub Total : {α : Type 0} → Lean-Profile → Lean-Tree α → Type 0
+Total p t = DevTree-Total {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄ p t
+
+-- A tree that Lean proves total can't get stuck.
+pub stick-free : {α β : Type 0} (p : Lean-Profile) (f : α → β) (t : Lean-Tree α) → Total p t
+    → may_stick (of_lean p) (of_tree f t) ≡ false
+stick-free {α} p f t tot =
+    ≡ᵖ_elim Bool Bool-coded _ _ (
+      DevTree-Total-rec {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄ {α = α}
+        {p = p} {motive = λ a _. Eqᵖ Bool (may_stick (of_lean p) (of_tree f a)) false}
+        (λ a. ≡ᵖ_intro Bool _ _ refl)
+        (λ bound k h ih. ≡ᵖ_intro Bool _ _
+          (any-false bound (λ n. may_stick (of_lean p) (of_tree f (k n)))
+            (λ n le. ≡ᵖ_elim Bool Bool-coded _ _ (ih n (record { out = le.out })))))
+        (λ c k h ih. ≡ᵖ_intro Bool _ _ (neither
+          (guard (Policy-admits (of_lean p c) false) λ ok.
+            ≡ᵖ_elim Bool Bool-coded _ _ (ih false (admitted (p c) false ok)))
+          (guard (Policy-admits (of_lean p c) true) λ ok.
+            ≡ᵖ_elim Bool Bool-coded _ _ (ih true (admitted (p c) true ok)))))
+        (λ e k h ih. ih)
+        tot)
+
+pub load-free : (rev : Revision) (s : Stm32h5-State) (a z : ℕ)
+    → Total (Revision-profile-nat rev) (State-load s (to_word a) (of_size (size_of z)))
+    → may_stick (profile rev) (platform.load s a (size_of z)) ≡ false
+load-free rev s a z tot =
+    stick-free (Revision-profile-nat rev) (λ r. (BitVec-to_nat r.0, r.1))
+      (State-load-nat s (to_word a) (of_size (size_of z)))
+      (subst (λ f. Total (Revision-profile-nat rev) (f s (to_word a) (of_size (size_of z))))
+        State-load-nat_eq tot)
+
+pub store-free : (rev : Revision) (s : Stm32h5-State) (a z v : ℕ)
+    → Total (Revision-profile-nat rev) (State-store s (to_word a) (of_size (size_of z)) (to_word v))
+    → may_stick (profile rev) (platform.store s a (size_of z) v) ≡ false
+store-free rev s a z v tot =
+    stick-free (Revision-profile-nat rev) (λ d. d)
+      (State-store-nat s (to_word a) (of_size (size_of z)) (to_word v))
+      (subst
+        (λ f. Total (Revision-profile-nat rev) (f s (to_word a) (of_size (size_of z)) (to_word v)))
+        State-store-nat_eq tot)
+
+pub step-ensured : (rev : Revision) (s : Stm32h5-State) (Q : Stm32h5-State → Ω)
+    → Ensures (Revision-profile-nat rev) (State-step s) Q
+    → (r : List Event × Stm32h5-State) → Among r (results (profile rev) (platform.step s))
+    → El (Q r.1)
+step-ensured rev s Q good r h =
+    let it = ensured (Revision-profile-nat rev) (λ d. d) (State-step-nat s) Q
+      (subst (λ f. Ensures (Revision-profile-nat rev) (f s) Q) State-step-nat_eq good) r h in
+    subst (λ d. El (Q d)) it.2 it.1
+
+pub input-ensured : (rev : Revision) (s : Stm32h5-State) (x : Input) (Q : Stm32h5-State → Ω)
+    → Ensures (Revision-profile-nat rev) (State-input s x) Q
+    → (r : List Event × Stm32h5-State) → Among r (results (profile rev) (platform.input s x))
+    → El (Q r.1)
+input-ensured rev s x Q good r h =
+    let it = ensured (Revision-profile-nat rev) (λ d. d) (State-input-nat s x) Q
+      (subst (λ f. Ensures (Revision-profile-nat rev) (f s x) Q) State-input-nat_eq good) r h in
+    subst (λ d. El (Q d)) it.2 it.1
+
+pub store-ensured : (rev : Revision) (s : Stm32h5-State) (a z v : ℕ) (Q : Stm32h5-State → Ω)
+    → Ensures (Revision-profile-nat rev) (State-store s (to_word a) (of_size (size_of z)) (to_word v)) Q
+    → (r : List Event × Stm32h5-State)
+    → Among r (results (profile rev) (platform.store s a (size_of z) v))
+    → El (Q r.1)
+store-ensured rev s a z v Q good r h =
+    let it = ensured (Revision-profile-nat rev) (λ d. d)
+      (State-store-nat s (to_word a) (of_size (size_of z)) (to_word v)) Q
+      (subst
+        (λ f. Ensures (Revision-profile-nat rev) (f s (to_word a) (of_size (size_of z)) (to_word v)) Q)
+        State-store-nat_eq good) r h in
+    subst (λ d. El (Q d)) it.2 it.1
+
+-- A load's way of ending is one of Lean's, whose word is the number read.
+pub load-ensured : (rev : Revision) (s : Stm32h5-State) (a z : ℕ)
+    (Q : BitVec 32 × Stm32h5-State → Ω)
+    → Ensures (Revision-profile-nat rev) (State-load s (to_word a) (of_size (size_of z))) Q
+    → (r : List Event × (ℕ × Stm32h5-State))
+    → Among r (results (profile rev) (platform.load s a (size_of z)))
+    → (x : BitVec 32 × Stm32h5-State) × El (Q x) × (BitVec-to_nat x.0 ≡ r.1.0) × (x.1 ≡ r.1.1)
+load-ensured rev s a z Q good r h =
+    let it = ensured (Revision-profile-nat rev) (λ x. (BitVec-to_nat x.0, x.1))
+      (State-load-nat s (to_word a) (of_size (size_of z))) Q
+      (subst (λ f. Ensures (Revision-profile-nat rev) (f s (to_word a) (of_size (size_of z))) Q)
+        State-load-nat_eq good) r h in
+    (it.0, it.1, ap (λ x. x.0) it.2, ap (λ x. x.1) it.2)

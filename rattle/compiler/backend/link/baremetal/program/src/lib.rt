@@ -1,0 +1,657 @@
+// Modified by Embedder, 2026: builds the functions that a function pointer names.
+
+//! A whole program's MIR to an image for a Cortex-M chip: each function that `main` reaches compiled
+//! by the shared core, the stack checked against the chip's RAM, `.text` laid out with the linker's
+//! start code first, and the ELF and HEX files written, with symbols and DWARF for each function.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod insisting;
+mod marks;
+mod matching;
+mod positions;
+mod statics;
+
+use base::ItemId;
+use cm_backend::listing::Op;
+use cm_backend::{Compiled, Refusal, Repr, Word};
+use cm_program::{compile_program, stack_bound, Item, Misfit as StackMisfit};
+use cm_program_thumb::text::{address_of, lay_text, settles, Text};
+use codegen::{Named, Unit};
+use layout::{Arch, ItemMap, Layouts};
+use limits::CompilationConfig;
+use link_baremetal::{lay_out, write_elf, write_hex, Chip, Image, Misfit, Parts};
+use link_baremetal_debug::armv8m::placed;
+use link_baremetal_lines::Lines;
+use link_baremetal_items::{Failure as Unloaded, Loaded, declared_items, items_of, load};
+use link_baremetal_made::{self as made, veneer};
+use link_baremetal_specialized::{Failure as Unspecialized, specialize};
+use link_baremetal_debug::{add_debug, Debug, Effect, Function as Described, Placed, Position, ARMV8M};
+use link_baremetal_start::{Settings, PANIC, SIZE};
+use link_baremetal_verified::{self as verified, Plan, Shipped};
+use mir::{Function, PackedFunction};
+use crate::positions::{Positions, Sources};
+use crate::statics::{Placed as Contents, Statics};
+use std::collections::{HashMap, HashSet};
+
+/// The hook, until programs name one: `wfi` and a branch back to it, after all the code, so that the
+/// chip theorem can tell the end of a run from the code. After `main` returns, and after a panic, the
+/// start code calls it and the core waits there.
+const HOOK: [u8; 4] = [0x30, 0xbf, 0xfd, 0xe7];
+
+/// The specializer's fuel: enough that a program's generic calls all get instances of their own, since
+/// the Cortex-M build has no shared generic code.
+const FUEL: u32 = 1 << 12;
+
+/// How many times `.text` is laid out again before the build gives up.
+const ROUNDS: usize = 8;
+
+/// The files for the chip, what the stack check found, and where things went.
+pub struct Built {
+    pub elf: Vec<u8>,
+    pub hex: Vec<u8>,
+    /// The `Plan` that `link_baremetal_verified` checks, as `link_baremetal_plan` writes it, or nothing if the
+    /// code runs from RAM.
+    pub plan: Vec<u8>,
+    /// The most stack that `main` and its callees use, which the image reserves below `stack_top`.
+    pub stack_bound: u64,
+    /// The stack's top, with `main`'s result above it.
+    pub stack_top: u32,
+    /// Where `.text` starts, where the routines and functions start (right after the start code, or
+    /// in RAM), and where `main` does.
+    pub text: u32,
+    pub code: u32,
+    pub main: u32,
+    /// Each static that the crates declare, with its address.
+    pub statics: Vec<(ItemId, u32)>,
+    /// Each interrupt line that has a handler, with where the handler starts and where its veneer,
+    /// which the line's vector names, does.
+    pub handlers: Vec<Vector>,
+    /// What the ELF's symbols and DWARF were written from.
+    pub debug: Debug,
+}
+
+/// An interrupt line's handler, as the image places it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vector {
+    pub line: u32,
+    pub handler: u32,
+    pub veneer: u32,
+}
+
+/// Why the program has no image.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// `main` has no MIR.
+    NoMain,
+    /// A function calls or points to one that has no MIR, or names a static that has none.
+    Missing(ItemId),
+    /// Two items have this id.
+    SameId(ItemId),
+    /// An instance of this generic function is too large to write.
+    Large(ItemId),
+    /// The function still has generic parameters once specialized, which the Thumb build doesn't
+    /// compile.
+    Generic(String),
+    /// A type that the function names has no layout.
+    Types(String),
+    /// The static has a type with no layout, or a value that the image can't hold yet: one with the
+    /// address of a function or of a table.
+    Static(String),
+    /// The core's generator refused the function.
+    Refused(String, Refusal),
+    /// The stack check refused the program.
+    Stack(StackMisfit),
+    /// An op has no expansion where it would go, such as a call more than 16 MiB away.
+    Unplaced,
+    /// `.text` didn't settle: the start code's size kept changing with the addresses it names.
+    Unsettled,
+    /// The program doesn't fit the chip.
+    Misfit(Fit),
+    /// The symbols or DWARF couldn't be written.
+    Debug(String),
+    /// The chip's vector table has no entry for this interrupt line.
+    Line(u32),
+    /// Two handlers have this interrupt line.
+    SameLine(u32),
+    /// `link_baremetal_verified` refused the program or made another image.
+    Unchecked,
+}
+
+/// The part of the chip that the program doesn't fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Vectors,
+    Flash,
+    Ram,
+}
+
+fn fit(misfit: Misfit) -> Error {
+    Error::Misfit(match misfit {
+        Misfit::Vectors => Fit::Vectors,
+        Misfit::Flash => Fit::Flash,
+        Misfit::Ram => Fit::Ram,
+    })
+}
+
+/// Where the program's code runs from. The start code is in flash either way. From `Sram`, the
+/// routines and the functions go at the start of RAM, and the start code copies them there from
+/// flash along with `.data`, so they run while flash can't be read, such as while its wait states
+/// change with the clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    Flash,
+    Sram,
+}
+
+/// `build_in` with the code in flash, and no lines.
+pub fn build(
+    crates: &[Unit],
+    main: ItemId,
+    handlers: &[(u32, ItemId)],
+    limits: CompilationConfig,
+    chip: Chip,
+    file: &str,
+) -> Result<Built, Error> {
+    build_in(crates, main, handlers, limits, chip, file, &[], Code::Flash)
+}
+
+/// Builds the program whose `main` is `main` from its crates' MIR, with the limits that its verdict
+/// had, for `chip`, with its code where `code` says. `handlers` has each interrupt line that has a
+/// handler, with the handler, as the verdict lists them; each handler's veneer goes right after the
+/// code. For the debug information, `lines` says where the statements of the crates' MIR came from. A
+/// function that isn't in it points at the first line of `file`.
+pub fn build_in(
+    crates: &[Unit],
+    main: ItemId,
+    handlers: &[(u32, ItemId)],
+    limits: CompilationConfig,
+    chip: Chip,
+    file: &str,
+    lines: &[Lines],
+    code: Code,
+) -> Result<Built, Error> {
+    let items = declared_items(crates, limits).map_err(|it| Error::SameId(it.0))?;
+    for (k, &(line, _)) in handlers.iter().enumerate() {
+        if index_of_line(line) >= chip.vectors as u64 {
+            return Err(Error::Line(line));
+        }
+        if handlers[..k].iter().any(|it| it.0 == line) {
+            return Err(Error::SameLine(line));
+        }
+    }
+    let mut roots = vec![main];
+    roots.extend(handlers.iter().map(|it| it.1));
+    let versions = specialize(crates, &roots, limits, FUEL).map_err(|failure| match failure {
+        Unspecialized::SameId(id) => Error::SameId(id),
+        Unspecialized::Missing(id) => Error::Missing(id),
+        Unspecialized::TooLarge(id) => Error::Large(id),
+        Unspecialized::OtherLimits => Error::Unchecked,
+    })?;
+    let known = known_from(crates, &versions);
+    let (reached, drafts) = reach(&known, &items, &roots)?;
+    let statics = Statics::new(&drafts, crates, &items)?;
+    let loaded: Vec<Loaded<'_>> = load(crates, &versions, &items, &reached).map_err(|failure| match failure {
+        Unloaded::SameId(id) => Error::SameId(id),
+        Unloaded::Missing(id) => Error::Missing(id),
+        Unloaded::Types(id) => Error::Types(name_of(&known, id)),
+    })?;
+    let program: Vec<Item<'_>> = items_of(&loaded);
+
+    let chip = below_result(chip, &loaded[0].function, &loaded[0].layouts)?;
+    let stack = stack_room(chip, &statics);
+    let compiled = compile_program(Word::W32, &program, main, stack).map_err(|failure| match failure {
+        cm_program::Failure::Function(id, refusal) => Error::Refused(name_of(&known, id), refusal),
+        cm_program::Failure::Stack(misfit) => Error::Stack(misfit),
+    })?;
+
+    let need = with_handlers(&compiled.entries, compiled.bound.need, handlers, stack)?;
+    let base = text_start(chip);
+    let tail = veneer::SIZE as usize * handlers.len();
+    let (text, contents) =
+        settle(&compiled.functions, &compiled.entries, &statics, main, chip, base, need, code, tail)?;
+    let (mut bytes, mut data) = split(&text, code);
+    let mut placed = Vec::new();
+    for &(line, id) in handlers {
+        let handler = address_of(&text, &compiled.entries, id.to_bits());
+        let at = match code {
+            Code::Flash => base + bytes.len() as u64,
+            Code::Sram => text.code + data.len() as u64,
+        };
+        let offset = veneer::offset_to(at, handler).ok_or(Error::Unplaced)?;
+        let veneer = veneer::veneer(at, offset);
+        match code {
+            Code::Flash => bytes.extend_from_slice(&veneer),
+            Code::Sram => data.extend_from_slice(&veneer),
+        }
+        placed.push(Vector { line, handler: handler as u32, veneer: at as u32 });
+    }
+    let hook = base + bytes.len() as u64;
+    bytes.extend_from_slice(&HOOK);
+    let panic = text.start.at[PANIC] as u32 | 1;
+    let mut vectors = Vec::new();
+    for k in 0..chip.vectors as u64 {
+        let entry = match placed.iter().find(|it| index_of_line(it.line) == k) {
+            _ if k == 0 => base as u32 | 1,
+            Some(vector) => vector.veneer | 1,
+            None => panic,
+        };
+        vectors.extend_from_slice(&entry.to_le_bytes());
+    }
+    let image = lay_out(chip, parts(vectors, bytes, data, &contents, base, need)?).map_err(fit)?;
+    let (image, hex, plan) = match code {
+        Code::Flash => {
+            let (shipped, plan) = checked(
+                &image, &text, &compiled.entries, crates, &reached, limits, main, handlers, chip, &contents, stack, hook,
+            )?;
+            (shipped.assembled.image, shipped.hex, plan)
+        }
+        Code::Sram => {
+            let hex = write_hex(&image);
+            (image, hex, Vec::new())
+        }
+    };
+    let elf = write_elf(&image);
+
+    let positions = Positions::new(Sources::new(file, crates, lines), crates, &roots, limits, &known, &reached);
+    let debug = describe(&text, &reached, &compiled.functions, &known, &positions, &placed, hook)?;
+    let elf = add_debug(&elf, &debug, &ARMV8M).map_err(|error| Error::Debug(format!("{error:?}")))?;
+    Ok(Built {
+        elf,
+        hex,
+        plan,
+        stack_bound: need,
+        stack_top: image.stack_top,
+        text: image.text,
+        code: text.code as u32,
+        main: address_of(&text, &compiled.entries, main.to_bits()) as u32,
+        statics: contents.places.iter().map(|it| (ItemId::from_bits(it.id), it.address as u32)).collect(),
+        handlers: placed,
+        debug,
+    })
+}
+
+/// Where line `line`'s vector is in the table that `Parts::vectors` holds, which starts with the
+/// reset vector, exception 1: the line is exception 16 + `line`.
+fn index_of_line(line: u32) -> u64 {
+    15 + line as u64
+}
+
+/// The most stack that `main` and the handlers may use together, as `link_baremetal_made` counts it:
+/// a panic's call of `mask_interrupts` below wherever `main` left `sp`, and what each handler needs
+/// with `PER_LINE` more.
+fn with_handlers(entries: &[cm_program::Entry], main: u64, handlers: &[(u32, ItemId)], stack: u64) -> Result<u64, Error> {
+    let mut need = main.checked_add(made::MASK_CALL).ok_or(Error::Stack(StackMisfit::Large))?;
+    for &(_, id) in handlers {
+        let bound = stack_bound(entries, id.to_bits(), stack, 2 * Word::W32.bytes()).map_err(Error::Stack)?;
+        need = need
+            .checked_add(bound.need + made::PER_LINE)
+            .ok_or(Error::Stack(StackMisfit::Large))?;
+    }
+    if need > stack {
+        return Err(Error::Stack(StackMisfit::Stack));
+    }
+    Ok(need)
+}
+
+/// Each function that the image may have, with its name: as its crate wrote it, or as the specializer
+/// did.
+type Known<'a> = HashMap<ItemId, (String, &'a PackedFunction)>;
+
+/// An instance is named after its generic function, with a number.
+fn known_from<'a>(crates: &'a [Unit], versions: &'a [Named<PackedFunction>]) -> Known<'a> {
+    let mut known = Known::new();
+    for unit in crates {
+        for named in unit.functions() {
+            known.insert(named.id(), (String::from(named.name().as_str()), named.item()));
+        }
+    }
+    let mut counts = HashMap::new();
+    for version in versions {
+        let name = String::from(version.name().as_str());
+        let name = if known.contains_key(&version.id()) {
+            name
+        } else {
+            let count = counts.entry(name.clone()).or_insert(0);
+            *count += 1;
+            format!("{name}::<#{count}>")
+        };
+        known.insert(version.id(), (name, version.item()));
+    }
+    known
+}
+
+/// The functions that the roots reach by calls and function pointers, `main` (the first root) first,
+/// each compiled once to find its calls, its function pointers and the statics that it names.
+fn reach(
+    known: &Known<'_>,
+    items: &ItemMap,
+    roots: &[ItemId],
+) -> Result<(Vec<ItemId>, Vec<Compiled>), Error> {
+    if !known.contains_key(&roots[0]) {
+        return Err(Error::NoMain);
+    }
+    let mut drafts = Vec::new();
+    let (mut order, mut seen, mut next) = (Vec::new(), HashSet::new(), Vec::new());
+    for root in roots.iter().rev() {
+        if seen.insert(*root) {
+            next.push(*root);
+        }
+    }
+    while let Some(id) = next.pop() {
+        let (name, function) = known.get(&id).ok_or(Error::Missing(id))?;
+        let (name, function) = (name.clone(), function.get());
+        if function.generics.parameter_count != 0 {
+            return Err(Error::Generic(name));
+        }
+        let layouts = Layouts::new_on(Arch::Thumbv8mMain, &function.generics, &mut &*items)
+            .map_err(|_| Error::Types(name.clone()))?;
+        let code: Compiled =
+            cm_backend::compile(Word::W32, &function, &layouts).map_err(|refusal| Error::Refused(name, refusal))?;
+        for op in code.listing.ops() {
+            // A call through a pointer goes to a function that some op makes a pointer to.
+            let (Op::Call(callee, _) | Op::FunctionAddress(_, callee)) = op else {
+                continue;
+            };
+            if seen.insert(*callee) {
+                next.push(*callee);
+            }
+        }
+        order.push(id);
+        drafts.push(code);
+    }
+    Ok((order, drafts))
+}
+
+fn name_of(known: &Known<'_>, id: ItemId) -> String {
+    known.get(&id).map_or_else(|| format!("{id:?}"), |it| it.0.clone())
+}
+
+fn align8(address: u64) -> u64 {
+    (address + 7) / 8 * 8
+}
+
+/// Where `.text` starts: after the initial stack pointer and the vector table.
+fn text_start(chip: Chip) -> u64 {
+    chip.flash.start as u64 + 4 + 4 * chip.vectors as u64
+}
+
+/// The chip with `main`'s result kept out of the stack: the start code calls `main` with only the
+/// link below the stack's top, so `main` writes its result from the top up. At least 8 bytes stay
+/// free, so the top stays 8-aligned.
+fn below_result(chip: Chip, main: &Function<'_>, layouts: &Layouts<'_>) -> Result<Chip, Error> {
+    let room = align8(Repr::of(Word::W32, main.result, layouts).home_size(Word::W32).max(8));
+    let Some(size) = u64::from(chip.ram.size).checked_sub(room) else {
+        return Err(Error::Misfit(Fit::Ram));
+    };
+    let mut kept = chip;
+    kept.ram.size = size as u32;
+    Ok(kept)
+}
+
+/// Where `lay_out` puts `.data`.
+fn data_start(chip: Chip) -> u64 {
+    align8(chip.ram.start as u64)
+}
+
+/// The stack region: from the end of `.bss` to the stack's top, as `lay_out` puts them, with the
+/// program's code in flash. `lay_out` checks the stack again once the code has a place.
+fn stack_room(chip: Chip, statics: &Statics) -> u64 {
+    let top = (chip.ram.start as u64 + chip.ram.size as u64) / 8 * 8;
+    let start = data_start(chip);
+    let contents = statics.place(0, start);
+    top.saturating_sub(align8(start + contents.data.len() as u64) + contents.bss)
+}
+
+/// The image's parts, with the statics' bytes in `.rodata`, at the end of `.data`, and in `.bss`.
+fn parts(
+    vectors: Vec<u8>,
+    text: Vec<u8>,
+    mut data: Vec<u8>,
+    contents: &Contents,
+    base: u64,
+    stack: u64,
+) -> Result<Parts, Error> {
+    data.extend_from_slice(&contents.data);
+    Ok(Parts {
+        vectors,
+        text,
+        rodata: contents.rodata.clone(),
+        data,
+        bss: u32::try_from(contents.bss).map_err(|_| Error::Misfit(Fit::Ram))?,
+        stack: u32::try_from(stack).unwrap_or(u32::MAX),
+        entry: base as u32 | 1,
+    })
+}
+
+/// `.text` and `.data`: the whole of `text` and nothing, or from `Sram`, the start code, and the
+/// code for the start code to copy.
+fn split(text: &Text, code: Code) -> (Vec<u8>, Vec<u8>) {
+    match code {
+        Code::Flash => (text.bytes(), Vec::new()),
+        Code::Sram => (text.start.bytes.clone(), text.code_bytes()),
+    }
+}
+
+/// Where the code goes: right after the start code, or where `lay_out` puts `.data`.
+fn code_at(chip: Chip, code: Code) -> Option<u64> {
+    match code {
+        Code::Flash => None,
+        Code::Sram => Some(data_start(chip)),
+    }
+}
+
+/// The image again, with its HEX file, from `link_baremetal_verified`, which proves what the chip does
+/// once that file is flashed. A program with its code in flash gets that image, and the build stops if
+/// the two differ. The plan's bytes are for `../image`, which does the same with a verdict of its own.
+#[allow(clippy::too_many_arguments)]
+fn checked(
+    image: &Image,
+    text: &Text,
+    entries: &[cm_program::Entry],
+    crates: &[Unit],
+    functions: &[ItemId],
+    limits: CompilationConfig,
+    main: ItemId,
+    handlers: &[(u32, ItemId)],
+    chip: Chip,
+    contents: &Contents,
+    stack: u64,
+    hook: u64,
+) -> Result<(Shipped, Vec<u8>), Error> {
+    let settings = settings_for(text, image, entries, main, hook);
+    let statics = made::Statics {
+        places: contents.places.clone(),
+        rodata: contents.rodata.clone(),
+        data: contents.data.clone(),
+        bss: u32::try_from(contents.bss).map_err(|_| Error::Misfit(Fit::Ram))?,
+    };
+    let stack = u32::try_from(stack).map_err(|_| Error::Misfit(Fit::Ram))?;
+    let plan = Plan { functions, chip, settings: &settings, statics: &statics, stack };
+    let shipped = verified::image(crates, main, handlers, limits, FUEL, &plan).map_err(|_| Error::Unchecked)?;
+    if !same_image(&shipped.assembled.image, image) {
+        return Err(Error::Unchecked);
+    }
+    Ok((shipped, link_baremetal_plan::to_bytes(&plan)))
+}
+
+fn same_image(a: &Image, b: &Image) -> bool {
+    a.parts.vectors == b.parts.vectors
+        && a.parts.text == b.parts.text
+        && a.parts.rodata == b.parts.rodata
+        && a.parts.data == b.parts.data
+        && (a.parts.bss, a.parts.stack, a.parts.entry) == (b.parts.bss, b.parts.stack, b.parts.entry)
+        && (a.flash, a.text, a.rodata, a.load, a.data, a.bss, a.stack_top)
+            == (b.flash, b.text, b.rodata, b.load, b.data, b.bss, b.stack_top)
+}
+
+/// The settings that the start code needs, for `text` as `lay_out` places it, with the hook at `hook`.
+fn settings_for(text: &Text, image: &Image, entries: &[cm_program::Entry], main: ItemId, hook: u64) -> Settings {
+    Settings {
+        stack_top: image.stack_top as u64,
+        load: image.load as u64,
+        data_start: image.data as u64,
+        data_end: image.data as u64 + image.parts.data.len() as u64,
+        bss: image.bss as u64,
+        bss_end: image.bss as u64 + image.parts.bss as u64,
+        main: address_of(text, entries, main.to_bits()),
+        hook,
+        mask: text.code,
+    }
+}
+
+fn same(a: &Settings, b: &Settings) -> bool {
+    (a.stack_top, a.load, a.data_start, a.data_end, a.bss, a.bss_end, a.main, a.hook, a.mask)
+        == (b.stack_top, b.load, b.data_start, b.data_end, b.bss, b.bss_end, b.main, b.hook, b.mask)
+}
+
+/// Lays `.text` and the statics out again with the settings and the places that the last layout gives,
+/// until nothing moves.
+fn settle(
+    functions: &[Compiled],
+    entries: &[cm_program::Entry],
+    statics: &Statics,
+    main: ItemId,
+    chip: Chip,
+    base: u64,
+    stack: u64,
+    code: Code,
+    tail: usize,
+) -> Result<(Text, Contents), Error> {
+    let mut contents = statics.place(base, data_start(chip));
+    let mut settings = Settings {
+        stack_top: (chip.ram.start as u64 + chip.ram.size as u64) / 8 * 8,
+        load: base,
+        data_start: data_start(chip),
+        data_end: data_start(chip),
+        bss: data_start(chip),
+        bss_end: data_start(chip),
+        main: base,
+        hook: base,
+        mask: base,
+    };
+    let mut last: Option<Text> = None;
+    for _ in 0..ROUNDS {
+        let text =
+            lay_text(base, &settings, code_at(chip, code), functions, entries, &contents.places).ok_or(Error::Unplaced)?;
+        let (mut bytes, mut data) = split(&text, code);
+        match code {
+            Code::Flash => bytes.extend_from_slice(&vec![0; tail]),
+            Code::Sram => data.extend_from_slice(&vec![0; tail]),
+        }
+        let hook = base + bytes.len() as u64;
+        bytes.extend_from_slice(&HOOK);
+        let next = statics.place(align8(base + bytes.len() as u64), data_start(chip) + data.len() as u64);
+        let vectors = vec![0; 4 * chip.vectors as usize];
+        let image = lay_out(chip, parts(vectors, bytes, data, &next, base, stack)?).map_err(fit)?;
+        let found = settings_for(&text, &image, entries, main, hook);
+        let settled = matches!(&last, Some(before) if settles(before, &text));
+        if settled && same(&found, &settings) && next == contents {
+            return Ok((text, contents));
+        }
+        settings = found;
+        contents = next;
+        last = Some(text);
+    }
+    Err(Error::Unsettled)
+}
+
+/// Where each routine's return starts, and its size: `mask_interrupts` saves PRIMASK in the slot
+/// above its return address and masks interrupts in 10 bytes, `restore_interrupts` restores it in 16,
+/// `device_read` loads and answers in 56 and `device_write` stores and answers in 72, and each
+/// returns as the core's `Return` op does, popping the address.
+const MASK: (u32, u32) = (10, 24);
+const RESTORE: (u32, u32) = (16, 30);
+const READ: (u32, u32) = (56, 70);
+const WRITE: (u32, u32) = (72, 86);
+
+/// A routine's ops, for the debug information: its body, which leaves the stack as it is, then its return.
+fn routine_ops(from: u32, body: u32, size: u32) -> Vec<Placed> {
+    vec![
+        Placed { start: from, end: from + body, effect: Effect::None, position: None },
+        Placed { start: from + body, end: from + size, effect: Effect::Return, position: None },
+    ]
+}
+
+/// Symbols and DWARF: the start code and its panic routine, the routines for system calls, each
+/// function, the veneers and the hook.
+fn describe(
+    text: &Text,
+    reached: &[ItemId],
+    compiled: &[Compiled],
+    known: &Known<'_>,
+    positions: &Positions<'_>,
+    vectors: &[Vector],
+    hook: u64,
+) -> Result<Debug, Error> {
+    let at = Position { file: 0, line: 1, column: 0 };
+    let unplaced = || Error::Debug(String::from("an address past 32 bits"));
+    let mut start = placed(&text.start.placements).ok_or_else(unplaced)?;
+    let panic = start.split_off(PANIC);
+    let mut functions = vec![
+        Described { name: String::from("rattle::start"), address: start[0].start, position: at, ops: start, inlined: Vec::new(), outermost: true },
+        Described { name: String::from("rattle::panic"), address: panic[0].start, position: at, ops: panic, inlined: Vec::new(), outermost: true },
+    ];
+    let end = u32::try_from(text.code).map_err(|_| unplaced())?;
+    if text.routines.len() == (MASK.1 + RESTORE.1 + READ.1 + WRITE.1) as usize {
+        for (name, from, (body, size)) in [
+            ("rattle::mask_interrupts", end, MASK),
+            ("rattle::restore_interrupts", end + MASK.1, RESTORE),
+            ("rattle::device_read", end + MASK.1 + RESTORE.1, READ),
+            ("rattle::device_write", end + MASK.1 + RESTORE.1 + READ.1, WRITE),
+        ] {
+            functions.push(Described {
+                name: String::from(name),
+                address: from,
+                position: at,
+                ops: routine_ops(from, body, size),
+                inlined: Vec::new(),
+                outermost: false,
+            });
+        }
+    }
+    let marked = positions.known();
+    for (i, id) in reached.iter().enumerate() {
+        let mut ops = placed(&text.program.placements[i]).ok_or_else(unplaced)?;
+        if ops.is_empty() {
+            continue;
+        }
+        let traced = positions.trace(&marked, *id, compiled[i].listing.ops(), &mut ops);
+        functions.push(Described {
+            name: name_of(known, *id),
+            address: text.program.starts[i] as u32,
+            position: traced.position.unwrap_or(at),
+            ops,
+            inlined: traced.inlined,
+            outermost: false,
+        });
+    }
+    // A backtrace stops at a veneer, where the exception entered.
+    for vector in vectors {
+        let (start, end) = (vector.veneer, vector.veneer + veneer::SIZE as u32);
+        functions.push(Described {
+            name: format!("rattle::interrupt::{}", vector.line),
+            address: start,
+            position: at,
+            ops: vec![Placed { start, end, effect: Effect::None, position: None }],
+            inlined: Vec::new(),
+            outermost: true,
+        });
+    }
+    let hook = u32::try_from(hook).map_err(|_| unplaced())?;
+    functions.push(Described {
+        name: String::from("rattle::hook"),
+        address: hook,
+        position: at,
+        ops: vec![Placed { start: hook, end: hook + HOOK.len() as u32, effect: Effect::None, position: None }],
+        inlined: Vec::new(),
+        outermost: true,
+    });
+    Ok(Debug {
+        directory: String::new(),
+        files: positions.sources.files.clone(),
+        functions,
+        producer: String::from("rattle"),
+    })
+}

@@ -1,0 +1,226 @@
+-- An interrupt from its entry to the handler's first instruction, and from the handler's return to
+-- the preempted code, by the shared core's calling convention.
+--
+-- Entry leaves the core at the veneer (`starts`). At the handler's first instruction the core's
+-- convention holds for a call with no arguments (`passes`, and `is-entry` with MIR's side), whose
+-- stack ends at the words that the veneer saved, 16 bytes below the exception's frame. When the
+-- handler has returned as the convention says, with those words, the frame and the code intact and
+-- PRIMASK as it was, the core is back in the veneer (`comes-back`), which `Veneer.veneer-returns`
+-- takes to the preempted code.
+
+use ChipThumb.Exceptions.{Entry, XState, exc_return, frame_base, ipsr_of, is_thread, vector_address}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Memory use read-agrees
+from RattleArmv8m.Plugin use code_address, kept, thumb
+from RattleArmv8m.Straight use value-small
+from RattleBaremetalException.Alike use held
+from RattleBaremetalException.Frame use base-below, entry-keeps, entry-stacks, stacked-kept
+from RattleBaremetalException.Veneer use
+    Fits, HasVeneer, Stage, back, called, code-kept, entered, returned, saved-kept
+from RattleCoreMachine.Machine use view
+from RattleCoreMachine.Ops use fp
+from RattleCoreMachine.Plugin use machine_of
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Convention use
+    HasReturned, IsStart, core_abi, padded, result_of, type_size
+from RattleDenotation.Operations use call
+from RattleFunction.Agreement use is_private, own_part
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallSite, IsEntry, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, Encoding, Processor, Routine, Setting, program_in
+from RattleFunction.Simulation use InSync, State
+from RattleInstances.Program use enter
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Value use BlockId, Value
+from RattleThumb.Encode use reg_number
+use RattleThumb.Inst as T
+from RattleThumbMachine.Execute use read
+from RattleThumbMachine.State use Registers, value
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A register other than `sp` that holds the same number.
+held-same : (f g : ℕ → ℕ) (k : ℕ) → eqb k 13 ≡ false → f k ≡ g k → held f k ≡ held g k
+held-same f g k not_sp e = rw (not_sp, e) refl
+
+-- ## The handler's start
+
+not-sp : (k : ℕ) → ChipThumb.Exceptions.callee_saved k ≡ true → eqb k 13 ≡ false
+not-sp k is = grind is
+
+is-kept : (k : ℕ) → 7 ≤ k → k ≤ 11 → ChipThumb.Exceptions.callee_saved k ≡ true
+is-kept k lo hi = grind (lo, hi)
+
+mod _ {rev : Revision} (s t : XState rev) (line at offset handler : ℕ) where
+  abbrev before : Registers
+  before = s.core.cpu.registers
+
+  -- Entry through a vector that names the veneer.
+  pub starts : (en : Entry rev s line t)
+      → Fits before at offset handler
+      → HasVeneer s.core.cpu.bytes at offset
+      → read s.core.cpu.bytes (vector_address line) 4 ≡ at + 1
+      → Stage before
+          (ipsr_of s.exc.active)
+          (is_thread s.exc.active)
+          at offset handler entered t.core.cpu
+  unfolding value reg_number
+  starts en fits code vector =
+      let room : 36 ≤ value before T.sp = omega fits.room in
+      let below = base-below before room in
+      let small = value-small before T.sp in
+      let regs = t.core.cpu.registers in
+      let keep = λ (k : ℕ) (is : ChipThumb.Exceptions.callee_saved k ≡ true).
+        held-same regs.r before.r k (not-sp k is) (en.kept k is) in
+      (record {
+        here = en.pc ∙ ap (λ x. x - 1) vector ∙ omega;
+        sp_is = ap (λ x. x % 4294967296 / 4 * 4) en.sp ∙ omega (below, small);
+        high = λ k lo hi. keep k (is-kept k lo hi);
+        frame = entry-stacks en room;
+        code =
+            code-kept before (ipsr_of s.exc.active) (is_thread s.exc.active) at offset handler fits
+              s.core.cpu.bytes t.core.cpu.bytes
+              (λ a lo hi. entry-keeps en room a (elim fits.apart [
+                | inl under ↦ inl (omega (under, hi))
+                | inr over ↦ inr (omega (over, lo))
+              ]))
+              code;
+      },
+        record {
+          r4 = keep 4 refl;
+          r5 = keep 5 refl;
+          r6 = keep 6 refl;
+          lr = ap (λ x. x % 4294967296) en.lr ∙ link (is_thread s.exc.active);
+        })
+    where
+      link : (z : Bool) → exc_return z % 4294967296 ≡ exc_return z
+      link true = refl
+      link false = refl
+
+-- ## The handler as a call
+
+mod _ (before : Registers) (ipsr : ℕ) (to_thread : Bool) (at offset handler : ℕ)
+    (fits : Fits before at offset handler) (setting : Setting) where
+  abbrev base : ℕ
+  base = frame_base before
+
+  -- The handler's own stack: from its start at least up to the words that the veneer saved. The word
+  -- below them is lent for the result, which fits it.
+  pub record StackBelow (routine : Routine) (is_private : ℕ → Bool) : Type 0 where
+    pub starts_below : setting.stack.start + 24 ≤ base
+    pub ends_at : base ≤ end_of setting.stack + 16
+    pub result_fits :
+        padded thumb.word (type_size setting.program.declarations (result_of thumb.target routine))
+        ≤ 4
+    pub private : (a : ℕ) → base ≤ a + 20 → a + 16 < base → is_private a ≡ true
+
+  facts : (24 ≤ base) × (base + 32 ≤ 4294967296) × (base % 8 ≡ 0)
+  facts =
+      let b = base-below before (omega fits.room) in
+      (omega (b, fits.room), omega (b, value-small before T.sp), b.2)
+
+  -- What the convention asks of a call holds at the handler's first instruction.
+  pub passes : (Stands : Encoding) (is_private : ℕ → Bool) (routine : Routine) (c : Cpu Registers)
+      → StackBelow routine is_private
+      → Stage before ipsr to_thread at offset handler called c
+      → IsStart thumb setting c Stands is_private routine []
+  unfolding view reg W.modulus
+  passes Stands is_private routine c below (r, _, _) =
+      let sp_is : value c.registers T.sp ≡ base - 24 = r.sp_is in
+      record {
+        has_arguments = tt;
+        has_result_place = record {
+          is_above = (omega, omega (sp_is, facts, below.ends_at, below.result_fits));
+          each = λ a inside.
+              let bounds : (value c.registers T.sp + 4 ≤ a) × (a < value c.registers T.sp + 8) =
+                (grind only (inside, below.result_fits), grind only (inside, below.result_fits)) in
+              below.private a (omega (bounds, sp_is, facts)) (omega (bounds, sp_is, facts));
+        };
+        is_aligned = omega (sp_is, facts);
+        is_in_stack = omega (sp_is, below.starts_below);
+        fp_is_word = value-small c.registers (reg fp);
+      }
+
+  abbrev processor : Processor
+  processor = machine_of thumb (core_abi thumb)
+
+  -- And, with MIR at the start of the handler and its memory in sync, `IsEntry`.
+  pub is-entry : (site : CallSite) (now : State processor)
+      → site.arguments ≡ []
+      → StackBelow (routine_of site) (is_private setting now.memory)
+      → Stage before ipsr to_thread at offset handler called now.cpu
+      → setting.image.entry (routine_of site) ≡ some handler
+      → now.thread ≡ resumed
+          (enter (program_in setting) (call site.callee site.arguments site.result_type))
+          site.callers
+      → InSync processor setting now
+      → ((id : BlockId) → own_part setting now.memory id ≡ none)
+      → now.frames ≡ call_frame ∷ drop 1 now.frames
+      → IsEntry processor setting site now
+  unfolding RattleThumbMachine.Step.program_counter
+  is-entry site now no_arguments below stage at_handler has_entered in_sync none_own has_frame =
+      record {
+        has_entered = has_entered;
+        is_call = record {
+          is_at = at_handler ∙ ap some (sym stage.0.here);
+          in_sync = in_sync;
+          passes =
+              subst
+                (IsStart thumb setting now.cpu _ (is_private setting now.memory) (routine_of site))
+                (sym no_arguments)
+                (passes _ (is_private setting now.memory) (routine_of site) now.cpu below stage);
+          stack_is_free = λ id block found. absurd (none-ne-some block (sym (none_own id) ∙ found));
+        };
+        has_frame = has_frame;
+      }
+
+  -- The handler has returned, and the veneer's words, the frame and the code are intact in `bytes`:
+  -- the core is in the veneer, after its call.
+  pub comes-back :
+      (Stands : Encoding) (routine : Routine) (result : Value) (c now : Cpu Registers)
+      (bytes : ℕ → ℕ)
+      → Stage before ipsr to_thread at offset handler called c
+      → HasReturned thumb setting c Stands routine [] result now
+      → ((a : ℕ) → base ≤ a + 16 → a < base + 32 → bytes a ≡ c.bytes a)
+      → ((a : ℕ) → at ≤ a → a < at + 32 → bytes a ≡ c.bytes a)
+      → Stage before ipsr to_thread at offset handler returned
+          (record { registers = now.registers; bytes = bytes })
+  unfolding view reg W.wrap W.modulus code_address kept RattleThumbMachine.Step.program_counter
+      value reg_number
+  comes-back Stands routine result c now bytes (r, saved, link) back_from same same_code =
+      let sp_is : value c.registers T.sp ≡ base - 24 = r.sp_is in
+      let link_is : W.read c.bytes (value c.registers T.sp) 4 ≡ back at =
+        sym (read-agrees c.bytes (value c.registers T.sp) 4 (omega (sp_is, facts)))
+        ∙ ap (λ a. read c.bytes a 4) sp_is
+        ∙ link in
+      (record {
+        here = back_from.is_back ∙ ap (λ x. x / 2 * 2) link_is ∙ omega fits.even;
+        sp_is = back_from.pops ∙ omega (sp_is, facts);
+        high = λ k lo hi. high k lo hi ∙ r.high k lo hi;
+        frame =
+            stacked-kept before ipsr c.bytes bytes (omega fits.room)
+              (λ a lo hi. same a (omega lo) hi) r.frame;
+        code =
+            code-kept before ipsr to_thread at offset handler fits c.bytes bytes same_code r.code;
+      },
+        saved-kept before ipsr to_thread at offset handler fits c.bytes bytes
+          (λ a lo hi. same a lo (omega hi)) saved)
+    where
+      high : (k : ℕ) → 7 ≤ k → k ≤ 11 → held now.registers.r k ≡ held c.registers.r k
+      high k lo hi = pick (eqb k 7) refl
+        where
+          pick : (z : Bool) → eqb k 7 ≡ z → held now.registers.r k ≡ held c.registers.r k
+          pick true e =
+              subst (λ j. held now.registers.r j ≡ held c.registers.r j)
+                (sym ((eqb-eq-true_iff k 7).0 e)) back_from.keeps_frame
+          pick false e =
+              held-same now.registers.r c.registers.r k (grind hi)
+                (sym (back_from.keeps k (grind (lo, hi, e))))

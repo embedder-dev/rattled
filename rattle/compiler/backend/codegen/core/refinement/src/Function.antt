@@ -1,0 +1,231 @@
+-- A function's code simulates its MIR: the core's counterpart of baseline's
+-- `Lemmas/Functions.antt`.
+--
+-- `FunctionLeaves` is what the leaves owe: the statements' proofs, a function's return, and its
+-- prologue. From them `simulates` gives the simulation of one activation, whose calls meet
+-- `Allowed`.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleBaremetalHandlers.Compose use reaches_anyway_then
+from RattleBaremetalHandlers.Reaching use arrives
+from RattleCoreRefinement.Activation use
+    Activation, At, Heap, at_fault, the_context, the_runner, world_at
+from RattleCoreRefinement.Call use PrologueCode
+from RattleCoreRefinement.Continuations use
+    AfterCall, Allows, CallsOn, Continuation, Continues, Invariant, Position, Returns,
+    after_a_call, aiming, at, at_loop, block_ends, body_follows, body_tree, continues_at,
+    continues_before, continues_in_block, continues_in_loop, function_ends, goal_in, goes_on,
+    statement_tree, storage_ends, turn_ends
+from RattleCoreRefinement.Correct use LeafProofs, body_correct, statement_correct
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Invariant use IsScope, Ready, Scope
+from RattleCoreRefinement.Room use after_storage, holding
+from RattleCoreRefinement.Running use Core, Gets, Goal, state_of, the_processor
+from RattleCoreRefinement.Statement use BodyCode, FunctionCode, function_nesting
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Denotation use Flow, or_fault, returned_value, returning
+from RattleFunction.Frames use storage_frame
+from RattleFunction.Function use BothMoved, CallSite, IsExit
+from RattleFunction.Proofs.Frame use Slots
+from RattleFunction.Simulation use State
+from RattleLanguage.Layout.Scalars use Layout
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Value use BlockId, Value
+from RattleMemory.Memory use pointer_into
+from RattleMachine.Thread use Computation
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  abbrev pub after_body : Flow → Computation
+  after_body flow = or_fault (returned_value (the_context this) this.plan.f.result flow)
+
+  -- Where the body starts: the frame is set up, with no blocks.
+  abbrev pub outermost : Scope this → Position labels this
+  outermost scope = record { scope = scope; frames = this.start.frames; exits = [] }
+
+  -- The goal is reached once the frame is set up, with the code at `pc`.
+  abbrev pub BodyReaches : Goal (the_runner this) → (pc : ℕ) → Type 0
+  BodyReaches goal pc =
+      (scope : Scope this) (h : Heap) (s : Core)
+      → scope.depth ≡ (function_nesting {p = this.host.plugin} this.plan).depth
+      → ((id : BlockId) → scope.blocks id ≡ none)
+      → Ready scope scope.bottom (get_elem? this.site.arguments) h.shared s
+      → At (aiming this goal this.start.frames)
+          (body_tree labels this this.plan.f.body (get_elem? this.site.arguments) >>= after_body)
+          h pc s
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0) where
+  -- What the leaves prove.
+  pub record FunctionLeaves : Type 1 where
+    pub statements : (origin : State (the_processor (the_runner this)))
+        → LeafProofs labels this Allowed origin
+    -- A call that has room for its callee, which the function lists, meets `Allowed`.
+    pub allows : Allows labels this Allowed
+    -- The code returns the value that MIR does.
+    pub returns : (origin : State (the_processor (the_runner this))) (value : Value) (h : Heap)
+        (pc : ℕ) (s : Core) (blocks : Slots)
+        → Returns labels this blocks value h.shared pc s
+        → ((id : BlockId) → blocks id ≡ none)
+        → At (aiming this (goal_in labels this Allowed origin) this.start.frames)
+            (after_body labels this (returning value))
+            h pc s
+    -- The callee of a call statement has returned: the code finishes the statement.
+    pub after_call : (now : State (the_processor (the_runner this)))
+        {here : Position labels this} {to : ℕ} {rest : Flow → Computation}
+        → AfterCall labels this here to rest now
+        → Continues labels this (goal_in labels this Allowed now) here to rest
+        → Gets (the_runner this) (goal_in labels this Allowed now).Holds now
+    -- However MIR leaves a storage block's body, it frees the block, and the code goes on.
+    pub storage : (origin : State (the_processor (the_runner this))) (here : Position labels this)
+        (to : ℕ) (rest : Flow → Computation)
+        → Continues labels this (goal_in labels this Allowed origin) here to rest
+        → (depth : ℕ) (id : BlockId) (address : ℕ) (ty : Ty) (layout : Layout)
+        → type_layout (the_context this) ty ≡ some layout
+        → IsScope here.scope
+        → here.scope.blocks id ≡ none
+        → Continues labels this (goal_in labels this Allowed origin)
+            (record here {
+              scope = holding here.scope depth id address layout.size;
+              frames = storage_frame layout.size layout.align ∷ here.frames;
+            })
+            to
+            (after_storage (the_context this) ty (pointer_into id address) rest)
+    -- The prologue sets up the frame.
+    pub prologue : (goal : Goal (the_runner this)) (middle : ℕ)
+        → goal.steps ≤ this.start.steps
+        → goal.instructions ≤ this.start.instructions
+        → PrologueCode {p = this.host.plugin} this.plan (at labels this)
+            (this.host.plugin.chip.program_counter this.start.cpu.registers) middle
+        → BodyReaches labels this goal middle
+        → Gets (the_runner this) goal.Holds this.start
+
+  -- `Simulation`, with every call meeting `Allowed`.
+  pub record SimulationOn (start : State (the_processor (the_runner this)))
+      (Done : State (the_processor (the_runner this)) → Type 0) : Type 1 where
+    pub Invariant : State (the_processor (the_runner this)) → Type 0
+    pub at_start : Invariant start
+    pub is_kept : (now : State (the_processor (the_runner this)))
+        → Invariant now
+        → Gets
+            (the_runner this)
+            (λ next.
+              Done next
+              ⊎ (BothMoved (the_processor (the_runner this)) this.host.setting now next
+                  × (Invariant next ⊎ CallsOn labels this Allowed Invariant next)))
+            now
+
+  mod _ (leaves : FunctionLeaves) where
+    ends : (origin : State (the_processor (the_runner this))) (scope : Scope this) (to : ℕ)
+        → ((id : BlockId) → scope.blocks id ≡ none)
+        → Continues labels this
+            (goal_in labels this Allowed origin)
+            (outermost labels this scope)
+            to
+            (after_body labels this)
+    ends origin scope _ has_no_blocks (returning value) h pc s it =
+        leaves.returns origin value h pc s scope.blocks it has_no_blocks
+    ends _ _ _ _ _ _ _ _ _ = at_fault
+
+    continues : (origin : State (the_processor (the_runner this)))
+        {here : Position labels this} {to : ℕ} {rest : Flow → Computation}
+        → Continuation labels this here to rest
+        → Continues labels this (goal_in labels this Allowed origin) here to rest
+    continues origin (function_ends scope to has_no_blocks) = ends origin scope to has_no_blocks
+    continues origin (body_follows here nesting body from to rest code listed fits after) =
+        continues_before labels this Allowed origin here to rest (continues origin after) from
+          (body_tree labels this body)
+          λ locals h s.
+            body_correct labels this Allowed origin (leaves.statements origin) leaves.allows body
+              listed here nesting from to code fits s rest after (continues origin after) locals h
+    continues origin (goes_on here from to rest goes after) =
+        continues_at labels this Allowed origin here to rest (continues origin after) from goes
+    continues origin (block_ends here label from to rest binds after) =
+        continues_in_block labels this Allowed origin here to rest (continues origin after) label
+          from binds
+    continues origin (turn_ends here nesting body from to rest code fits listed after) =
+        continues_in_loop labels this Allowed origin here to rest (continues origin after) nesting
+          body from code fits listed after
+    continues origin
+          (storage_ends here depth id address ty layout to rest has_layout is_scope is_new after) =
+        leaves.storage origin here to rest (continues origin after) depth id address ty layout
+          has_layout is_scope is_new
+
+    is_kept_inside : {now : State (the_processor (the_runner this))}
+        → Invariant labels this now
+        → Gets (the_runner this) (goal_in labels this Allowed now).Holds now
+    is_kept_inside
+          (at_loop here nesting body from to rest code fits listed after locals h s registers bytes
+            steps instructions shows keeps stands ready) =
+        let now =
+          state_of
+            (world_at this here.frames (statement_tree labels this (Mir.loop body) locals >>= rest)
+              h)
+            registers bytes steps instructions in
+        (statement_correct labels this Allowed now (leaves.statements now) leaves.allows
+            (Mir.loop body) listed here nesting from to code fits s rest after (continues now after)
+            locals h ready).from.reaches
+          registers bytes steps instructions shows keeps (omega only) stands
+    is_kept_inside {now} (after_a_call _ _ _ _ after) =
+        leaves.after_call now after (continues now after.after)
+
+    runs_body : (from to : ℕ)
+        → BodyCode {p = this.host.plugin} this.plan (function_nesting {p = this.host.plugin} this.plan)
+            this.plan.f.body (at labels this) from to
+        → BodyReaches labels this (goal_in labels this Allowed this.start) from
+    runs_body from to code scope h s has_depth has_no_blocks ready =
+        body_correct labels this Allowed this.start (leaves.statements this.start) leaves.allows
+          this.plan.f.body this.has_calls (outermost labels this scope) (function_nesting {p = this.host.plugin} this.plan) from to
+          code (record { has_depth = has_depth; can_exit = refl }) s (after_body labels this)
+          (function_ends scope to has_no_blocks) (ends this.start scope to has_no_blocks) _ h ready
+
+    abbrev IsRunning : State (the_processor (the_runner this)) → Type 0
+    IsRunning now = (this.start ≡ now) ⊎ Invariant labels this now
+
+    abbrev Progresses : (now next : State (the_processor (the_runner this))) → Type 0
+    Progresses now next =
+        IsExit (the_processor (the_runner this)) this.host.setting this.site this.start next
+        ⊎ (BothMoved (the_processor (the_runner this)) this.host.setting now next
+            × (IsRunning next ⊎ CallsOn labels this Allowed IsRunning next))
+
+    progresses : (origin next : State (the_processor (the_runner this)))
+        → (goal_in labels this Allowed origin).Holds next
+        → Progresses origin next
+    progresses _ _ (inl is_exit) = inl is_exit
+    progresses _ _ (inr (has_moved, inl holds)) = inr (has_moved, inl (inr holds))
+    progresses _ _ (inr (has_moved, inr (site, is_entry, allowed, returns))) =
+        inr (has_moved, inr (site, is_entry, allowed, λ after is_exit. inr (returns after is_exit)))
+
+    forgets : (origin now : State (the_processor (the_runner this)))
+        → Gets (the_runner this) (goal_in labels this Allowed origin).Holds now
+        → Gets (the_runner this) (Progresses origin) now
+    forgets origin _ reaches =
+        reaches_anyway_then 0 0 (λ next _ _ holds. arrives (progresses origin next holds)) reaches
+          (omega only) (omega only)
+
+    -- The activation's code simulates its MIR.
+    pub simulates : (to : ℕ)
+        → FunctionCode {p = this.host.plugin} this.plan (at labels this)
+            (this.host.plugin.chip.program_counter this.start.cpu.registers) to
+        → SimulationOn this.start
+            (IsExit (the_processor (the_runner this)) this.host.setting this.site this.start)
+    simulates _ code = record {
+      Invariant = IsRunning;
+      at_start = inl refl;
+      is_kept = λ now. elim [
+        | inl is_start ↦
+            subst (λ it. Gets (the_runner this) (Progresses it) it) is_start
+              (forgets this.start this.start (
+                leaves.prologue (goal_in labels this Allowed this.start) code.code.middle
+                  (omega only) (omega only) code.code.first
+                  (runs_body code.code.middle _ code.code.rest.first)))
+        | inr holds ↦ forgets now now (is_kept_inside holds)
+      ];
+    }

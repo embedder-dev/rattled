@@ -1,0 +1,251 @@
+//! A function's statements, in the order of its body.
+
+ghost { from Rattle.cm_backend.specs.Emits use Emits };
+ghost {
+  from Rattle.cm_backend.specs.Statements use
+    BodyPiece, CanJump, CountsBody, CountsStatement, StatementPiece
+};
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from RattleLemmas.Results use OnOk };
+ghost { from Rattle.cm_backend.specs.Listing use routine_of };
+ghost { from Rattle.mir.specs.Meaning use abort_kind_of, operand_of };
+ghost { from RattleCoreRefinement.Statement use trap_for };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { use RattleCoreMachine.Ops as Ops };
+ghost { from Rattle.cm_backend.specs.Emits use Uncounted };
+ghost { from Rattle.cm_backend.specs.Labels use IsMade };
+ghost { from RattleCoreRefinement.Codegen use LoadWord };
+ghost { from RattleCoreRefinement.Fragments use JumpTo, When, ◌▹◌ };
+ghost { from RattleCoreRefinement.Statement use BranchTo, has_statements };
+
+use crate::codegen::Codegen;
+use crate::listing::{Condition, Label, Op, Register, Routine};
+use crate::refusal::Refusal;
+use mir::{AbortKind, Body, Intrinsic, Operand, Rvalue, Statement};
+
+/// What the statements around this one have set up.
+#[derive(Clone, Drop)]
+pub struct Nesting {
+    /// The bytes below `fp` that they have taken.
+    pub depth: u64,
+    /// The targets of the enclosing blocks and loops, the innermost first.
+    pub targets: Vec<Label>,
+}
+
+impl<'a> Codegen<'a> {
+    pub fn body<level l>(&mut self, nesting: &Nesting, body: Body<'_>, fuel: u32) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (Emits self.old self.new (BodyPiece nesting.now (body_of body)))
+        }
+        ensures counts { OnOk result (CountsBody self.old self.new (body_of body)) }
+    {
+        for statement in body {
+            self.statement(nesting, statement, fuel)?;
+        }
+        Ok(())
+    }
+
+    fn statement<level l>(
+        &mut self,
+        nesting: &Nesting,
+        statement: Statement<'_>,
+        fuel: u32,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (StatementPiece nesting.now (statement_of statement)))
+        }
+        ensures counts { OnOk result (CountsStatement self.old self.new (statement_of statement)) }
+    {
+        match statement {
+            Statement::Label(_) => Ok(()),
+            Statement::Unreachable => {
+                self.op(Op::Trap);
+                Ok(())
+            }
+            Statement::Abort(kind) => {
+                self.op(Op::JumpTo(routine_for(kind)));
+                Ok(())
+            }
+            Statement::Exit(count) => self.exit(nesting, count),
+            Statement::Block(body) => self.block(nesting, body, fuel),
+            Statement::Loop(body) => self.repeat(nesting, body, fuel),
+            Statement::Cond(condition, on_true, on_false) => {
+                self.cond(nesting, condition, on_true, on_false, fuel)
+            }
+            Statement::WithStorage(pointer, ty, body) => {
+                self.with_storage(nesting, pointer, ty, body, fuel)
+            }
+            Statement::Switch(source, arms, otherwise) => {
+                self.switch(nesting, source, arms, otherwise, fuel)
+            }
+            Statement::Assign(local, Rvalue::Intrinsic(Intrinsic::SystemCall(call), arguments)) => {
+                self.system_call(local, call, arguments)
+            }
+            Statement::Assign(local, rvalue) => {
+                let assigned = self.assign(local, rvalue);
+                assigned
+            }
+            Statement::Call(local, callee, arguments) => self.call(local, callee, arguments),
+            Statement::Return(source) => self.return_value(source),
+            Statement::Store(place, source) => self.store(&place, source),
+            _ => Err(Refusal::Unsupported),
+        }
+    }
+}
+
+impl<'a> Codegen<'a> {
+    /// Jumps to the end of an enclosing block or the start of an enclosing loop.
+    fn exit<level l>(&mut self, nesting: &Nesting, count: u32) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (Emits self.old self.new (StatementPiece nesting.now (Written.exit count)))
+        }
+        ensures counts { OnOk result (CountsStatement self.old self.new (Written.exit count)) }
+    {
+        let Some(label) = nesting.targets.get(count as usize) else {
+            return Err(Refusal::IllTyped);
+        };
+        self.op(Op::Jump(*label));
+        Ok(())
+    }
+
+    /// Runs one body or the other, by whether the condition is zero.
+    fn cond<level l>(
+        &mut self,
+        nesting: &Nesting,
+        condition: Operand,
+        on_true: Body<'_>,
+        on_false: Body<'_>,
+        fuel: u32,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (StatementPiece nesting.now
+                  (Written.cond (operand_of condition) (body_of on_true) (body_of on_false))))
+        }
+        ensures counts {
+            OnOk result (
+              CountsStatement self.old self.new
+                (Written.cond (operand_of condition) (body_of on_true) (body_of on_false)))
+        }
+    {
+        if fuel == 0 {
+            return Err(Refusal::Unsupported);
+        }
+        let other = self.new_label();
+        let finished = self.new_label();
+        self.load_scalar(Register::R0, condition)?;
+        self.branch_if_zero(other.label());
+        self.body(nesting, on_true, fuel - 1)?;
+        self.jump_unless_empty(&on_false, finished.label());
+        self.bind(other);
+        self.body(nesting, on_false, fuel - 1)?;
+        self.bind(finished);
+        Ok(())
+    }
+
+    /// Goes to the label if `r0` is zero.
+    fn branch_if_zero<level l>(&mut self, target: Label)
+    where
+        l >= 1,
+        logic l
+        requires { IsMade self.old.listing target.index }
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. LoadWord {p = p} Ops.r1 0 ▹ BranchTo {p = p} Ops.eq Ops.r0 Ops.r1 target.index)
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        self.op(Op::Constant(Register::R1, 0));
+        self.op(Op::BranchIf(Condition::Eq, Register::R0, Register::R1, target));
+    }
+
+    /// Goes to the label unless the body has no statements.
+    fn jump_unless_empty<level l>(&mut self, body: &Body<'_>, target: Label)
+    where
+        l >= 1,
+        logic l
+        requires { IsMade self.old.listing target.index }
+        ensures emits {
+            Emits self.old self.new
+              (λ p plan. When (has_statements (body_of body.now)) (JumpTo {p = p} target.index))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        if !body.is_empty() {
+            self.op(Op::Jump(target));
+        }
+    }
+
+    /// A block's body, which may exit to its end.
+    fn block<level l>(&mut self, nesting: &Nesting, body: Body<'_>, fuel: u32) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (StatementPiece nesting.now (Written.block (body_of body))))
+        }
+        ensures counts { OnOk result (CountsStatement self.old self.new (Written.block (body_of body))) }
+    {
+        if fuel == 0 {
+            return Err(Refusal::Unsupported);
+        }
+        let finished = self.new_label();
+        let mut inner = nesting.clone();
+        inner.targets.insert(0, finished.label());
+        self.body(&inner, body, fuel - 1)?;
+        self.bind(finished);
+        Ok(())
+    }
+
+    /// A loop's body, which may exit to its start.
+    fn repeat<level l>(&mut self, nesting: &Nesting, body: Body<'_>, fuel: u32) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        requires { CanJump self.old.listing nesting.now }
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (StatementPiece nesting.now (Written.loop (body_of body))))
+        }
+        ensures counts { OnOk result (CountsStatement self.old self.new (Written.loop (body_of body))) }
+    {
+        if fuel == 0 {
+            return Err(Refusal::Unsupported);
+        }
+        let start = self.label_here();
+        let mut inner = nesting.clone();
+        inner.targets.insert(0, start);
+        self.body(&inner, body, fuel - 1)?;
+        self.op(Op::Jump(start));
+        Ok(())
+    }
+}
+
+fn routine_for(kind: AbortKind) -> Routine
+    ensures { routine_of result ≡ trap_for (abort_kind_of kind) }
+{
+    match kind {
+        AbortKind::UserAbort => Routine::Panic,
+        _ => Routine::Overflow,
+    }
+}

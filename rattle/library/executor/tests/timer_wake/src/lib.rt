@@ -1,0 +1,39 @@
+//! TIM1's update interrupt wakes a task of `woken::run`. The handler and the run loop share the
+//! wakes through a `static`, since a handler is a plain `fn()`. The handler clears TIM1's update flag, so
+//! that the line drops, and then sets task 0's flag.
+//!
+//! The handler is plain: total, with its one register listed and no other clause, so a program's verdict
+//! covers the runs where it fires. A program calls `arm`, then `woken::run(turns, tasks, &WAKES)`, from
+//! `main`. The addresses are TIM1's on the STM32H563 (RM0481 43.6) and NVIC's ISER1.
+
+#![targets("x86_64-linux", "thumbv8m.main-none")]
+
+use executor::Wakes;
+
+/// The tasks' wakes, which the handler sets and the run loop takes.
+pub static WAKES: Wakes = Wakes::new();
+
+/// TIM1's update interrupt: clears UIF, writing 1 to SR's other flags so that they keep their values,
+/// then wakes task 0.
+#[interrupt(line = 42, registers = [(0x4001_2C10, 4)])]
+#[total]
+pub fn on_tim1_up() {
+    device::write_in_handler(0x4001_2C10, 4, 0xFFFF_FFFE);
+    WAKES.wake(0);
+}
+
+/// Starts TIM1 counting up to `reload`, each count `prescaler + 1` clock cycles, with its update interrupt
+/// enabled in TIM1 and at the NVIC. The prescaler takes effect at the first update. TIM1's clock is the
+/// caller's to enable.
+#[partial]
+pub fn arm(prescaler: usize, reload: usize)
+    requires { prescaler < 65536 }
+    requires { reload < 65536 }
+    ensures io { specs.Does io.old io.new (specs.armed prescaler reload) }
+{
+    device::write(0x4001_2C28, 4, prescaler);
+    device::write(0x4001_2C2C, 4, reload);
+    device::write(0x4001_2C0C, 4, 1);
+    device::write(0xE000_E104, 4, 0x400);
+    device::write(0x4001_2C00, 4, 1);
+}

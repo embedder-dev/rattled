@@ -39,12 +39,13 @@ from RattleSep.Operations.SystemCalls {𝓁} use trace_agrees
 from RattleSep.Outside use Exchange, calls_of, only_calls
 from RattleSep.Proofs.Fold use can_call
 from RattleSep.State.Roll {𝓁} use first_share
+from RattleSep.State.Trace {𝓁} use PartIs
 from RattleSpecs.Accounts use Account, account_of, main_thread, with_account
 from RattleSpecs.Ambient {𝓁} use HasGlobals
 from RattleSpecs.Contract {𝓁} use the_logic
 from RattleSpecs.Forms.Picking {κ, 𝓁} use Caller, Contract, row_of
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    add_emp, assoc', assuming, choosing₁, first, itself, mono, second, ◌⨾◌
+    add_emp, assoc', assuming, choosing₁, first, forget, itself, mono, second, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each, give
 from RattleSpecs.Proofs.SepScript {𝓁} use
@@ -55,7 +56,7 @@ from RattleTriples.Memory {𝓁} use obligations, setbacks_at_most, trace
 from RattleTriples.Outside use with_result
 from RattleTriples.Rule {𝓁} use everything, finishes
 from RattleTriples.State {𝓁} use machine_state
-from RattleTriples.State.Trace {𝓁} use log_state, trace_state
+from RattleTriples.State.Trace {𝓁} use EndsAs, log_state, trace_state
 from RattleTypes.Rules.Borrows {𝓁} use ghost
 from RattleTypes.Rules.Loans {𝓁} use on_ledger
 from std.Bool use Bool, cond, false, true
@@ -64,11 +65,13 @@ from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (e : Executable) ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- `main` answers for what the claim keeps of the trace.
+  abbrev pub Gives : Value → (events : List Event) → Type 𝓁
+  Gives v = PartIs λ kept. e.Returns v (only_calls e.protocol.covers (calls_of kept))
+
   abbrev pub GivesEnding : (shares_log : Bool) → Value → (post : Assertion) → Type (𝓁 + 1)
   GivesEnding true v post =
-      (events : List Event)
-      → world emp ∗ log_state events ∗ post
-        ⊢ truth (e.Returns v (only_calls e.protocol.covers (calls_of events)))
+      (events : List Event) → world emp ∗ log_state events ∗ post ⊢ truth (Gives v events)
   GivesEnding false v post =
       post ⊢ exists λ (z : (events : List Exchange) × e.Returns v events).
         trace e.protocol z.0 or truth ((no_protocol.covers ≡ e.protocol.covers) × ([] ≡ z.0))
@@ -103,8 +106,7 @@ mod _ (e : Executable) ⦃R : Resources⦄ ⦃S : Setting⦄ where
   returns : (shares_log : Bool) (v : Value) (post : Assertion)
       → GivesEnding shares_log v post
       → (w : RattleMachine.World.World) (left : ℕ)
-      → everything w left ∗ post
-        ⊢ truth (e.Returns v (only_calls e.protocol.covers (calls_of w.trace)))
+      → everything w left ∗ post ⊢ truth (Gives v w.trace)
   unfolding machine_state trace_state
   returns true _ _ gives w _ = by do
     from [ "everything", "post" ]
@@ -114,17 +116,25 @@ mod _ (e : Executable) ⦃R : Resources⦄ ⦃S : Setting⦄ where
     from [ "everything", "post" ]
     have [ "everything" ] [ "_", "state" ] itself
     z ← obtain "post" gives
-    let final = λ (same_events : only_calls e.protocol.covers (calls_of w.trace) ≡ z.0).
-        subst (e.Returns v) (sym same_events) z.1
     cases "post" itself (
-        exact [ "state", "post" ]
-          (trace_agrees w left e.protocol z.0 ⨾ for_each λ same_events. give (final same_events)))
+        exact [ "state", "post" ] (
+          trace_agrees w left e.protocol z.0
+          ⨾ for_each λ (kept, is_kept, (allowed, same_events)).
+            give (kept, is_kept, (allowed, subst (e.Returns v) (sym same_events) z.1))))
     silent ← obtain "post" itself
-    exact [] (
-        give (final (
-          ap (λ covers. only_calls covers (calls_of w.trace)) (sym silent.0)
-          ∙ none_covered (calls_of w.trace)
-          ∙ silent.1)))
+    exact [ "state" ] (
+        second _
+        ⨾ second _
+        ⨾ first _
+        ⨾ for_each λ (kept, is_kept, allowed).
+          forget
+          ⨾ give (kept, is_kept, (allowed,
+              subst (e.Returns v)
+                (sym (
+                  ap (λ covers. only_calls covers (calls_of kept)) (sym silent.0)
+                  ∙ none_covered (calls_of kept)
+                  ∙ silent.1))
+                z.1)))
 
   mod _ (main : RunsMain) (globals : HasGlobals) (claims : guarantee_for e ≡ guarantee) where
     may_return :
@@ -132,11 +142,11 @@ mod _ (e : Executable) ⦃R : Resources⦄ ⦃S : Setting⦄ where
         (w : RattleMachine.World.World) (left : ℕ)
         → everything w left
             ∗ with_started e.started (mean (main.contract.post (main.picked home n) v))
-          ⊢ truth (S.machine.Final (with_result v) (calls_of w.trace))
+          ⊢ truth (EndsAs (with_result v) w.trace)
     may_return home n v typed w left =
         returns e.shares_log v _ (main.post home n v ⦃typed = typed⦄) w left
-        ⨾ for_each λ it.
-          give (subst (λ (g : Guarantee {𝓁}). g.Final (with_result v) (calls_of w.trace)) claims it)
+        ⨾ for_each λ (kept, is_kept, (allowed, it)). give (kept, is_kept, (allowed,
+            subst (λ (g : Guarantee {𝓁}). g.Final (with_result v) (calls_of kept)) claims it))
 
     owes_nothing : (home : Home) (fold : Fold) → MayEnter fold (main_thread home)
     owes_nothing home fold =

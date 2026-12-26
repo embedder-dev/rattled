@@ -1,0 +1,379 @@
+-- The innermost context changes one block in the same way in its picture and in memory.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleBaremetalHandlers.Picture use Misses, covers, touches, writes_to
+from RattleBaremetalHandlers.Sharing.Effect use FitsIn, formed_replaced
+from RattleBaremetalHandlers.Sharing.Recorded use after_access, still_missed, with_history
+from RattleBaremetalHandlers.Sharing.Replaced use replaced_each, replaced_here
+from RattleBaremetalHandlers.Sharing.Scene use
+    Formed, Global, IsCurrent, Local, Present, SamePlace, is_dead_for, on_stack
+from RattleFunction.Agreement use has_byte, is_private, is_real, is_visible
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use Access, History, record_access
+from RattleMemory.Memory use Block, Memory, ThreadId, holds_static
+from RattleMemory.Result use done
+from RattleThreads.Proofs.Landing.Facts use
+    both_true, covers_parts, eqb_same, never_both, recorded, share_a_byte
+from RattleThreads.Proofs.Sharing.Blocks use
+    Replaces, SameShape, block_at, own_view, shape_has, some_has, which_has
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub reaches : List Access → (address : ℕ) → Bool
+reaches accesses address = any (λ (it : Access). in_range it.location.addresses address) accesses
+
+abbrev pub overwrites : List Access → (address : ℕ) → Bool
+overwrites accesses address =
+    any (λ (it : Access). it.writes && in_range it.location.addresses address) accesses
+
+abbrev pub plain_at : BlockId → Range → (is_write : Bool) → Access
+plain_at block part is_write = record {
+  location = record { block = block; addresses = part };
+  writes = is_write;
+  is_atomic = false;
+}
+
+-- A plain access races with a write that its context hasn't seen.
+pub missed_write_races :
+    (id : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
+    → record_access id new before ≡ done after
+    → new.is_atomic ≡ false
+    → covers new.location block address ≡ true
+    → ¬ (Misses before id block address)
+missed_write_races id new before after block address went is_plain covering
+      (number, old, found, is_write, also, unseen) =
+    let one = covers_parts old.location block address also in
+    let two = covers_parts new.location block address covering in
+    let collides = share_a_byte old.location new.location address (one.0 ∙ sym two.0) one.1 two.1 in
+    never_both
+      ((recorded id new before after went).sees number old found
+        (grind_qf only (collides, is_write, is_plain)))
+      unseen
+
+-- The context has accessed these bytes of a block, if there are any.
+pub record Accessed (id : ThreadId) (block : BlockId) (inside : ℕ → Bool) (is_write : Bool)
+    (history : History) (touched : List Access) (new_history : History) (new_touched : List Access)
+    : Type 0 where
+  pub has_seen : (address : ℕ) → inside address ≡ true → ¬ (Misses history id block address)
+  pub still_misses : (other : BlockId) (address : ℕ)
+      → Misses history id other address
+      → Misses new_history id other address
+  pub for_touches : (other : BlockId) (address : ℕ)
+      → touches new_touched other address
+        ≡ eqb block other && inside address || touches touched other address
+  pub for_writes : (other : BlockId) (address : ℕ)
+      → writes_to new_touched other address
+        ≡ is_write && (eqb block other && inside address) || writes_to touched other address
+  pub for_reaches :
+      (address : ℕ) → reaches new_touched address ≡ inside address || reaches touched address
+  pub for_overwrites : (address : ℕ)
+      → overwrites new_touched address ≡ is_write && inside address || overwrites touched address
+
+pub accessed_range :
+    (id : ThreadId) (block : BlockId) (part : Range) (is_write : Bool) (history after : History)
+    (touched : List Access)
+    → record_access id (plain_at block part is_write) history ≡ done after
+    → Accessed id block
+        (in_range part)
+        is_write history touched
+        (after_access id (plain_at block part is_write) history)
+        (plain_at block part is_write ∷ touched)
+accessed_range id block part is_write history after _ went = record {
+  has_seen = λ address inside.
+      missed_write_races id (plain_at block part is_write) history after block address went refl
+        (ap₂ ◌&&◌ (eqb_same {a = block} refl) inside);
+  still_misses =
+      λ other address. still_missed id (plain_at block part is_write) history other address id;
+  for_touches = λ _ _. refl;
+  for_writes = λ _ _. refl;
+  for_reaches = λ _. refl;
+  for_overwrites = λ _. refl;
+}
+
+pub accessed_nothing : (id : ThreadId) (block : BlockId) (history : History) (touched : List Access)
+    → Accessed id block (λ _. false) false history touched history touched
+accessed_nothing _ _ _ _ = record {
+  has_seen = λ _ never _. false≢true never;
+  still_misses = λ _ _ missed. missed;
+  for_touches = λ _ _. grind_qf only tt;
+  for_writes = λ _ _. refl;
+  for_reaches = λ _. refl;
+  for_overwrites = λ _. refl;
+}
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) (g : Global)
+    (own : Local) where
+  abbrev inner : Setting
+  inner = on_stack setting own.stack
+
+  -- The byte's value is known, if any instruction may see it.
+  abbrev pub IsKnown : (address : ℕ) → Type 0
+  IsKnown address =
+      (is_dead_for target setting Describes g own address ≡ true)
+      ⊎ (own.bytes address ≡ g.ram address)
+
+  -- How the block is to be afterwards, in the picture and really.
+  pub record Twins (block : BlockId) (inside : ℕ → Bool) (is_write : Bool) (seen actual : Block)
+      : Type 0 where
+    pub place : SamePlace seen actual
+    pub view : own_view inner actual ≡ own_view inner seen
+    pub visible : is_visible inner seen ≡ true
+    pub fits : FitsIn target inner own.memory (block_at own.memory block) seen
+    pub freed : (address : ℕ)
+        → has_byte address (block_at own.memory block) ≡ true
+        → (has_byte address seen ≡ true) ⊎ IsKnown address
+    pub alone : (other : BlockId) (address : ℕ)
+        → inside address ≡ true
+        → has_byte address (block_at own.memory other) ≡ true
+        → other ≡ block
+    pub within : (address : ℕ)
+        → inside address ≡ true
+        → has_byte address seen ≡ true
+        → (has_byte address actual ≡ true)
+          × (seen.contents address ≡ actual.contents address)
+          × IsKnown address
+          × ((is_write ≡ true) ⊎ (has_byte address (block_at own.memory block) ≡ true))
+    pub beyond : (address : ℕ)
+        → inside address ≡ false
+        → has_byte address seen ≡ true
+        → SameShape (block_at own.memory block) seen
+          × SameShape (block_at g.memory block) actual
+          × (seen.contents address ≡ (block_at own.memory block).contents address)
+          × (actual.contents address ≡ (block_at g.memory block).contents address)
+
+  -- With nothing nested in it, a context's view of its stack is right.
+  pub innermost_view : {me : ThreadId}
+      → Present target setting Describes g me own
+      → ((id : ThreadId) (stack : Range) → g.stacks id ≡ some stack → id ≤ me)
+      → (block : BlockId)
+      → own_view inner (block_at g.memory block) ≡ own_view inner (block_at own.memory block)
+  innermost_view present innermost block = elim (present.views block) [
+    | inl same ↦ same
+    | inr (_, (id, stack, nested, has, _)) ↦ absurd (omega only (nested, innermost id stack has))
+  ]
+
+  mod _ {me : ThreadId} (present : Present target setting Describes g me own)
+      (innermost : (id : ThreadId) (stack : Range) → g.stacks id ≡ some stack → id ≤ me)
+      {block : BlockId} {inside : ℕ → Bool} {is_write : Bool} {seen actual : Block}
+      {picture memory : Memory} {history : History} {touched : List Access}
+      (twins : Twins block inside is_write seen actual)
+      (accessed : Accessed me block inside is_write g.known.history own.touched history touched)
+      (in_picture : Replaces own.memory block seen picture)
+      (in_memory : Replaces g.memory block actual memory) where
+    by_twins : (Goal : BlockId → (seen actual : Block) → Type 0)
+        → Goal block seen actual
+        → ((other : BlockId)
+            → ¬ (other ≡ block)
+            → Goal other (block_at own.memory other) (block_at g.memory other))
+        → (other : BlockId) → Goal other (block_at picture other) (block_at memory other)
+    by_twins Goal here elsewhere =
+        replaced_each in_picture (λ other it. Goal other it (block_at memory other))
+          (subst (Goal block seen) (sym (replaced_here in_memory)) here)
+          λ other differs. elim (in_memory.at other) [
+            | inl (same, _) ↦ absurd (differs same)
+            | inr (_, is_old) ↦
+                subst (Goal other (block_at own.memory other)) (sym is_old)
+                  (elsewhere other differs)
+          ]
+
+    still_private : (address : ℕ)
+        → is_private inner picture address ≡ true
+        → is_dead_for target setting Describes g own address ≡ false
+        → g.ram address ≡ own.bytes address
+    still_private address private alive =
+        let parts = both_true _ _ private in
+        by_test (any (has_byte address) own.memory)
+          (λ had.
+            let found = which_has own.memory address had in
+            elim (replaced_each in_picture
+              (λ one it.
+                has_byte address (block_at own.memory one) ≡ true
+                → (has_byte address it ≡ true) ⊎ IsKnown address)
+              (twins.freed address) (λ _ _ has. inl has) found.0 found.1) [
+                | inl has ↦ absurd (false≢true
+                      (sym (ap not (some_has picture found.0 address has)) ∙ parts.1))
+                | inr (inl dead) ↦ absurd (never_both dead alive)
+                | inr (inr same) ↦ sym same
+              ])
+          λ had_not. present.same_private address (ap₂ ◌&&◌ parts.0 (ap not had_not)) alive
+
+    abbrev HasContents : BlockId → (seen actual : Block) → Type 0
+    HasContents other a b =
+        (address : ℕ)
+        → has_byte address b ≡ true
+        → is_real a ≡ true
+        → (Misses history me other address
+            × (b.writable ≡ true)
+            × (touches touched other address ≡ false))
+          ⊎ ((a.contents address ≡ b.contents address) × IsKnown address)
+
+    old_contents : (other : BlockId) (address : ℕ)
+        → eqb block other && inside address ≡ false
+        → has_byte address (block_at g.memory other) ≡ true
+        → is_real (block_at own.memory other) ≡ true
+        → (Misses history me other address
+            × ((block_at g.memory other).writable ≡ true)
+            × (touches touched other address ≡ false))
+          ⊎ IsCurrent target setting Describes g own other address
+    old_contents other address apart has real = elim (present.contents other address has real) [
+      | inl (missed, writable, untouched) ↦ inl (accessed.still_misses other address missed,
+          writable, accessed.for_touches other address ∙ ap₂ ◌||◌ apart untouched)
+      | inr current ↦ inr current
+    ]
+
+    new_contents : HasContents block seen actual
+    new_contents address has real =
+        let sees : has_byte address seen ≡ true =
+          grind_qf only (has, twins.place.addresses, twins.place.live, twins.place.holes address) in
+        by_test (inside address)
+          (λ is_in. let it = twins.within address is_in sees in inr (it.1, it.2))
+          λ is_out.
+            let it = twins.beyond address is_out sees in
+            elim (old_contents block address (grind_qf only is_out)
+              (sym (shape_has it.1 address) ∙ has)
+              (sym (λ i. is_real (record seen { addresses = it.0.addresses i })) ∙ real)) [
+                | inl (missed, writable, untouched) ↦
+                    inl (missed, it.1.writable ∙ writable, untouched)
+                | inr current ↦ inr (it.2 ∙ current.0 ∙ sym it.3, current.1)
+              ]
+
+    abbrev ClaimsByte : BlockId → (actual : Block) (address : ℕ) → Type 0
+    ClaimsByte other b address =
+        (has_byte address b ≡ true)
+        × (touches touched other address ≡ true)
+        × (overwrites touched address ≡ true → writes_to touched other address ≡ true)
+
+    old_claim : (other : BlockId) (address : ℕ)
+        → inside address ≡ false
+        → has_byte address (block_at own.memory other) ≡ true
+        → reaches touched address ≡ true
+        → ClaimsByte other (block_at g.memory other) address
+    old_claim other address is_out has reached =
+        let old =
+          present.claimed other address has
+            (grind_qf only (accessed.for_reaches address, is_out, reached)) in
+        (old.0, grind_qf only (accessed.for_touches other address, old.1),
+          λ wrote. grind_qf only (accessed.for_writes other address,
+            accessed.for_overwrites address, wrote, is_out, old.2))
+
+    new_claim : (address : ℕ)
+        → has_byte address seen ≡ true
+        → reaches touched address ≡ true
+        → ClaimsByte block actual address
+    new_claim address has reached =
+        by_test (inside address)
+          (λ is_in.
+            let it = twins.within address is_in has in
+            (it.0, grind_qf only (accessed.for_touches block address, is_in),
+              λ wrote. elim it.3 [
+                | inl is_store ↦ grind_qf only (accessed.for_writes block address, is_in, is_store)
+                | inr had ↦
+                    let earlier : overwrites own.touched address ≡ true
+                        → writes_to own.touched block address ≡ true =
+                      λ before.
+                        let found =
+                          any_found
+                            (λ (one : Access).
+                              one.writes && in_range one.location.addresses address)
+                            own.touched before in
+                        (present.claimed block address had (
+                            any_at (λ (one : Access). in_range one.location.addresses address)
+                              own.touched found.0 found.1 found.2
+                              (both_true found.1.writes _ found.3).1)).2
+                          before in
+                    grind_qf only (accessed.for_writes block address,
+                      accessed.for_overwrites address, is_in, wrote, earlier)
+              ]))
+          λ is_out.
+            let it = twins.beyond address is_out has in
+            let old = old_claim block address is_out (sym (shape_has it.0 address) ∙ has) reached in
+            (shape_has it.1 address ∙ old.0, old.1, old.2)
+
+    abbrev afterwards : (held : ThreadId → List Access) → Global
+    afterwards held = record g {
+      memory = memory;
+      known = with_history g.known history;
+      held = held;
+    }
+
+    pub present_accessed : (held : ThreadId → List Access)
+        → held me ≡ touched
+        → length picture ≤ length memory
+        → Formed target inner memory
+        → Present target setting Describes
+            (afterwards held)
+            me
+            (record own { memory = picture; touched = touched })
+    present_accessed held has_held shorter really_formed = record {
+      has_stack = present.has_stack;
+      has_held = has_held;
+      formed = formed_replaced target inner present.laid_out in_picture present.formed twins.fits;
+      really_formed = really_formed;
+      laid_out = present.laid_out;
+      has_bytes = present.has_bytes;
+      has_image = present.has_image;
+      shorter = shorter;
+      places =
+          by_twins (λ _ a b. is_visible inner a ≡ true → SamePlace a b) (λ _. twins.place)
+            λ other _. present.places other;
+      views = λ other. inl (
+          by_twins (λ _ a b. own_view inner b ≡ own_view inner a) twins.view
+            (λ one _. innermost_view present innermost one) other);
+      same_private = still_private;
+      statics =
+          by_twins (λ _ a b. (item : StaticId) → holds_static item a ≡ holds_static item b)
+            (λ item. sym λ i. holds_static item (record seen { kind = twins.place.kind i }))
+            λ other _. present.statics other;
+      contents =
+          by_twins HasContents new_contents
+            λ other differs address. old_contents other address (grind_qf only differs);
+      constants =
+          by_twins
+            (λ _ a b.
+              (address : ℕ)
+              → has_byte address a ≡ true
+              → a.writable ≡ false
+              → has_byte address b ≡ true)
+            (λ address has read_only.
+              by_test (inside address) (λ is_in. (twins.within address is_in has).0)
+                λ is_out.
+                  let it = twins.beyond address is_out has in
+                  shape_has it.1 address
+                  ∙ present.constants block address (sym (shape_has it.0 address) ∙ has)
+                      (sym it.0.writable ∙ read_only))
+            λ other _. present.constants other;
+      claimed =
+          by_twins
+            (λ other a b.
+              (address : ℕ)
+              → has_byte address a ≡ true
+              → reaches touched address ≡ true
+              → ClaimsByte other b address)
+            new_claim
+            λ other differs address has.
+              old_claim other address
+                (by_test (inside address)
+                  (λ is_in. absurd (differs (twins.alone other address is_in has)))
+                  λ is_out. is_out)
+                has;
+      touched_visible =
+          by_twins
+            (λ other a _.
+              (address : ℕ) → touches touched other address ≡ true → is_visible inner a ≡ true)
+            (λ _ _. twins.visible)
+            λ other differs address touching.
+              present.touched_visible other address
+                (grind_qf only (accessed.for_touches other address, touching, differs));
+      rests = λ id stack nested has. absurd (omega only (nested, innermost id stack has));
+    }

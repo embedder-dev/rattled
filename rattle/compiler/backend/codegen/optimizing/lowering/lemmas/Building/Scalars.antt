@@ -4,13 +4,14 @@
 -- A scalar's layout follows from its type.
 
 from Prim.Native.Nat use ℕ
-from Rattle.layout.specs.Internal.Functions use IsCurrent, answers_of
-from Rattle.layout.specs.Internal.Lookups use is_resolved, resolved, scalar_extent
+from Rattle.layout.specs.Arch use signed_int, target_of, unsigned_int
+from Rattle.layout.specs.Internal.Functions use IsCurrent, answers_of, arch_of
+from Rattle.layout.specs.Internal.Lookups use is_resolved, resolved_on, scalar_extent_on
 from Rattle.layout.specs.Lemmas.Functions use scalar_at_is_resolved
 from Rattle.layout.specs.Lemmas.Ids use current_scalar, scalar_found, shape_is_current
 from Rattle.layout.specs.Types.Layouts use Layouts
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
-from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.layout.types use arch-Arch as Arch, layouts-Kind as Kind
 from Rattle.mir.specs.Meaning use ty_of
 from Rattle.mir.types use ty-IntTy as IntTy, ty-Ty as Ty
 from Rattle.o3_tracking.specs.Arguments use direct_for, direct_result_for
@@ -18,9 +19,11 @@ from Rattle.to_mid.specs.Internal.Calls use direct_at, direct_result_at
 from Rattle.to_mid.specs.Internal.Locals use IsSorted
 from Rattle.to_mid.specs.Internal.Shared.Declared use AreDeclared, IsDeclared, IsDeclaredResult
 from Rattle.to_mid.specs.Internal.Words.Kinds use covers_word, is_number_kind, is_unit_type
+from Rattle.x64_refinement.specs.Convention use Passing, passing_by_size, returning_by_size
 from Rattle.x64_refinement.specs.Internal.Frame use
     largest_fixed, passing_for, passing_of, repr_of, repr_of_known, repr_of_shape, returning_of
 from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from RattleLanguage.Target use Target, word_bytes
 from RattleLists.Cases use by_test
 from native.Bool use leb
 from std.Bool use false, true, ◌&&◌
@@ -31,21 +34,81 @@ from std.Path use refl, ◌≡◌
 abbrev IsScalar : Ty → Type 0
 IsScalar ty = (term : ℕ) → ¬ (ty ≡ Ty.Term term)
 
+abbrev IsSortedAs : Ty → Kind → (size : ℕ) → Type 0
+IsSortedAs ty kind size =
+    (covers_word (ty_of ty) ≡ true → (leb size 8 && is_number_kind kind) ≡ true)
+    × (is_unit_type (ty_of ty) ≡ true
+        → (size ≡ 0) × ((leb size 8 && is_number_kind kind) ≡ false))
+
+sorted_on : (arch : Arch) (ty : Ty)
+    → IsScalar ty
+    → IsSortedAs ty (Kind.Scalar (resolved_on arch ty))
+        (scalar_extent_on (target_of arch) (resolved_on arch ty)).size
+unfolding scalar_extent_on
+sorted_on _ (Ty.Term term) other = absurd (other term refl)
+sorted_on _ Ty.Unit _ = (λ never. absurd (cc only never), λ _. (refl, refl))
+sorted_on _ (Ty.Int IntTy.U128) _ =
+    (λ never. absurd (cc only never), λ never. absurd (cc only never))
+sorted_on _ (Ty.Int IntTy.I128) _ =
+    (λ never. absurd (cc only never), λ never. absurd (cc only never))
+sorted_on _ (Ty.Int _) _ = (λ _. refl, λ never. absurd (cc only never))
+sorted_on _ (Ty.Float _) _ = (λ never. absurd (cc only never), λ never. absurd (cc only never))
+sorted_on _ (Ty.MaybeNan _) _ =
+    (λ never. absurd (cc only never), λ never. absurd (cc only never))
+sorted_on Arch.X86_64 _ _ = (λ _. refl, λ never. absurd (cc only never))
+sorted_on Arch.Thumbv8mMain _ _ = (λ _. refl, λ never. absurd (cc only never))
+
+word_goes : (arch : Arch) → passing_by_size (word_bytes (target_of arch)) ≡ Passing.in_word
+word_goes Arch.X86_64 = refl
+word_goes Arch.Thumbv8mMain = refl
+
+word_returns : (arch : Arch) → returning_by_size (word_bytes (target_of arch)) ≡ Passing.in_word
+word_returns Arch.X86_64 = refl
+word_returns Arch.Thumbv8mMain = refl
+
+unsigned_goes : (arch : Arch)
+    → passing_by_size (scalar_extent_on (target_of arch) (Ty.Int (unsigned_int arch))).size ≡ Passing.in_word
+unfolding scalar_extent_on
+unsigned_goes Arch.X86_64 = refl
+unsigned_goes Arch.Thumbv8mMain = refl
+
+signed_goes : (arch : Arch)
+    → passing_by_size (scalar_extent_on (target_of arch) (Ty.Int (signed_int arch))).size ≡ Passing.in_word
+unfolding scalar_extent_on
+signed_goes Arch.X86_64 = refl
+signed_goes Arch.Thumbv8mMain = refl
+
+unsigned_returns : (arch : Arch)
+    → returning_by_size (scalar_extent_on (target_of arch) (Ty.Int (unsigned_int arch))).size ≡ Passing.in_word
+unfolding scalar_extent_on
+unsigned_returns Arch.X86_64 = refl
+unsigned_returns Arch.Thumbv8mMain = refl
+
+signed_returns : (arch : Arch)
+    → returning_by_size (scalar_extent_on (target_of arch) (Ty.Int (signed_int arch))).size ≡ Passing.in_word
+unfolding scalar_extent_on
+signed_returns Arch.X86_64 = refl
+signed_returns Arch.Thumbv8mMain = refl
+
 mod _ (layouts : Layouts) where
+  abbrev target : Target
+  target = target_of (arch_of layouts)
+
   as_scalar : (ty : Ty) (shape : ShapeId)
       → IsScalar ty
       → (answers_of layouts).shape ty ≡ Some shape
-      → ((answers_of layouts).kind shape ≡ Kind.Scalar (resolved ty))
-        × ((answers_of layouts).layout shape ≡ scalar_extent (resolved ty))
+      → ((answers_of layouts).kind shape ≡ Kind.Scalar (resolved_on (arch_of layouts) ty))
+        × ((answers_of layouts).layout shape
+            ≡ scalar_extent_on target (resolved_on (arch_of layouts) ty))
   as_scalar ty shape scalar found =
       let own = scalar_found layouts ty scalar in
       let same : shape ≡ own.id = cc only (found, own.found) in rw same (own.kind, own.layout)
 
   resolved_goes : (ty : Ty)
       → is_resolved ty ≡ true
-      → direct_for (Kind.Scalar ty) (scalar_extent ty).size
+      → direct_for (Kind.Scalar ty) (scalar_extent_on target ty).size
         ≡ passing_of (repr_of_known (shapes_of layouts) (ty_of ty))
-  unfolding scalar_extent
+  unfolding scalar_extent_on
   resolved_goes (Ty.Term _) never = absurd (cc only never)
   resolved_goes Ty.Usize never = absurd (cc only never)
   resolved_goes Ty.Isize never = absurd (cc only never)
@@ -54,6 +117,8 @@ mod _ (layouts : Layouts) where
   resolved_goes (Ty.Int IntTy.I128) _ =
       rw (scalar_found layouts (Ty.Int IntTy.I128) λ _ never. cc only never).found
   resolved_goes (Ty.Int _) _ = refl
+  resolved_goes Ty.RawPointer _ = word_goes (arch_of layouts)
+  resolved_goes Ty.NonNull _ = word_goes (arch_of layouts)
   resolved_goes _ _ = refl
 
   term_goes : (term : ℕ) (shape : ShapeId) (kind : Kind)
@@ -69,11 +134,12 @@ mod _ (layouts : Layouts) where
 
   scalar_goes : (ty : Ty)
       → IsScalar ty
-      → direct_for (Kind.Scalar (resolved ty)) (scalar_extent (resolved ty)).size
+      → direct_for (Kind.Scalar (resolved_on (arch_of layouts) ty))
+          (scalar_extent_on target (resolved_on (arch_of layouts) ty)).size
         ≡ passing_for (shapes_of layouts) (ty_of ty)
   scalar_goes (Ty.Term term) other = absurd (other term refl)
-  scalar_goes Ty.Usize _ = resolved_goes (Ty.Int IntTy.U64) refl
-  scalar_goes Ty.Isize _ = resolved_goes (Ty.Int IntTy.I64) refl
+  scalar_goes Ty.Usize _ = unsigned_goes (arch_of layouts)
+  scalar_goes Ty.Isize _ = signed_goes (arch_of layouts)
   scalar_goes ty _ = resolved_goes ty refl
 
   scalar_is_declared : (ty : Ty) (shape : ShapeId)
@@ -91,9 +157,9 @@ mod _ (layouts : Layouts) where
 
   resolved_returns : (ty : Ty)
       → is_resolved ty ≡ true
-      → direct_result_for (Kind.Scalar ty) (scalar_extent ty).size
+      → direct_result_for (Kind.Scalar ty) (scalar_extent_on target ty).size
         ≡ returning_of (repr_of_known (shapes_of layouts) (ty_of ty))
-  unfolding scalar_extent
+  unfolding scalar_extent_on
   resolved_returns (Ty.Term _) never = absurd (cc only never)
   resolved_returns Ty.Usize never = absurd (cc only never)
   resolved_returns Ty.Isize never = absurd (cc only never)
@@ -102,6 +168,8 @@ mod _ (layouts : Layouts) where
   resolved_returns (Ty.Int IntTy.I128) _ =
       rw (scalar_found layouts (Ty.Int IntTy.I128) λ _ never. cc only never).found
   resolved_returns (Ty.Int _) _ = refl
+  resolved_returns Ty.RawPointer _ = word_returns (arch_of layouts)
+  resolved_returns Ty.NonNull _ = word_returns (arch_of layouts)
   resolved_returns _ _ = refl
 
   term_returns : (term : ℕ) (shape : ShapeId) (kind : Kind)
@@ -118,11 +186,12 @@ mod _ (layouts : Layouts) where
 
   scalar_returns : (ty : Ty)
       → IsScalar ty
-      → direct_result_for (Kind.Scalar (resolved ty)) (scalar_extent (resolved ty)).size
+      → direct_result_for (Kind.Scalar (resolved_on (arch_of layouts) ty))
+          (scalar_extent_on target (resolved_on (arch_of layouts) ty)).size
         ≡ returning_of (repr_of (shapes_of layouts) (ty_of ty))
   scalar_returns (Ty.Term term) other = absurd (other term refl)
-  scalar_returns Ty.Usize _ = resolved_returns (Ty.Int IntTy.U64) refl
-  scalar_returns Ty.Isize _ = resolved_returns (Ty.Int IntTy.I64) refl
+  scalar_returns Ty.Usize _ = unsigned_returns (arch_of layouts)
+  scalar_returns Ty.Isize _ = signed_returns (arch_of layouts)
   scalar_returns ty _ = resolved_returns ty refl
 
   scalar_result_is_declared : (ty : Ty) (shape : ShapeId)
@@ -143,28 +212,11 @@ mod _ (layouts : Layouts) where
   are_declared [] = tt
   are_declared (first ∷ rest) = (is_declared first, are_declared rest)
 
-  abbrev IsSortedAs : Ty → Kind → (size : ℕ) → Type 0
-  IsSortedAs ty kind size =
-      (covers_word (ty_of ty) ≡ true → (leb size 8 && is_number_kind kind) ≡ true)
-      × (is_unit_type (ty_of ty) ≡ true
-          → (size ≡ 0) × ((leb size 8 && is_number_kind kind) ≡ false))
-
   scalar_is_sorted : (ty : Ty)
       → IsScalar ty
-      → IsSortedAs ty (Kind.Scalar (resolved ty)) (scalar_extent (resolved ty)).size
-  unfolding scalar_extent
-  scalar_is_sorted (Ty.Term term) other = absurd (other term refl)
-  scalar_is_sorted Ty.Unit _ = (λ never. absurd (cc only never), λ _. (refl, refl))
-  scalar_is_sorted (Ty.Int IntTy.U128) _ =
-      (λ never. absurd (cc only never), λ never. absurd (cc only never))
-  scalar_is_sorted (Ty.Int IntTy.I128) _ =
-      (λ never. absurd (cc only never), λ never. absurd (cc only never))
-  scalar_is_sorted (Ty.Int _) _ = (λ _. refl, λ never. absurd (cc only never))
-  scalar_is_sorted (Ty.Float _) _ =
-      (λ never. absurd (cc only never), λ never. absurd (cc only never))
-  scalar_is_sorted (Ty.MaybeNan _) _ =
-      (λ never. absurd (cc only never), λ never. absurd (cc only never))
-  scalar_is_sorted _ _ = (λ _. refl, λ never. absurd (cc only never))
+      → IsSortedAs ty (Kind.Scalar (resolved_on (arch_of layouts) ty))
+          (scalar_extent_on target (resolved_on (arch_of layouts) ty)).size
+  scalar_is_sorted ty scalar = sorted_on (arch_of layouts) ty scalar
 
   found_is_sorted : (ty : Ty) (shape : ShapeId)
       → IsScalar ty

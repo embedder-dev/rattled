@@ -1,0 +1,388 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: ported from the baseline generator's lemmas, for the Core Machine.
+
+-- The code for a unary or binary rvalue leaves MIR's value in `r0`, and an assignment of one stores
+-- it in the local's home: the core's counterpart of baseline's `lemmas/Scalars/Rvalues.antt`.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleCoreMachine.Machine use put
+from RattleCoreMachine.Ops use WordSize, r0, r1
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, PublicIn, Shared, along, at_fault, the_context, the_declarations,
+    the_runner, unless_fault
+from RattleCoreRefinement.Codegen use IsScalar, StoreScalar, as_scalar
+from RattleCoreRefinement.Constants use scalar_type, typed_of
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fragments use Label, Placement, ◌▹◌
+from RattleCoreRefinement.Frame use Scalar, a_bool, an_int, int_repr, repr_of, repr_of_scalar
+from RattleCoreRefinement.Invariant use CanHold, HasValue, Ready, Scope
+from RattleCoreRefinement.Number use BinaryValue, UnaryOperator, UnaryValue, WordOperator
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, put-other, put-same, run_load_scalar, stored_value
+from RattleCoreRefinement.Representing use Typed, bool_own, int_own, only_scalars, pointer_own
+from RattleCoreRefinement.Running use Core, placement_of
+from RattleCoreRefinement.Scalars.Operators use
+    Agrees, CanApply, IsWordBinary, IsWordUnary, OfKind, binary_agrees, binary_word, unary_agrees,
+    unary_word
+from RattleCoreRefinement.Scalars.Words use WithWord, r0_is_scratch, run_word_binary, run_word_unary
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use run_store_scalar, stored
+from RattleCoreRefinement.Transfers use update-other, update-same
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Context use Action, has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, run_action, write
+from RattleDenotation.Expressions use Locals, gives_in, read, read_as, update
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Operators use binary_mode, binary_value, unary_mode, unary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Local, Mode, Operand, Ty, UnaryOp, any_nan, bit_and, bit_or, bit_xor, ge, gt,
+    i128, i64, le, local_types, lt, strict, u128, u64, wrapping
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value, bool, int, maybe_nan, ptr
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use ltb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Kinds
+
+pub int_kind :
+    (w : WordSize) (ty : IntTy) → IsScalar (int_repr w ty) → as_scalar (int_repr w ty) ≡ an_int ty
+int_kind RattleCoreMachine.Ops.word32 u64 never = absurd (cc only never)
+int_kind RattleCoreMachine.Ops.word32 i64 never = absurd (cc only never)
+int_kind RattleCoreMachine.Ops.word32 u128 never = absurd (cc only never)
+int_kind RattleCoreMachine.Ops.word32 i128 never = absurd (cc only never)
+int_kind RattleCoreMachine.Ops.word64 u128 never = absurd (cc only never)
+int_kind RattleCoreMachine.Ops.word64 i128 never = absurd (cc only never)
+int_kind RattleCoreMachine.Ops.word32 _ _ = refl
+int_kind RattleCoreMachine.Ops.word64 _ _ = refl
+
+-- A value of a word-sized type is of its scalar's kind.
+pub own_kind : (w : WordSize) (declarations : Declarations) (own : Ty) (value : Value)
+    → IsScalar (repr_of_scalar w own)
+    → Typed declarations own value
+    → OfKind w (as_scalar (repr_of_scalar w own)) value
+own_kind w declarations own (bool b) _ typed = rw (bool_own declarations own b typed) tt
+own_kind w declarations own (int ty n) is_scalar typed =
+    let same = int_own declarations own ty n typed in
+    rw (same, int_kind w ty (rw same at is_scalar)) refl
+own_kind w declarations own (ptr pointer) _ typed =
+    elim (pointer_own declarations own pointer typed) [
+      | inl same ↦ rw same refl
+      | inr same ↦ rw same refl
+    ]
+own_kind w declarations own value is_scalar typed =
+    absurd (only_scalars w declarations own value is_scalar typed)
+
+mod _ (this : Activation) (shared : Shared) where
+  pub of_kind : (ty : Ty) (value : Value)
+      → IsScalar (repr_of this.plan.word this.plan.shapes ty)
+      → has_type (the_context this) value ty ≡ true
+      → OfKind this.plan.word (as_scalar (repr_of this.plan.word this.plan.shapes ty)) value
+  of_kind ty value is_scalar typed =
+      let found = scalar_type this.plan ty is_scalar in
+      rw found.same_repr (
+        own_kind this.plan.word (the_declarations this) found.own value found.is_scalar
+          (typed_of this shared ty value found typed))
+
+-- ## MIR's side
+
+pub regroup :
+    {A B C D : Type 0} (first : Option A) (second : Option B) (f : A → B → Option C)
+    (g : C → Option D)
+    → bind first (λ a. bind second λ b. bind (f a b) g) ≡ bind (bind first λ a. bind second (f a)) g
+regroup none _ _ _ = refl
+regroup (some _) none _ _ = refl
+regroup (some _) (some _) _ _ = refl
+
+mod _ {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (next : Value → Computation) where
+  pub unless_undefined : {A : Type 0} (found : Option A) (then : A → Option Action)
+      → ((a : A) → found ≡ some a → At aim (run_action (then a) >>= next) h pc s)
+      → At aim (run_action (bind found then) >>= next) h pc s
+  unless_undefined none _ _ = along (fault-bind next) at_fault
+  unless_undefined (some a) _ rest = rest a refl
+
+  -- A scalar is no `maybe_nan`, so a mode that wants one faults.
+  pub giving : (mode : Mode) (value : Value) {word : ℕ}
+      → Represents this.plan.word (PublicIn this h.shared) word value
+      → At aim (next value) h pc s
+      → At aim (run_action (gives_in mode value) >>= next) h pc s
+  giving any_nan (maybe_nan _ _) never _ = absurd never
+  giving any_nan _ _ _ = along (fault-bind next) at_fault
+  giving _ value _ rest = along (pure-bind value next) rest
+
+mod _ (this : Activation) (locals : Locals) where
+  -- What `read_as` gives was read, and has the type.
+  pub read_typed : (ty : Ty) (source : Operand) (a : Value)
+      → read_as (the_context this) locals ty source ≡ some a
+      → (read (the_context this) locals source ≡ some a) × (has_type (the_context this) a ty ≡ true)
+  read_typed ty source a has_a =
+      let (value, is_read, is_typed) = bind_found (read (the_context this) locals source) _ has_a in
+      let (has_ty, same) = only_if_found (has_type (the_context this) value ty) value is_typed in
+      (is_read ∙ ap some same, rw (← same) has_ty)
+
+-- ## The code's side
+
+pub unary_is_word :
+    {p : RattleCoreMachine.Plugin.Plugin} (kind : Scalar) (operator : UnaryOp) {at : Placement p}
+    {pc next : ℕ}
+    → UnaryOperator {p = p} kind operator at pc next
+    → IsWordUnary operator
+unary_is_word a_bool UnaryOp.not _ = tt
+unary_is_word (an_int _) UnaryOp.not _ = tt
+unary_is_word (an_int _) UnaryOp.neg _ = tt
+unary_is_word _ _ never = absurd never
+
+pub binary_is_word :
+    {p : RattleCoreMachine.Plugin.Plugin} (kind : Scalar) (operator : BinaryOp) {at : Placement p}
+    {pc next : ℕ}
+    → WordOperator {p = p} kind operator at pc next
+    → IsWordBinary operator
+binary_is_word _ (BinaryOp.add wrapping) _ = tt
+binary_is_word _ (BinaryOp.sub wrapping) _ = tt
+binary_is_word _ (BinaryOp.mul wrapping) _ = tt
+binary_is_word _ (BinaryOp.add strict) _ = tt
+binary_is_word _ (BinaryOp.sub strict) _ = tt
+binary_is_word _ (BinaryOp.mul strict) _ = tt
+binary_is_word _ (BinaryOp.div strict) _ = tt
+binary_is_word _ (BinaryOp.rem strict) _ = tt
+binary_is_word _ (BinaryOp.shl strict) _ = tt
+binary_is_word _ (BinaryOp.shr strict) _ = tt
+binary_is_word _ bit_and _ = tt
+binary_is_word _ bit_or _ = tt
+binary_is_word _ bit_xor _ = tt
+binary_is_word _ BinaryOp.eq _ = tt
+binary_is_word _ BinaryOp.ne _ = tt
+binary_is_word _ lt _ = tt
+binary_is_word _ le _ = tt
+binary_is_word _ gt _ = tt
+binary_is_word _ ge _ = tt
+binary_is_word _ _ never = absurd never
+
+pub r1_is_scratch : IsScratchRegister r1
+r1_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- The goal is reached from any ready core whose `r0` represents the value.
+  abbrev pub WithValue : (to : ℕ) → Value → Type 0
+  WithValue to value =
+      (t : Core)
+      → Represents this.plan.word (PublicIn this h.shared) (t.view r0) value
+      → Ready scope at_sp locals h.shared t
+      → At aim tree h to t
+
+  -- The word that the code computed on the host's word is the plan's.
+  pub as_value : (word : ℕ) (computed : WordSize → ℕ) (value : Value) {to : ℕ}
+      → Represents this.plan.word (PublicIn this h.shared) (computed this.plan.word) value
+      → WithValue to value
+      → WithWord {this = this} {scope = scope} {aim = aim} {tree = tree} {h = h} {at_sp = at_sp}
+          {locals = locals} labels to
+          (computed this.host.plugin.word)
+  as_value word computed value represents rest t has_word ready =
+      rest t
+        (subst⁻¹ (λ n. Represents this.plan.word (PublicIn this h.shared) n value)
+          (has_word ∙ ap computed (sym this.has_word)) represents)
+        ready
+
+  pub run_unary :
+      (operator : UnaryOp) (ty : Ty) (source : Operand) (a result : Value) {pc next : ℕ} {s : Core}
+      → UnaryValue {p = this.host.plugin} this.plan operator ty source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read_as (the_context this) locals ty source ≡ some a
+      → unary_value operator a ≡ some result
+      → WithValue next result
+      → At aim tree h pc s
+  run_unary operator ty source a result {s = s} code ready has_a applies rest =
+      let (is_read, typed) = read_typed this locals ty source a has_a in
+      let kind = as_scalar (repr_of this.plan.word this.plan.shapes ty) in
+      let is_kind = of_kind this h.shared ty a code.fact typed in
+      let is_word = unary_is_word kind operator code.code.rest in
+      run_load_scalar labels r0 source a r0_is_scratch code.code.first ready is_read
+        λ word is_a loaded_ready.
+          let agrees =
+            subst
+              (Agrees this.plan.word (PublicIn this h.shared) Unit
+                (unary_word this.plan.word kind operator word))
+              applies
+              (unary_agrees this.plan.word (PublicIn this h.shared) kind operator a word is_word
+                is_kind is_a) in
+          run_word_unary labels kind operator code.code.rest loaded_ready λ t has_word still.
+            as_value word (λ v. unary_word v kind operator word) result agrees.1 rest t
+              (has_word
+                ∙ ap (unary_word this.host.plugin.word kind operator) (put-same s.view r0 word))
+              still
+
+  pub run_binary :
+      (operator : BinaryOp) (ty : Ty) (left right : Operand) (a b result : Value) {pc next : ℕ}
+      {s : Core}
+      → BinaryValue {p = this.host.plugin} this.plan operator ty left right
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read_as (the_context this) locals ty left ≡ some a
+      → read (the_context this) locals right ≡ some b
+      → binary_value operator a b ≡ some result
+      → WithValue next result
+      → At aim tree h pc s
+  run_binary operator ty left right a b result {s = s} code ready has_a has_b applies rest =
+      let (is_read, typed) = read_typed this locals ty left a has_a in
+      let kind = as_scalar (repr_of this.plan.word this.plan.shapes ty) in
+      let is_kind = of_kind this h.shared ty a code.fact typed in
+      let is_word = binary_is_word kind operator code.code.rest.rest in
+      run_load_scalar labels r0 left a r0_is_scratch code.code.first ready is_read λ x is_a ready_a.
+        run_load_scalar labels r1 right b r1_is_scratch code.code.rest.first ready_a has_b
+          λ y is_b ready_b.
+            let agrees =
+              subst
+                (Agrees this.plan.word (PublicIn this h.shared)
+                  (CanApply this.plan.word kind operator x y)
+                  (binary_word this.plan.word kind operator x y))
+                applies
+                (binary_agrees this.plan.word (PublicIn this h.shared) kind operator a b x y is_word
+                  is_kind is_a is_b) in
+            let has_x : put (put s.view r0 x) r1 y r0 ≡ x =
+              put-other (put s.view r0 x) r1 y r0 (λ same. cc only same) ∙ put-same s.view r0 x in
+            let has_y : put (put s.view r0 x) r1 y r1 ≡ y = put-same (put s.view r0 x) r1 y in
+            let can : CanApply this.host.plugin.word kind operator (put (put s.view r0 x) r1 y r0)
+                (put (put s.view r0 x) r1 y r1) =
+              rw (has_x, has_y)
+                (subst (λ v. CanApply v kind operator x y) this.has_word agrees.0) in
+            run_word_binary labels kind operator code.code.rest.rest ready_b can λ t has_word still.
+              as_value x (λ v. binary_word v kind operator x y) result agrees.1 rest t
+                (rw (has_x, has_y) at has_word) still
+
+-- ## Assignments
+
+pub found_lt :
+    {A : Type 0} (list : List A) (n : ℕ) {a : A} → get_elem? list n ≡ some a → n < length list
+found_lt list n {a} found =
+    by_test (ltb n (length list)) (λ is_less. grind_qf only is_less)
+      λ is_not.
+        absurd (none-ne-some a (sym (get_elem?-eq-none list (grind_qf only is_not)) ∙ found))
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- MIR writes the value to the local, and the code stores `r0` in its home.
+  pub run_store_result : (local : Local) (value : Value) {pc next : ℕ} {s : Core}
+      → CanHold this local value
+      → StoreScalar {p = this.host.plugin} this.plan local r0
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → Represents this.plan.word (PublicIn this h.shared) (s.view r0) value
+      → ((t : Core)
+          → Ready scope at_sp (update locals local value) h.shared t
+          → At aim tree h next t)
+      → At aim tree h pc s
+  run_store_result local value {s = s} can_hold code ready represents rest =
+      run_store_scalar labels local r0 can_hold.exists code ready (update locals local value)
+        (λ l v found differ. update-other locals local value l v found differ)
+        (λ v found.
+          subst (λ it. HasValue scope h.shared (stored {this = this} local r0 s).bytes local it)
+            (update-same locals local value v found)
+            (stored_value local r0 value can_hold code.fact ready represents))
+        λ new_ready. rest (stored {this = this} local r0 s) new_ready
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  -- MIR writes the value in `r0` to the local, and the code stores it in the local's home.
+  pub finishes :
+      (aim : Aim this) (here : Position labels this) (local : Local) (value : Value)
+      (locals : Locals) (h : Heap) (t : Core) (rest : Flow → Computation) {pc to : ℕ}
+      → StoreScalar {p = this.host.plugin} this.plan local r0 (at labels this) pc to
+      → Ready here.scope here.scope.bottom locals h.shared t
+      → Represents this.plan.word (PublicIn this h.shared) (t.view r0) value
+      → ((changed : Locals) (after : Heap) (u : Core)
+          → Ready here.scope here.scope.bottom changed after.shared u
+          → At aim (rest (normally changed)) after to u)
+      → At aim
+          (finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest)
+          h pc t
+  finishes aim here local value locals h t rest code ready represents after =
+      unless_fault _ λ flow gives.
+        let (changed, is_write, is_flow) =
+          bind_found (write (the_context this) (local_types this.plan.f) locals local value) _
+            gives in
+        let (ty, has_ty, is_typed) =
+          bind_found (get_elem? (local_types this.plan.f) local) _ is_write in
+        let (typed, same) =
+          only_if_found (has_type (the_context this) value ty) (update locals local value)
+            is_typed in
+        let can_hold : CanHold this local value = record {
+          exists = found_lt (local_types this.plan.f) local has_ty;
+          is_typed = rw has_ty typed;
+        } in
+        along (ap rest (sym (some-injective _ _ is_flow))) (
+          run_store_result labels local value can_hold code ready represents λ u stored_ready.
+            after changed h u
+              (subst (λ c. Ready here.scope here.scope.bottom c h.shared u) same stored_ready))
+
+  pub unary_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (operator : UnaryOp) (ty : Ty) (source : Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.unary operator ty source)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.unary operator ty source))
+  unary_performs aim here from to local operator ty source code locals h s rest ready after =
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      along (bind_assoc _ _ rest) (
+        unless_undefined next
+          (bind (read_as (the_context this) locals ty source) (unary_value operator))
+          (gives_in (unary_mode operator))
+          λ result is_result.
+            let (a, has_a, applies) =
+              bind_found (read_as (the_context this) locals ty source) (unary_value operator)
+                is_result in
+            run_unary labels operator ty source a result code.first ready has_a applies
+              λ t represents ready_t.
+                giving next (unary_mode operator) result represents (
+                  finishes aim here local result locals h t rest code.rest ready_t represents
+                    after))
+
+  -- A binary rvalue on scalars that fit a word. `AssignCode` takes it for a type that isn't two
+  -- words long.
+  pub word_binary_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (operator : BinaryOp) (ty : Ty) (left right : Operand)
+      → (BinaryValue {p = this.host.plugin} this.plan operator ty left right
+            ▹ StoreScalar {p = this.host.plugin} this.plan local r0)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.binary operator ty left right))
+  word_binary_performs aim here from to local operator ty left right code locals h s rest ready
+        after =
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      let first = read_as (the_context this) locals ty left in
+      let second = read (the_context this) locals right in
+      along (bind_assoc _ _ rest) (
+        along
+          (ap (λ action. run_action action >>= next)
+            (regroup first second (binary_value operator) (gives_in (binary_mode operator))))
+          (unless_undefined next (bind first λ a. bind second (binary_value operator a))
+            (gives_in (binary_mode operator))
+            λ result is_result.
+              let (a, has_a, applies_b) = bind_found first _ is_result in
+              let (b, has_b, applies) = bind_found second _ applies_b in
+              run_binary labels operator ty left right a b result code.first ready has_a has_b
+                applies
+                λ t represents ready_t. giving next (binary_mode operator) result represents (
+                  finishes aim here local result locals h t rest code.rest ready_t represents
+                    after)))

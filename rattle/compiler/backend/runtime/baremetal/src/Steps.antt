@@ -1,0 +1,157 @@
+-- Reasoning about runs of the Core Machine one op at a time.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleCoreMachine.Isa use Leads, Runs, arrives, steps
+from RattleCoreMachine.Machine use
+    Allowed, Listed, Listing, MayRun, Performs, Step, View, bytes_of, count_bytes, put
+from RattleCoreMachine.Ops use Op, Register, WordSize, register_index, same_register, word32, word64, word_bytes
+from native.Bool use eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Chip, Plugin
+from RattleFunction.Processor use Cpu, Image, Rights
+from std.Option use some-injective
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The Core Machine over a plug-in, running a listing, as a chip.
+abbrev pub machine : (p : Plugin) → Listing → Chip
+machine p listing = record {
+  Registers = p.chip.Registers;
+  program_counter = p.chip.program_counter;
+  MayRun = MayRun p listing;
+  Step = Step p listing }
+
+-- The listing says which op is at the program counter, and its expansion says where the next starts.
+pub listed-op :
+    (p : Plugin) (listing : Listing) (image : Image) (cpu : Cpu p.chip.Registers) {op op' : Op}
+    {next next' : ℕ}
+    → Listed p listing image cpu op next → Listed p listing image cpu op' next' → op ≡ op'
+listed-op p listing image cpu l l' = some-injective _ _ (sym l.0 ∙ l'.0)
+
+pub listed-next :
+    (p : Plugin) (listing : Listing) (image : Image) (cpu : Cpu p.chip.Registers) {op : Op}
+    {next next' : ℕ}
+    → Listed p listing image cpu op next → Listed p listing image cpu op next' → next ≡ next'
+listed-next p listing image cpu l l' =
+    let same : l.1.0 ≡ l'.1.0 = some-injective _ _ (sym l.1.1 ∙ l'.1.1) in
+    l.1.3 ∙ ap (λ insts. _ + count_bytes (bytes_of p insts)) same ∙ sym l'.1.3
+
+-- To get to a goal from a state where an op is listed and allowed, it is enough to get there from
+-- every state where the op has been performed.
+pub runs-by-op :
+    (p : Plugin) (listing : Listing) (image : Image) (rights : Rights)
+    {Goal : Cpu p.chip.Registers → Type 0} {now : Cpu p.chip.Registers} (op : Op) (next : ℕ)
+    → Listed p listing image now op next
+    → Allowed p rights op now
+    → ((after : Cpu p.chip.Registers) → Performs p next op now after
+        → Leads (machine p listing) image rights Goal after)
+    → Runs (machine p listing) image rights Goal now
+runs-by-op p listing image rights {now = now} op next listed allowed go =
+    ( (op, next, listed, allowed)
+    , λ after s.
+        let same_op : s.0 ≡ op = listed-op p listing image now s.2 listed in
+        let same_next : s.1 ≡ next =
+            listed-next p listing image now (subst (λ o. Listed p listing image now o s.1) same_op s.2)
+              listed in
+        go after
+          (subst (λ n. Performs p n op now after) same_next
+             (subst (λ o. Performs p s.1 o now after) same_op s.3)) )
+
+pub by-op :
+    (p : Plugin) (listing : Listing) (image : Image) (rights : Rights)
+    {Goal : Cpu p.chip.Registers → Type 0} {now : Cpu p.chip.Registers} (op : Op) (next : ℕ)
+    → Listed p listing image now op next
+    → Allowed p rights op now
+    → ((after : Cpu p.chip.Registers) → Performs p next op now after
+        → Leads (machine p listing) image rights Goal after)
+    → Leads (machine p listing) image rights Goal now
+by-op p listing image rights op next listed allowed go =
+    let runs = runs-by-op p listing image rights op next listed allowed go in steps runs.0 runs.1
+
+-- Leads composes: once at a midpoint, go on to the goal.
+pub leads-then :
+    (P : Chip) (image : Image) (rights : Rights) {Mid Goal : Cpu P.Registers → Type 0}
+    → ((c : Cpu P.Registers) → Mid c → Leads P image rights Goal c)
+    → {now : Cpu P.Registers} → Leads P image rights Mid now → Leads P image rights Goal now
+leads-then P image rights f (arrives {now = c} m) = f c m
+leads-then P image rights f (steps may go) = steps may (λ c s. leads-then P image rights f (go c s))
+
+-- ## The view after a write to one register
+
+pub put-same : (v : View) (d : Register) (x : ℕ) → put v d x d ≡ x
+unfolding put
+put-same v d x = rw ((eqb-eq-true_iff (register_index d) (register_index d)).1 refl) refl
+
+pub put-other :
+    (v : View) (d r : Register) (x : ℕ) → same_register r d ≡ false → put v d x r ≡ v r
+unfolding put
+put-other v d r x other = rw (other) refl
+
+-- Both halves of an `&&` hold.
+pub both : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+both a b h k = rw (h, k) refl
+
+-- ## One byte of memory
+
+pub read-byte : (bytes : ℕ → ℕ) (a : ℕ) → W.read bytes a 1 ≡ bytes a % 256
+unfolding W.read
+read-byte bytes a = grind
+
+pub write-byte-here : (bytes : ℕ → ℕ) (a x : ℕ) → W.write bytes a 1 x a ≡ x % 256
+unfolding W.write
+write-byte-here bytes a x =
+    rw ((leb-eq-true_iff a a).1 (omega), (ltb-eq-true_iff a (a + 1)).1 (omega)) grind
+
+pub write-byte-below : (bytes : ℕ → ℕ) (a x b : ℕ) → b < a → W.write bytes a 1 x b ≡ bytes b
+unfolding W.write
+write-byte-below bytes a x b below = rw ((leb-eq-false_iff a b).1 below) refl
+
+pub write-byte-above : (bytes : ℕ → ℕ) (a x b : ℕ) → a < b → W.write bytes a 1 x b ≡ bytes b
+unfolding W.write
+write-byte-above bytes a x b above =
+    rw ((leb-eq-true_iff a b).1 (omega only (above)), (ltb-eq-false_iff b (a + 1)).1 (omega only (above))) refl
+
+-- ## A word of memory
+
+pub write-inside :
+    (bytes : ℕ → ℕ) (a n x k : ℕ) → k < n → W.write bytes a n x (a + k) ≡ x / 2 ^ (8 * k) % 256
+unfolding W.write
+write-inside bytes a n x k inside =
+    let back : a + k - a ≡ k = omega in
+    rw ((leb-eq-true_iff a (a + k)).1 (omega), (ltb-eq-true_iff (a + k) (a + n)).1 (omega only (inside)), back)
+      refl
+
+pub write-outside :
+    (bytes : ℕ → ℕ) (a n x b : ℕ) → (b < a) ⊎ (a + n ≤ b) → W.write bytes a n x b ≡ bytes b
+unfolding W.write
+write-outside bytes a n x b outside =
+    elim outside [
+      inl below ↦ rw ((leb-eq-false_iff a b).1 below) refl
+    | inr above ↦
+        rw ((leb-eq-true_iff a b).1 (omega only (above)), (ltb-eq-false_iff b (a + n)).1 above) refl ]
+
+-- Reading back the bytes of a word gives the word, cut to the word size.
+pub read-word :
+    (w : WordSize) (bytes : ℕ → ℕ) (a x : ℕ)
+    → ((k : ℕ) → k < word_bytes w → bytes (a + k) ≡ x / 2 ^ (8 * k) % 256)
+    → W.read bytes a (word_bytes w) ≡ x % W.modulus w
+unfolding W.read W.modulus
+read-word word32 bytes a x h =
+    let e0 : bytes a ≡ x / 1 % 256 = ap bytes (omega) ∙ h 0 omega in
+    let e1 : bytes (suc a) ≡ x / 256 % 256 = ap bytes (omega) ∙ h 1 omega in
+    let e2 : bytes (suc (suc a)) ≡ x / 65536 % 256 = ap bytes (omega) ∙ h 2 omega in
+    let e3 : bytes (suc (suc (suc a))) ≡ x / 16777216 % 256 = ap bytes (omega) ∙ h 3 omega in
+    omega only (e0, e1, e2, e3)
+read-word word64 bytes a x h =
+    let e0 : bytes a ≡ x / 1 % 256 = ap bytes (omega) ∙ h 0 omega in
+    let e1 : bytes (suc a) ≡ x / 256 % 256 = ap bytes (omega) ∙ h 1 omega in
+    let e2 : bytes (suc (suc a)) ≡ x / 65536 % 256 = ap bytes (omega) ∙ h 2 omega in
+    let e3 : bytes (suc (suc (suc a))) ≡ x / 16777216 % 256 = ap bytes (omega) ∙ h 3 omega in
+    let e4 : bytes (suc (suc (suc (suc a)))) ≡ x / 4294967296 % 256 = ap bytes (omega) ∙ h 4 omega in
+    let e5 : bytes (suc (suc (suc (suc (suc a))))) ≡ x / 1099511627776 % 256 = ap bytes (omega) ∙ h 5 omega in
+    let e6 : bytes (suc (suc (suc (suc (suc (suc a)))))) ≡ x / 281474976710656 % 256 =
+        ap bytes (omega) ∙ h 6 omega in
+    let e7 : bytes (suc (suc (suc (suc (suc (suc (suc a))))))) ≡ x / 72057594037927936 % 256 =
+        ap bytes (omega) ∙ h 7 omega in
+    omega only (e0, e1, e2, e3, e4, e5, e6, e7)

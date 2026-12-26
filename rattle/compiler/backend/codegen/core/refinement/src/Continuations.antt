@@ -1,0 +1,411 @@
+-- What happens after a statement, and the invariant of the simulation: the core's counterpart of
+-- baseline's `Lemmas/Control/Continuations.antt`.
+--
+-- The invariant can't mention `Reaches`, whose goal mentions the invariant. So it describes the rest
+-- of the function by the code that surrounds a statement. On bare metal it is simpler than
+-- baseline's: exits only jump, since nothing below `sp` changes between statements, and there are no
+-- stages, scopes or detours.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use arrives
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, registers_after, view
+from RattleCoreMachine.Ops use add, alu_imm, sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, BodyListedIn, Heap, HoldsIn, Shared, along, at_address, passed, past_reserves,
+    the_context, the_runner, world_at
+from RattleCoreRefinement.Call use ReturnValue
+from RattleCoreRefinement.Codegen use Read
+from RattleCoreRefinement.Convention use arguments_end, bytes_from
+from RattleCoreRefinement.Fragments use Binds, Is, JumpTo, Label, Placement
+from RattleCoreRefinement.Frame use home_size, local_repr
+from RattleCoreRefinement.Invariant use IsScope, Ready, Scope
+from RattleCoreRefinement.Room use after_storage, holding
+from RattleCoreRefinement.Running use
+    Core, From, Goal, Runner, Shows, Stands, World, after_an_instruction, core_of,
+    forget_instruction, placement_of, run_is, same_address, state_of, take_step, the_processor
+from RattleCoreRefinement.Statement use BodyCode, ExitCode, Nesting, StatementCode
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, finish_with, normally, or_fault,
+    returned_value, returning, run_body, run_statement
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Frames use Frame, storage_frame
+from RattleFunction.Function use BothMoved, CallSite, IsEntry, IsExit
+from RattleFunction.Proofs.Frame use Slots
+from RattleFunction.Simulation use State
+from RattleInstances.Thread use chooses
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Syntax use Body, Local, Operand, Statement, Ty, local_types
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use Node, choose, fin, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, pure-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from native.List use drop, get_elem?
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub aiming : (this : Activation) → Goal (the_runner this) → List Frame → Aim this
+aiming _ goal frames = record { goal = goal; frames = frames }
+
+mod _ {runner : Runner} {labels : Label → ℕ} {goal : Goal runner} {w : World runner}
+    {base : runner.plugin.chip.Registers} {pc end : ℕ} {s : Core} where
+  pub run_jump : (label : Label)
+      → JumpTo label (placement_of runner labels) pc end
+      → From (after_an_instruction goal) w base (labels label) s
+      → From goal w base pc s
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_jump _ code rest = run_is code refl refl rest
+
+mod _ {this : Activation} {aim : Aim this} {tree : Computation} {h : Heap} {labels : Label → ℕ}
+    {pc end : ℕ} {s : Core} where
+  pub go_jump : (label : Label)
+      → JumpTo label (placement_of (the_runner this) labels) pc end
+      → At aim tree h (labels label) s
+      → At aim tree h pc s
+  go_jump label code rest = record { from = run_jump label code (forget_instruction rest.from) }
+
+mod _ {this : Activation} where
+  pub at_root :
+      {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core} (n : Node (Op ⊕ Call) Value Computation)
+      → From aim.goal
+          (record (world_at this aim.frames (node n) h) { thread = at_node n this.site.callers })
+          this.start.cpu.registers pc s
+      → At aim (node n) h pc s
+  at_root {aim} {h} {pc} {s} n rest = past_reserves (record {
+    from =
+        subst⁻¹
+          (λ it.
+            From aim.goal
+              (record (world_at this aim.frames (node n) h) {
+                thread = at_node it this.site.callers;
+              })
+              this.start.cpu.registers pc s)
+          (root-node n) rest;
+  })
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  abbrev pub at : Placement this.host.plugin
+  at = placement_of (the_runner this) labels
+
+  abbrev pub body_tree : Body → Locals → Tree (Op ⊕ Call) Flow
+  body_tree = run_body (the_context this) (local_types this.plan.f)
+
+  abbrev pub statement_tree : Statement → Locals → Tree (Op ⊕ Call) Flow
+  statement_tree = run_statement (the_context this) (local_types this.plan.f)
+
+  abbrev pub turn_of : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn_of body locals = body_tree body locals >>= λ flow. pure (after_iteration flow)
+
+  -- Where in its function a statement runs.
+  pub record Position : Type 0 where
+    pub scope : Scope this
+    pub frames : List Frame
+    pub exits : List Label  -- of the enclosing blocks and loops, the innermost first
+
+  abbrev pub with_exit : Label → Position → Position
+  with_exit label here = record here { exits = label ∷ here.exits }
+
+  -- Code that was written for this nesting can run here.
+  pub record Fits (here : Position) (nesting : Nesting) : Type 0 where
+    pub has_depth : here.scope.depth ≡ nesting.depth
+    pub can_exit : here.exits ≡ nesting.targets
+
+  -- The code is about to return a value. It may be in a scope that MIR has left.
+  pub record Returns (blocks : Slots) (value : Value) (shared : Shared) (pc : ℕ) (s : Core)
+      : Type 0 where
+    pub scope : Scope this
+    pub locals : Locals
+    pub source : Operand
+    pub end : ℕ
+    pub has_blocks : scope.blocks ≡ blocks
+    pub reads : read (the_context this) locals source ≡ some value
+    pub code : ReturnValue {p = this.host.plugin} this.plan source at pc end
+    pub ready : Ready scope scope.bottom locals shared s
+
+  -- Where the code is when MIR leaves a statement. It has still to jump, or to return.
+  abbrev pub Leaves : Position → (to : ℕ) → Flow → Shared → (pc : ℕ) → Core → Type 0
+  Leaves here to (normally locals) shared pc s =
+      (to ≡ pc) × Ready here.scope here.scope.bottom locals shared s
+  Leaves here _ (exiting count locals) shared pc s =
+      (label : Label) × (end : ℕ) × (get_elem? here.exits count ≡ some label)
+      × JumpTo label at pc end
+      × Ready here.scope here.scope.bottom locals shared s
+  Leaves here _ (returning value) shared pc s = Returns here.scope.blocks value shared pc s
+
+  abbrev pub Continues :
+      Goal (the_runner this) → Position → (to : ℕ) (rest : Flow → Computation) → Type 0
+  Continues goal here to rest =
+      (flow : Flow) (h : Heap) (pc : ℕ) (s : Core)
+      → Leaves here to flow h.shared pc s
+      → At (aiming this goal here.frames) (rest flow) h pc s
+
+  abbrev pub GoesTo : (from to : ℕ) → Type 0
+  GoesTo from to =
+      (to ≡ from)
+      ⊎ ((label : Label) × (end : ℕ) × (to ≡ labels label) × JumpTo label at from end)
+
+  pub data Continuation : Position → (to : ℕ) (rest : Flow → Computation) → Type 0 where
+    function_ends : (scope : Scope this) (to : ℕ)
+        → ((id : BlockId) → scope.blocks id ≡ none)
+        → Continuation
+            (record { scope = scope; frames = this.start.frames; exits = [] })
+            to
+            λ flow. or_fault (returned_value (the_context this) this.plan.f.result flow)
+    body_follows : (here : Position) (nesting : Nesting) (body : Body) (from to : ℕ)
+        (rest : Flow → Computation)
+        → BodyCode {p = this.host.plugin} this.plan nesting body at from to
+        → BodyListedIn this body
+        → Fits here nesting
+        → Continuation here to rest
+        → Continuation here from λ flow. and_then (body_tree body) flow >>= rest
+    goes_on : (here : Position) (from to : ℕ) (rest : Flow → Computation)
+        → GoesTo from to
+        → Continuation here to rest
+        → Continuation here from rest
+    block_ends : (here : Position) (label : Label) (from to : ℕ) (rest : Flow → Computation)
+        → Binds label at from to
+        → Continuation here to rest
+        → Continuation (with_exit label here) from λ flow. pure (after_block flow) >>= rest
+    turn_ends : (here : Position) (nesting : Nesting) (body : Body) (from to : ℕ)
+        (rest : Flow → Computation)
+        (code : StatementCode {p = this.host.plugin} this.plan nesting (Mir.loop body) at from to)
+        → Fits here nesting
+        → BodyListedIn this body
+        → Continuation here to rest
+        → Continuation
+            (with_exit code.label here)
+            code.code.rest.middle
+            λ flow. again (turn_of body) (after_iteration flow) >>= rest
+    -- MIR frees a `with_storage` block once its body is done. The block is in the room, below
+    -- what the enclosing statements have taken.
+    storage_ends : (here : Position) (depth : ℕ) (id : BlockId) (address : ℕ) (ty : Ty)
+        (layout : Layout) (to : ℕ) (rest : Flow → Computation)
+        → type_layout (the_context this) ty ≡ some layout
+        → IsScope here.scope
+        → here.scope.blocks id ≡ none
+        → Continuation here to rest
+        → Continuation
+            (record here {
+              scope = holding here.scope depth id address layout.size;
+              frames = storage_frame layout.size layout.align ∷ here.frames;
+            })
+            to
+            (after_storage (the_context this) ty (pointer_into id address) rest)
+
+  -- A call's callee has returned, and its MIR is about to. The code is past the `call` op: it
+  -- reads the result, which the callee left above the arguments, into the target's home, and
+  -- frees the room.
+  pub record AfterCall (here : Position) (to : ℕ) (rest : Flow → Computation)
+      (now : State (the_processor (the_runner this))) : Type 0 where
+    pub locals : Locals
+    pub target : Local
+    pub result : Value
+    pub passed : ℕ  -- the arguments' room, below the result
+    pub room : ℕ
+    pub at_sp : ℕ
+    pub frees_to : at_sp + room ≡ here.scope.bottom
+    pub middle : ℕ
+    pub reads :
+        Read {p = this.host.plugin} this.plan target
+          (record { base = sp; offset = W.wrap this.host.plugin.word passed })
+          at (this.host.plugin.chip.program_counter now.cpu.registers) middle
+    pub frees : Is {p = this.host.plugin} (alu_imm add sp room) at middle to
+    pub has_room : passed + home_size this.plan.word (local_repr this.plan target) ≡ room
+    pub is_returning :
+        now.thread
+        ≡ at_node (ret result)
+            ((λ value.
+              finish_with (the_context this) (local_types this.plan.f) locals target value
+              >>= rest)
+            ∷ this.site.callers)
+    pub has_frames : drop 1 now.frames ≡ here.frames
+    pub keeps : this.host.plugin.Keeps this.start.cpu.registers now.cpu.registers
+    pub ready :
+        Ready here.scope at_sp locals (record { memory = now.memory })
+          (core_of (the_runner this) now.cpu)
+    pub has_result :
+        HoldsIn this (record { memory = now.memory }) result
+          (bytes_from (at_sp + passed) now.cpu.bytes)
+    pub after : Continuation here to rest
+
+  pub data Invariant : State (the_processor (the_runner this)) → Type 0 where
+    at_loop : (here : Position) (nesting : Nesting) (body : Body) (from to : ℕ)
+        (rest : Flow → Computation)
+        → StatementCode {p = this.host.plugin} this.plan nesting (Mir.loop body) at from to
+        → Fits here nesting
+        → BodyListedIn this body
+        → Continuation here to rest
+        → (locals : Locals) (h : Heap) (s : Core) (registers : this.host.plugin.chip.Registers)
+          (bytes : ℕ → ℕ) (steps instructions : ℕ)
+        → Shows (the_runner this) registers from s
+        → this.host.plugin.Keeps this.start.cpu.registers registers
+        → Stands
+            (world_at this here.frames (statement_tree (Mir.loop body) locals >>= rest) h)
+            s bytes
+        → Ready here.scope here.scope.bottom locals h.shared s
+        → Invariant (
+            state_of
+              (world_at this here.frames (statement_tree (Mir.loop body) locals >>= rest) h)
+              registers bytes steps instructions)
+    -- The callee of a call statement has returned.
+    after_a_call : (here : Position) (to : ℕ) (rest : Flow → Computation)
+        (now : State (the_processor (the_runner this)))
+        → AfterCall here to rest now
+        → Invariant now
+
+  -- What a call that the function makes must meet. On bare metal it says that the callee is one
+  -- the function lists, with room for it.
+  abbrev pub CallsOn :
+      (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+      → (Then : State (the_processor (the_runner this)) → Type 0)
+      → State (the_processor (the_runner this)) → Type 0
+  CallsOn Allowed Then start =
+      (site : CallSite) × IsEntry (the_processor (the_runner this)) this.host.setting site start
+      × Allowed site start
+      × ((after : State (the_processor (the_runner this)))
+          → IsExit (the_processor (the_runner this)) this.host.setting site start after
+          → Then after)
+
+  -- What a call must meet follows from the room for the callee and its being listed.
+  abbrev pub Allows : (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0) → Type 0
+  Allows Allowed =
+      (site : CallSite) (now : State (the_processor (the_runner this)))
+      → this.host.setting.stack.start + this.spare + this.needs site.callee.id
+        ≤ arguments_end this.host.plugin this.host.setting now.cpu site.arguments
+      → this.host.setting.stack.start + this.spare
+        ≤ view this.host.plugin now.cpu.registers sp
+      → this.lists site.callee.id ≡ true
+      → Allowed site now
+
+  -- What `SimulationWithin` asks for, from a state where the invariant holds.
+  abbrev pub goal_in :
+      (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+      → State (the_processor (the_runner this)) → Goal (the_runner this)
+  goal_in Allowed origin =
+      let processor = the_processor (the_runner this) in
+      record {
+        Holds = λ next.
+            IsExit processor this.host.setting this.site this.start next
+            ⊎ (BothMoved processor this.host.setting origin next
+                × (Invariant next ⊎ CallsOn Allowed Invariant next));
+        steps = origin.steps;
+        instructions = origin.instructions;
+      }
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0)
+    (origin : State (the_processor (the_runner this))) (here : Position labels this) (to : ℕ)
+    (rest : Flow → Computation)
+    (continues : Continues labels this (goal_in labels this Allowed origin) here to rest) where
+  pub leave : (flow : Flow) (h : Heap) (pc : ℕ) (s : Core)
+      → Leaves labels this here to flow h.shared pc s
+      → At (aiming this (goal_in labels this Allowed origin) here.frames) (pure flow >>= rest) h pc s
+  leave flow h pc s leaves = along (pure-bind flow rest) (continues flow h pc s leaves)
+
+  pub continues_at : (from : ℕ)
+      → GoesTo labels this from to
+      → Continues labels this (goal_in labels this Allowed origin) here from rest
+  continues_at from goes (normally locals) h pc s (is_end, ready) = at_address is_end (elim goes [
+    | inl same ↦ continues (normally locals) h from s (same, ready)
+    | inr (label, _, is_label, jumps) ↦
+        go_jump label jumps (continues (normally locals) h _ s (is_label, ready))
+  ])
+  continues_at _ _ flow h pc s leaves = continues flow h pc s leaves
+
+  pub continues_before : (from : ℕ) (second : Locals → Tree (Op ⊕ Call) Flow)
+      → ((locals : Locals) (h : Heap) (s : Core)
+          → Ready here.scope here.scope.bottom locals h.shared s
+          → At
+              (aiming this (goal_in labels this Allowed origin) here.frames)
+              (second locals >>= rest)
+              h from s)
+      → Continues labels this (goal_in labels this Allowed origin) here from
+          λ flow. and_then second flow >>= rest
+  continues_before _ _ runs (normally locals) h _ s (is_end, ready) =
+      at_address is_end (runs locals h s ready)
+  continues_before _ _ _ flow h pc s leaves = leave flow h pc s leaves
+
+  pub continues_in_block : (label : Label) (from : ℕ)
+      → Binds label (at labels this) from to
+      → Continues labels this
+          (goal_in labels this Allowed origin)
+          (with_exit labels this label here)
+          from
+          λ flow. pure (after_block flow) >>= rest
+  continues_in_block _ _ binds (normally locals) h pc s (is_end, ready) =
+      leave (normally locals) h pc s (binds.is_empty ∙ is_end, ready)
+  continues_in_block label _ binds (exiting zero locals) h pc s (own, end, is_exit, jumps, ready) =
+      let same : own ≡ label = cc only is_exit in
+      go_jump label (subst (λ it. JumpTo it (at labels this) pc end) same jumps)
+        (leave (normally locals) h _ s (binds.is_empty ∙ sym binds.is_here, ready))
+  continues_in_block _ _ _ (exiting (suc count) locals) h pc s leaves =
+      leave (exiting count locals) h pc s leaves
+  continues_in_block _ _ _ (returning value) h pc s leaves = leave (returning value) h pc s leaves
+
+  pub runs_exit : (nesting : Nesting) (count from end : ℕ) (locals : Locals) (h : Heap) (s : Core)
+      → ExitCode {p = this.host.plugin} nesting count (at labels this) from end
+      → Fits labels this here nesting
+      → Ready here.scope here.scope.bottom locals h.shared s
+      → At
+          (aiming this (goal_in labels this Allowed origin) here.frames)
+          (pure (exiting count locals) >>= rest)
+          h from s
+  runs_exit nesting count _ end locals h s (target, is_target, code) fits ready =
+      leave (exiting count locals) h _ s (target, end,
+        ap (λ exits. get_elem? exits count) fits.can_exit ∙ is_target, code, ready)
+
+  mod _ (nesting : Nesting) (body : Body) (from : ℕ)
+      (code :
+        StatementCode {p = this.host.plugin} this.plan nesting (Mir.loop body) (at labels this)
+          from to)
+      (fits : Fits labels this here nesting)
+      (listed : BodyListedIn this body)
+      (after : Continuation labels this here to rest) where
+    -- MIR takes its silent step, and the code jumps back.
+    goes_round : (locals : Locals) (h : Heap) (pc end : ℕ) (s : Core)
+        → JumpTo code.label (at labels this) pc end
+        → Ready here.scope here.scope.bottom locals h.shared s
+        → At
+            (aiming this (goal_in labels this Allowed origin) here.frames)
+            (again (turn_of labels this body) (inl locals) >>= rest)
+            h pc s
+    goes_round locals h pc end s jumps it =
+        let tree = statement_tree labels this (Mir.loop body) locals >>= rest in
+        along (step-bind _ rest) (
+          at_root (choose (fin 0) λ _. tree) (
+            take_step _ (chooses (fin 0) (λ _. tree) this.site.callers (0, omega only)) (
+              run_jump code.label jumps (
+                same_address (sym code.code.first.is_here) (record {
+                  reaches = λ registers bytes steps instructions shows keeps counts stands.
+                      arrives (
+                        inr (counts,
+                          inl (
+                            at_loop here nesting body from to rest code fits listed after locals
+                              (passed h) s registers bytes steps instructions shows keeps stands
+                              it)));
+                })))))
+
+    pub continues_in_loop :
+        Continues labels this
+          (goal_in labels this Allowed origin)
+          (with_exit labels this code.label here)
+          code.code.rest.middle
+          λ flow. again (turn_of labels this body) (after_iteration flow) >>= rest
+    continues_in_loop (normally locals) h _ s (is_end, ready) =
+        at_address is_end (goes_round locals h _ _ s code.code.rest.rest ready)
+    continues_in_loop (exiting zero locals) h pc s (own, end, is_exit, jumps, ready) =
+        let same : own ≡ code.label = cc only is_exit in
+        goes_round locals h pc end s (subst (λ it. JumpTo it (at labels this) pc end) same jumps)
+          ready
+    continues_in_loop (exiting (suc count) locals) h pc s leaves =
+        leave (exiting count locals) h pc s leaves
+    continues_in_loop (returning value) h pc s leaves = leave (returning value) h pc s leaves

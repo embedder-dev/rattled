@@ -1,0 +1,295 @@
+-- Finds one run of the core by computation, with the steps that prove it possible. The innermost
+-- context runs as the machine's own runner runs a thread (`RattleMachineTests.Run`), and a list of
+-- actions says when a device asserts a line and when a handler starts. A handler that has returned
+-- goes back to the context it preempted at once. After the last action, the innermost context runs
+-- alone.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBaremetal.Platform use device_view, same_name
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, Exchange
+from RattleDenotation.Program use Program
+from RattleInterrupts.Core use
+    Chip, Core, CoreStep, CoreSteps, Frame, MayEndOnCore, Vectors, acquire, after_step, entered,
+    enters, enters_unhandled, exited, exits, first_core_step, join_all, may_take_in, no_core_steps,
+    on_core, pended, pends, replied_to, reply_after, runs
+from RattleLanguage.Options use bind
+from RattleMachine.History use View, empty_history, learn
+from RattleMachine.Machine use Outcome, State, faulted, halted, is_asleep, running, start
+from RattleMachine.Thread use Thread, at_node, new_thread
+from RattleMachine.World use World
+from RattleMachineTests.Run use
+    ScriptState, ScriptThread, advance, by_cases, ends_turn, first_memory, live, over, placement,
+    state_of, thread_of, thread_present
+from RattleMachineTests.Script use ForeignScripts, no_scripts, op_script, ret_script
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, done
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.List use get_elem?, length, map-take, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Action : Type 0 where
+  -- The innermost context's turn: up to and including its next request, reply or atomic.
+  turn : (hint : ℕ) → Action
+  asserts : (line : ℕ) → Action
+  takes : (line : ℕ) → Action
+
+abbrev pub acquired_world : ThreadId → List View → World → World
+acquired_world _ [] world = world
+acquired_world me (view ∷ rest) world = record world {
+  history = learn me (join_all (view ∷ rest)) world.history;
+}
+
+pub acquire-running : (me : ThreadId) (views : List View) (threads : List Thread) (world : World)
+    → acquire me views (running threads world) ≡ running threads (acquired_world me views world)
+acquire-running me [] threads world = refl
+acquire-running me (view ∷ rest) threads world = refl
+
+pub acquire-halted : (me : ThreadId) (views : List View) (outcome : Outcome) (trace : List Event)
+    → acquire me views (halted outcome trace) ≡ halted outcome trace
+acquire-halted me [] outcome trace = refl
+acquire-halted me (view ∷ rest) outcome trace = refl
+
+mod _ (chip : Chip) where
+  abbrev pub world_after_step : Core → ThreadId → Option Exchange → World → World
+  world_after_step core me none world = world
+  world_after_step core me (some it) world =
+      cond (same_name it.request.name "mask_interrupts") (acquired_world me core.completed world)
+        world
+
+  pub after_step-running :
+      (core : Core) (me : ThreadId) (reply : Option Exchange) (threads : List Thread)
+      (world : World)
+      → (after_step chip core me reply (running threads world)).state
+        ≡ running threads (world_after_step core me reply world)
+  after_step-running core me none threads world = refl
+  after_step-running core me (some it) threads world =
+      go (same_name it.request.name "mask_interrupts") refl
+    where
+      go : (masks : Bool)
+          → same_name it.request.name "mask_interrupts" ≡ masks
+          → (replied_to chip core me it (running threads world)).state
+            ≡ running threads (world_after_step core me (some it) world)
+      go false is = rw is refl
+      go true is = rw is (acquire-running me core.completed threads world)
+
+  pub after_step-halted :
+      (core : Core) (me : ThreadId) (reply : Option Exchange) (outcome : Outcome)
+      (trace : List Event)
+      → (after_step chip core me reply (halted outcome trace)).state ≡ halted outcome trace
+  after_step-halted core me none outcome trace = refl
+  after_step-halted core me (some it) outcome trace =
+      go (same_name it.request.name "mask_interrupts") refl
+    where
+      go : (masks : Bool)
+          → same_name it.request.name "mask_interrupts" ≡ masks
+          → (replied_to chip core me it (halted outcome trace)).state ≡ halted outcome trace
+      go false is = rw is refl
+      go true is = rw is (acquire-halted me core.completed outcome trace)
+
+abbrev pub handler_script : Invocation → ScriptThread
+handler_script handler = (op_script (inr handler) ret_script, [])
+
+pub entered_threads : (threads : List ScriptThread) (n : ℕ) (handler : Invocation)
+    → take n (map thread_of threads) ++ [ new_thread handler ]
+      ≡ map thread_of (take n threads ++ [ handler_script handler ])
+entered_threads threads n handler =
+    ap (λ l. l ++ [ new_thread handler ]) (sym (map-take thread_of n threads))
+    ∙ ap (λ (t : Thread). map thread_of (take n threads) ++ [ t ])
+        (sym (ap (λ nd. at_node nd []) (root-node {E = _} (op (inr handler) pure))))
+    ∙ sym (map-append thread_of (take n threads) [ handler_script handler ])
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) where
+  abbrev pub foreign : ForeignScripts program
+  foreign = no_scripts program
+
+  pub data OnCore : Type 0 where
+    live_core : (core : Core) (threads : List ScriptThread) (world : World)
+        → (Unit {0} → core.state ≡ running (map thread_of threads) world)
+        → OnCore
+    over_core : (core : Core) → OnCore
+
+  abbrev pub core_of : OnCore → Core
+  core_of (live_core core _ _ _) = core
+  core_of (over_core core) = core
+
+  abbrev pub Finishes : Core → Type 0
+  Finishes core = Option ((last : Core) × (Unit {0} → CoreSteps program chip vectors core last))
+
+  abbrev pub after_core_step :
+      {a b : Core} → (Unit {0} → CoreStep program chip vectors a b) → Finishes b → Finishes a
+  after_core_step proof (some (last, rest)) = some (last, λ _. first_core_step (proof tt) (rest tt))
+  after_core_step _ none = none
+
+  abbrev pub Rest : Type 0
+  Rest = List Action → (state : OnCore) → Finishes (core_of state)
+
+  -- Where a step of the innermost context leaves the core.
+  abbrev pub continue_from :
+      Rest
+      → List Action
+      → (core : Core) (me : ThreadId) (reply : Option Exchange)
+        (after : ScriptState program foreign)
+      → Finishes (after_step chip core me reply (state_of program foreign after))
+  continue_from rest actions core me reply (live threads world) = rest actions (
+      live_core (after_step chip core me reply (running (map thread_of threads) world)) threads
+        (world_after_step chip core me reply world)
+        λ _. after_step-running chip core me reply (map thread_of threads) world)
+  continue_from _ _ core me reply (over outcome trace) =
+      some (after_step chip core me reply (halted outcome trace), λ _. no_core_steps _)
+
+  mod _ (rest : Rest) (core : Core) (threads : List ScriptThread) (world : World)
+      (shape : Unit {0} → core.state ≡ running (map thread_of threads) world) where
+    -- The innermost context takes one step. A turn ends after a request, reply or atomic.
+    abbrev pub step_innermost : (hint : ℕ) (later now : List Action) (thread : ScriptThread)
+        → (Unit {0} → get_elem? threads (length core.active) ≡ some thread)
+        → Finishes core
+    step_innermost hint later now thread present =
+        by_cases (is_asleep world (length core.active)) (λ _. none)
+          λ awake.
+            elim (advance program foreign threads world (length core.active) hint thread.0
+              thread.1) [
+                | some (after, proof) ↦
+                    after_core_step
+                      (λ _.
+                        runs core (map thread_of threads) world (thread_of thread)
+                          (state_of program foreign after) (shape tt)
+                          (thread_present threads (length core.active) thread (present tt))
+                          (awake tt) (proof tt))
+                      (continue_from rest (cond (ends_turn program foreign thread.0) later now) core
+                        (length core.active)
+                        (reply_after world.trace (state_of program foreign after)
+                          (length core.active))
+                        after)
+                | none ↦ none
+              ]
+
+    abbrev pub innermost : (hint : ℕ) (later now : List Action) (found : Option ScriptThread)
+        → (Unit {0} → get_elem? threads (length core.active) ≡ found)
+        → Finishes core
+    innermost hint later now (some thread) present = step_innermost hint later now thread present
+    innermost _ _ _ none _ = none
+
+    abbrev pub enters_with : (line : ℕ) (later : List Action) (found : Option Invocation)
+        → (Unit {0} → may_take_in chip world core line ≡ true)
+        → (Unit {0} → vectors line ≡ found)
+        → Finishes core
+    enters_with line later (some handler) may has =
+        let n = suc (length core.active) in
+        let w = record world {
+          history = learn n (join_all (core.released ++ core.completed)) world.history;
+        } in
+        after_core_step
+          (λ _. enters core (map thread_of threads) world line handler (shape tt) (may tt) (has tt))
+          (rest later (
+            live_core (entered chip core (map thread_of threads) world line handler)
+              (take n threads ++ [ handler_script handler ]) w
+              λ _. ap (λ ts. running ts w) (entered_threads threads n handler)))
+    enters_with line later none may has =
+        after_core_step
+          (λ _.
+            enters_unhandled core (map thread_of threads) world line (shape tt) (may tt) (has tt))
+          (some (record core { state = halted faulted world.trace }, λ _. no_core_steps _))
+
+    abbrev pub acts : List Action → Finishes core
+    acts [] = innermost 0 [] [] _ λ _. refl
+    acts (turn hint ∷ later) = innermost hint later (turn hint ∷ later) _ λ _. refl
+    acts (asserts line ∷ later) =
+        by_cases (chip.raises (device_view world.trace) line)
+          (λ raised.
+            after_core_step
+              (λ _. pends core (map thread_of threads) world line (shape tt) (raised tt))
+              (rest later (live_core (pended core line) threads world shape)))
+          λ _. none
+    acts (takes line ∷ later) =
+        by_cases (may_take_in chip world core line)
+          (λ may. enters_with line later (vectors line) may λ _. refl) λ _. none
+
+    -- A handler that has returned goes back to the context it preempted.
+    abbrev pub returns_or : (actions : List Action) (frames : List Frame)
+        → (Unit {0} → core.active ≡ frames)
+        → (found : Option ScriptThread)
+        → (Unit {0} → get_elem? threads (length core.active) ≡ found)
+        → Finishes core
+    returns_or actions (frame ∷ others) nested (some (ret_script value, [])) present =
+        after_core_step
+          (λ _. exits core (map thread_of threads) world frame others value (shape tt) (nested tt) (
+            thread_present threads (length core.active) (ret_script value, []) (present tt)
+            ∙ ap (λ n. some (at_node n [])) (root-node {E = _} (ret value))))
+          (rest actions (live_core (exited core world others) threads world shape))
+    returns_or actions _ _ _ _ = acts actions
+
+  abbrev pub run_core : (fuel : ℕ) → List Action → (state : OnCore) → Finishes (core_of state)
+  run_core zero _ _ = none
+  run_core (suc _) _ (over_core core) = some (core, λ _. no_core_steps core)
+  run_core (suc fuel) actions (live_core core threads world shape) =
+      returns_or (λ later state. run_core fuel later state) core threads world shape actions
+        core.active (λ _. refl) _ λ _. refl
+
+  abbrev pub halted_of : State → Option (Outcome × List Event)
+  halted_of (halted outcome trace) = some (outcome, trace)
+  halted_of _ = none
+
+  mod _ (invocation : Invocation) (actions : List Action) where
+    abbrev pub first_world : Memory → World
+    first_world memory = record {
+      memory = memory;
+      history = empty_history;
+      sleepers = [];
+      trace = [];
+    }
+
+    abbrev pub first_core : Memory → OnCore
+    first_core memory =
+        live_core
+          (on_core (running (map thread_of [ handler_script invocation ]) (first_world memory)))
+          [ handler_script invocation ] (first_world memory) λ _. refl
+
+    abbrev pub ending_on_core : Result Memory → Option (Outcome × List Event)
+    ending_on_core (done memory) =
+        bind (run_core 3000 actions (first_core memory)) λ finished. halted_of finished.0.state
+    ending_on_core _ = none
+
+    abbrev Possible : Option (Outcome × List Event) → Type 0
+    Possible (some last) = MayEndOnCore program chip vectors invocation last.0 last.1
+    Possible none = Unit
+
+    from_last : (memory : Memory)
+        → first_memory program foreign ≡ done memory
+        → (last : Core)
+        → (Unit {0} → CoreSteps program chip vectors (core_of (first_core memory)) last)
+        → (found : State) → last.state ≡ found
+        → Possible (halted_of found)
+    from_last memory is_first last steps (halted outcome trace) ended =
+        (core_of (first_core memory), last,
+          (running (map thread_of [ handler_script invocation ]) (first_world memory),
+            (placement program foreign, ap (start invocation) is_first ∙ rw root-node), refl),
+          steps tt, ended)
+    from_last _ _ _ _ (running _ _) _ = tt
+
+    possible_from : (memory : Memory)
+        → first_memory program foreign ≡ done memory
+        → (finishes : Finishes (core_of (first_core memory)))
+        → Possible (bind finishes λ finished. halted_of finished.0.state)
+    possible_from _ _ none = tt
+    possible_from memory is_first (some (last, steps)) =
+        from_last memory is_first last steps last.state refl
+
+    possible : (first : Result Memory)
+        → first_memory program foreign ≡ first
+        → Possible (ending_on_core first)
+    possible (done memory) is_first =
+        possible_from memory is_first (run_core 3000 actions (first_core memory))
+    possible _ _ = tt
+
+    pub by_running_on_core : (last : Outcome × List Event)
+        → ending_on_core (first_memory program foreign) ≡ some last
+        → MayEndOnCore program chip vectors invocation last.0 last.1
+    by_running_on_core last found =
+        subst Possible found (possible (first_memory program foreign) refl)

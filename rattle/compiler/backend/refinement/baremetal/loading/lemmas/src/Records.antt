@@ -1,0 +1,348 @@
+-- The records of a HEX file as `link/baremetal` writes them, and the runs that the reading makes of
+-- them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBaremetalLoading.Hex use is_whole, runs, runs_of_hex, total, u8_at
+from RattleBaremetalLoadingLemmas.Hex use bytes_only, lines, records_only, scan-lines
+from RattleBaremetalLoading.Runs use Run, byte_at, count, covers, drop, placed, take
+from RattleBaremetalLoadingLemmas.Reads use
+    byte_at-drop, byte_at-take, count-append, count-drop, count-take-of, take-append
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub checksum : List ℕ → ℕ
+checksum bytes = (256 - total bytes % 256) % 256
+
+-- A record: the byte count, the address, the type, the bytes and the checksum.
+unfoldable pub record_of : (address kind : ℕ) → List ℕ → List ℕ
+record_of address kind payload =
+    (count payload ∷ address / 256 ∷ address % 256 ∷ kind ∷ payload)
+      ++ (checksum (count payload ∷ address / 256 ∷ address % 256 ∷ kind ∷ payload) ∷ [])
+
+pub total-append : (xs ys : List ℕ) → total (xs ++ ys) ≡ total xs + total ys
+unfolding total
+total-append [] ys = omega
+total-append (x ∷ xs) ys = omega (total-append xs ys)
+
+pub record_of-whole : (address kind : ℕ) (payload : List ℕ)
+    → is_whole (record_of address kind payload) ≡ true
+unfolding is_whole record_of checksum u8_at drop total count
+record_of-whole address kind payload =
+    let sum : ℕ = (256 - (count payload + (address / 256 + (address % 256 + (kind + total payload)))) % 256) % 256 in
+    let sums = total-append payload (sum ∷ []) in
+    let counts = count-append payload (sum ∷ []) in
+    grind (sums, counts)
+
+pub record-data : (base address : ℕ) (payload : List ℕ) (rest : List (List ℕ))
+    → address + count payload ≤ 65536 → count payload < 256
+    → runs base (record_of address 0 payload ∷ rest)
+      ≡ elim (runs base rest) [
+          none ↦ none
+        | some later ↦ some (record { address = base + address; bytes = payload } ∷ later) ]
+unfolding runs u8_at drop record_of
+record-data base address payload rest fits small =
+    let whole = record_of-whole address 0 payload in
+    let bytes = take-append payload (checksum (count payload ∷ address / 256 ∷ address % 256 ∷ 0 ∷ payload) ∷ []) in
+    let split : address / 256 * 256 + address % 256 ≡ address = omega in
+    let r0 : u8_at (record_of address 0 payload) 0 ≡ count payload = refl in
+    let r1 : u8_at (record_of address 0 payload) 1 ≡ address / 256 = refl in
+    let r2 : u8_at (record_of address 0 payload) 2 ≡ address % 256 = refl in
+    let r4 : drop 4 (record_of address 0 payload)
+        ≡ payload ++ checksum (count payload ∷ address / 256 ∷ address % 256 ∷ 0 ∷ payload) ∷ [] = refl in
+    let room : leb (address / 256 * 256 + address % 256 + count payload) 65536 ≡ true = grind in
+    rw (whole, room, r0, r1, r2, r4, bytes, split) refl
+
+pub record-upper : (base high low : ℕ) (rest : List (List ℕ))
+    → runs base (record_of 0 4 (high ∷ low ∷ []) ∷ rest) ≡ runs ((high * 256 + low) * 65536) rest
+unfolding runs u8_at drop take record_of count
+record-upper base high low rest =
+    let whole = record_of-whole 0 4 (high ∷ low ∷ []) in
+    rw whole refl
+
+-- The start address and the end of the file.
+pub records-end : (base a b c d : ℕ)
+    → runs base (record_of 0 5 (a ∷ b ∷ c ∷ d ∷ []) ∷ record_of 0 1 [] ∷ []) ≡ some []
+unfolding runs u8_at drop take record_of count
+records-end base a b c d =
+    let whole = record_of-whole 0 5 (a ∷ b ∷ c ∷ d ∷ []) in
+    let last = record_of-whole 0 1 [] in
+    rw (whole, last) refl
+
+-- How many bytes the next data record holds: up to the next multiple of 16, so that no record
+-- crosses 64 KiB.
+unfoldable pub chunk_size : (address left : ℕ) → ℕ
+chunk_size address left = cond (ltb left (16 - address % 16)) left (16 - address % 16)
+
+-- The extended linear address record for `address`.
+unfoldable pub upper_record : ℕ → List ℕ
+upper_record address = record_of 0 4 (address / 16777216 % 256 ∷ address / 65536 % 256 ∷ [])
+
+-- The records for the bytes of a run from index `i`: an extended linear address record before the
+-- first and at each 64 KiB boundary, and a data record for each chunk.
+unfoldable pub run_records : (fuel start i : ℕ) → List ℕ → List (List ℕ)
+run_records zero start i bytes = []
+run_records (suc fuel) start i bytes =
+    cond (ltb i (count bytes))
+      (cond (eqb i 0 || eqb ((start + i) % 65536) 0) (upper_record (start + i) ∷ []) []
+        ++ (record_of ((start + i) % 65536) 0 (take (chunk_size (start + i) (count bytes - i)) (drop i bytes))
+            ∷ run_records fuel start (i + chunk_size (start + i) (count bytes - i)) bytes))
+      []
+
+-- The runs that the reading makes of them.
+unfoldable pub run_chunks : (fuel start i : ℕ) → List ℕ → List Run
+run_chunks zero start i bytes = []
+run_chunks (suc fuel) start i bytes =
+    cond (ltb i (count bytes))
+      (record {
+         address = start + i;
+         bytes = take (chunk_size (start + i) (count bytes - i)) (drop i bytes) }
+        ∷ run_chunks fuel start (i + chunk_size (start + i) (count bytes - i)) bytes)
+      []
+
+pub count-take : (n : ℕ) (xs : List ℕ) → count (take n xs) ≤ n
+unfolding count take
+count-take zero xs = omega
+count-take (suc n) [] = omega
+count-take (suc n) (x ∷ xs) = omega (count-take n xs)
+
+-- What follows reads the same from any base.
+abbrev pub BaseFree : List (List ℕ) → Type 0
+BaseFree rest = (b : ℕ) → runs b rest ≡ runs 0 rest
+
+abbrev pub after : List Run → Option (List Run) → Option (List Run)
+after first rest = elim rest [ none ↦ none | some later ↦ some (first ++ later) ]
+
+pub after-nil : (o : Option (List Run)) → after [] o ≡ o
+after-nil none = refl
+after-nil (some l) = refl
+
+pub after-cons : (r : Run) (first : List Run) (o : Option (List Run))
+    → elim (after first o) [ none ↦ none | some later ↦ some (r ∷ later) ] ≡ after (r ∷ first) o
+after-cons r first none = refl
+after-cons r first (some l) = refl
+
+pub zero_or_positive : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+zero_or_positive zero = inl refl
+zero_or_positive (suc n) = inr omega
+
+pub chunk-facts : (a left : ℕ) → 0 < left
+    → (1 ≤ chunk_size a left) × (chunk_size a left ≤ left) × (a % 65536 + chunk_size a left ≤ 65536)
+      × (chunk_size a left ≤ 16)
+      × (((a + chunk_size a left) % 65536 ≡ 0) ⊎ (a / 65536 * 65536 ≡ (a + chunk_size a left) / 65536 * 65536))
+chunk-facts a left nonempty =
+    let sizes : (1 ≤ chunk_size a left) × (chunk_size a left ≤ left) × (chunk_size a left ≤ 16 - a % 16) =
+        unfold chunk_size in grind in
+    let s : ℕ = chunk_size a left in
+    let page : a % 65536 + s ≤ 65536 = omega in
+    elim (zero_or_positive ((a + s) % 65536)) [
+      inl z ↦ (sizes.0, sizes.1, page, omega, inl z)
+    | inr p ↦ (sizes.0, sizes.1, page, omega, inr omega) ]
+
+pub test : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+test true = inl refl
+test false = inr refl
+
+-- Where the reading's base must be before the record for index `i`: at the start of its 64 KiB,
+-- unless an extended linear address record comes first.
+abbrev pub BaseFits : (base start i : ℕ) → Type 0
+BaseFits base start i = (i ≡ 0) ⊎ ((start + i) % 65536 ≡ 0) ⊎ (base ≡ (start + i) / 65536 * 65536)
+
+pub run-reads : (fuel start i : ℕ) (bytes : List ℕ) (base : ℕ) (rest : List (List ℕ))
+    → start + count bytes ≤ 2 ^ 32 → BaseFits base start i → BaseFree rest
+    → runs base (run_records fuel start i bytes ++ rest) ≡ after (run_chunks fuel start i bytes) (runs 0 rest)
+unfolding run_records run_chunks upper_record
+run-reads zero start i bytes base rest fits ok free = free base ∙ sym (after-nil (runs 0 rest))
+run-reads (suc fuel) start i bytes base rest fits ok free =
+    elim (test (ltb i (count bytes))) [
+      inr none_left ↦ rw none_left (free base ∙ sym (after-nil (runs 0 rest)))
+    | inl some_left ↦
+        let more : i < count bytes = grind in
+        let a : ℕ = start + i in
+        let size : ℕ = chunk_size a (count bytes - i) in
+        let payload : List ℕ = take size (drop i bytes) in
+        let facts = chunk-facts a (count bytes - i) omega in
+        let taken = count-take size (drop i bytes) in
+        let small : count payload < 256 = omega (taken, facts.3) in
+        let page : a % 65536 + count payload ≤ 65536 = omega (taken, facts.2) in
+        let B : ℕ = a / 65536 * 65536 in
+        let next_fits : BaseFits B start (i + size) =
+            elim facts.4 [
+              inl z ↦ inr (inl (let same : start + (i + size) ≡ a + size = omega in rw same z))
+            | inr e ↦ inr (inr (let same : start + (i + size) ≡ a + size = omega in rw same e)) ] in
+        let later = run-reads fuel start (i + size) bytes B rest fits next_fits free in
+        let reading = record-data B (a % 65536) payload (run_records fuel start (i + size) bytes ++ rest) page small in
+        let joined : B + a % 65536 ≡ a = omega in
+        let tail : runs B (record_of (a % 65536) 0 payload ∷ (run_records fuel start (i + size) bytes ++ rest))
+            ≡ after (record { address = a; bytes = payload } ∷ run_chunks fuel start (i + size) bytes) (runs 0 rest) =
+            reading ∙ rw (later, joined) (after-cons (record { address = a; bytes = payload }) (run_chunks fuel start (i + size) bytes) (runs 0 rest)) in
+        elim (test (eqb i 0 || eqb (a % 65536) 0)) [
+          inl up ↦
+            let high_low : (a / 16777216 % 256 * 256 + a / 65536 % 256) * 65536 ≡ B = omega in
+            let upper = record-upper base (a / 16777216 % 256) (a / 65536 % 256)
+                (record_of (a % 65536) 0 payload ∷ (run_records fuel start (i + size) bytes ++ rest)) in
+            rw (some_left, up, upper, high_low) tail
+        | inr flat ↦
+            let at_base : base ≡ B =
+                elim ok [
+                  inl z ↦ let bad : ⊥ = grind in absurd bad
+                | inr other ↦ elim other [ inl z ↦ let bad : ⊥ = grind in absurd bad | inr e ↦ e ] ] in
+            rw (some_left, flat, at_base) tail ] ]
+
+-- The chunks from `i` place the run's bytes from `start + i` to its end, and nothing else.
+pub chunks-placed : (fuel start i : ℕ) (bytes : List ℕ) (later : List Run) (a : ℕ)
+    → count bytes - i ≤ fuel
+    → placed (run_chunks fuel start i bytes ++ later) a
+      ≡ cond (leb (start + i) a && ltb a (start + count bytes)) (some (byte_at bytes (a - start))) (placed later a)
+unfolding run_chunks placed covers
+chunks-placed zero start i bytes later a enough = grind
+chunks-placed (suc fuel) start i bytes later a enough =
+    elim (test (ltb i (count bytes))) [
+      inr past ↦ rw past grind
+    | inl more ↦
+        let below : i < count bytes = grind in
+        let s : ℕ = chunk_size (start + i) (count bytes - i) in
+        let facts = chunk-facts (start + i) (count bytes - i) omega in
+        let piece : List ℕ = take s (drop i bytes) in
+        let length : count piece ≡ s = count-take-of s (drop i bytes) (rw (count-drop i bytes) omega) in
+        let ih = chunks-placed fuel start (i + s) bytes later a omega in
+        let inside : start + i ≤ a → a < start + i + s → byte_at piece (a - (start + i)) ≡ byte_at bytes (a - start) =
+            λ low high.
+              let at : i + (a - (start + i)) ≡ a - start = omega in
+              byte_at-take s (a - (start + i)) (drop i bytes) omega
+                ∙ byte_at-drop i (a - (start + i)) bytes ∙ ap (byte_at bytes) at in
+        rw (more, ih) grind ]
+
+pub bytes_only-append : (xs ys : List ℕ) → bytes_only xs → bytes_only ys → bytes_only (xs ++ ys)
+unfolding bytes_only
+bytes_only-append [] ys ok_xs ok_ys = ok_ys
+bytes_only-append (x ∷ xs) ys ok_xs ok_ys = (ok_xs.0, bytes_only-append xs ys ok_xs.1 ok_ys)
+
+pub bytes_only-take : (n : ℕ) (xs : List ℕ) → bytes_only xs → bytes_only (take n xs)
+unfolding bytes_only take
+bytes_only-take zero xs ok = tt
+bytes_only-take (suc n) [] ok = tt
+bytes_only-take (suc n) (x ∷ xs) ok = (ok.0, bytes_only-take n xs ok.1)
+
+pub bytes_only-drop : (n : ℕ) (xs : List ℕ) → bytes_only xs → bytes_only (drop n xs)
+unfolding bytes_only drop
+bytes_only-drop zero xs ok = ok
+bytes_only-drop (suc n) [] ok = tt
+bytes_only-drop (suc n) (x ∷ xs) ok = bytes_only-drop n xs ok.1
+
+pub record_of-bytes : (address kind : ℕ) (payload : List ℕ)
+    → address < 65536 → kind < 256 → count payload < 256 → bytes_only payload
+    → bytes_only (record_of address kind payload)
+unfolding record_of bytes_only checksum
+record_of-bytes address kind payload near small_kind small ok =
+    (small, (omega, (omega, (small_kind, bytes_only-append payload (_ ∷ []) ok (omega, tt)))))
+
+pub records_only-append : (xs ys : List (List ℕ)) → records_only xs → records_only ys → records_only (xs ++ ys)
+unfolding records_only
+records_only-append [] ys ok_xs ok_ys = ok_ys
+records_only-append (x ∷ xs) ys ok_xs ok_ys = (ok_xs.0, records_only-append xs ys ok_xs.1 ok_ys)
+
+pub run_records-bytes : (fuel start i : ℕ) (bytes : List ℕ) → bytes_only bytes
+    → records_only (run_records fuel start i bytes)
+unfolding run_records records_only upper_record count bytes_only
+run_records-bytes zero start i bytes ok = tt
+run_records-bytes (suc fuel) start i bytes ok =
+    let s : ℕ = chunk_size (start + i) (count bytes - i) in
+    let piece : List ℕ = take s (drop i bytes) in
+    let rest = run_records-bytes fuel start (i + s) bytes ok in
+    elim (test (ltb i (count bytes))) [
+      inr past ↦ rw past tt
+    | inl more ↦
+        let facts = chunk-facts (start + i) (count bytes - i) (let lt : i < count bytes = grind in omega) in
+        let data_ok = record_of-bytes ((start + i) % 65536) 0 piece omega omega
+            (omega (count-take s (drop i bytes), facts.3)) (bytes_only-take s (drop i bytes) (bytes_only-drop i bytes ok)) in
+        let upper_ok = record_of-bytes 0 4 ((start + i) / 16777216 % 256 ∷ (start + i) / 65536 % 256 ∷ []) omega omega omega
+            (omega, (omega, tt)) in
+        elim (test (eqb i 0 || eqb ((start + i) % 65536) 0)) [
+          inl up ↦ rw (more, up) (upper_ok, (data_ok, rest))
+        | inr flat ↦ rw (more, flat) (data_ok, rest) ] ]
+
+pub two-runs-placed : (flash load : ℕ) (read_only initial : List ℕ) (a : ℕ)
+    → placed (run_chunks (count read_only) flash 0 read_only ++ (run_chunks (count initial) load 0 initial ++ [])) a
+      ≡ placed (record { address = flash; bytes = read_only } ∷ record { address = load; bytes = initial } ∷ []) a
+unfolding placed covers
+two-runs-placed flash load read_only initial a =
+    let p1 = chunks-placed (count read_only) flash 0 read_only (run_chunks (count initial) load 0 initial ++ []) a omega in
+    let p2 = chunks-placed (count initial) load 0 initial [] a omega in
+    rw (p1, p2) grind
+
+-- The whole file: the read-only part of flash, the initial values of `.data`, the start address
+-- and the end.
+unfoldable pub hex_records : (flash load entry : ℕ) (read_only initial : List ℕ) → List (List ℕ)
+hex_records flash load entry read_only initial =
+    run_records (count read_only) flash 0 read_only
+      ++ (run_records (count initial) load 0 initial
+        ++ (record_of 0 5 (entry / 16777216 % 256 ∷ entry / 65536 % 256 ∷ entry / 256 % 256 ∷ entry % 256 ∷ [])
+          ∷ record_of 0 1 [] ∷ []))
+
+-- Flashing it writes the same bytes as flashing the ELF file: the read-only part at `flash`, the
+-- initial values of `.data` at `load`, and nothing else.
+pub hex-places : (flash load entry : ℕ) (read_only initial : List ℕ)
+    → flash + count read_only ≤ 2 ^ 32 → load + count initial ≤ 2 ^ 32
+    → bytes_only read_only → bytes_only initial
+    → (found : List Run) × (runs_of_hex (lines (hex_records flash load entry read_only initial)) ≡ some found)
+      × ((a : ℕ) → placed found a
+           ≡ placed (record { address = flash; bytes = read_only } ∷ record { address = load; bytes = initial } ∷ []) a)
+unfolding hex_records runs_of_hex
+hex-places flash load entry read_only initial fits_flash fits_load ok_flash ok_load =
+    let ending : List (List ℕ) =
+        record_of 0 5 (entry / 16777216 % 256 ∷ entry / 65536 % 256 ∷ entry / 256 % 256 ∷ entry % 256 ∷ [])
+          ∷ record_of 0 1 [] ∷ [] in
+    let ends : (b : ℕ) → runs b ending ≡ some [] =
+        λ b. records-end b (entry / 16777216 % 256) (entry / 65536 % 256) (entry / 256 % 256) (entry % 256) in
+    let second : List (List ℕ) = run_records (count initial) load 0 initial ++ ending in
+    let reads_second : (b : ℕ) → runs b second ≡ after (run_chunks (count initial) load 0 initial) (some []) =
+        λ b. run-reads (count initial) load 0 initial b ending fits_load (inl refl) (λ c. ends c ∙ sym (ends 0))
+          ∙ ap (after (run_chunks (count initial) load 0 initial)) (ends 0) in
+    let first = run-reads (count read_only) flash 0 read_only 0 second fits_flash (inl refl)
+        (λ c. reads_second c ∙ sym (reads_second 0)) in
+    let found : List Run = run_chunks (count read_only) flash 0 read_only ++ (run_chunks (count initial) load 0 initial ++ []) in
+    let ok_ending : records_only ending =
+        unfold records_only in
+        (record_of-bytes 0 5 (entry / 16777216 % 256 ∷ entry / 65536 % 256 ∷ entry / 256 % 256 ∷ entry % 256 ∷ [])
+           omega omega (unfold count in omega) (unfold bytes_only in (omega, (omega, (omega, (omega, tt))))),
+         (record_of-bytes 0 1 [] omega omega (unfold count in omega) (unfold bytes_only in tt), tt)) in
+    let ok = records_only-append (run_records (count read_only) flash 0 read_only) second
+        (run_records-bytes (count read_only) flash 0 read_only ok_flash)
+        (records_only-append (run_records (count initial) load 0 initial) ending
+           (run_records-bytes (count initial) load 0 initial ok_load) ok_ending) in
+    let reading : runs_of_hex (lines (hex_records flash load entry read_only initial)) ≡ some found =
+        rw (scan-lines (run_records (count read_only) flash 0 read_only ++ second) ok, first, reads_second 0) refl in
+    (found, reading, λ a. two-runs-placed flash load read_only initial a)
+
+-- Enough fuel gives the same records.
+pub run_records-fuel : (f g start i : ℕ) (bytes : List ℕ) → count bytes - i ≤ f → count bytes - i ≤ g
+    → run_records f start i bytes ≡ run_records g start i bytes
+unfolding run_records
+run_records-fuel zero zero start i bytes ef eg = refl
+run_records-fuel zero (suc g) start i bytes ef eg =
+    elim (test (ltb i (count bytes))) [ inr past ↦ rw past refl | inl more ↦ let bad : ⊥ = grind in absurd bad ]
+run_records-fuel (suc f) zero start i bytes ef eg =
+    elim (test (ltb i (count bytes))) [ inr past ↦ rw past refl | inl more ↦ let bad : ⊥ = grind in absurd bad ]
+run_records-fuel (suc f) (suc g) start i bytes ef eg =
+    elim (test (ltb i (count bytes))) [
+      inr past ↦ rw past refl
+    | inl more ↦
+        let facts = chunk-facts (start + i) (count bytes - i) (let lt : i < count bytes = grind in omega) in
+        let same = run_records-fuel f g start (i + chunk_size (start + i) (count bytes - i)) bytes omega omega in
+        rw (more, same) refl ]
+
+-- What flashing a HEX file writes is what flashing these runs writes.
+abbrev pub Places : List ℕ → List Run → Type 0
+Places text expected =
+    (found : List Run) × (runs_of_hex text ≡ some found) × ((a : ℕ) → placed found a ≡ placed expected a)
+
+pub hex_records-places : (flash load entry : ℕ) (read_only initial : List ℕ)
+    → flash + count read_only ≤ 2 ^ 32 → load + count initial ≤ 2 ^ 32
+    → bytes_only read_only → bytes_only initial
+    → Places (lines (hex_records flash load entry read_only initial))
+        (record { address = flash; bytes = read_only } ∷ record { address = load; bytes = initial } ∷ [])
+hex_records-places flash load entry read_only initial a b c d = hex-places flash load entry read_only initial a b c d

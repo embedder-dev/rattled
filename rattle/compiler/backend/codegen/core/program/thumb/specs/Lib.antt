@@ -1,0 +1,213 @@
+-- The core's listing ops as the Cortex-M plug-in's: each label, function, static and
+-- routine at an address.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Compiled use Compiled
+from Rattle.cm_backend.specs.Listing use machine_op, register_of
+from Rattle.cm_backend.types use listing-Op as Op, listing-Routine as Routine, listing-Service as Service
+from Rattle.cm_program.specs.Stack use index_of
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.cm_program_thumb.types use ops-Routines as Routines, ops-StaticPlace as StaticPlace
+use RattleCoreMachine.Ops as Ops
+use RattleArmv8m.Expand as X
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Where a label is: the address of the op that it is bound before, or 0 if it isn't bound.
+abbrev pub label_at : (labels : List (Option ℕ)) (at : List ℕ) → ℕ → ℕ
+label_at labels at label = elim (get_elem? labels label) [
+  | some (some k) ↦ get_or at k 0
+  | _ ↦ 0
+]
+
+-- Where a function starts: the address with its entry's index, or 0 if it isn't listed.
+abbrev pub entry_at : (entries : List Entry) (starts : List ℕ) → ℕ → ℕ
+entry_at entries starts id = elim (index_of entries id) [
+  | some j ↦ get_or starts j 0
+  | none ↦ 0
+]
+
+-- Where a static is: the address of the first place with its id, or 0 if it isn't listed.
+unfoldable pub static_at : List StaticPlace → ℕ → ℕ
+static_at [] _ = 0
+static_at (place ∷ rest) id = cond (eqb place.id id) place.address (static_at rest id)
+
+-- `mask_interrupts`' code, `RattleBaremetalRoutines.Interrupts.mask_insts` as bytes
+-- (`proofs/Routines.antt`).
+abbrev pub mask_code : List ℕ
+mask_code =
+    [ 239, 243, 16, 140, 205, 248, 4, 192, 114, 182, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1,
+      12, 96, 71 ]
+
+-- `restore_interrupts`' code, `restore_insts` as bytes.
+abbrev pub restore_code : List ℕ
+restore_code =
+    [ 221, 248, 4, 192, 140, 243, 16, 136, 64, 242, 0, 12, 205, 248, 8, 192, 221, 248, 0, 192, 13,
+      241, 4, 13, 76, 240, 1, 12, 96, 71 ]
+
+-- `device_read`'s code, `RattleBaremetalRoutines.Device.read_insts` as bytes.
+abbrev pub read_code : List ℕ
+read_code =
+    [ 221, 248, 8, 192, 188, 241, 1, 15, 0, 240, 10, 128, 188, 241, 2, 15, 0, 240, 12, 128,
+      221, 248, 4, 192, 220, 248, 0, 192, 0, 240, 10, 184, 221, 248, 4, 192, 156, 248, 0, 192,
+      0, 240, 4, 184, 221, 248, 4, 192, 188, 248, 0, 192, 205, 248, 12, 192, 221, 248, 0, 192,
+      13, 241, 4, 13, 76, 240, 1, 12, 96, 71 ]
+
+-- `device_write`'s code, `write_insts` as bytes.
+abbrev pub write_code : List ℕ
+write_code =
+    [ 205, 248, 16, 0, 221, 248, 12, 0, 221, 248, 8, 192, 188, 241, 1, 15, 0, 240, 10, 128,
+      188, 241, 2, 15, 0, 240, 12, 128, 221, 248, 4, 192, 204, 248, 0, 0, 0, 240, 10, 184,
+      221, 248, 4, 192, 140, 248, 0, 0, 0, 240, 4, 184, 221, 248, 4, 192, 172, 248, 0, 0, 221,
+      248, 16, 0, 64, 242, 0, 12, 205, 248, 16, 192, 221, 248, 0, 192, 13, 241, 4, 13, 76,
+      240, 1, 12, 96, 71 ]
+
+-- The routines that `lay_text` puts right after the start code: `mask_interrupts`,
+-- `restore_interrupts`, `device_read`, then `device_write`.
+abbrev pub routines_code : List ℕ
+routines_code = mask_code ++ (restore_code ++ (read_code ++ write_code))
+
+-- The start code's panic routine, at its `PANIC`th op, for both routines, and the routines for
+-- system calls from `code`. There is none yet for `report`, so `lay_text` refuses a program that
+-- makes one, and it is at 0.
+abbrev pub routines_at : List ℕ → ℕ → Routines
+routines_at at code = record {
+  panic = get_or at 25 0;
+  overflow = get_or at 25 0;
+  report = 0;
+  device_read = code + (length mask_code + length restore_code);
+  device_write = code + (length mask_code + (length restore_code + length read_code));
+  mask_interrupts = code;
+  restore_interrupts = code + length mask_code;
+}
+
+abbrev pub routine_at : Routines → Routine → ℕ
+routine_at routines Routine.Panic = routines.panic
+routine_at routines Routine.Overflow = routines.overflow
+
+abbrev pub service_at : Routines → Service → ℕ
+service_at routines Service.Report = routines.report
+service_at routines Service.DeviceRead = routines.device_read
+service_at routines Service.DeviceWrite = routines.device_write
+service_at routines Service.MaskInterrupts = routines.mask_interrupts
+service_at routines Service.RestoreInterrupts = routines.restore_interrupts
+
+-- The Core Machine's op for a listing op, with each label at `label_at`, each function at `entry`,
+-- each static at `static`, each routine at `routine` and each system call's at `service`: what the placement's `op_code`
+-- asks for.
+abbrev pub placed_op : (label_at : ℕ → ℕ) (entry : ℕ → ℕ) (static : ℕ → ℕ)
+    (routine : Routine → ℕ) (service : Service → ℕ) → Op → Ops.Op
+placed_op _ entry _ _ _ (Op.Call callee _) = Ops.call (entry callee)
+placed_op _ _ static _ _ (Op.StaticAddress d id) = Ops.constant (register_of d) (static id)
+placed_op _ entry _ _ _ (Op.FunctionAddress d id) = Ops.constant (register_of d) (entry id)
+placed_op _ _ _ routine _ (Op.JumpTo r) = Ops.jump (routine r)
+placed_op _ _ _ _ service (Op.CallService s) = Ops.call (service s)
+placed_op label_at _ _ _ _ op = elim (machine_op label_at op) [ some it ↦ it | none ↦ Ops.trap ]
+
+-- The bytes hold `piece` from `offset` on.
+abbrev pub Holds : (bytes : List ℕ) (offset : ℕ) (piece : List ℕ) → Type 0
+Holds bytes offset piece =
+    (j : ℕ) → j < length piece → get_elem? bytes (offset + j) ≡ get_elem? piece j
+
+-- The `k`th op, with the ops at `row` and the image from `base` in `bytes`: its expansion there
+-- runs to the next op's address, and the bytes hold it.
+pub record OpLands (bytes : List ℕ) (base : ℕ) (row : List ℕ) (k : ℕ) (op : Ops.Op) : Type 0 where
+  pub expansion : List ℕ
+  pub expands : X.expansion_bytes (get_or row k 0) op ≡ some expansion
+  pub ends : get_or row (suc k) 0 ≡ get_or row k 0 + length expansion
+  pub above : base ≤ get_or row k 0
+  pub held : Holds bytes (get_or row k 0 - base) expansion
+  pub grows : 0 < length expansion
+  -- A call's link to the code after the op, with its Thumb bit, fits in a word.
+  pub even : get_or row (suc k) 0 % 2 ≡ 0
+  pub fits : get_or row (suc k) 0 + 1 < 4294967296
+
+-- A listing op as the plug-in's, in a function whose ops are at `row`.
+abbrev pub op_in : (code : Compiled) (row : List ℕ) (entries : List Entry) (starts : List ℕ)
+    → List StaticPlace → Routines → Op → Ops.Op
+op_in code row entries starts statics routines op =
+    placed_op (label_at code.listing.labels row) (entry_at entries starts) (static_at statics)
+      (routine_at routines) (service_at routines) op
+
+-- Every op of the function lands at its place, within the first `length bytes` bytes from `base`.
+abbrev pub FunctionLands : (bytes : List ℕ) (base : ℕ) (code : Compiled) (row : List ℕ)
+    (entries : List Entry) (starts : List ℕ) → List StaticPlace → Routines → Type 0
+FunctionLands bytes base code row entries starts statics routines =
+    (k : ℕ) (op : Op) → get_elem? code.listing.items k ≡ some op
+    → OpLands bytes base row k (op_in code row entries starts statics routines op)
+      × (get_or row (suc k) 0 ≤ base + length bytes)
+
+-- Where function `i` starts when the functions follow one another from `base`: where the one before
+-- it ends.
+unfoldable pub start_at : (base : ℕ) → List (List ℕ) → ℕ → ℕ
+start_at base at zero = base
+start_at base at (suc i) = elim (get_elem? at i) [ none ↦ 0 | some row ↦ get_or row (length row - 1) 0 ]
+
+-- Each function's row has an address for each op and one for its end, and the function starts where
+-- the one before it ends.
+abbrev pub Chained : (base : ℕ) → List Compiled → List (List ℕ) → Type 0
+Chained base functions at =
+    (length at ≡ length functions)
+    × ((i : ℕ) (code : Compiled) (row : List ℕ)
+        → get_elem? functions i ≡ some code
+        → get_elem? at i ≡ some row
+        → (length row ≡ length code.listing.items + 1) × (get_or row 0 0 ≡ start_at base at i))
+
+-- Every function lands, each at its row of `at`, and starts where `starts` says.
+abbrev pub ProgramLands : (bytes : List ℕ) (base : ℕ) (functions : List Compiled)
+    (at : List (List ℕ)) (entries : List Entry) (starts : List ℕ) → List StaticPlace → Routines → Type 0
+ProgramLands bytes base functions at entries starts statics routines =
+    (i : ℕ) (code : Compiled) (row : List ℕ)
+    → get_elem? functions i ≡ some code
+    → get_elem? at i ≡ some row
+    → FunctionLands bytes base code row entries starts statics routines
+      × (get_or starts i 0 ≡ get_or row 0 0)
+
+-- The first `n` functions land.
+abbrev pub ProgramLandsBelow : (bytes : List ℕ) (base : ℕ) (functions : List Compiled)
+    (at : List (List ℕ)) (entries : List Entry) (starts : List ℕ) → List StaticPlace → Routines → ℕ → Type 0
+ProgramLandsBelow bytes base functions at entries starts statics routines n =
+    (i : ℕ) (code : Compiled) (row : List ℕ)
+    → i < n
+    → get_elem? functions i ≡ some code
+    → get_elem? at i ≡ some row
+    → FunctionLands bytes base code row entries starts statics routines
+      × (get_or starts i 0 ≡ get_or row 0 0)
+
+-- An op that the chip theorem rules out: a jump to the overflow routine, which only a heap's
+-- overflow makes, and a call of `report`, which has no routine.
+abbrev pub is_barred : Op → Bool
+is_barred (Op.JumpTo Routine.Overflow) = true
+is_barred (Op.CallService Service.Report) = true
+is_barred _ = false
+
+-- No function's listing has such an op.
+abbrev pub HasNoBarred : List Compiled → Type 0
+HasNoBarred functions = (i k : ℕ) (code : Compiled) (op : Op)
+    → get_elem? functions i ≡ some code
+    → get_elem? code.listing.items k ≡ some op
+    → is_barred op ≡ false
+
+-- The op of a function's listing at address `a`, among `ops`, the first of which is the `k`th.
+unfoldable pub op_in_row : (code : Compiled) (row : List ℕ) (entries : List Entry) (starts : List ℕ)
+    → List StaticPlace → Routines → (ops : List Op) (k a : ℕ) → Option Ops.Op
+op_in_row code row entries starts statics routines [] k a = none
+op_in_row code row entries starts statics routines (op ∷ rest) k a =
+    cond (eqb (get_or row k 0) a) (some (op_in code row entries starts statics routines op))
+      (op_in_row code row entries starts statics routines rest (suc k) a)
+
+-- The laid-out program's listing: the op at each address, from the first function whose op is there.
+unfoldable pub listing_of : (functions : List Compiled) (at : List (List ℕ)) (entries : List Entry)
+    (starts : List ℕ) → List StaticPlace → Routines → ℕ → Option Ops.Op
+listing_of [] at entries starts statics routines a = none
+listing_of (code ∷ rest) [] entries starts statics routines a = none
+listing_of (code ∷ rest) (row ∷ rows) entries starts statics routines a =
+    elim (op_in_row code row entries starts statics routines code.listing.items 0 a) [
+      none ↦ listing_of rest rows entries starts statics routines a
+    | some o ↦ some o ]

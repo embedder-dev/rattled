@@ -1,0 +1,274 @@
+-- The word that a call pushes, with handlers between its instructions. A call lowers sp before it
+-- stores the word, so no handler overwrites it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Memory use addresses-all, write-agrees, write-low
+from RattleArmv8m.Plugin use Keeps, kept, thumb
+from RattleArmv8m.Preempted.Jumps use ip-sp
+from RattleArmv8m.Preempted.Stepping use Ends, Kept, Placed, by-kept, by-one, placed-rest
+from RattleArmv8m.Stack use exec-store-sp, exec-sub-sp, push-keeps, push-room, push-sp, push-view
+from RattleArmv8m.Straight use
+    encodable-high, encodable-low, exec-movt, exec-movw, general-ip, ip-value, value-small
+from RattleCoreMachine.Interrupted use Disturbs, HasPerformed
+from RattleCoreMachine.Machine use Performs, count_bytes, view
+from RattleCoreMachine.Ops use Op, Register, same_register, sp
+from RattleCoreMachine.Preempted use is_dead_from
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image
+from RattleThumb.Encode use encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use execute, only
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+from native.Bool use all_below
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- sp once a call has made room for its word.
+unfoldable pub lowered : Registers → ℕ
+lowered R = E.wrap (value R T.sp + 4294967292)
+
+pub lowered-is : (R : Registers) → 4 ≤ value R T.sp → lowered R ≡ value R T.sp - 4
+unfolding lowered E.wrap
+lowered-is R room = let small = value-small R T.sp in omega (room, small)
+
+-- What stays below a lower sp stays below a higher one.
+pub dead-under : (start low high a : ℕ)
+    → low ≤ high
+    → is_dead_from start high a ≡ false
+    → is_dead_from start low a ≡ false
+dead-under start low high a le live = grind (le, live)
+
+pub lowered-room : (R : Registers) → lowered R + 4 ≤ 4294967296
+unfolding lowered
+lowered-room R = push-room R
+
+-- The registers after `movw ip, #lo` and `movt ip, #hi`, which put a word in ip.
+abbrev pub ip_half : Registers → (n : ℕ) → Registers
+ip_half regs n = assign (with_pc regs (regs.pc + 4)) T.r12 (n % 65536)
+
+abbrev pub ip_set : Registers → (n : ℕ) → Registers
+ip_set regs n =
+    assign (with_pc (ip_half regs n) (regs.pc + 4 + 4)) T.r12
+      (n % 4294967296 / 65536 * 65536 + value (ip_half regs n) T.r12 % 65536)
+
+pub ip-set-ip : (regs : Registers) (n : ℕ) → value (ip_set regs n) T.r12 ≡ n % 4294967296
+ip-set-ip regs n =
+    let half = ip-value (with_pc regs (regs.pc + 4)) (n % 65536) omega in
+    let same : n % 4294967296 / 65536 * 65536 + value (ip_half regs n) T.r12 % 65536
+        ≡ n % 4294967296 =
+      rw half omega in
+    ip-value (with_pc (ip_half regs n) (regs.pc + 4 + 4)) _ (rw same omega) ∙ same
+
+pub ip-set-sp : (regs : Registers) (n : ℕ) → value (ip_set regs n) T.sp ≡ value regs T.sp
+ip-set-sp regs n =
+    ip-sp (ip_half regs n) (regs.pc + 4 + 4)
+      (n % 4294967296 / 65536 * 65536 + value (ip_half regs n) T.r12 % 65536)
+    ∙ ip-sp regs (regs.pc + 4) (n % 65536)
+
+pub ip-set-view :
+    (regs : Registers) (n : ℕ) (r : Register) → value (ip_set regs n) (reg r) ≡ value regs (reg r)
+unfolding value assign with_pc reg reg_number
+ip-set-view regs n r = grind
+
+pub ip-set-keeps : (regs : Registers) (n : ℕ) → Keeps regs (ip_set regs n)
+unfolding kept assign with_pc reg_number
+ip-set-keeps regs n k h = grind h
+
+mod _ (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers) (op : Op) (next under : ℕ)
+    (shielded : Shielded under) (base : ℕ → ℕ) where
+  pub by-ip-set : (n : ℕ) (rest : List Inst) (regs : Registers) (bytes : ℕ → ℕ)
+      → Placed image regs.pc
+          (T.movw T.r12 (n % 65536) ∷ T.movt T.r12 (n % 4294967296 / 65536) ∷ rest)
+      → value regs T.sp ≡ under
+      → Kept start image readable writable Shielded before op next under shielded base bytes
+      → ((left : ℕ → ℕ)
+          → Kept start image readable writable Shielded before op next under shielded base left
+          → Ends start image readable writable Shielded before op next true
+              (record { registers = ip_set regs n; bytes = left }))
+      → Ends start image readable writable Shielded before op next true
+          (record { registers = regs; bytes = bytes })
+  unfolding only entry_of RattleThumb.Encode.plain_entry encode RattleThumb.Encode.bytes_of
+      count_bytes with_pc assign encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+  by-ip-set n rest regs bytes here same_sp kept later =
+      let low = T.movw T.r12 (n % 65536) in
+      let high = T.movt T.r12 (n % 4294967296 / 65536) in
+      let half = ip_half regs n in
+      let sp1 : value half T.sp ≡ under = ip-sp regs (regs.pc + 4) (n % 65536) ∙ same_sp in
+      by-kept start image readable writable Shielded before op next under shielded base true low
+        (high ∷ rest) regs half bytes here (encodable-low n) same_sp kept
+        (λ mem. exec-movw regs mem T.r12 (n % 65536) general-ip) sp1
+        λ left1 kept1 _.
+          by-kept start image readable writable Shielded before op next under shielded base true
+            high rest half (ip_set regs n) left1 (placed-rest here) (encodable-high n) sp1 kept1
+            (λ mem. exec-movt half mem T.r12 (n % 4294967296 / 65536) general-ip)
+            (ip-set-sp regs n ∙ same_sp) λ left2 kept2 _. later left2 kept2
+
+-- The registers once a call has made room, and once it has stored its word.
+abbrev pub room_made : Registers → Registers
+room_made R = assign (with_pc R (R.pc + 4)) T.sp (lowered R)
+
+abbrev pub linked : Registers → (n : ℕ) → Registers
+linked R n = with_pc (ip_set (room_made R) n) (R.pc + 4 + 4 + 4 + 4)
+
+made-sp : (R : Registers) → value (room_made R) T.sp ≡ lowered R
+unfolding lowered
+made-sp R = push-sp R (R.pc + 4)
+
+exec-make : (R : Registers) (mem : ℕ → ℕ)
+    → execute (T.dp_imm T.sub_op false T.sp T.sp 4) 4 R mem ≡ only (room_made R) mem
+unfolding lowered
+exec-make R mem = exec-sub-sp R mem
+
+pub linked-sp : (R : Registers) (n : ℕ) → value (linked R n) T.sp ≡ lowered R
+unfolding value with_pc
+linked-sp R n = ip-set-sp (room_made R) n ∙ made-sp R
+
+pub linked-view : (R : Registers) (n : ℕ) (r : Register)
+    → value (linked R n) (reg r) ≡ cond (same_register r sp) (lowered R) (value R (reg r))
+unfolding lowered value with_pc assign
+linked-view R n r =
+    push-view R (R.pc + 4) (R.pc + 4 + 4) (n % 65536) (R.pc + 4 + 4 + 4)
+      (n % 4294967296 / 65536 * 65536 + value (ip_half (room_made R) n) T.r12 % 65536)
+      (R.pc + 4 + 4 + 4 + 4) r
+
+pub linked-keeps : (R : Registers) (n : ℕ) → Keeps R (linked R n)
+unfolding assign with_pc
+linked-keeps R n =
+    push-keeps R (lowered R) (R.pc + 4) (R.pc + 4 + 4) (n % 65536) (R.pc + 4 + 4 + 4)
+      (n % 4294967296 / 65536 * 65536 + value (ip_half (room_made R) n) T.r12 % 65536)
+      (R.pc + 4 + 4 + 4 + 4)
+
+mod _ (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers) (op : Op) (next : ℕ) where
+  abbrev R : Registers
+  R = before.registers
+
+  abbrev top : ℕ
+  top = value R T.sp
+
+  abbrev with_word : (link : ℕ) (mem : ℕ → ℕ) → ℕ → ℕ
+  with_word link mem = W.write mem (lowered R) 4 (link + 1)
+
+  pub pushes : (link : ℕ) (rest : List Inst) (last : Registers)
+      → Placed image R.pc (X.append (X.push_link link) rest)
+      → Shielded top
+      → ((cpu after : Cpu Registers)
+          → Disturbs thumb start before cpu
+          → Performs thumb next op cpu after
+          → Shielded (value after.registers T.sp))
+      → 4 ≤ top
+      → all_below 4 (λ i. writable (lowered R + i)) ≡ true
+      → value last T.sp ≡ lowered R
+      → ((mem : ℕ → ℕ)
+          → Performs thumb next op
+              (record { registers = R; bytes = mem })
+              (record { registers = last; bytes = with_word link mem }))
+      → ((base : ℕ → ℕ) (shielded_p : Shielded (lowered R)) (left : ℕ → ℕ)
+          → Kept start image readable writable Shielded before op next
+              (lowered R)
+              shielded_p base left
+          → ((left : ℕ → ℕ)
+              → Kept start image readable writable Shielded before op next
+                  (lowered R)
+                  shielded_p base left
+              → ((a : ℕ) → left a < 256)
+              → HasPerformed thumb start op next before (record { registers = last; bytes = left }))
+          → Ends start image readable writable Shielded before op next true
+              (record { registers = linked R (link + 1); bytes = left }))
+      → Ends start image readable writable Shielded before op next false before
+  unfolding X.push_link X.append only RattleThumbMachine.Step.permits all encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of
+      RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry RattleThumb.Encode.memory_entry
+      encode RattleThumb.Encode.bytes_of RattleThumb.Encode.dp_code count_bytes with_pc view reg
+      assign
+  pushes link rest last here shielded after room writes last_sp performs go =
+      let n = link + 1 in
+      let p = lowered R in
+      let r1 = room_made R in
+      let r3 = ip_set r1 n in
+      let r4 = linked R n in
+      let sp1 : value r1 T.sp ≡ p = made-sp R in
+      let sp3 : value r3 T.sp ≡ p = ip-set-sp r1 n ∙ sp1 in
+      let sp4 : value r4 T.sp ≡ p = linked-sp R n in
+      let ip3 : value r3 T.r12 ≡ n % 4294967296 = ip-set-ip r1 n in
+      let low : T.Inst = T.movw T.r12 (n % 65536) in
+      let high : T.Inst = T.movt T.r12 (n % 4294967296 / 65536) in
+      let save : T.Inst = T.store T.word T.r12 T.sp 0 in
+      by-one start image readable writable Shielded before op next false
+        (T.dp_imm T.sub_op false T.sp T.sp 4) (low ∷ high ∷ save ∷ rest) R before.bytes here refl
+        shielded
+        λ m1 leaves1.
+          let disturbs : (mem : ℕ → ℕ)
+              → ((a : ℕ) → is_dead_from start p a ≡ false → mem a ≡ m1 a)
+              → ((a : ℕ) → mem a < 256)
+              → Disturbs thumb start before (record { registers = R; bytes = mem }) =
+            λ mem same small. record {
+              same_registers = refl;
+              same_bytes = λ a live.
+                  same a (dead-under start p top a (rw (lowered-is R room) omega) live)
+                  ∙ leaves1.same a live;
+              has_bytes = small;
+            } in
+          let shielded_p : Shielded p =
+            subst Shielded last_sp
+              (after _ _ (disturbs m1 (λ _ _. refl) leaves1.small) (performs m1)) in
+          record {
+            effect = record { registers = r1; bytes = m1; reads = []; writes = [] };
+            ran = exec-make R m1;
+            allowed = refl;
+            shielded = subst⁻¹ Shielded sp1 shielded_p;
+            later = λ left2 leaves2.
+                by-ip-set start image readable writable Shielded before op next p shielded_p m1 n
+                  (save ∷ rest) r1 left2 (placed-rest here) sp1
+                  (λ a live.
+                    leaves2.same a (subst⁻¹ (λ t. is_dead_from start t a ≡ false) sp1 live))
+                  λ left4 kept4.
+                    by-one start image readable writable Shielded before op next true save rest r3
+                      left4 (placed-rest (placed-rest (placed-rest here))) refl
+                      (subst⁻¹ Shielded sp3 shielded_p)
+                      λ mem leaves.
+                        let kept : (a : ℕ) → is_dead_from start p a ≡ false → mem a ≡ m1 a =
+                          λ a live.
+                            leaves.same a (subst⁻¹ (λ t. is_dead_from start t a ≡ false) sp3 live)
+                            ∙ kept4 a live in
+                        record {
+                          effect = record {
+                            registers = r4;
+                            bytes = E.write mem (value r3 T.sp) 4 (value r3 T.r12);
+                            reads = [];
+                            writes = E.addresses (value r3 T.sp) 4;
+                          };
+                          ran = exec-store-sp r3 mem T.r12 general-ip;
+                          allowed =
+                              rw (sp3, addresses-all writable p 4 (lowered-room R) writes) refl;
+                          shielded = subst⁻¹ Shielded sp4 shielded_p;
+                          later = λ left again.
+                              go (with_word link mem) shielded_p left
+                                (λ a live.
+                                  again.same a
+                                    (subst⁻¹ (λ t. is_dead_from start t a ≡ false) sp4 live)
+                                  ∙ rw (sp3, ip3)
+                                      (write-agrees mem p 4 (n % 4294967296) a (lowered-room R)
+                                        ∙ write-low mem p n a))
+                                λ left5 kept5 small. record {
+                                  cpu = record { registers = R; bytes = mem };
+                                  after = record { registers = last; bytes = with_word link mem };
+                                  first = disturbs mem kept leaves.small;
+                                  performs = performs mem;
+                                  last = record {
+                                    same_registers = refl;
+                                    same_bytes = λ a live.
+                                        kept5 a (
+                                          subst (λ t. is_dead_from start t a ≡ false) last_sp live);
+                                    has_bytes = small;
+                                  };
+                                };
+                        };
+          }

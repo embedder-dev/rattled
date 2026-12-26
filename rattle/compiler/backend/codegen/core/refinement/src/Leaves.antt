@@ -1,0 +1,108 @@
+-- Every leaf together: `LeafProofs` for the statements and `FunctionLeaves` for a function, for any
+-- activation and whatever its calls must meet.
+
+from Prim.Native.Nat use ℕ
+from RattleCoreRefinement.Activation use Activation, Aim, CallsListedIn, the_runner
+from RattleCoreRefinement.Assigns use operand_performs
+from RattleCoreRefinement.Atomics use atomic_load_performs, atomic_store_performs
+from RattleCoreRefinement.Branches use abort_correct, cond_correct
+from RattleCoreRefinement.Calls use after_call_reaches
+from RattleCoreRefinement.Constructs use construct_performs
+from RattleCoreRefinement.Continuations use Allows, aiming, at, goal_in
+from RattleCoreRefinement.Correct use CorrectStatement, LeafProofs, Performs, simply
+from RattleCoreRefinement.Entering use call_correct
+from RattleCoreRefinement.Fields use extract_performs
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Function use FunctionLeaves
+from RattleCoreRefinement.FunctionPointers use function_pointer_performs
+from RattleCoreRefinement.Loads use address_of_performs, load_performs, store_correct
+from RattleCoreRefinement.Moves use moves
+from RattleCoreRefinement.Prologue use prologue_correct
+from RattleCoreRefinement.Return use returns_exit
+from RattleCoreRefinement.Running use the_processor
+from RattleCoreRefinement.Scalars.Casts use cast_performs, truncate_performs
+from RattleCoreRefinement.Scalars.Longs use binary_performs
+from RattleCoreRefinement.Scalars.Rvalues use unary_performs
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Statics use static_pointer_performs
+from RattleCoreRefinement.Storage use frees_storage, storage_correct
+from RattleCoreRefinement.Switches use switch_correct
+from RattleCoreRefinement.SystemCalls use system_call_performs
+from RattleCoreRefinement.Variants use variant_at_performs, variant_of_performs
+from RattleFunction.Function use CallSite
+from RattleFunction.Simulation use State
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Rvalue
+from std.List use []
+
+mod _ (labels : Label → ℕ) (this : Activation)
+    (Allowed : CallSite → State (the_processor (the_runner this)) → Type 0) where
+  mod _ (origin : State (the_processor (the_runner this))) where
+    -- Each assignment that the core compiles, from its rvalue's leaf.
+    pub assign_correct : (local : Local) (rvalue : Rvalue)
+        → CallsListedIn this (Mir.assign local rvalue)
+        → CorrectStatement labels this Allowed origin (Mir.assign local rvalue)
+    assign_correct local rvalue listed here _ from to code _ =
+        simply labels this Allowed origin here from to (Mir.assign local rvalue)
+          (performs rvalue (aiming this (goal_in labels this Allowed origin) here.frames) listed code)
+      where
+        performs : (rvalue : Rvalue) (aim : Aim this)
+            → CallsListedIn this (Mir.assign local rvalue)
+            → AssignCode {p = this.host.plugin} this.plan local rvalue (at labels this) from to
+            → Performs labels this aim here from to (Mir.assign local rvalue)
+        performs (Mir.operand source) aim _ =
+            operand_performs labels this aim here from to local source
+        performs (Mir.unary operator ty source) aim _ =
+            unary_performs labels this aim here from to local operator ty source
+        performs (Mir.binary operator ty left right) aim _ =
+            binary_performs labels this aim here from to local operator ty left right
+        performs (Mir.cast old new source) aim _ =
+            cast_performs labels this aim here from to local old new source
+        performs (Mir.truncating_cast old new source) aim _ =
+            truncate_performs labels this aim here from to local old new source
+        performs (Mir.construct whole variant sources) aim _ =
+            construct_performs labels this aim here from to local whole variant sources
+        performs (Mir.extract source variant index) aim _ =
+            extract_performs labels this aim here from to local source variant index
+        performs (Mir.variant_of source) aim _ =
+            variant_of_performs labels this aim here from to local source
+        performs (Mir.variant_at place) aim _ =
+            variant_at_performs labels this aim here from to local place
+        performs (Mir.load place) aim _ = load_performs labels this aim here from to local place
+        performs (Mir.address_of place) aim _ =
+            address_of_performs labels this aim here from to local place
+        performs (Mir.static_pointer id) aim _ =
+            static_pointer_performs labels this aim here from to local id
+        performs (Mir.function_pointer (Mir.function id [])) aim _ =
+            function_pointer_performs labels this aim here from to local id
+        performs (Mir.intrinsic (Mir.system_call name) sources) aim bounded =
+            system_call_performs labels this (moves this) aim here from to local name sources bounded
+        performs (Mir.intrinsic (Mir.atomic_load order ty) sources) aim _ =
+            atomic_load_performs labels this aim here from to local order ty sources
+        performs (Mir.intrinsic (Mir.atomic_store order ty) sources) aim _ =
+            atomic_store_performs labels this aim here from to local order ty sources
+        performs _ _ _ = λ never. absurd never
+
+    -- What the leaves prove of the statements.
+    pub leaf_proofs : LeafProofs labels this Allowed origin
+    leaf_proofs = record {
+      assign = assign_correct;
+      store = store_correct labels this Allowed origin;
+      call = call_correct labels this Allowed origin (moves this);
+      storage = storage_correct labels this Allowed origin;
+      cond = cond_correct labels this Allowed origin;
+      switch = switch_correct labels this Allowed origin;
+      abort = abort_correct labels this Allowed origin;
+    }
+
+  -- What the leaves prove of a function, given that its calls meet `Allowed`.
+  pub function_leaves : Allows labels this Allowed → FunctionLeaves labels this Allowed
+  function_leaves allows = record {
+    statements = leaf_proofs;
+    allows = allows;
+    returns = returns_exit labels this Allowed (moves this);
+    after_call = λ _ after continues.
+        after_call_reaches labels this Allowed (moves this) after continues;
+    storage = frees_storage labels this Allowed;
+    prologue = prologue_correct labels this;
+  }

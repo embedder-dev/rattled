@@ -1,0 +1,231 @@
+-- An atomic of the innermost context, as the simulation makes it on the context's picture. MIR's
+-- core gives the same answer or faults, and every context goes on to know what it did. The context
+-- takes a new picture.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Atomics use
+    after, core_after, effect_after, finds_a_number, is_done, is_writable, memory_alike,
+    no_other_wrote, old
+from RattleBaremetalHandlers.Sharing.Effect use Effect, formed_reshaped
+from RattleBaremetalHandlers.Sharing.Recorded use with_history
+from RattleBaremetalHandlers.Sharing.Renewal use
+    Fresh, Settled, clear_below, new_picture, shared_afresh
+from RattleBaremetalHandlers.Sharing.Scene use
+    Core, Global, HasBytes, Local, Shared, is_dead_for, on_stack
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic
+from RattleFunction.Agreement use Agree, Encodes, is_real
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range, in_range, range
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Value use BlockId, Pointer, Provenance
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World, atomic_answer, may_write, perform, written
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, undefined
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use is_false, never_both
+from RattleThreads.Proofs.Sharing.Blocks use agree_at, block_at, in_holes, own_part_at, shape_has
+from RattleThreads.Proofs.Sharing.Words use
+    Aims, Alike, PictureStep, aimed_has, aims_alike, alike_back, alike_encodes, alike_real,
+    alike_then, left_by, picture_step, word_in
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (little : target.endianness ≡ little_endian) (setting : Setting)
+    (Describes : Provenance → Type 0) {g : Global} {me : ThreadId}
+    {locals : Locals target setting Describes} {own : Local}
+    (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+    (fresh : Fresh target setting Describes g me own) (world : World)
+    (same_memory : world.memory ≡ g.memory) (same_history : world.history ≡ g.known.history)
+    (order : Ordering) (o : AtomicOp) {pointer : Pointer} {size : ℕ} {block : BlockId}
+    (aims : Aims own.memory pointer size block) (real : is_real (block_at own.memory block) ≡ true)
+    (defined : ¬ (perform target me (atomic order o pointer size) 0 world ≡ undefined))
+    (next : AtomicAnswer o → Computation) (callers : List Caller) where
+  abbrev word : Range
+  word = range pointer.address size
+
+  abbrev back : Alike own.memory g.memory
+  back = alike_back fresh.alike
+
+  abbrev real_aims : Aims g.memory pointer size block
+  real_aims = aims_alike aims back
+
+  abbrev really : is_real (block_at g.memory block) ≡ true
+  really = alike_real back block real
+
+  -- What MIR's core has done.
+  abbrev pub world_after : World
+  world_after =
+      after target little setting Describes shared.core fresh.settled.holds_nothing world
+        same_memory same_history order o real_aims defined
+
+  abbrev pub found : Bytes
+  found =
+      old target little setting Describes shared.core fresh.settled.holds_nothing world same_memory
+        same_history order o real_aims defined
+
+  abbrev pub stored : Option Bytes
+  stored = written little_endian o size found
+
+  pub core_performs :
+      perform target me (atomic order o pointer size) 0 world
+      ≡ done (atomic_answer o found, world_after)
+  core_performs =
+      is_done target little setting Describes shared.core fresh.settled.holds_nothing world
+        same_memory same_history order o real_aims defined
+
+  sees_word : word_in word (block_at own.memory block).contents ≡ found
+  sees_word = λ j i. each i j
+    where
+      same_byte : (address : ℕ)
+          → in_range word address ≡ true
+          → (block_at own.memory block).contents address
+            ≡ (block_at g.memory block).contents address
+      same_byte address inside =
+          elim (fresh.contents block address (aimed_has real_aims really address inside)) [
+            | inl same ↦ same
+            | inr (id, held_write) ↦ absurd (
+                never_both held_write (
+                  no_other_wrote target little setting Describes shared.core
+                    fresh.settled.holds_nothing world same_memory same_history order o real_aims
+                    defined id address inside))
+          ]
+
+      each : (i : ℕ) → word_in word (block_at own.memory block).contents i ≡ found i
+      each i =
+          by_test (in_range (range 0 size) i)
+            (λ inside. rw inside (same_byte (pointer.address + (i - 0)) (grind_qf only inside)))
+            λ outside. rw outside refl
+
+  -- What the simulation does on the picture.
+  pub operated : PictureStep aims real order o next callers found
+  operated =
+      picture_step aims real order o next callers found sees_word
+        (finds_a_number target little setting Describes shared.core fresh.settled.holds_nothing
+          world same_memory same_history order o real_aims defined)
+        λ is_write.
+          sym (back.shape block).writable
+          ∙ is_writable target little setting Describes shared.core fresh.settled.holds_nothing
+              world same_memory same_history order o real_aims defined is_write
+
+  -- `bytes` is what the processor sees afterwards, and `ram` is what every context sees.
+  mod _ (bytes ram : (address : ℕ) → ℕ) (is_bytes : HasBytes ram)
+      (changes : (address : ℕ)
+        → ((ram address ≡ g.ram address) × (bytes address ≡ own.bytes address))
+          ⊎ ((may_write o ≡ true) × (in_range word address ≡ true) × (bytes address ≡ ram address)))
+      (agrees : Agree Describes operated.after bytes) where
+    word_is_alive : (address : ℕ)
+        → in_range word address ≡ true
+        → is_dead_for target setting Describes g own address ≡ false
+    word_is_alive address inside = is_false _ λ dead.
+        clear_below target setting Describes {own = own} fresh.settled.formed fresh.settled.views
+          fresh.settled.shielded g block address dead (aimed_has real_aims really address inside)
+
+    ram_changes_only : (address : ℕ)
+        → (ram address ≡ g.ram address) ⊎ ((may_write o ≡ true) × (in_range word address ≡ true))
+    ram_changes_only address = elim (changes address) [
+      | inl (same, _) ↦ inl same
+      | inr (is_write, inside, _) ↦ inr (is_write, inside)
+    ]
+
+    alike_now : Alike g.memory operated.after
+    alike_now = alike_then fresh.alike operated.alike
+
+    word_means : (address : ℕ)
+        → in_range word address ≡ true
+        → Encodes Describes g.memory
+            (left_by stored found (address - pointer.address))
+            (ram address)
+    word_means address inside =
+        let seen : bytes address ≡ ram address = elim (changes address) [
+          | inl (same, kept) ↦ kept ∙ fresh.bytes address (word_is_alive address inside) ∙ sym same
+          | inr (_, _, same) ↦ same
+        ] in
+        subst (Encodes Describes g.memory (left_by stored found (address - pointer.address))) seen (
+          alike_encodes (alike_back alike_now) Describes _ (bytes address) (
+            subst (λ it. Encodes Describes operated.after it (bytes address))
+              (operated.has_word address inside)
+              (agree_at Describes operated.after bytes agrees block address (
+                shape_has (operated.alike.shape block) address
+                ∙ aimed_has aims real address inside))))
+
+    abbrev pub operated_global : Global
+    operated_global = record g {
+      memory = world_after.memory;
+      known = with_history g.known world_after.history;
+      ram = ram;
+    }
+
+    pub operated_core : Core target setting Describes operated_global
+    operated_core =
+        core_after target little setting Describes shared.core fresh.settled.holds_nothing world
+          same_memory same_history order o real_aims defined really own.stack fresh.settled.formed
+          ram is_bytes ram_changes_only word_means
+
+    -- The context as the simulation has left it.
+    abbrev pub operated_local : Local
+    operated_local = record own { memory = operated.after; bytes = bytes }
+
+    pub operated_settled : Settled target setting Describes operated_global me operated_local
+    operated_settled =
+        let inner = on_stack setting own.stack in
+        let really_alike : Alike g.memory operated_global.memory =
+          memory_alike target little setting Describes shared.core fresh.settled.holds_nothing world
+            same_memory same_history order o real_aims defined really in
+        let whole : Alike operated.after operated_global.memory =
+          alike_then (alike_back alike_now) really_alike in
+        record {
+          has_stack = fresh.settled.has_stack;
+          holds_nothing = fresh.settled.holds_nothing;
+          formed = formed_reshaped target inner really_alike.shape fresh.settled.formed;
+          laid_out = fresh.settled.laid_out;
+          has_bytes = λ address. elim (changes address) [
+            | inl (_, same) ↦ subst (λ n. n < 256) (sym same) (fresh.settled.has_bytes address)
+            | inr (_, _, same) ↦ subst (λ n. n < 256) (sym same) (is_bytes address)
+          ];
+          has_image = λ address n is_byte. elim (changes address) [
+            | inl (_, same) ↦ same ∙ fresh.settled.has_image address n is_byte
+            | inr (_, _, same) ↦ same ∙ operated_core.has_image address n is_byte
+          ];
+          places = λ other _. record {
+            kind = (whole.shape other).kind;
+            addresses = (whole.shape other).addresses;
+            writable = (whole.shape other).writable;
+            live = λ live. sym (whole.shape other).live ∙ live;
+            holes = λ address it. sym (λ i. in_holes ((whole.shape other).holes i) address) ∙ it;
+          };
+          views = λ other. whole.view inner other;
+          same_private = λ address _ alive. elim (changes address) [
+            | inl (same, kept) ↦ same ∙ sym (fresh.bytes address alive) ∙ sym kept
+            | inr (_, _, same) ↦ sym same
+          ];
+          shielded = record {
+            above = fresh.settled.shielded.above;
+            below = fresh.settled.shielded.below;
+            blocks = λ other it has. fresh.settled.shielded.blocks other it (
+                own_part_at inner own.memory other
+                ∙ sym (operated.alike.view inner other)
+                ∙ sym (own_part_at inner operated.after other)
+                ∙ has);
+          };
+        }
+
+    pub operated_effect : Effect target setting Describes me own.stack g operated_global
+    operated_effect =
+        effect_after target little setting Describes shared.core fresh.settled.holds_nothing world
+          same_memory same_history order o real_aims defined really own.stack fresh.settled.formed
+          ram is_bytes ram_changes_only word_means fresh.settled.has_stack
+
+    -- Everyone still knows what it knew, and this context all that it could learn.
+    pub shared_operated : Shared target setting Describes operated_global me (
+        assigned locals me
+          (some (new_picture target setting Describes operated_core operated_settled)))
+    shared_operated =
+        shared_afresh target setting Describes operated_core operated_settled shared is_own_local
+          operated_effect

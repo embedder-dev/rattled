@@ -1,0 +1,259 @@
+-- The call's frame on the caller's stack: the link, the arguments' words and the result's. MIR has
+-- nothing there, neither at the call nor once the caller has synchronized at the routine's act, and
+-- the caller's own blocks lie above the arguments. The routine writes only the result's word, which
+-- the caller lent, so memory is what `IsReturn` asks for (`MayBecome`) at every instruction.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalChip.Routine use RoutineCode
+from RattleBaremetalH5.Convention use
+    CodeApart, StackInSram, mask-entry, read-entry, restore-entry, word-padded, write-entry
+from RattleBaremetalH5.Script use Called, in_frame, in_lent
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Renewal use clear_below
+from RattleBaremetalHandlers.Sharing.Scene use Formed, Global, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, P, low, program
+from RattleBaremetalInterrupted.Routine.Call use
+    Call, IsFit, IsPassed, code_of, masks, name_of, operands_of, reads, restores_to, size_of,
+    words_below, words_of, writes
+from RattleBaremetalInterrupted.Routine.Step use sp-is
+from RattleCoreRefinement.Convention use IsStart, result_place
+from RattleFunction.Agreement use MayBecome, has_byte, is_private, is_visible, own_part
+from RattleFunction.Processor use Cpu, Routine, Setting, system_call
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use IsCall, State, encoding, is_kept
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any
+from RattleMemory.Memory use Memory
+from RattleThreads.Proofs.Landing.Facts use both_true
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, OwnsStack, block_at, own_part_at, own_view, stays_private, which_has
+use RattleThumb.Inst as T
+from RattleThumbMachine.State use Registers, value
+from std.Bool use false, true
+from std.List use []
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the result goes
+
+mod _ (b : Build) (stack : Range) where
+  abbrev inner : Setting
+  inner = on_stack b.setting stack
+
+  abbrev pub routine_of : Call → Routine
+  routine_of call = system_call (name_of call)
+
+  -- The result's word, above the arguments.
+  abbrev pub place_of : Cpu Registers → Call → Range
+  place_of before call = result_place thumb inner before (routine_of call) (operands_of call)
+
+  pub place-is : (before : Cpu Registers) (call : Call)
+      → IsFit call
+      → ((place_of before call).start ≡ value before.registers T.sp + 4 * words_below call)
+        × ((place_of before call).size ≡ 4)
+  unfolding RattleArmv8m.Expand.reg RattleCoreMachine.Machine.view
+  place-is before masks _ = (omega, refl)
+  place-is before (restores_to ty m) fit =
+      (rw (word-padded inner.program.declarations ty fit.0) omega, refl)
+  place-is before (reads ty ty' A z) fit =
+      (rw (word-padded inner.program.declarations ty fit.0,
+            word-padded inner.program.declarations ty' fit.1)
+          omega,
+        refl)
+  place-is before (writes ty ty' ty'' A z V) fit =
+      (rw (word-padded inner.program.declarations ty fit.0,
+            word-padded inner.program.declarations ty' fit.1,
+            word-padded inner.program.declarations ty'' fit.2)
+          omega,
+        refl)
+
+  pub lent-in-place : (before : Cpu Registers) (call : Call)
+      → IsFit call
+      → (address : ℕ) → in_lent before (words_of call) address ≡ true
+      → in_range (place_of before call) address ≡ true
+  lent-in-place before call fit address lent =
+      let at = place-is before call fit in grind only (at.0, at.1, lent)
+
+  -- ## The call
+
+  abbrev pub Starts : State P → Call → Type 0
+  Starts called call =
+      IsStart thumb inner called.cpu (encoding P inner called) (is_private inner called.memory)
+        (routine_of call) (operands_of call)
+
+  pub entry-of : (called : State P) (call : Call)
+      → IsFit call
+      → Starts called call
+      → StackInSram inner
+      → CodeApart inner called.cpu.registers.pc (size_of call)
+      → Called called.cpu (size_of call) (words_of call) × IsPassed called.cpu call
+  entry-of called masks _ start sram code = (mask-entry inner _ _ called.cpu start sram code, tt)
+  entry-of called (restores_to ty m) fit start sram code =
+      restore-entry inner _ _ called.cpu ty m start fit.0 (grind only fit.1) sram code
+  entry-of called (reads ty ty' A z) fit start sram code =
+      let it = read-entry inner _ _ called.cpu ty ty' A z start fit.0 fit.1 fit.2 fit.3 sram code in
+      (it.0, (it.1, it.2))
+  entry-of called (writes ty ty' ty'' A z V) fit start sram code =
+      let it =
+        write-entry inner _ _ called.cpu ty ty' ty'' A z V start fit.0 fit.1 fit.2 fit.3 fit.4 fit.5
+          sram code in
+      (it.0, (it.1, it.2, it.3))
+
+  pub code-of : (facts : Facts b) (call : Call) (entry : ℕ)
+      → b.setting.image.entry (routine_of call) ≡ some entry
+      → RoutineCode b.setting entry (code_of call) (size_of call)
+  code-of facts masks = facts.routines.mask_code
+  code-of facts (restores_to _ _) = facts.routines.restore_code
+  code-of facts (reads _ _ _ _) = facts.routines.read_code
+  code-of facts (writes _ _ _ _ _ _) = facts.routines.write_code
+
+  -- ## The frame
+
+  mod _ (called : State P) (call : Call) (fit : IsFit call)
+      (is_call : IsCall P inner (routine_of call) (operands_of call) called) where
+    abbrev before : Cpu Registers
+    before = called.cpu
+
+    abbrev top : ℕ
+    top = (place_of before call).start
+
+    bounds : (inner.stack.start ≤ value before.registers T.sp) × (top + 4 ≤ end_of inner.stack)
+    bounds =
+        let at = place-is before call fit in
+        (omega (is_call.passes.is_in_stack, sp-is before.registers),
+          omega (is_call.passes.has_result_place.is_above.1, at.1))
+
+    pub frame-in-stack : (address : ℕ)
+        → in_frame before (words_of call) address ≡ true
+        → in_range inner.stack address ≡ true
+    frame-in-stack address framed =
+        let at = place-is before call fit in grind only (at.0, bounds.0, bounds.1, framed)
+
+    clear_above : IsShieldedAt inner called.memory top
+    clear_above =
+        let at = place-is before call fit in
+        record {
+          above = omega (at.0, bounds.0);
+          below = omega bounds.1;
+          blocks = is_call.stack_is_free;
+        }
+
+    abbrev pub SameOwn : Memory → Type 0
+    SameOwn memory = (id : ℕ) → own_part inner memory id ≡ own_part inner called.memory id
+
+    views : (memory : Memory)
+        → SameOwn memory
+        → (id : ℕ)
+        → own_view inner (block_at memory id) ≡ own_view inner (block_at called.memory id)
+    views memory same id =
+        sym (own_part_at inner memory id) ∙ same id ∙ own_part_at inner called.memory id
+
+    -- The caller's blocks lie above sp wherever the routine has it.
+    pub shielded-in : (memory : Memory) (sp : ℕ)
+        → SameOwn memory
+        → value before.registers T.sp ≤ sp
+        → sp ≤ value before.registers T.sp + 4 * words_below call
+        → IsShieldedAt inner memory sp
+    shielded-in memory sp same low high =
+        let at = place-is before call fit in
+        record {
+          above = omega (bounds.0, low);
+          below = omega (at.0, bounds.1, high);
+          blocks = λ id block found.
+              let lies = is_call.stack_is_free id block (sym (same id) ∙ found) in
+              grind only (lies, at.0, bounds.1, high);
+        }
+
+    mod _ {memory : Memory} (formed : Formed (program b).declarations.target inner memory)
+        (same : SameOwn memory) (g : Global) where
+      owns : OwnsStack inner memory
+      owns id address has on_it =
+          (formed.fine id).is_owned address (both_true _ _ has).1 (rw on_it refl)
+
+      pub still-private : (address : ℕ)
+          → is_private inner called.memory address ≡ true
+          → is_private inner memory address ≡ true
+      still-private = stays_private inner called.memory memory owns (views memory same)
+
+      pub frame-private : (address : ℕ)
+          → in_frame before (words_of call) address ≡ true
+          → is_private inner memory address ≡ true
+      frame-private address framed =
+          let at = place-is before call fit in
+          let on_it = frame-in-stack address framed in
+          by_test (in_range (place_of before call) address)
+            (λ inside. still-private address (is_call.passes.has_result_place.each address inside))
+            λ outside.
+              by_test (any (has_byte address) memory)
+                (λ taken.
+                  let found = which_has memory address taken in
+                  absurd (
+                    clear_below (program b).declarations.target b.setting (Describes b)
+                      {memory = memory} {other = called.memory}
+                      {own = record {
+                        stack = stack;
+                        sp = top;
+                        memory = memory;
+                        touched = [];
+                        bytes = λ _. 0;
+                      }}
+                      formed (views memory same) clear_above g found.0 address
+                      (grind only (at.0, at.1, bounds.0, framed, outside)) found.1))
+                λ free. rw (on_it, free) refl
+
+    -- ## What memory has become since the call
+
+    abbrev pub Became : Memory → (bytes : ℕ → ℕ) → Type 0
+    Became memory bytes =
+        MayBecome inner (is_kept P inner (routine_of call) (operands_of call) before) called.memory
+          called.cpu.bytes memory bytes
+
+    pub became-nothing : Became called.memory called.cpu.bytes
+    became-nothing = record {
+      same_addresses = λ _ block found _. (block, found, refl, refl);
+      same_stack_blocks = λ _. refl;
+      same_private_bytes = λ _ _ _. refl;
+    }
+
+    pub became-stepped : {memory : Memory} {bytes after : ℕ → ℕ}
+        → Became memory bytes
+        → ((address : ℕ)
+            → in_lent before (words_of call) address ≡ false
+            → top ≤ address
+            → after address ≡ bytes address)
+        → Became memory after
+    became-stepped it elsewhere = record {
+      same_addresses = it.same_addresses;
+      same_stack_blocks = it.same_stack_blocks;
+      same_private_bytes = λ address keeps private.
+          let outside : in_lent before (words_of call) address ≡ false =
+            by_test (in_lent before (words_of call) address)
+              (λ lent.
+                let inside = lent-in-place before call fit address lent in
+                absurd (grind_qf only (keeps, inside)))
+              λ no_lent. no_lent in
+          elsewhere address outside (grind only keeps)
+          ∙ it.same_private_bytes address keeps private;
+    }
+
+    pub became-afresh : {memory after : Memory} {bytes new_bytes : ℕ → ℕ}
+        → Formed (program b).declarations.target inner memory
+        → Global
+        → Became memory bytes
+        → Becomes inner memory bytes after new_bytes
+        → Became after new_bytes
+    became-afresh {memory} {after} formed g it then = record {
+      same_addresses = λ id block found visible.
+          let one = it.same_addresses id block found visible in
+          let still : is_visible inner one.0 ≡ true =
+            (λ i. is_visible inner (record block { kind = one.2 i; addresses = one.3 i }))
+            ∙ visible in
+          let two = then.same_addresses id one.0 one.1 still in
+          (two.0, two.1, two.2 ∙ one.2, two.3 ∙ one.3);
+      same_stack_blocks = λ id. then.same_stack_blocks id ∙ it.same_stack_blocks id;
+      same_private_bytes = λ address keeps private.
+          then.same_private_bytes address refl
+            (still-private formed it.same_stack_blocks g address private)
+          ∙ it.same_private_bytes address keeps private;
+    }

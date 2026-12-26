@@ -1,0 +1,546 @@
+-- What every context knows of memory (`Shared`) holds after each step of MIR's core (`CoreStep`),
+-- or the core faults. There is a law for each thing that a context, a device or an interrupt does,
+-- and it gives the core's step.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleBaremetal.Platform use device_events, device_view, same_name
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Afresh use Afresh, afresh, synchronizes
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Births use on_local
+from RattleBaremetalHandlers.Sharing.Contexts use
+    first_picture, shared_returned, shared_started, started
+from RattleBaremetalHandlers.Sharing.Effect use Reshapes
+from RattleBaremetalHandlers.Sharing.Knowing use
+    Knows, knows_fence, knows_nothing_new, knows_released, knows_return
+from RattleBaremetalHandlers.Sharing.OnCore use
+    HasReplied, MayBecome, MayFault, MayReply, OnCore, called, entered_core, exchange, exited_core,
+    handler_enters, handler_exits, knows_masked, line_pends, masked, on_entered, on_exited,
+    performed, replied_masked, replied_plainly, replied_restored, thinks, unmasked, violated
+from RattleBaremetalHandlers.Sharing.Operated use
+    core_performs, operated, operated_effect, operated_settled, shared_operated
+from RattleBaremetalHandlers.Sharing.Performing use perform_little
+from RattleBaremetalHandlers.Sharing.Recorded use with_history
+from RattleBaremetalHandlers.Sharing.Renewal use Fresh, released
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasBytes, Local, RestsAbove, Shared, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use Known
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Invocation, atomic, await_reply, fence, on_memory, on_world, system_call
+from RattleDenotation.Platform use Event, OpenCall, replied, requested
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Agree, is_real, own_part
+from RattleFunction.Operations use
+    IsLocal, IsShared, at_builtin, perform_atomic, perform_local_on, resumed, touched_after
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_equality, when_done
+from RattleIntegers.Integer use ℤ
+from RattleInterrupts.Core use Chip, Core, CoreStep, Frame, Vectors, may_take_in, pended
+from RattleInterrupts.Nvic use pending_from
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_static, free_stack, load, store
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Value use BlockId, Pointer, Provenance, Value
+from RattleMachine.History use after_fence
+from RattleMachine.Machine use State
+from RattleMachine.Thread use Caller, Computation, Thread, ThreadStep, at_node, new_thread
+from RattleMachine.World use World, may_write, perform, perform_plain, plain_access, start_call
+from RattleMemory.Memory use Memory, MemoryChoice, ThreadId, load_bytes
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off
+from RattleThreads.Proofs.Sharing.Blocks use block_at, real_at
+from RattleThreads.Proofs.Sharing.Words use aims_alike, atomic_loads, divisor_is_positive, load_aims
+from RattleThreads.Proofs.Steps.Mir use keeps_the_rest
+from RattleTrees.Node use op, ret
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+defined_or_not : {A : Type 0} (result : Result A) → (result ≡ undefined) ⊎ ¬ (result ≡ undefined)
+defined_or_not (done _) = inr λ never. cc only never
+defined_or_not undefined = inl refl
+defined_or_not impossible = inr λ never. cc only never
+
+pub assigned_twice : {A : Type 0} (f : ThreadId → A) (id : ThreadId) (one two : A)
+    → assigned (assigned f id one) id two ≡ assigned f id two
+assigned_twice f id one two = fun_ext λ other.
+    by_equality other id
+      (λ same. assigned_at (assigned f id one) two same ∙ sym (assigned_at f two same))
+      λ differs.
+        assigned_off (assigned f id one) two differs
+        ∙ assigned_off f one differs
+        ∙ sym (assigned_off f two differs)
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) (setting : Setting)
+    (Describes : Provenance → Type 0) where
+  abbrev target : Target
+  target = program.declarations.target
+
+  abbrev Pictures : Type 0
+  Pictures = Locals target setting Describes
+
+  abbrev Contexts : Type 0
+  Contexts = ThreadId → Thread
+
+  -- The invariant of a run: `main` and every handler know what they should.
+  pub record AllKnow (core : Core) (g : Global) (contexts : Contexts) (locals : Pictures)
+      (trace : List Event) : Type 0 where
+    pub on : OnCore core g contexts trace
+    pub shared : Shared target setting Describes g (length core.active) locals
+
+  -- A step that changes only the machine's state leads there.
+  abbrev pub LeadsTo : Core → Global → Contexts → Pictures → List Event → Type 0
+  LeadsTo core g contexts locals trace =
+      (state : State) × CoreStep program chip vectors core (record core { state = state })
+      × AllKnow (record core { state = state }) g contexts locals trace
+
+  leads : {core : Core} {g : Global} {contexts : Contexts} {locals : Pictures} {trace : List Event}
+      → MayBecome program chip vectors core g contexts trace
+      → Shared target setting Describes g (length core.active) locals
+      → LeadsTo core g contexts locals trace
+  leads (state, step, on) shared = (state, step, record { on = on; shared = shared })
+
+  -- The processor's side moves alone (`shared_moved`, `shared_clobbered`).
+  pub moves_alone :
+      {core : Core} {g : Global} {contexts : Contexts} {locals after : Pictures}
+      {trace : List Event}
+      → AllKnow core g contexts locals trace
+      → (ram : (address : ℕ) → ℕ)
+      → Shared target setting Describes (record g { ram = ram }) (length core.active) after
+      → AllKnow core (record g { ram = ram }) contexts after trace
+  moves_alone all _ shared = record {
+    on = record {
+      threads = all.on.threads;
+      world = all.on.world;
+      state = all.on.state;
+      finds = all.on.finds;
+      awake = all.on.awake;
+      memory = all.on.memory;
+      history = all.on.history;
+      released = all.on.released;
+      completed = all.on.completed;
+      same_trace = all.on.same_trace;
+    };
+    shared = shared;
+  }
+
+  mod _ {core : Core} {g : Global} {contexts : Contexts} {locals : Pictures} {trace : List Event}
+      (all : AllKnow core g contexts locals trace) where
+    abbrev me : ThreadId
+    me = length core.active
+
+    pub on_thinking : (after : Thread)
+        → ThreadStep program (contexts me) after
+        → LeadsTo core g (assigned contexts me after) locals trace
+    on_thinking after step = leads (thinks program chip vectors all.on after step) all.shared
+
+    -- A system call that reads no memory asks. If it is undefined, the core faults (`misused`).
+    pub on_call :
+        {name : String} {operands : List Value} {next : ℤ → Computation} {callers : List Caller}
+        → contexts me ≡ at_node (op (inl (system_call name operands)) next) callers
+        → (junk : ℕ → ℕ) (it : OpenCall)
+        → start_call target me (program.system_calls name) name operands junk all.on.world
+          ≡ done (it,
+              record all.on.world { trace = all.on.world.trace ++ [ requested me it.request ] })
+        → it.row.exits ≡ false
+        → LeadsTo core g
+            (assigned contexts me (at_node (op (inl (on_world (await_reply it))) next) callers))
+            locals
+            (trace ++ [ requested me it.request ])
+    on_call is_at junk it went stays =
+        leads (called program chip vectors all.on is_at junk it went stays) all.shared
+
+    -- ## Interrupts
+
+    pub on_pending : (line : ℕ)
+        → chip.raises (device_view trace) line ≡ true
+        → CoreStep program chip vectors core (pended core line)
+          × AllKnow (pended core line) g contexts locals trace
+    on_pending line raised =
+        let it = line_pends program chip vectors all.on line raised in
+        (it.0, record { on = it.1; shared = all.shared })
+
+    mod _ {own : Local} (is_own_local : locals me ≡ some own) where
+      abbrev inner : Setting
+      inner = on_stack setting own.stack
+
+      -- A handler starts on a stack that ends below `sp`. With none for its line, the core faults
+      -- (`unhandled`).
+      mod _ (line : ℕ) (may : may_take_in chip all.on.world core line ≡ true) (handler : Invocation)
+          (is_handler : vectors line ≡ some handler) (stack : Range)
+          (rests : RestsAbove target setting Describes g own stack) (sp : ℕ) where
+        abbrev pub handler_picture : Local
+        handler_picture =
+            first_picture target setting Describes all.shared is_own_local stack rests sp
+
+        abbrev pub handler_core : Core
+        handler_core = entered_core program chip vectors all.on line may handler is_handler
+
+        pub on_entering :
+            CoreStep program chip vectors core handler_core
+            × AllKnow handler_core
+                (started target setting Describes all.shared is_own_local stack rests)
+                (assigned contexts (suc me) (new_thread handler))
+                (assigned locals (suc me) (some handler_picture))
+                trace
+        on_entering = (handler_enters program chip vectors all.on line may handler is_handler,
+            record {
+              on =
+                  on_entered program chip vectors all.on line may handler is_handler
+                    (assigned g.stacks (suc me) (some stack));
+              shared =
+                  shared_started target setting Describes all.shared is_own_local stack rests sp;
+            })
+
+      -- ## Plain memory
+
+      mod _ {o : MemoryOp} {next : MemoryAnswer o → Computation} {callers : List Caller}
+          (is_at : contexts me ≡ at_builtin (on_memory o) next callers) (choice : MemoryChoice o)
+          (is_local : IsLocal inner own.memory o choice)
+          (possible : (skipped : ℕ)
+            → ¬ (perform_local_on target own.memory o choice skipped ≡ impossible)) where
+        -- The operation gives the same answer on the picture.
+        pub record WentLocally : Type 0 where
+          pub skipped : ℕ
+          pub answer : MemoryAnswer o
+          pub picture : Memory
+          pub is_done : perform_local_on target own.memory o choice skipped ≡ done (answer, picture)
+          pub after : Global
+          pub same_ram : after.ram ≡ g.ram
+          pub same_stacks : after.stacks ≡ g.stacks
+          pub blocks : Reshapes target setting Describes own.stack g.memory after.memory
+          pub leads_on :
+              LeadsTo core after
+                (assigned contexts me (resumed (next answer) callers))
+                (assigned locals me (
+                  some (record own {
+                    memory = picture;
+                    touched = touched_after (plain_access o answer) own.touched;
+                  })))
+                trace
+
+        keeps_rest : (o : MemoryOp) (choice : MemoryChoice o)
+            → IsLocal inner own.memory o choice
+            → (answer : MemoryAnswer o) (world after : World)
+            → perform_plain target me o choice world ≡ done (answer, after)
+            → (after.trace ≡ world.trace) × (after.sleepers ≡ world.sleepers)
+        keeps_rest o choice is_local answer world after went =
+            when_done _ _ went (keeps o choice is_local world)
+          where
+            keeps : (o : MemoryOp) (choice : MemoryChoice o)
+                → IsLocal inner own.memory o choice
+                → (world : World)
+                → IfDone
+                    (perform_plain target me o choice world)
+                    λ result. (result.1.trace ≡ world.trace) × (result.1.sleepers ≡ world.sleepers)
+            keeps (load _ _ _) _ _ _ = grind_qf
+            keeps (store _ _ _ _) _ _ _ = grind_qf
+            keeps (allocate_stack _ _) _ _ _ = grind_qf
+            keeps (free_stack _ _) _ _ _ = grind_qf
+            keeps (expose _) _ _ _ = grind_qf
+            keeps (find_static _) _ _ _ = grind_qf
+            keeps _ _ never _ = absurd never
+
+        pub on_plain : MayFault program chip vectors core ⊎ WentLocally
+        on_plain = elim (defined_or_not (perform_plain target me o choice all.on.world)) [
+          | inl never ↦ inl (violated program chip vectors all.on is_at choice never)
+          | inr defined ↦
+              let (skipped, answer, world, picture, went, pictured, (held, shared, blocks)) =
+                on_local target setting Describes all.shared is_own_local all.on.world all.on.memory
+                  all.on.history o choice is_local possible defined in
+              let same = keeps_rest o choice is_local answer all.on.world world went in
+              inr (record {
+                skipped = skipped;
+                answer = answer;
+                picture = picture;
+                is_done = pictured;
+                after = record g {
+                  memory = world.memory;
+                  known = with_history g.known world.history;
+                  held = held;
+                };
+                same_ram = refl;
+                same_stacks = refl;
+                blocks = blocks;
+                leads_on =
+                    leads
+                      (performed program chip vectors all.on is_at choice answer world _ went same.0
+                        same.1 refl refl refl refl)
+                      shared;
+              })
+        ]
+
+      -- ## Synchronizing
+
+      mod _ (agrees : Agree Describes own.memory own.bytes)
+          (shielded : IsShieldedAt inner own.memory own.sp) where
+        abbrev pub Learns : Known → Type 0
+        Learns known =
+            Afresh target setting Describes (record (released g me) { known = known }) me locals own
+
+        learns : {known : Known} → Knows me g.known known → Learns known
+        learns knows =
+            synchronizes target setting Describes all.shared is_own_local agrees shielded knows
+
+        -- MIR's memory is as it was, so the core goes on with what the context holds let go.
+        lets_go : {after : Core} {known : Known} {contexts : Contexts} {trace : List Event}
+            → OnCore after (record g { known = known }) contexts trace
+            → OnCore after (record (released g me) { known = known }) contexts trace
+        lets_go on = record {
+          threads = on.threads;
+          world = on.world;
+          state = on.state;
+          finds = on.finds;
+          awake = on.awake;
+          memory = on.memory;
+          history = on.history;
+          released = on.released;
+          completed = on.completed;
+          same_trace = on.same_trace;
+        }
+
+        pub on_nothing : Learns g.known
+        on_nothing = learns (knows_nothing_new g.known me)
+
+        -- So the picture may be taken anew at any time.
+        pub renews :
+            AllKnow core
+              (record (released g me) { known = g.known })
+              contexts
+              (assigned locals me (some on_nothing.own))
+              trace
+        renews = record { on = lets_go all.on; shared = on_nothing.shared }
+
+        -- ## Fences
+
+        abbrev pub fenced : Known
+        fenced = record g.known { history = after_fence me g.known.history }
+
+        pub on_fence : {next : Unit {0} → Computation} {callers : List Caller}
+            → contexts me ≡ at_builtin (on_world fence) next callers
+            → (now : Learns fenced) × LeadsTo core
+                (record (released g me) { known = fenced })
+                (assigned contexts me (resumed (next tt) callers))
+                (assigned locals me (some now.own))
+                trace
+        on_fence is_at =
+            let now = learns (knows_fence g.known me) in
+            (now,
+              leads
+                (performed program chip vectors all.on is_at tt tt
+                  (record all.on.world { history = after_fence me all.on.world.history })
+                  (record (released g me) { known = fenced }) refl refl refl all.on.memory
+                  (ap (after_fence me) all.on.history) refl refl)
+                now.shared)
+
+        -- ## System calls
+
+        mod _ {call : OpenCall} {next : ℤ → Computation} {callers : List Caller}
+            (is_at : contexts me ≡ at_node (op (inl (on_world (await_reply call))) next) callers)
+            (received : List (List ℕ)) (result : ℤ)
+            (went : HasReplied program chip vectors all.on is_at received result) where
+          abbrev event : Event
+          event = replied me (exchange program chip vectors all.on is_at received result)
+
+          -- The core after the reply. The NVIC may have more or fewer lines pending.
+          pub record HasLearned (known : Known) : Type 0 where
+            pub now : Learns known
+            pub after : Core
+            pub step : CoreStep program chip vectors core after
+            pub same_active : after.active ≡ core.active
+            pub now_pending :
+                after.pending ≡ pending_from chip.nvic core.pending
+                  (device_events (exchange program chip vectors all.on is_at received result))
+            pub goes_on :
+                AllKnow after
+                  (record (released g me) { known = known })
+                  (assigned contexts me (resumed (next result) callers))
+                  (assigned locals me (some now.own))
+                  (trace ++ [ event ])
+
+          has_learned : {known : Known}
+              → Knows me g.known known
+              → MayReply program chip vectors all.on is_at received result known
+              → HasLearned known
+          has_learned {known} knows (after, step, same_active, pending, on) =
+              let now = learns knows in
+              record {
+                now = now;
+                after = after;
+                step = step;
+                same_active = same_active;
+                now_pending = pending;
+                goes_on = record {
+                  on = lets_go on;
+                  shared =
+                      subst
+                        (λ (active : List Frame).
+                          Shared target setting Describes (record (released g me) { known = known })
+                            (length active) (assigned locals me (some now.own)))
+                        (sym same_active) now.shared;
+                };
+              }
+
+          -- Any other call than the two that mask and unmask, such as a device's.
+          pub on_reply :
+              same_name call.request.name "mask_interrupts" ≡ false
+              → same_name call.request.name "restore_interrupts" ≡ false
+              → HasLearned g.known
+          on_reply no_mask no_restore = has_learned (knows_nothing_new g.known me) (
+              replied_plainly program chip vectors all.on is_at received result went no_mask
+                no_restore)
+
+          pub on_mask :
+              same_name call.request.name "mask_interrupts" ≡ true
+              → same_name call.request.name "restore_interrupts" ≡ false
+              → HasLearned (masked me g.known)
+          on_mask is_mask no_restore = has_learned (knows_masked g.known me) (
+              replied_masked program chip vectors all.on is_at received result went is_mask
+                no_restore)
+
+          pub on_restore :
+              same_name call.request.name "mask_interrupts" ≡ false
+              → same_name call.request.name "restore_interrupts" ≡ true
+              → HasLearned (unmasked me g.known)
+          on_restore no_mask is_restore = has_learned (knows_released g.known me) (
+              replied_restored program chip vectors all.on is_at received result went no_mask
+                is_restore)
+
+        -- ## A handler returns
+
+        mod _ {frame : Frame} {rest : List Frame} (nested : core.active ≡ frame ∷ rest)
+            {value : Value} (is_at : contexts me ≡ at_node (ret value) [])
+            (is_bare : (block : BlockId) → own_part inner own.memory block ≡ none) where
+          abbrev pub told : Known
+          told = record g.known { completed = g.known.completed ++ [ g.known.history.views me ] }
+
+          abbrev pub left_behind : Global
+          left_behind = record (released g me) { known = told; stacks = assigned g.stacks me none }
+
+          pub on_return :
+              CoreStep program chip vectors core
+                (exited_core program chip vectors all.on nested is_at)
+              × AllKnow
+                  (exited_core program chip vectors all.on nested is_at)
+                  left_behind contexts
+                  (assigned locals me none)
+                  trace
+          on_return =
+              let now = learns (knows_return g.known me) in
+              (handler_exits program chip vectors all.on nested is_at,
+                record {
+                  on =
+                      on_exited program chip vectors all.on nested is_at (assigned g.held me [])
+                        (assigned g.stacks me none);
+                  shared =
+                      subst (Shared target setting Describes left_behind (length rest))
+                        (assigned_twice locals me (some now.own) none)
+                        (shared_returned target setting Describes now.shared
+                          (assigned_at locals (some now.own) refl) (ap length nested)
+                          (assigned_at g.held [] refl)
+                          λ block.
+                            subst
+                              (λ stack.
+                                own_part (on_stack setting stack) now.own.memory block ≡ none)
+                              (sym now.has_stack)
+                              (now.becomes.same_stack_blocks block ∙ is_bare block));
+                })
+
+      -- ## Atomics
+
+      -- On a picture just taken.
+      mod _ (fresh : Fresh target setting Describes g me own)
+          (little : target.endianness ≡ little_endian) {order : Ordering} {o : AtomicOp}
+          {pointer : Pointer} {size : ℕ} {next : AtomicAnswer o → Computation}
+          {callers : List Caller}
+          (is_at : contexts me ≡ at_builtin (on_world (atomic order o pointer size)) next callers)
+          (is_shared : IsShared own.memory pointer) (has_size : 8 % size ≡ 0) where
+        -- The operation gives the same answer on the picture.
+        pub record WentAtomically : Type 0 where
+          pub answer : AtomicAnswer o
+          pub picture : Memory
+          pub is_done :
+              perform_atomic (contexts me) own.memory
+              ≡ done (resumed (next answer) callers, picture)
+          -- `bytes` is what the processor sees afterwards, and `ram` what every context does.
+          pub leads_on : (bytes ram : (address : ℕ) → ℕ)
+              → HasBytes ram
+              → ((address : ℕ)
+                  → ((ram address ≡ g.ram address) × (bytes address ≡ own.bytes address))
+                    ⊎ ((may_write o ≡ true)
+                        × (in_range (range pointer.address size) address ≡ true)
+                        × (bytes address ≡ ram address)))
+              → Agree Describes picture bytes
+              → (after : Global) × (after.ram ≡ ram)
+                × (after.stacks ≡ g.stacks)
+                × Reshapes target setting Describes own.stack g.memory after.memory
+                × (now : Afresh target setting Describes after me locals
+                    (record own { memory = picture; bytes = bytes }))
+                × LeadsTo core after
+                    (assigned contexts me (resumed (next answer) callers))
+                    (assigned locals me (some now.own))
+                    trace
+
+        pub on_atomic : MayFault program chip vectors core ⊎ WentAtomically
+        on_atomic =
+            elim (defined_or_not (perform target me (atomic order o pointer size) 0 all.on.world)) [
+              | inl never ↦ inl (violated program chip vectors all.on is_at 0 never)
+              | inr defined ↦ inr (goes defined)
+            ]
+          where
+            goes :
+                ¬ (perform target me (atomic order o pointer size) 0 all.on.world ≡ undefined)
+                → WentAtomically
+            goes defined =
+                let world = all.on.world in
+                let as_x86 = perform_little target little me order o pointer size 0 world in
+                let loads : ¬ (load_bytes g.memory pointer size size ≡ undefined) = λ never.
+                  defined (
+                    as_x86
+                    ∙ atomic_loads me order o pointer size world (
+                        ap (λ memory. load_bytes memory pointer size size) all.on.memory
+                        ∙ never)) in
+                let (block, real_aims) =
+                  load_aims g.memory pointer size (divisor_is_positive size has_size) loads in
+                let aims = aims_alike real_aims fresh.alike in
+                let real : is_real (block_at own.memory block) ≡ true =
+                  sym (real_at own.memory block) ∙ is_shared block aims.has_block in
+                let step =
+                  operated target little setting Describes all.shared is_own_local fresh world
+                    all.on.memory all.on.history order o aims real defined next callers in
+                let went =
+                  core_performs target little setting Describes all.shared is_own_local fresh world
+                    all.on.memory all.on.history order o aims real defined next callers in
+                let kept =
+                  keeps_the_rest me (atomic order o pointer size) tt 0 world _ _
+                    (sym as_x86 ∙ went) in
+                record {
+                  answer = _;
+                  picture = step.after;
+                  is_done = ap (λ thread. perform_atomic thread own.memory) is_at ∙ step.is_done;
+                  leads_on = λ bytes ram is_bytes changes agrees.
+                      let settled =
+                        operated_settled target little setting Describes all.shared is_own_local
+                          fresh world all.on.memory all.on.history order o aims real defined next
+                          callers bytes ram is_bytes changes agrees in
+                      let now = afresh target setting Describes _ settled (
+                        shared_operated target little setting Describes all.shared is_own_local
+                          fresh world all.on.memory all.on.history order o aims real defined next
+                          callers bytes ram is_bytes changes agrees) in
+                      let effect =
+                        operated_effect target little setting Describes all.shared is_own_local
+                          fresh world all.on.memory all.on.history order o aims real defined next
+                          callers bytes ram is_bytes changes agrees in
+                      (_, refl, refl, effect.blocks, now,
+                        leads
+                          (performed program chip vectors all.on is_at 0 _ _ _ went kept.0 kept.1
+                            refl refl refl refl)
+                          now.shared);
+                }

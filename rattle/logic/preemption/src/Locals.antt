@@ -1,0 +1,479 @@
+-- On a target with no thread-local memory, no block is ever a thread's own copy of a static. So a
+-- thread that has returned has nothing to free, and takes no further step.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from Prim.Native.String use String
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, atomic, await_reply, fence, find_thread_local, plain,
+    remap_pages, wait, wake
+from RattleDenotation.Platform use Buffer, OpenCall, SystemCall
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use
+    Bytes, end_of, from_list, is_inside, overlap, overwrite, range, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any, bind, is_some
+from RattleLanguage.Syntax use Static, acquire_release, seq_cst
+from RattleLanguage.Target use Target, address_space, signed_word
+from RattleLanguage.Types use instantiate
+from RattleLanguage.Value use BlockId, Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    History, Message, insert_message, join, learn, message_at_age, messages_at, record_access,
+    set_messages
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
+    perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
+    start_call, written
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, deallocate,
+    find_block, holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes,
+    mark_exposed, new_block, pages, perform_memory, stack, store_bytes, thread_local, unmap,
+    write_block
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use cleanup
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, ◌≡◌
+
+-- Not a thread's copy.
+abbrev pub is_common : Block → Bool
+is_common block = not (is_thread_local block.kind)
+
+abbrev pub HasNoCopies : Memory → Type 0
+HasNoCopies memory = all is_common memory ≡ true
+
+nothing_to_free : (me : ThreadId) (id : BlockId) (block : Block)
+    → is_common block ≡ true
+    → cleanup me id block ≡ none
+nothing_to_free me id block common = by_kind block.kind common
+  where
+    by_kind : (kind : BlockKind)
+        → not (is_thread_local kind) ≡ true
+        → cleanup me id (record block { kind = kind }) ≡ none
+    by_kind (thread_local _ _) never = absurd cc
+    by_kind (BlockKind.static _) _ = refl
+    by_kind BlockKind.stack _ = refl
+    by_kind BlockKind.pages _ = refl
+
+pub cleans_nothing : (memory : Memory) (me : ThreadId) (id called : BlockId)
+    → HasNoCopies memory
+    → bind (get_elem? memory id) (cleanup me called) ≡ none
+cleans_nothing [] _ _ _ _ = refl
+cleans_nothing (block ∷ _) me zero called common = nothing_to_free me called block grind
+cleans_nothing (_ ∷ rest) me (suc id) called common = cleans_nothing rest me id called grind
+
+-- ---- Changes to memory
+
+all_set : (memory : Memory) (id : BlockId) (new : Block)
+    → HasNoCopies memory
+    → is_common new ≡ true
+    → HasNoCopies (set memory id new)
+all_set [] _ _ h _ = h
+all_set (_ ∷ _) zero _ h c = grind
+all_set (_ ∷ rest) (suc id) new h c = let e = all_set rest id new grind c in grind
+
+all_add : (memory : Memory) (new : Block)
+    → HasNoCopies memory
+    → is_common new ≡ true
+    → HasNoCopies (memory ++ [ new ])
+all_add [] _ _ c = grind
+all_add (_ ∷ rest) new h c = let e = all_add rest new grind c in grind
+
+one_of : (memory : Memory) (id : BlockId) (block : Block)
+    → HasNoCopies memory
+    → get_elem? memory id ≡ some block
+    → is_common block ≡ true
+one_of [] _ block _ found = absurd (none-ne-some block found)
+one_of (_ ∷ _) zero _ h found = grind
+one_of (_ ∷ rest) (suc id) block h found = one_of rest id block grind found
+
+-- What holds of a result, if there is one.
+abbrev pub Then : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Then P (done a) = P a
+Then _ _ = Unit {0}
+
+then : {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (first : Result A) (next : A → Result B)
+    → Then P first
+    → ((a : A) → P a → Then Q (next a))
+    → Then Q (first >>= next)
+then _ _ (done a) _ h rest = rest a h
+then _ _ undefined _ _ _ = tt
+then _ _ impossible _ _ _ = tt
+
+past : {A B : Type 0} (Q : B → Type 0) (first : Result A) (next : A → Result B)
+    → ((a : A) → Then Q (next a))
+    → Then Q (first >>= next)
+past _ (done a) _ rest = rest a
+past _ undefined _ _ = tt
+past _ impossible _ _ = tt
+
+abbrev CommonOne : BlockId × Block → Type 0
+CommonOne found = is_common found.1 ≡ true
+
+abbrev Leaves : {A : Type 0} → A × Memory → Type 0
+Leaves it = HasNoCopies it.1
+
+abbrev pub LeavesIn : {A : Type 0} → A × World → Type 0
+LeavesIn it = HasNoCopies it.1.memory
+
+mod _ (memory : Memory) (h : HasNoCopies memory) where
+  finds_common : (p : Pointer) (size : ℕ) → Then CommonOne (access memory p size)
+  finds_common p size =
+      past CommonOne (required (block_id p)) _ λ id. known id (get_elem? memory id) refl
+    where
+      known : (id : BlockId) (found : Option Block)
+          → get_elem? memory id ≡ found
+          → Then CommonOne (
+              required found >>= λ block.
+              require (block.live && is_inside (range p.address size) block.addresses)
+              >> (require (not (any (overlap (range p.address size)) block.holes))
+                  >> done (id, block)))
+      known id (some block) found =
+          past CommonOne (require (block.live && is_inside (range p.address size) block.addresses))
+            _
+            λ _.
+              past CommonOne (require (not (any (overlap (range p.address size)) block.holes))) _
+                λ _. one_of memory id block h found
+      known _ none _ = tt
+
+  changed : (p : Pointer) (size : ℕ) (test : Block → Bool) (new : Block → Block)
+      → ((block : Block) → is_common block ≡ true → is_common (new block) ≡ true)
+      → Then HasNoCopies (
+          access memory p size >>= λ found.
+          require (test found.1) >> done (set memory found.0 (new found.1)))
+  changed p size test new keeps =
+      then CommonOne HasNoCopies (access memory p size) _ (finds_common p size) λ found common.
+        past HasNoCopies (require (test found.1)) _
+          λ _. all_set memory found.0 (new found.1) h (keeps found.1 common)
+
+  stored : (p : Pointer) (size align : ℕ) (bytes : Bytes)
+      → Then HasNoCopies (store_bytes memory p size align bytes)
+  stored p size align bytes = past HasNoCopies (require (eqb (p.address % align) 0)) _ λ _.
+      elim (eqb size 0)
+        as (λ empty.
+          Then HasNoCopies
+            (cond empty (done memory) (access memory p size >>= write_block memory p size bytes))) [
+              | true ↦ h
+              | false ↦
+                  changed p size (λ block. block.writable)
+                    (λ block. record block {
+                      contents = overwrite (range p.address size) bytes block.contents;
+                    })
+                    λ _ common. common
+            ]
+
+  freed : (p : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+      → Then HasNoCopies (deallocate memory p size may_free)
+  freed p size may_free =
+      changed p size (λ block. eqb size block.addresses.size && may_free block.kind)
+        (λ block. record block { live = false }) λ _ common. common
+
+  unmapped : (p : Pointer) (page_size size : ℕ) → Then HasNoCopies (unmap memory p page_size size)
+  unmapped p page_size size =
+      changed p size
+        (λ block.
+          is_pages block.kind
+          && eqb (p.address % page_size) 0
+          && (eqb (size % page_size) 0 || eqb (p.address + size) (end_of block.addresses)))
+        (λ block. record block {
+          holes = range p.address size ∷ block.holes;
+          live = block.live && ltb size block.addresses.size;
+        })
+        λ _ common. common
+
+  allocated : (target : Target) (new : Block) (align : ℕ)
+      → is_common new ≡ true
+      → Then Leaves (allocate target new align memory)
+  allocated target new align common =
+      let start = new.addresses.start in
+      past Leaves (assume (ltb 0 start && eqb (start % align) 0)) _ λ _.
+        past Leaves (assume (ltb (end_of new.addresses) (address_space target))) _ λ _.
+          past Leaves (assume (all (is_clear_of new.addresses) memory)) _
+            λ _. all_add memory new h common
+
+  exposed : (id : Option BlockId) → HasNoCopies (mark_exposed id memory)
+  exposed none = h
+  exposed (some id) = known (get_elem? memory id) refl
+    where
+      known : (found : Option Block)
+          → get_elem? memory id ≡ found
+          → HasNoCopies (elim found [
+            | some block ↦ set memory id (record block { exposed = true })
+            | none ↦ memory
+          ])
+      known (some block) found = all_set memory id _ h (one_of memory id block h found)
+      known none _ = h
+
+  answered : {B : Type 0} (answer : B) (result : Result Memory)
+      → Then HasNoCopies result
+      → Then (Leaves {A = B}) (result >>= λ later. done (answer, later))
+  answered {B} answer result it = then HasNoCopies (Leaves {A = B}) result _ it λ _ still. still
+
+  operated : (target : Target) (o : MemoryOp) (choice : MemoryChoice o)
+      → Then (Leaves {A = MemoryAnswer o}) (perform_memory target o choice memory)
+  operated _ (load p size align) _ = past Leaves (load_bytes memory p size align) _ λ _. h
+  operated _ (store p size align bytes) _ =
+      answered tt (store_bytes memory p size align bytes) (stored p size align bytes)
+  operated target (allocate_stack size align) address =
+      allocated target (new_block stack (range address size) λ _. uninit) align refl
+  operated _ (free_stack p size) _ =
+      answered tt (deallocate memory p size is_stack) (freed p size is_stack)
+  operated _ (free_thread_local p size) _ =
+      answered tt (deallocate memory p size is_thread_local) (freed p size is_thread_local)
+  operated _ (map_pages _) none = h
+  operated target (map_pages size) (some address) =
+      let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+      then Leaves (Leaves {A = Option Pointer}) (allocate target new target.page_size memory) _
+        (allocated target new target.page_size refl) λ _ it. it
+  operated target (unmap_pages p size) _ =
+      answered tt (unmap memory p target.page_size size) (unmapped p target.page_size size)
+  operated _ (expose p) _ = exposed (block_id p)
+  operated _ (find_exposed _) _ = h
+  operated _ (find_static id) _ =
+      past Leaves (required (find_block (holds_static id) 0 memory)) _ λ _. h
+
+-- ---- Steps
+
+mod _ (target : Target) (me : ThreadId) where
+  after_plain : (o : MemoryOp) (choice : MemoryChoice o) (w : World)
+      → HasNoCopies w.memory
+      → Then (LeavesIn {A = MemoryAnswer o}) (perform_plain target me o choice w)
+  after_plain o choice w h =
+      then (Leaves {A = MemoryAnswer o}) (LeavesIn {A = MemoryAnswer o})
+        (perform_memory target o choice w.memory) _ (operated w.memory h target o choice)
+        λ result still.
+          past (LeavesIn {A = MemoryAnswer o})
+            (elim (plain_access o result.0) as (λ _. Result History) [
+              | some new ↦ record_access me new w.history
+              | none ↦ done w.history
+            ])
+            _ λ _. still
+
+  after_atomic : (o : AtomicOp) (p : Pointer) (size age : ℕ) (w : World)
+      → HasNoCopies w.memory
+      → Then LeavesIn (perform_atomic target me o p size age w)
+  after_atomic o p size age w h = past LeavesIn (load_bytes w.memory p size size) _ λ current.
+      past LeavesIn (required (access_at p size false true)) _ λ new.
+        let messages = messages_at new.location current w.history in
+        past LeavesIn (message_at_age (w.history.views me) age messages) _ λ found.
+          past LeavesIn
+            (require
+              (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)))
+            _
+            λ _.
+              let acquired = cond (reads o) (learn me found.view w.history) w.history in
+              past LeavesIn
+                (cond (may_write o) (store_bytes w.memory p size size current) (done w.memory)) _
+                λ _.
+                  elim (written target.endianness o size found.bytes)
+                    as (λ result. Then LeavesIn (elim result as (λ _. Result (Bytes × World)) [
+                      | none ↦ record_access me new acquired >>= λ later.
+                          done (found.bytes, record w { history = later })
+                      | some xs ↦ insert_message found age messages >>= λ _.
+                          record_access me (record new { writes = true }) acquired >>= λ later.
+                          let message : Message = record {
+                            access = length w.history.accesses;
+                            bytes = overwrite (range 0 size) xs λ _. uninit;
+                            view = later.views me;
+                            is_update = reads o;
+                          } in
+                          insert_message message age messages >>= λ inserted.
+                          store_bytes w.memory p size size (cond (eqb age 0) xs current)
+                          >>= λ memory. done (found.bytes,
+                              record w {
+                                memory = memory;
+                                history = set_messages new.location inserted later;
+                              })
+                    ])) [
+                      | none ↦ past LeavesIn (record_access me new acquired) _ λ _. h
+                      | some xs ↦ past LeavesIn (insert_message found age messages) _ λ _.
+                          past LeavesIn (record_access me (record new { writes = true }) acquired) _
+                            λ later.
+                              past LeavesIn
+                                (insert_message
+                                  (record {
+                                    access = length w.history.accesses;
+                                    bytes = overwrite (range 0 size) xs λ _. uninit;
+                                    view = later.views me;
+                                    is_update = reads o;
+                                  })
+                                  age messages)
+                                _
+                                λ _.
+                                  then HasNoCopies LeavesIn
+                                    (store_bytes w.memory p size size (cond (eqb age 0) xs current))
+                                    _ (stored w.memory h p size size (cond (eqb age 0) xs current))
+                                    λ _ still. still
+                    ]
+
+  -- A request for a thread local is the only one that makes a copy.
+  abbrev pub MakesNone : Request → Type 0
+  MakesNone (find_thread_local _ _ _) = ⊥
+  MakesNone _ = Unit {0}
+
+  filled : (buffers : List Buffer) (received : List (List ℕ)) (w : World)
+      → HasNoCopies w.memory
+      → Then
+          (λ (later : World). HasNoCopies later.memory)
+          (fill_buffers target me buffers received w)
+  filled [] received w h =
+      past (λ (later : World). HasNoCopies later.memory) (assume (eqb (length received) 0)) _ λ _. h
+  filled (buffer ∷ rest) received w h =
+      let Q = λ (later : World). HasNoCopies later.memory in
+      let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+      past Q (assume (leb (length new) buffer.size && all is_byte new)) _ λ _.
+        past Q (load_bytes w.memory buffer.start buffer.size 1) _ λ old.
+          let o =
+            store buffer.start buffer.size 1
+              (overwrite (range 0 (length new)) (from_list new) old) in
+          then LeavesIn Q (perform_plain target me o tt w) _ (after_plain o tt w h)
+            λ it still. filled rest (drop 1 received) it.1 still
+
+  sent : (junk : ℕ → ℕ) (buffers : List Buffer) (w : World)
+      → HasNoCopies w.memory
+      → Then LeavesIn (send_buffers target me junk buffers w)
+  sent _ [] w h = h
+  sent junk (buffer ∷ rest) w h =
+      let o = load buffer.start buffer.size 1 in
+      then LeavesIn LeavesIn (perform_plain target me o tt w) _ (after_plain o tt w h)
+        λ loaded still.
+          then LeavesIn LeavesIn (send_buffers target me junk rest loaded.1) _
+            (sent junk rest loaded.1 still) λ _ last. last
+
+  requested : (request : Request) (choice : RequestChoice request) (w : World)
+      → MakesNone request
+      → HasNoCopies w.memory
+      → Then (LeavesIn {A = RequestAnswer request}) (perform target me request choice w)
+  requested (plain o) choice w _ h = after_plain o choice w h
+  requested (remap_pages _ _ _) none _ _ h = h
+  requested (remap_pages p size new_size) (some address) w _ h =
+      let Q = LeavesIn {A = Option Pointer} in
+      then LeavesIn Q (perform_plain target me (load p size 1) tt w) _
+        (after_plain (load p size 1) tt w h)
+        λ loaded once.
+          then LeavesIn Q (perform_plain target me (unmap_pages p size) tt loaded.1) _
+            (after_plain (unmap_pages p size) tt loaded.1 once)
+            λ freed twice.
+              then LeavesIn Q (perform_plain target me (map_pages new_size) (some address) freed.1)
+                _ (after_plain (map_pages new_size) (some address) freed.1 twice)
+                λ mapped thrice. past Q (assumed mapped.0) _ λ moved.
+                  let o = store moved new_size 1 loaded.0 in
+                  then LeavesIn Q (perform_plain target me o tt mapped.1) _
+                    (after_plain o tt mapped.1 thrice) λ _ last. last
+  requested (atomic acquire_release o p size) age w _ h =
+      then LeavesIn LeavesIn (perform_atomic target me o p size age w) _
+        (after_atomic o p size age w h) λ _ last. last
+  requested (atomic seq_cst o p size) age w _ h =
+      past LeavesIn (assume (skips_nothing_fenced w p size age)) _ λ _.
+        let v = before_seq_cst target me o w in
+        then LeavesIn LeavesIn (perform_atomic target me o p size age v) _
+          (after_atomic o p size age v h) λ _ last. last
+  requested (find_thread_local _ _ _) _ _ never _ = absurd never
+  requested fence _ _ _ h = h
+  requested (wait p _ _) age w _ h = past LeavesIn (assume (skips_nothing_fenced w p 4 age)) _ λ _.
+      past LeavesIn (load_bytes w.memory p 4 4) _ λ current.
+        past LeavesIn (required (access_at p 4 false true)) _ λ new.
+          past LeavesIn
+            (message_at_age (join (w.history.views me) (w.history.woken p.address)) age
+              (messages_at new.location current w.history))
+            _
+            λ found.
+              past LeavesIn (required (read_number target.endianness 4 found.bytes)) _
+                λ _. past LeavesIn (record_access me new w.history) _ λ _. h
+  requested (wake _ _) _ _ _ h = h
+  requested (await_reply call) (received, result) w _ h =
+      then (λ (later : World). HasNoCopies later.memory) LeavesIn
+        (fill_buffers target me call.filled received w) _ (filled call.filled received w h)
+        λ _ last.
+          past LeavesIn
+            (assume (
+              fits (signed_word target) result
+              && call.row.allows w.trace
+                  (record { request = call.request; received = received; result = result })))
+            _ λ _. last
+
+  pub request_leaves :
+      (request : Request) (choice : RequestChoice request) (w after : World)
+      (answer : RequestAnswer request)
+      → perform target me request choice w ≡ done (answer, after)
+      → MakesNone request
+      → HasNoCopies w.memory
+      → HasNoCopies after.memory
+  request_leaves request choice w _ _ e makes h =
+      subst (Then (LeavesIn {A = RequestAnswer request})) e (requested request choice w makes h)
+
+  pub call_leaves :
+      (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ) (w : World)
+      (call : OpenCall) (after : World)
+      → start_call target me found name operands junk w ≡ done (call, after)
+      → HasNoCopies w.memory
+      → HasNoCopies after.memory
+  call_leaves found name operands junk w _ _ e h =
+      let Q = LeavesIn {A = OpenCall} in
+      subst (Then Q) e (
+        past Q (required found) _ λ row.
+          let header = load (row.header operands).start (row.header operands).size 1 in
+          then LeavesIn Q (perform_plain target me header tt w) _ (after_plain header tt w h)
+            λ early so_far.
+              let o = load (row.list early.0 operands).start (row.list early.0 operands).size 1 in
+              then LeavesIn Q (perform_plain target me o tt early.1) _
+                (after_plain o tt early.1 so_far)
+                λ loaded kept. past Q (required (row.footprint early.0 loaded.0 operands)) _ λ it.
+                  then LeavesIn Q (send_buffers target me junk it.sent loaded.1) _
+                    (sent junk it.sent loaded.1 kept)
+                    λ out still. past Q (require (row.accepts out.0)) _ λ _. still)
+
+-- ---- The start
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    added : (items : List Static) (memory : Memory)
+        → HasNoCopies memory
+        → Then HasNoCopies (add_statics program placement contents items memory)
+    added [] _ h = h
+    added (item ∷ rest) memory h =
+        then HasNoCopies HasNoCopies (add_static program placement contents item memory) _
+          (past HasNoCopies (require (all (λ old. not (holds_static item.id old)) memory)) _ λ _.
+            past HasNoCopies
+              (required (
+                instantiate program.declarations
+                  (record { parameter_count = 0; terms = item.terms }) []))
+              _
+              λ environment.
+                let context : Context = record {
+                  declarations = program.declarations;
+                  environment = environment;
+                } in
+                past HasNoCopies (required (type_layout context item.type)) _ λ layout.
+                  past HasNoCopies (required (contents item context layout)) _ λ bytes.
+                    let addresses = range (placement.of_static item.id) layout.size in
+                    let block =
+                      new_block (BlockKind.static item.id) addresses
+                        (overwrite addresses bytes λ _. uninit) in
+                    let new = record block { writable = item.writable } in
+                    then Leaves HasNoCopies
+                      (allocate program.declarations.target new layout.align memory)
+                      (λ it. done it.1)
+                      (allocated memory h program.declarations.target new layout.align refl)
+                      λ _ it. it)
+          λ larger still. added rest larger still
+
+  pub starts_with_none :
+      (memory : Memory) → initial_memory program placement ≡ done memory → HasNoCopies memory
+  starts_with_none memory e = subst (Then HasNoCopies) e (
+      past HasNoCopies
+        (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
+        λ _.
+          added
+            (λ item context layout.
+              bind (value_of_constant program placement item.id context item.initial)
+                (layout.encode (placement.of_nans item.id)))
+            program.statics [] refl)

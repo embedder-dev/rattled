@@ -1,0 +1,449 @@
+-- A handler starts as a new innermost context, and returns to the one that it preempted.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌^◌, ◌≤◌
+from RattleBaremetalHandlers.Sharing.Afterwards use Locals
+from RattleBaremetalHandlers.Sharing.Effect use inside_shadow, lies_wider, stacks_apart, viewed
+from RattleBaremetalHandlers.Sharing.Knowing use
+    completed_are_told, released_are_told, steps_learned
+from RattleBaremetalHandlers.Sharing.Pictured use innermost_view
+from RattleBaremetalHandlers.Sharing.Renewal use
+    picture_agrees, picture_is_present, picture_view, renewed
+from RattleBaremetalHandlers.Sharing.Scene use
+    Core, Formed, Global, Layout, Local, Present, RestsAbove, Shared, is_dead_for, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use held_before, keeps_after
+from RattleFunction.Agreement use Agree, is_own, is_real, lies_on, limit_is_low, own_part, shadow
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleInterrupts.Core use join_all
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use View, learn
+from RattleMemory.Memory use ThreadId, has_address, is_stack
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use
+    assigned_at, assigned_off, both_true, either_true, is_false, learns_nothing, never_both,
+    none_or_some
+from RattleThreads.Proofs.Sharing.Blocks use block_at, own_part_at
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+joined_parts : (a b : List View) (number : ℕ)
+    → join_all (a ++ b) number ≡ true
+    → (join_all a number ≡ true) ⊎ (join_all b number ≡ true)
+joined_parts [] _ _ sees = inr sees
+joined_parts (first ∷ rest) b number sees = elim (either_true (first number) _ sees) [
+  | inl here ↦ inl (grind_qf only here)
+  | inr later ↦ elim (joined_parts rest b number later) [
+    | inl early ↦ inl (grind_qf only early)
+    | inr late ↦ inr late
+  ]
+]
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) where
+  -- ## A handler starts
+
+  mod _ {g : Global} {locals : Locals target setting Describes} {me : ThreadId} {own : Local}
+      (shared : Shared target setting Describes g me locals) (is_own_local : locals me ≡ some own)
+      (stack : Range) (rests : RestsAbove target setting Describes g own stack) where
+    abbrev present : Present target setting Describes g me own
+    present = shared.present me own is_own_local
+
+    abbrev outer : Setting
+    outer = on_stack setting own.stack
+
+    abbrev inner : Setting
+    inner = on_stack setting stack
+
+    is_wider : is_inside stack own.stack ≡ true
+    is_wider = grind only (rests.same_start, rests.has_gap, rests.is_shielded.below)
+
+    ends_low : end_of own.stack ≤ 2 ^ 47
+    ends_low =
+        by_test (in_range own.stack (end_of own.stack - 1))
+          (λ last. omega only ((present.laid_out.stack_is_low _ last).1, limit_is_low target))
+          λ empty.
+            absurd (grind only (empty, rests.same_start, rests.has_gap, rests.is_shielded.below))
+
+    lies_above : (block : BlockId)
+        → (block_at g.memory block).live && is_own outer (block_at g.memory block) ≡ true
+        → lies_on
+            (range rests.top (end_of own.stack - rests.top))
+            (block_at g.memory block).addresses
+          ≡ true
+    lies_above block live =
+        let seen = viewed target setting Describes outer g.memory block live in
+        ap (lies_on (range rests.top (end_of own.stack - rests.top))) (sym seen.2)
+        ∙ rests.is_shielded.blocks block seen.0 (
+            own_part_at outer own.memory block
+            ∙ sym (innermost_view target setting Describes g own present shared.is_innermost block)
+            ∙ seen.1)
+
+    -- MIR has no block on the new stack.
+    pub nothing_there : (block : BlockId) (address : ℕ)
+        → has_address (block_at g.memory block) address ≡ true
+        → ¬ (in_range stack address || in_range (shadow stack) address ≡ true)
+    nothing_there block address has on_it =
+        let it = block_at g.memory block in
+        let wider : in_range own.stack address || in_range (shadow own.stack) address ≡ true =
+          grind_qf only (on_it, is_wider, inside_shadow stack own.stack is_wider) in
+        let mine = (present.really_formed.fine block).is_owned address has wider in
+        let live : it.live && is_own outer it ≡ true = grind_qf only (has, mine) in
+        let lies = lies_above block live in
+        grind only (lies, on_it, has, rests.has_gap, rests.is_shielded.below, ends_low)
+
+    inner_layout : Layout target inner
+    inner_layout = record {
+      has_page = present.laid_out.has_page;
+      stack_is_low =
+          λ address on_it. present.laid_out.stack_is_low address (grind_qf only (on_it, is_wider));
+      outside_is_low = present.laid_out.outside_is_low;
+      stack_is_apart = λ address outside. is_false _ λ on_it.
+          never_both (grind_qf only (on_it, is_wider))
+            (present.laid_out.stack_is_apart address outside);
+      cache_is_apart = present.laid_out.cache_is_apart;
+    }
+
+    inner_formed : Formed target inner g.memory
+    inner_formed = record {
+      fine = λ block.
+          let fine = present.really_formed.fine block in
+          record {
+            is_low = fine.is_low;
+            is_apart = fine.is_apart;
+            is_uncached = fine.is_uncached;
+            as_static = fine.as_static;
+            is_owned = λ address has on_it. absurd (nothing_there block address has on_it);
+            on_stack_is_writable = fine.on_stack_is_writable;
+          };
+      disjoint = present.really_formed.disjoint;
+    }
+
+    unborn : g.stacks (suc me) ≡ none
+    unborn = elim (none_or_some (g.stacks (suc me))) [
+      | inl it ↦ it
+      | inr (theirs, has) ↦ absurd (omega only (shared.is_innermost (suc me) theirs has))
+    ]
+
+    abbrev pub learned_view : View
+    learned_view = join_all (g.known.released ++ g.known.completed)
+
+    abbrev pub started : Global
+    started = record g {
+      known = record g.known { history = learn (suc me) learned_view g.known.history };
+      stacks = assigned g.stacks (suc me) (some stack);
+    }
+
+    pub core_started : Core target setting Describes started
+    core_started = record {
+      layout = shared.core.layout;
+      encodes = shared.core.encodes;
+      has_bytes = shared.core.has_bytes;
+      has_image = shared.core.has_image;
+      keeps =
+          keeps_after shared.core.keeps
+            (steps_learned g.known me ⊥ (suc me) learned_view λ number sees.
+              elim (joined_parts g.known.released g.known.completed number sees) [
+                | inl early ↦ released_are_told g.known number early
+                | inr late ↦ completed_are_told g.known number late
+              ])
+            λ _ index _ found. held_before index found λ _ never. never;
+      latest = shared.core.latest;
+      held_writable = shared.core.held_writable;
+      apart = shared.core.apart;
+      unborn = λ id none_yet.
+          by_equality id (suc me)
+            (λ same.
+              absurd (none-ne-some stack (sym none_yet ∙ assigned_at g.stacks (some stack) same)))
+            λ differs.
+              shared.core.unborn id (sym (assigned_off g.stacks (some stack) differs) ∙ none_yet);
+    }
+
+    -- The contexts that it preempts know what they did.
+    stays : (id : ThreadId) (it : Local)
+        → locals id ≡ some it
+        → Present target setting Describes started id it
+    stays id it found =
+        let old = shared.present id it found in
+        let below : id ≤ me = shared.is_innermost id it.stack old.has_stack in
+        let differs : ¬ (id ≡ suc me) = omega only below in
+        let rests_there : RestsAbove target setting Describes g it stack =
+          by_equality id me
+            (λ same.
+              let is_own : own ≡ it =
+                some-injective own it (sym is_own_local ∙ ap locals (sym same) ∙ found) in
+              subst (λ one. RestsAbove target setting Describes g one stack) is_own rests)
+            λ apart.
+              let theirs = old.rests me own.stack (omega only (below, apart)) present.has_stack in
+              record {
+                same_start = rests.same_start ∙ theirs.same_start;
+                ends_below = omega only (rests.has_gap, rests.is_shielded.below, theirs.ends_below);
+                top = theirs.top;
+                has_gap = omega only (rests.has_gap, rests.is_shielded.below, theirs.has_gap);
+                is_shielded = theirs.is_shielded;
+              } in
+        record {
+          has_stack = assigned_off g.stacks (some stack) differs ∙ old.has_stack;
+          has_held = old.has_held;
+          formed = old.formed;
+          really_formed = old.really_formed;
+          laid_out = old.laid_out;
+          has_bytes = old.has_bytes;
+          has_image = old.has_image;
+          shorter = old.shorter;
+          places = old.places;
+          views = λ block. elim (old.views block) [
+            | inl same ↦ inl same
+            | inr (hidden, (other, theirs, nested, has, mine)) ↦
+                let apart : ¬ (other ≡ suc me) =
+                  λ same. none-ne-some theirs (sym unborn ∙ ap g.stacks (sym same) ∙ has) in
+                inr (hidden, (other, theirs, nested, assigned_off g.stacks (some stack) apart ∙ has,
+                  mine))
+          ];
+          same_private = old.same_private;
+          statics = old.statics;
+          contents = λ block address has real. elim (old.contents block address has real) [
+            | inl ((number, access, is_there, writes, covering, unseen), writable, untouched) ↦
+                inl ((number, access, is_there, writes, covering,
+                    learns_nothing (suc me) learned_view g.known.history id number differs
+                      ∙ unseen),
+                  writable, untouched)
+            | inr current ↦ inr current
+          ];
+          constants = old.constants;
+          claimed = old.claimed;
+          touched_visible = old.touched_visible;
+          rests = λ other theirs nested has.
+              by_equality other (suc me)
+                (λ same.
+                  let is_new : stack ≡ theirs =
+                    some-injective stack theirs
+                      (sym (assigned_at g.stacks (some stack) same) ∙ has) in
+                  let it = subst (RestsAbove target setting Describes g it) is_new rests_there in
+                  record {
+                    same_start = it.same_start;
+                    ends_below = it.ends_below;
+                    top = it.top;
+                    has_gap = it.has_gap;
+                    is_shielded = it.is_shielded;
+                  })
+                λ apart.
+                  let it =
+                    old.rests other theirs nested
+                      (sym (assigned_off g.stacks (some stack) apart) ∙ has) in
+                  record {
+                    same_start = it.same_start;
+                    ends_below = it.ends_below;
+                    top = it.top;
+                    has_gap = it.has_gap;
+                    is_shielded = it.is_shielded;
+                  };
+        }
+
+    -- What the handler starts from, with its `sp`.
+    abbrev entry : (sp : ℕ) → Local
+    entry sp = record { stack = stack; sp = sp; memory = []; touched = []; bytes = g.ram }
+
+    pub first_picture : (sp : ℕ) → Local
+    first_picture sp =
+        renewed target setting Describes core_started {me = suc me} {own = entry sp} inner_formed
+
+    pub shared_started : (sp : ℕ)
+        → Shared target setting Describes started
+            (suc me)
+            (assigned locals (suc me) (some (first_picture sp)))
+    unfolding first_picture
+    shared_started sp =
+        let innermost : (id : ThreadId) (theirs : Range)
+            → started.stacks id ≡ some theirs
+            → id ≤ suc me =
+          λ id theirs has.
+            by_equality id (suc me) (λ same. omega only same)
+              λ differs.
+                let old =
+                  shared.is_innermost id theirs
+                    (sym (assigned_off g.stacks (some stack) differs) ∙ has) in
+                omega only old in
+        record {
+          core = core_started;
+          present = λ id it found.
+              by_equality id (suc me)
+                (λ same.
+                  let is_new =
+                    some-injective (first_picture sp) it
+                      (sym (assigned_at locals (some (first_picture sp)) same) ∙ found) in
+                  subst (λ index. Present target setting Describes started index it) (sym same)
+                    (subst (Present target setting Describes started (suc me)) is_new (
+                      picture_is_present target setting Describes core_started {me = suc me}
+                        {own = entry sp} inner_formed (assigned_at g.stacks (some stack) refl)
+                        inner_layout shared.core.has_bytes shared.core.has_image innermost
+                        (shared.core.unborn (suc me) unborn))))
+                λ differs.
+                  stays id it (sym (assigned_off locals (some (first_picture sp)) differs) ∙ found);
+          is_innermost = innermost;
+        }
+
+    pub first_agrees : (sp : ℕ)
+        → sp ≤ end_of stack
+        → Agree Describes (first_picture sp).memory (first_picture sp).bytes
+    unfolding first_picture
+    first_agrees sp below =
+        picture_agrees target setting Describes core_started {me = suc me} {own = entry sp}
+          inner_formed
+          λ block address dead has.
+            nothing_there block address (both_true (is_real (block_at g.memory block)) _ has).1
+              (grind only (dead, below))
+
+    -- It has every byte as it is.
+    pub first_bytes : (sp : ℕ)
+        → ((first_picture sp).stack ≡ stack)
+          × ((first_picture sp).sp ≡ sp)
+          × ((first_picture sp).touched ≡ [])
+          × ((address : ℕ) → (first_picture sp).bytes address ≡ g.ram address)
+    unfolding first_picture
+    first_bytes sp = (refl, refl, refl,
+        λ address.
+          same (is_dead_for target setting Describes started (entry sp) address) (g.ram address))
+      where
+        same : (dead : Bool) (byte : ℕ) → cond dead byte byte ≡ byte
+        same true _ = refl
+        same false _ = refl
+
+    -- It has no block on its stack yet.
+    pub first_is_bare :
+        (sp : ℕ) (block : BlockId) → own_part inner (first_picture sp).memory block ≡ none
+    unfolding first_picture
+    first_is_bare sp block =
+        let formed = inner_formed in
+        own_part_at inner (first_picture sp).memory block
+        ∙ picture_view target setting Describes core_started {me = suc me} {own = entry sp} formed
+            inner block
+        ∙ rw (is_bare block) refl
+      where
+        is_bare : (block : BlockId)
+            → (block_at g.memory block).live && is_own inner (block_at g.memory block) ≡ false
+        is_bare block = is_false _ λ mine.
+            let parts = both_true (block_at g.memory block).live _ mine in
+            let own_parts = both_true (is_stack (block_at g.memory block).kind) _ parts.1 in
+            let wide : (block_at g.memory block).live && is_own outer (block_at g.memory block)
+                ≡ true =
+              ap₂ ◌&&◌ parts.0 (
+                ap₂ ◌&&◌ own_parts.0 (
+                  lies_wider stack own.stack (block_at g.memory block).addresses is_wider
+                    own_parts.1)) in
+            let seen = lies_above block wide in
+            stacks_apart stack (block_at g.memory block).addresses rests.top (end_of own.stack)
+              rests.has_gap rests.is_shielded.below ends_low own_parts.1 seen
+
+  -- ## The innermost handler returns
+
+  mod _ {g : Global} {locals : Locals target setting Describes} {me outer_one : ThreadId}
+      {own : Local} (shared : Shared target setting Describes g me locals)
+      (is_own_local : locals me ≡ some own) (is_nested : me ≡ suc outer_one)
+      (holds_nothing : g.held me ≡ [])
+      (is_bare : (block : BlockId)
+        → own_part (on_stack setting own.stack) own.memory block ≡ none) where
+    abbrev gone : Present target setting Describes g me own
+    gone = shared.present me own is_own_local
+
+    abbrev pub returned : Global
+    returned = record g { stacks = assigned g.stacks me none }
+
+    core_returned : Core target setting Describes returned
+    core_returned = record {
+      layout = shared.core.layout;
+      encodes = shared.core.encodes;
+      has_bytes = shared.core.has_bytes;
+      has_image = shared.core.has_image;
+      keeps = shared.core.keeps;
+      latest = shared.core.latest;
+      held_writable = shared.core.held_writable;
+      apart = shared.core.apart;
+      unborn = λ id none_yet.
+          by_equality id me (λ same. ap g.held same ∙ holds_nothing)
+            λ differs. shared.core.unborn id (sym (assigned_off g.stacks none differs) ∙ none_yet);
+    }
+
+    leaves_nothing : (block : BlockId)
+        → (block_at g.memory block).live
+            && is_own (on_stack setting own.stack) (block_at g.memory block)
+          ≡ false
+    leaves_nothing block = is_false _ λ mine.
+        let seen =
+          viewed target setting Describes (on_stack setting own.stack) g.memory block mine in
+        none-ne-some seen.0 (
+          sym (is_bare block)
+          ∙ own_part_at (on_stack setting own.stack) own.memory block
+          ∙ sym (innermost_view target setting Describes g own gone shared.is_innermost block)
+          ∙ seen.1)
+
+    still_there : (id : ThreadId) (stack : Range)
+        → returned.stacks id ≡ some stack
+        → ¬ (id ≡ me) × (g.stacks id ≡ some stack)
+    still_there id stack has =
+        by_equality id me
+          (λ same. absurd (none-ne-some stack (sym (assigned_at g.stacks none same) ∙ has)))
+          λ differs. (differs, sym (assigned_off g.stacks none differs) ∙ has)
+
+    -- The contexts that it preempted go on, with what they knew.
+    pub shared_returned :
+        Shared target setting Describes returned outer_one (assigned locals me none)
+    shared_returned = record {
+      core = core_returned;
+      present = λ id it found.
+          by_equality id me
+            (λ same. absurd (none-ne-some it (sym (assigned_at locals none same) ∙ found)))
+            λ differs.
+              let old = shared.present id it (sym (assigned_off locals none differs) ∙ found) in
+              record {
+                has_stack = assigned_off g.stacks none differs ∙ old.has_stack;
+                has_held = old.has_held;
+                formed = old.formed;
+                really_formed = old.really_formed;
+                laid_out = old.laid_out;
+                has_bytes = old.has_bytes;
+                has_image = old.has_image;
+                shorter = old.shorter;
+                places = old.places;
+                views = λ block. elim (old.views block) [
+                  | inl same ↦ inl same
+                  | inr (hidden, (other, theirs, nested, has, mine)) ↦
+                      by_equality other me
+                        (λ same.
+                          let is_mine : own.stack ≡ theirs =
+                            some-injective own.stack theirs
+                              (sym gone.has_stack ∙ ap g.stacks (sym same) ∙ has) in
+                          absurd (
+                            never_both mine (
+                              subst
+                                (λ stack.
+                                  (block_at g.memory block).live
+                                    && is_own (on_stack setting stack) (block_at g.memory block)
+                                  ≡ false)
+                                is_mine (leaves_nothing block))))
+                        λ apart. inr (hidden, (other, theirs, nested,
+                          assigned_off g.stacks none apart ∙ has, mine))
+                ];
+                same_private = old.same_private;
+                statics = old.statics;
+                contents = old.contents;
+                constants = old.constants;
+                claimed = old.claimed;
+                touched_visible = old.touched_visible;
+                rests = λ other theirs nested has.
+                    let it = old.rests other theirs nested (still_there other theirs has).1 in
+                    record {
+                      same_start = it.same_start;
+                      ends_below = it.ends_below;
+                      top = it.top;
+                      has_gap = it.has_gap;
+                      is_shielded = it.is_shielded;
+                    };
+              };
+      is_innermost = λ id stack has.
+          let was = still_there id stack has in
+          omega only (is_nested, was.0, shared.is_innermost id stack was.1);
+    }

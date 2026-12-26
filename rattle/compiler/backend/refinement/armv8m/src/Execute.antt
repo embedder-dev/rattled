@@ -1,0 +1,466 @@
+-- What one instruction does, after Arm's pseudocode for Armv8-M Mainline (DDI0553). Only the
+-- integer subset that `RattleThumb.Inst` names is here, run privileged: unprivileged, `cpsid`,
+-- `cpsie` and `msr` would change nothing. Where Arm calls an operand UNPREDICTABLE, and for a few
+-- legal uses that the plug-in never makes (`pc` as an operand, a load into `sp` or `pc`), `execute`
+-- gives `none`: the instruction can't run.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bits use test_bit
+from native.Bool use eqb, leb, ltb
+from RattleCoreMachine.Ops use bits16, bits8, sar, sdiv, word32
+use RattleCoreMachine.Words as W
+from RattleThumb.Encode use reg_number
+from RattleThumb.Inst use
+    Cond, DpOp, Inst, Reg, ShiftKind, Width, adc_op, add_op, addw, and_op, asr, b, b_cond, bl, blx,
+    bx, byte, cc, clz, cmp_imm, cmp_reg, cpsid, cpsie, cs, dp_imm, dp_reg, eor_op, eq, extend, ge,
+    gt, half, hi, le, load, load_neg, lr, ls, lsl, lsr, lt, mi, mls, mov_imm, mov_reg, movt, movw,
+    mrs_primask, msr_primask, mul, ne, nop, orr_op, pl, pop, push, rbit, sbc_op, sdiv, shift_imm,
+    shift_reg, smull, sp, store, store_neg, sub_op, subw, udf, udiv, umull, vc, vs, wfi, word, yield
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc, with_primask
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Words
+
+unfoldable pub wrap : ℕ → ℕ
+wrap n = n % 4294967296
+
+unfoldable pub negative : ℕ → Bool
+negative x = leb 2147483648 (wrap x)
+
+unfoldable pub bit : Bool → ℕ
+bit true = 1
+bit false = 0
+
+unfoldable pub same : Bool → Bool → Bool
+same true y = y
+same false y = not y
+
+-- `NOT(y)` of 32 bits.
+unfoldable pub inverted : ℕ → ℕ
+inverted y = 4294967295 - wrap y
+
+pub record Sum : Type 0 where
+  pub result : ℕ
+  pub carry : Bool
+  pub overflow : Bool
+
+-- `AddWithCarry`.
+unfoldable pub add_with_carry : (x y : ℕ) → Bool → Sum
+add_with_carry x y carry_in =
+    let total = wrap x + wrap y + bit carry_in in
+    record {
+      result = total % 4294967296;
+      carry = leb 4294967296 total;
+      overflow = same (negative x) (negative y) && not (same (negative (total % 4294967296)) (negative x))
+    }
+
+-- `ThumbExpandImm_C`: the value of a modified immediate, and its carry. Some forms with a zero byte
+-- are UNPREDICTABLE.
+pub record Expanded : Type 0 where
+  pub value : ℕ
+  pub carry : Bool
+
+unfoldable pub expand_imm : (imm12 : ℕ) → (carry_in : Bool) → Option Expanded
+expand_imm imm12 carry_in =
+    let imm8 = imm12 % 256 in
+    let kind = imm12 / 256 % 4 in
+    cond (eqb (imm12 / 1024) 0)
+      (cond (eqb kind 0) (some (record { value = imm8; carry = carry_in }))
+        (cond (eqb imm8 0) none
+          (cond (eqb kind 1) (some (record { value = imm8 * 65536 + imm8; carry = carry_in }))
+            (cond (eqb kind 2) (some (record { value = imm8 * 16777216 + imm8 * 256; carry = carry_in }))
+              (some (record { value = imm8 * 16843009; carry = carry_in }))))))
+      (let rotated = (128 + imm12 % 128) * 2 ^ (32 - imm12 / 128) in
+        some (record { value = rotated; carry = leb 2147483648 rotated }))
+
+-- ## Condition codes
+
+unfoldable pub holds : Cond → Flags → Bool
+holds eq f = f.z
+holds ne f = not f.z
+holds cs f = f.c
+holds cc f = not f.c
+holds mi f = f.n
+holds pl f = not f.n
+holds vs f = f.v
+holds vc f = not f.v
+holds hi f = f.c && not f.z
+holds ls f = not f.c || f.z
+holds ge f = same f.n f.v
+holds lt f = not (same f.n f.v)
+holds gt f = not f.z && same f.n f.v
+holds le f = f.z || not (same f.n f.v)
+
+-- ## Data processing
+
+unfoldable pub logical : ℕ → (carry : Bool) → Flags → Flags
+logical result carry f =
+    record { n = negative result; z = eqb (wrap result) 0; c = carry; v = f.v }
+
+unfoldable pub arithmetic : Sum → Flags
+arithmetic s = record { n = negative s.result; z = eqb s.result 0; c = s.carry; v = s.overflow }
+
+pub record Computed : Type 0 where
+  pub result : ℕ
+  pub flags : Flags
+
+-- `op x, y`, where the shifter or the immediate's expansion gave `carry`.
+unfoldable pub data_processing : DpOp → (x y : ℕ) → (carry : Bool) → Flags → Computed
+data_processing and_op x y carry f =
+    record { result = bit_and (wrap x) (wrap y); flags = logical (bit_and (wrap x) (wrap y)) carry f }
+data_processing orr_op x y carry f =
+    record { result = bit_or (wrap x) (wrap y); flags = logical (bit_or (wrap x) (wrap y)) carry f }
+data_processing eor_op x y carry f =
+    record { result = bit_xor (wrap x) (wrap y); flags = logical (bit_xor (wrap x) (wrap y)) carry f }
+data_processing add_op x y carry f =
+    record { result = (add_with_carry x y false).result; flags = arithmetic (add_with_carry x y false) }
+data_processing adc_op x y carry f =
+    record { result = (add_with_carry x y f.c).result; flags = arithmetic (add_with_carry x y f.c) }
+data_processing sub_op x y carry f =
+    record {
+      result = (add_with_carry x (inverted y) true).result;
+      flags = arithmetic (add_with_carry x (inverted y) true)
+    }
+data_processing sbc_op x y carry f =
+    record {
+      result = (add_with_carry x (inverted y) f.c).result;
+      flags = arithmetic (add_with_carry x (inverted y) f.c)
+    }
+
+unfoldable pub is_add_or_sub : DpOp → Bool
+is_add_or_sub add_op = true
+is_add_or_sub sub_op = true
+is_add_or_sub _ = false
+
+-- A shift by an immediate from 1 to 31.
+unfoldable pub shift_by : ShiftKind → ℕ → (amount : ℕ) → ℕ
+shift_by lsl x amount = wrap (wrap x * 2 ^ amount)
+shift_by lsr x amount = wrap x / 2 ^ amount
+shift_by asr x amount = W.shift word32 sar x amount
+
+-- A shift by a register's low byte, which can be 32 or more.
+unfoldable pub shift_far : ShiftKind → ℕ → (amount : ℕ) → ℕ
+shift_far kind x amount =
+    cond (ltb amount 32) (cond (eqb amount 0) (wrap x) (shift_by kind x amount))
+      (cond (same (eqb (reg_kind kind) 2) true) (cond (negative x) 4294967295 0) 0)
+  where
+    reg_kind : ShiftKind → ℕ
+    reg_kind lsl = 0
+    reg_kind lsr = 1
+    reg_kind asr = 2
+
+unfoldable pub reversed : (k n acc : ℕ) → ℕ
+reversed zero n acc = acc
+reversed (suc k) n acc = reversed k (n / 2) (acc * 2 + n % 2)
+
+-- ## Registers that an operand may name
+
+-- r0 to r12 and lr: neither the stack pointer nor the program counter.
+unfoldable pub general : Reg → Bool
+general x = not (eqb (reg_number x) 13) && not (eqb (reg_number x) 15)
+
+unfoldable pub general_or_sp : Reg → Bool
+general_or_sp x = not (eqb (reg_number x) 15)
+
+unfoldable pub is_sp : Reg → Bool
+is_sp x = eqb (reg_number x) 13
+
+-- ## Memory, little-endian, at addresses that wrap at 2^32
+
+unfoldable pub read : (bytes : ℕ → ℕ) → (address size : ℕ) → ℕ
+read bytes address zero = 0
+read bytes address (suc size) = bytes (wrap address) % 256 + 256 * read bytes (address + 1) size
+
+unfoldable pub write : (bytes : ℕ → ℕ) → (address size v : ℕ) → ℕ → ℕ
+write bytes address zero v = bytes
+write bytes address (suc size) v =
+    λ a. cond (eqb a (wrap address)) (v % 256) (write bytes (address + 1) size (v / 256) a)
+
+unfoldable pub addresses : (address size : ℕ) → List ℕ
+addresses address zero = []
+addresses address (suc size) = wrap address ∷ addresses (address + 1) size
+
+unfoldable pub width_size : Width → ℕ
+width_size byte = 1
+width_size half = 2
+width_size word = 4
+
+-- ## What an instruction does
+
+pub record Effect : Type 0 where
+  pub registers : Registers
+  pub bytes : ℕ → ℕ
+  pub reads : List ℕ
+  pub writes : List ℕ
+
+unfoldable pub only : Registers → (bytes : ℕ → ℕ) → Option Effect
+only regs bytes = some (record { registers = regs; bytes = bytes; reads = []; writes = [] })
+
+-- The registers that a `push` or `pop` mask names, lowest first.
+unfoldable pub listed : (fuel k mask : ℕ) → List ℕ
+listed zero k mask = []
+listed (suc fuel) k mask = cond (test_bit mask k) (k ∷ listed fuel (suc k) mask) (listed fuel (suc k) mask)
+
+unfoldable pub length_of : List ℕ → ℕ
+length_of [] = 0
+length_of (_ ∷ xs) = suc (length_of xs)
+
+-- Stores the registers numbered in `rs` from `address` up, a word each.
+unfoldable pub store_all : Registers → (bytes : ℕ → ℕ) → (address : ℕ) → List ℕ → ℕ → ℕ
+store_all regs bytes address [] = bytes
+store_all regs bytes address (k ∷ rs) = store_all regs (write bytes address 4 (regs.r k)) (address + 4) rs
+
+unfoldable pub words_from : (address : ℕ) → List ℕ → List ℕ
+words_from address [] = []
+words_from address (k ∷ rs) = addresses address 4 ++ words_from (address + 4) rs
+
+-- Loads the registers numbered in `rs` from `address` up. The program counter, if listed, is last.
+unfoldable pub load_all : Registers → (bytes : ℕ → ℕ) → (address : ℕ) → List ℕ → Registers
+load_all regs bytes address [] = regs
+load_all regs bytes address (k ∷ rs) =
+    load_all
+      (record {
+        r = λ j. cond (eqb j k) (read bytes address 4) (regs.r j);
+        pc = cond (eqb k 15) (read bytes address 4) regs.pc;
+        flags = regs.flags;
+        primask = regs.primask
+      })
+      bytes (address + 4) rs
+
+-- Interworking: an address with bit 0 set goes on in Thumb state. Bit 0 clear would fault.
+unfoldable pub interworks : Registers → (target : ℕ) → Option Registers
+interworks regs target = cond (eqb (target % 2) 1) (some (with_pc regs (target - 1))) none
+
+unfoldable pub branch_target : (at offset bits : ℕ) → ℕ
+branch_target at offset bits =
+    wrap (at + 4 + offset * 2 + cond (leb (2 ^ (bits - 1)) offset) (4294967296 - 2 ^ (bits + 1)) 0)
+
+-- `regs.pc` is the instruction's address, and `size` its length in bytes.
+unfoldable pub execute : Inst → (size : ℕ) → Registers → (bytes : ℕ → ℕ) → Option Effect
+execute (dp_reg op s d n m) size regs bytes =
+    let out = data_processing op (value regs n) (value regs m) regs.flags.c regs.flags in
+    let next = with_pc regs (regs.pc + size) in
+    -- `add` and `sub` take `sp` as the first operand, and then `sp` may be the destination too,
+    -- without flags and without a shift.
+    cond ((general d && general n && general m)
+          || (is_add_or_sub op && not s && is_sp n && general_or_sp d && general m))
+      (only (assign (cond s (with_flags next out.flags) next) d out.result) bytes)
+      none
+execute (mov_reg d m) size regs bytes =
+    cond (general_or_sp d && general_or_sp m && not (is_sp d && is_sp m))
+      (only (assign (with_pc regs (regs.pc + size)) d (value regs m)) bytes)
+      none
+execute (cmp_reg n m) size regs bytes =
+    cond (general_or_sp n && general m)
+      (only (with_flags (with_pc regs (regs.pc + size))
+          (arithmetic (add_with_carry (value regs n) (inverted (value regs m)) true)))
+        bytes)
+      none
+execute (shift_imm kind d m amount) size regs bytes =
+    cond (general d && general m && leb 1 amount && ltb amount 32)
+      (only (assign (with_pc regs (regs.pc + size)) d (shift_by kind (value regs m) amount)) bytes)
+      none
+execute (dp_imm op s d n imm12) size regs bytes =
+    let next = with_pc regs (regs.pc + size) in
+    cond ((general d && general n) || (is_add_or_sub op && is_sp n && general_or_sp d))
+      (elim_expanded (expand_imm imm12 regs.flags.c) (λ e.
+        let out = data_processing op (value regs n) e.value e.carry regs.flags in
+        only (assign (cond s (with_flags next out.flags) next) d out.result) bytes))
+      none
+  where
+    elim_expanded : Option Expanded → (Expanded → Option Effect) → Option Effect
+    elim_expanded none k = none
+    elim_expanded (some e) k = k e
+execute (mov_imm d imm12) size regs bytes =
+    cond (general d)
+      (elim_expanded (expand_imm imm12 regs.flags.c) (λ e.
+        only (assign (with_pc regs (regs.pc + size)) d e.value) bytes))
+      none
+  where
+    elim_expanded : Option Expanded → (Expanded → Option Effect) → Option Effect
+    elim_expanded none k = none
+    elim_expanded (some e) k = k e
+execute (cmp_imm n imm12) size regs bytes =
+    cond (general_or_sp n)
+      (elim_expanded (expand_imm imm12 regs.flags.c) (λ e.
+        only (with_flags (with_pc regs (regs.pc + size))
+            (arithmetic (add_with_carry (value regs n) (inverted e.value) true)))
+          bytes))
+      none
+  where
+    elim_expanded : Option Expanded → (Expanded → Option Effect) → Option Effect
+    elim_expanded none k = none
+    elim_expanded (some e) k = k e
+execute (addw d n imm12) size regs bytes =
+    cond ((general d && general n) || (is_sp n && general_or_sp d))
+      (only (assign (with_pc regs (regs.pc + size)) d (wrap (value regs n + imm12))) bytes)
+      none
+execute (subw d n imm12) size regs bytes =
+    cond ((general d && general n) || (is_sp n && general_or_sp d))
+      (only (assign (with_pc regs (regs.pc + size)) d (wrap (value regs n + inverted imm12 + 1))) bytes)
+      none
+execute (movw d imm16) size regs bytes =
+    cond (general d) (only (assign (with_pc regs (regs.pc + size)) d imm16) bytes) none
+execute (movt d imm16) size regs bytes =
+    cond (general d)
+      (only (assign (with_pc regs (regs.pc + size)) d (imm16 * 65536 + value regs d % 65536)) bytes)
+      none
+execute (shift_reg kind d n m) size regs bytes =
+    cond (general d && general n && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d (shift_far kind (value regs n) (value regs m % 256)))
+        bytes)
+      none
+execute (mul d n m) size regs bytes =
+    cond (general d && general n && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d (wrap (value regs n * value regs m))) bytes)
+      none
+execute (mls d n m a) size regs bytes =
+    cond (general d && general n && general m && general a)
+      (only (assign (with_pc regs (regs.pc + size)) d
+          (wrap (value regs a + inverted (wrap (value regs n * value regs m)) + 1)))
+        bytes)
+      none
+execute (umull low high n m) size regs bytes =
+    let p = value regs n * value regs m in
+    cond (general low && general high && general n && general m && not (eqb (reg_number low) (reg_number high)))
+      (only (assign (assign (with_pc regs (regs.pc + size)) low (wrap p)) high (p / 4294967296)) bytes)
+      none
+execute (smull low high n m) size regs bytes =
+    let p = W.multiply_wide word32 true (value regs n) (value regs m) in
+    cond (general low && general high && general n && general m && not (eqb (reg_number low) (reg_number high)))
+      (only (assign (assign (with_pc regs (regs.pc + size)) low (wrap p)) high (p / 4294967296 % 4294967296))
+        bytes)
+      none
+execute (udiv d n m) size regs bytes =
+    cond (general d && general n && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d
+          (cond (eqb (value regs m) 0) 0 (value regs n / value regs m)))
+        bytes)
+      none
+execute (sdiv d n m) size regs bytes =
+    cond (general d && general n && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d
+          (cond (eqb (value regs m) 0) 0 (W.divide word32 sdiv (value regs n) (value regs m))))
+        bytes)
+      none
+execute (clz d m) size regs bytes =
+    cond (general d && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d (W.leading_zeros 32 (value regs m))) bytes)
+      none
+execute (rbit d m) size regs bytes =
+    cond (general d && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d (reversed 32 (value regs m) 0)) bytes)
+      none
+execute (extend signed byte d m) size regs bytes =
+    cond (general d && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d (W.extend word32 signed bits8 (value regs m))) bytes)
+      none
+execute (extend signed half d m) size regs bytes =
+    cond (general d && general m)
+      (only (assign (with_pc regs (regs.pc + size)) d (W.extend word32 signed bits16 (value regs m))) bytes)
+      none
+execute (extend signed word d m) size regs bytes = none
+execute (load w t n offset) size regs bytes =
+    let address = wrap (value regs n + offset) in
+    cond (general t && general_or_sp n)
+      (some (record {
+        registers = assign (with_pc regs (regs.pc + size)) t (read bytes address (width_size w));
+        bytes = bytes;
+        reads = addresses address (width_size w);
+        writes = []
+      }))
+      none
+execute (load_neg w t n offset) size regs bytes =
+    let address = wrap (value regs n + inverted offset + 1) in
+    cond (general t && general_or_sp n)
+      (some (record {
+        registers = assign (with_pc regs (regs.pc + size)) t (read bytes address (width_size w));
+        bytes = bytes;
+        reads = addresses address (width_size w);
+        writes = []
+      }))
+      none
+execute (store w t n offset) size regs bytes =
+    let address = wrap (value regs n + offset) in
+    cond (general t && general_or_sp n)
+      (some (record {
+        registers = with_pc regs (regs.pc + size);
+        bytes = write bytes address (width_size w) (value regs t);
+        reads = [];
+        writes = addresses address (width_size w)
+      }))
+      none
+execute (store_neg w t n offset) size regs bytes =
+    let address = wrap (value regs n + inverted offset + 1) in
+    cond (general t && general_or_sp n)
+      (some (record {
+        registers = with_pc regs (regs.pc + size);
+        bytes = write bytes address (width_size w) (value regs t);
+        reads = [];
+        writes = addresses address (width_size w)
+      }))
+      none
+execute (b offset) size regs bytes = only (with_pc regs (branch_target regs.pc offset 24)) bytes
+execute (bl offset) size regs bytes =
+    only (with_pc (assign regs lr (regs.pc + 4 + 1)) (branch_target regs.pc offset 24)) bytes
+execute (b_cond c offset) size regs bytes =
+    only (with_pc regs (cond (holds c regs.flags) (branch_target regs.pc offset 20) (regs.pc + size))) bytes
+execute (bx m) size regs bytes =
+    cond (general m) (elim_regs (interworks regs (value regs m)) bytes) none
+  where
+    elim_regs : Option Registers → (ℕ → ℕ) → Option Effect
+    elim_regs none bytes = none
+    elim_regs (some r) bytes = only r bytes
+execute (blx m) size regs bytes =
+    cond (general m)
+      (elim_regs (interworks (assign regs lr (regs.pc + size + 1)) (value regs m)) bytes)
+      none
+  where
+    elim_regs : Option Registers → (ℕ → ℕ) → Option Effect
+    elim_regs none bytes = none
+    elim_regs (some r) bytes = only r bytes
+execute (udf imm16) size regs bytes = none
+execute yield size regs bytes = only (with_pc regs (regs.pc + size)) bytes
+-- `wfi` waits until an interrupt or another wake-up event, and Arm lets it return at any time. Nothing
+-- changes while it waits, and this core has no interrupts, so it goes on to the next instruction.
+execute wfi size regs bytes = only (with_pc regs (regs.pc + size)) bytes
+execute nop size regs bytes = only (with_pc regs (regs.pc + size)) bytes
+execute (push mask) size regs bytes =
+    let rs = listed 16 0 mask in
+    let base = wrap (value regs sp + inverted (4 * length_of rs) + 1) in
+    cond (leb 2 (length_of rs) && not (test_bit mask 13) && not (test_bit mask 15)
+        && eqb (value regs sp % 4) 0)
+      (some (record {
+        registers = assign (with_pc regs (regs.pc + size)) sp base;
+        bytes = store_all regs bytes base rs;
+        reads = [];
+        writes = words_from base rs
+      }))
+      none
+execute (pop mask) size regs bytes =
+    let rs = listed 16 0 mask in
+    let base = value regs sp in
+    let loaded = load_all (assign (with_pc regs (regs.pc + size)) sp (base + 4 * length_of rs)) bytes base rs in
+    cond (leb 2 (length_of rs) && not (test_bit mask 13) && not (test_bit mask 14 && test_bit mask 15)
+        && eqb (base % 4) 0)
+      (cond (test_bit mask 15)
+        (elim_regs (interworks loaded loaded.pc) bytes (words_from base rs))
+        (some (record { registers = loaded; bytes = bytes; reads = words_from base rs; writes = [] })))
+      none
+  where
+    elim_regs : Option Registers → (ℕ → ℕ) → List ℕ → Option Effect
+    elim_regs none bytes reads = none
+    elim_regs (some r) bytes reads = some (record { registers = r; bytes = bytes; reads = reads; writes = [] })
+
+-- `cpsid i` sets PRIMASK and `cpsie i` clears it; `msr` writes bit 0 of `n` to it, and `mrs` reads it
+-- as 0 or 1. Neither `msr` nor `mrs` may name `sp` or `pc`.
+execute cpsid size regs bytes = only (with_primask (with_pc regs (regs.pc + size)) true) bytes
+execute cpsie size regs bytes = only (with_primask (with_pc regs (regs.pc + size)) false) bytes
+execute (mrs_primask d) size regs bytes =
+    cond (general d) (only (assign (with_pc regs (regs.pc + size)) d (bit regs.primask)) bytes) none
+execute (msr_primask n) size regs bytes =
+    cond (general n)
+      (only (with_primask (with_pc regs (regs.pc + size)) (eqb (value regs n % 2) 1)) bytes)
+      none

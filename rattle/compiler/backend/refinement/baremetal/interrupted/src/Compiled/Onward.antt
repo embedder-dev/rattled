@@ -1,0 +1,114 @@
+-- How a scene goes on: MIR's core takes a step that changes only its machine's state, or the chip
+-- takes one that MIR doesn't see.
+
+use ChipThumb.Exceptions.{Exc, XState}
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalHandlers.Awake use on_awake, then_core_step
+from RattleBaremetalHandlers.Sharing.Laws use LeadsTo, moves_alone
+from RattleBaremetalHandlers.Sharing.OnCore use OnCore
+from RattleBaremetalHandlers.Sharing.Scene use Global, Shared
+from RattleBaremetalInterrupted.Build use Build, Describes, program, vectors
+from RattleBaremetalInterrupted.Scene use Contexts, IsPlaced, Pictures, Scene
+from RattleBaremetalPreempted.Matches use Matches
+from RattleDenotation.Platform use Event
+from RattleInterrupts.Core use Core, awaits_reply
+from RattleMachine.Machine use State, trace_of
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again, assigned_at, assigned_off, same_or_not
+from native.List use length
+from std.Bool use Bool
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Tables of contexts
+
+pub assigned-twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one two : A)
+    → assigned (assigned table id one) id two ≡ assigned table id two
+assigned-twice table id one two = fun_ext λ other. elim (same_or_not other id) [
+  | inl same ↦ assigned_at (assigned table id one) two same ∙ sym (assigned_at table two same)
+  | inr differs ↦
+      assigned_off (assigned table id one) two differs
+      ∙ assigned_off table one differs
+      ∙ sym (assigned_off table two differs)
+]
+
+pub assigned-same : {A : Type 0} (table : ThreadId → A) (id : ThreadId) {it : A}
+    → table id ≡ it
+    → assigned table id it ≡ table
+assigned-same table id {it} is =
+    ap (assigned table id) (sym is) ∙ sym (fun_ext λ other. assigned_again table id other)
+
+-- ## MIR's core
+
+pub trace-on : {core : Core} {g : Global} {contexts : ThreadId → Thread} {trace : List Event}
+    → OnCore core g contexts trace
+    → trace_of core.state ≡ trace
+trace-on on = ap trace_of on.state ∙ on.same_trace
+
+-- MIR's machine has made no event.
+pub matches-on : (masked : Bool) (exc : Exc) (core : Core) (state : State)
+    → trace_of state ≡ trace_of core.state
+    → Matches masked exc core
+    → Matches masked exc (record core { state = state })
+matches-on masked exc core state same it = record {
+  same_mask = it.same_mask ∙ ap is_masked (sym same);
+  same_active = it.same_active;
+  same_pending = it.same_pending;
+  same_accesses = it.same_accesses ∙ ap device_view (sym same);
+  is_ready = ap awaits_reply same ∙ it.is_ready;
+}
+
+mod _ (b : Build) {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+    {locals : Pictures b} (scene : Scene b s core g contexts locals) where
+  -- MIR takes a step of its own, and the chip none.
+  pub mir-moves :
+      {after : Global} {contexts' : Contexts b} {locals' : Pictures b}
+      (led : LeadsTo
+        (program b)
+        b.chip
+        (vectors b)
+        b.setting
+        (Describes b)
+        core after contexts' locals' scene.trace)
+      → after.ram ≡ g.ram
+      → IsPlaced after.memory
+      → Scene b s (record core { state = led.0 }) after contexts' locals'
+  mir-moves (state, step, all) same_ram placed = record {
+    trace = scene.trace;
+    reached = then_core_step scene.reached (on_awake scene.all.on) step;
+    all = all;
+    same_bytes = same_ram ∙ scene.same_bytes;
+    matches =
+        matches-on _ _ core state (trace-on all.on ∙ sym (trace-on scene.all.on)) scene.matches;
+    placed = placed;
+  }
+
+  -- The chip takes a step that MIR doesn't see.
+  pub chip-moves : {t : XState b.rev} {after : Pictures b}
+      → t.exc ≡ s.exc
+      → t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask
+      → Shared
+          (program b).declarations.target
+          b.setting
+          (Describes b)
+          (record g { ram = t.core.cpu.bytes })
+          (length core.active)
+          after
+      → Scene b t core (record g { ram = t.core.cpu.bytes }) contexts after
+  chip-moves {t} same_exc same_mask shared = record {
+    trace = scene.trace;
+    reached = scene.reached;
+    all =
+        moves_alone (program b) b.chip (vectors b) b.setting (Describes b) scene.all
+          t.core.cpu.bytes shared;
+    same_bytes = refl;
+    matches =
+        subst (λ masked. Matches masked t.exc core) (sym same_mask)
+          (subst (λ exc. Matches s.core.cpu.registers.primask exc core) (sym same_exc)
+            scene.matches);
+    placed = scene.placed;
+  }

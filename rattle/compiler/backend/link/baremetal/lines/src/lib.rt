@@ -1,0 +1,125 @@
+//! Which line of the source each MIR statement of a crate came from, and the text file that carries
+//! this from `rattle_lines` to `rattle_baremetal`. MIR itself has no positions, and only a debugger
+//! reads these, so a mistake here can mislead a person but can't change the image.
+//!
+//! A statement's number counts the function's statements from 0 in the order that they are written,
+//! each before those inside it: a `Cond`'s first body before its second, and a `Switch`'s arms before
+//! its last body.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use base::ItemId;
+
+/// One crate's.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lines {
+    pub files: Vec<String>,
+    pub functions: Vec<Function>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Function {
+    pub id: ItemId,
+    /// The file, in `Lines::files`, that all its positions are in.
+    pub file: u32,
+    /// Where it is declared.
+    pub place: Place,
+    /// How many statements its MIR has. If that isn't so, `starts` is for other MIR.
+    pub statements: u32,
+    /// The first statement of each run that came from one place, with the place, by number.
+    pub starts: Vec<(u32, Place)>,
+}
+
+/// Both count from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Lines {
+    /// A line `file PATH` for each file, and then `function ID FILE LINE COLUMN STATEMENTS` for each
+    /// function, with a `STATEMENT:LINE:COLUMN` for each run.
+    pub fn to_text(&self) -> String {
+        let mut text = String::new();
+        for file in &self.files {
+            text.push_str(&format!("file {file}\n"));
+        }
+        for it in &self.functions {
+            let (id, place) = (it.id.to_bits(), it.place);
+            text.push_str(&format!("function {id} {} {} {} {}", it.file, place.line, place.column, it.statements));
+            for (statement, place) in &it.starts {
+                text.push_str(&format!(" {statement}:{}:{}", place.line, place.column));
+            }
+            text.push_str("\n");
+        }
+        text
+    }
+
+    /// Reads what [`Lines::to_text`] writes, or gives the first line that it can't read.
+    pub fn from_text(text: &str) -> Result<Lines, String> {
+        let mut lines = Lines { files: Vec::new(), functions: Vec::new() };
+        for line in text.lines() {
+            if let Some(path) = line.strip_prefix("file ") {
+                lines.files.push(String::from(path));
+                continue;
+            }
+            match line.strip_prefix("function ").and_then(function_of) {
+                Some(it) if (it.file as usize) < lines.files.len() => lines.functions.push(it),
+                _ => return Err(String::from(line)),
+            }
+        }
+        Ok(lines)
+    }
+}
+
+fn function_of(words: &str) -> Option<Function> {
+    let mut words = words.split(' ');
+    let id = ItemId::from_bits(words.next()?.parse().ok()?);
+    let mut number = || words.next()?.parse::<u32>().ok();
+    let (file, line, column, statements) = (number()?, number()?, number()?, number()?);
+    let mut starts = Vec::new();
+    for word in words {
+        let mut parts = word.split(':');
+        let mut number = || parts.next()?.parse::<u32>().ok();
+        let (statement, line, column) = (number()?, number()?, number()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        starts.push((statement, Place { line, column }));
+    }
+    Some(Function { id, file, place: Place { line, column }, statements, starts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_it_writes() {
+        let place = |line, column| Place { line, column };
+        let lines = Lines {
+            files: vec![String::from("src/main.rt"), String::from("src/a b.rt")],
+            functions: vec![
+                Function { id: ItemId::root("one"), file: 1, place: place(3, 4), statements: 9, starts: Vec::new() },
+                Function {
+                    id: ItemId::root("two"),
+                    file: 0,
+                    place: place(1, 1),
+                    statements: 2,
+                    starts: vec![(0, place(2, 5)), (1, place(7, 9))],
+                },
+            ],
+        };
+        assert_eq!(Lines::from_text(&lines.to_text()), Ok(lines));
+    }
+
+    #[test]
+    fn refuses_other_text() {
+        for text in ["function 1 0 1 1 1", "file a\nfunction 1 0 1 1", "file a\nfunction 1 0 1 1 1 2:3", "files"] {
+            let last = String::from(text.lines().last().unwrap());
+            assert_eq!(Lines::from_text(text), Err(last));
+        }
+    }
+}

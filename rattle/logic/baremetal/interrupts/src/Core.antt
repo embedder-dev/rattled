@@ -1,0 +1,242 @@
+-- One core that runs a program and its interrupt handlers (D10). Each handler is a context, not a
+-- thread: a line that is pending, enabled and above the core's current level may preempt the
+-- innermost context, and its handler then runs until it returns to the context it preempted.
+--
+-- The core is a layer over the machine (`RattleMachine.Machine`), which doesn't change: the
+-- contexts are the machine's threads, `main` as thread 0 and the k-th nested handler as thread k,
+-- and only the innermost one takes steps, each a `StepBy` of the machine. So a run in which no
+-- handler starts is a run of the machine (`Proofs/Core.antt`), and every proof about those holds.
+--
+-- What two contexts see of each other's accesses. A handler that starts has seen what every
+-- context had seen when it last unmasked interrupts, and what every handler that has returned had
+-- seen. A context that masks interrupts sees what every returned handler had seen. Nothing else
+-- passes between them: a handler's plain access that conflicts with one that the context it
+-- preempted made outside a critical section is a race, and so undefined, as compiled code may
+-- keep either in a register.
+--
+-- Left out, as timing: tail-chaining and late arrival, which are the same as a return followed by
+-- an entry, or an entry of the more urgent line first. Also left out for now: SysTick, PendSV,
+-- SVCall and the SCB, BASEPRI, and the stacked exception frame (stack bounds are D9).
+
+from Prim.Native.Nat use suc, ℕ
+from RattleBaremetal.Device use DeviceEvent, DeviceModel
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Platform use device_events, device_view, same_name
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, Exchange, replied, requested
+from RattleDenotation.Program use Program
+from RattleInterrupts.Nvic use
+    Level, NvicConfig, is_enabled, level_of, pending_from, preempts, thread_level
+from RattleLanguage.Options use any
+from RattleLanguage.Value use Value
+from RattleMachine.History use View, join, learn
+from RattleMachine.Machine use
+    Outcome, Starts, State, StepBy, faulted, halted, is_asleep, running, trace_of
+from RattleMachine.Thread use Thread, at_node, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use ret
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What the core needs of a chip besides its table of system calls.
+pub record Chip : Type 0 where
+  pub model : DeviceModel
+  -- Whether a line may be asserted at some point between the last access of a device trace and
+  -- the next one. `raises_of_machine` gives it for a device machine.
+  pub raises : List DeviceEvent → (line : ℕ) → Bool
+  pub nvic : NvicConfig
+
+-- The program's handlers, by line. A line with none gets the default handler, which is undefined.
+abbrev pub Vectors : Type 0
+Vectors = (line : ℕ) → Option Invocation
+
+-- A handler that has started and not returned, at the level it started at.
+pub record Frame : Type 0 where
+  pub line : ℕ
+  pub level : Level
+
+pub record Core : Type 0 where
+  pub state : State
+  pub active : List Frame  -- innermost first, so the innermost context is thread `length active`
+  pub pending : (line : ℕ) → Bool
+  pub released : List View  -- what contexts had seen when they unmasked interrupts
+  pub completed : List View  -- what handlers had seen when they returned
+
+-- The core out of reset: no handler active, and nothing pending.
+abbrev pub on_core : State → Core
+on_core state = record {
+  state = state;
+  active = [];
+  pending = λ _. false;
+  released = [];
+  completed = [];
+}
+
+-- A nested handler always has a higher level than the one it preempted, so the innermost frame
+-- is the core's level.
+abbrev pub current : List Frame → Level
+current [] = thread_level
+current (frame ∷ _) = frame.level
+
+abbrev pub is_active : ℕ → List Frame → Bool
+is_active line frames = any (λ (frame : Frame). eqb frame.line line) frames
+
+-- Between a system call's request and its reply no handler starts, so a device access or a mask
+-- is one step to every other context. Only the innermost context steps, so the trace ends with a
+-- request exactly when it waits for that request's reply.
+abbrev pub awaits_reply : List Event → Bool
+awaits_reply [] = false
+awaits_reply [ requested _ _ ] = true
+awaits_reply [ _ ] = false
+awaits_reply (_ ∷ next ∷ rest) = awaits_reply (next ∷ rest)
+
+abbrev pub join_all : List View → View
+join_all [] = λ _. false
+join_all (view ∷ rest) = join view (join_all rest)
+
+-- Learns the views, if there are any. With none it is the state as it was, by computation.
+abbrev pub acquire : ThreadId → List View → State → State
+acquire _ [] state = state
+acquire me (view ∷ rest) (running threads world) =
+    running threads (record world { history = learn me (join_all (view ∷ rest)) world.history })
+acquire _ (_ ∷ _) (halted outcome trace) = halted outcome trace
+
+abbrev pub view_in : State → ThreadId → View
+view_in (running _ world) me = world.history.views me
+view_in (halted _ _) _ = λ _. false
+
+-- The reply that a step of the machine made, if it made one: a step adds at most one event to
+-- the trace, and a reply is the event `replied` of the thread that took the step.
+abbrev pub last_reply : ThreadId → List Event → Option Exchange
+last_reply me [ replied id it ] = cond (eqb id me) (some it) none
+last_reply _ _ = none
+
+abbrev pub reply_after : (before : List Event) → State → ThreadId → Option Exchange
+reply_after before (running _ world) me = last_reply me (drop (length before) world.trace)
+reply_after _ (halted _ _) _ = none
+
+-- A device asserted the line.
+abbrev pub pended : Core → (line : ℕ) → Core
+pended core line = record core {
+  pending = λ other. cond (eqb other line) true (core.pending other);
+}
+
+-- The innermost handler returned: what it had seen is released to later masks and handlers.
+abbrev pub exited : Core → World → (rest : List Frame) → Core
+exited core world rest = record core {
+  active = rest;
+  completed = core.completed ++ [ world.history.views (length core.active) ];
+}
+
+mod _ (chip : Chip) where
+  -- A line may preempt if it is pending and not already active, its level is above the core's,
+  -- and it is the NMI or is enabled while PRIMASK is clear.
+  abbrev pub may_take_in : World → Core → (line : ℕ) → Bool
+  may_take_in world core line =
+      core.pending line
+      && not (is_active line core.active)
+      && preempts (level_of chip.nvic (device_view world.trace) line) (current core.active)
+      && (eqb line chip.nvic.nmi
+          || (is_enabled chip.nvic (device_view world.trace) line && not (is_masked world.trace)))
+      && not (awaits_reply world.trace)
+
+  abbrev pub may_take : Core → (line : ℕ) → Bool
+  may_take core line = elim core.state [
+    | running _ world ↦ may_take_in world core line
+    | halted _ _ ↦ false
+  ]
+
+  -- The handler starts as a new innermost context. Entry clears the line's pending bit; a level
+  -- line still asserted may pend again (`pends`).
+  abbrev pub entered : Core → List Thread → World → (line : ℕ) → Invocation → Core
+  entered core threads world line handler = record core {
+    state =
+        running (take (suc (length core.active)) threads ++ [ new_thread handler ]) (record world {
+          history =
+              learn (suc (length core.active)) (join_all (core.released ++ core.completed))
+                world.history;
+        });
+    active =
+        record { line = line; level = level_of chip.nvic (device_view world.trace) line }
+        ∷ core.active;
+    pending = λ other. cond (eqb other line) false (core.pending other);
+  }
+
+  -- After a reply: a mask acquires what returned handlers had seen, an unmask releases what this
+  -- context has seen, and the NVIC's registers may pend or unpend lines.
+  abbrev pub replied_to : Core → ThreadId → Exchange → State → Core
+  replied_to core me it after = record core {
+    state =
+        cond (same_name it.request.name "mask_interrupts") (acquire me core.completed after) after;
+    pending = pending_from chip.nvic core.pending (device_events it);
+    released =
+        cond (same_name it.request.name "restore_interrupts")
+          (core.released ++ [ view_in after me ]) core.released;
+  }
+
+  abbrev pub after_step : Core → ThreadId → Option Exchange → State → Core
+  after_step core _ none after = record core { state = after }
+  after_step core me (some it) after = replied_to core me it after
+
+mod _ (program : Program) (chip : Chip) (vectors : Vectors) where
+  pub data CoreStep : Core → Core → Type 0 where
+    -- The innermost context takes a step, as a thread of the machine would.
+    runs : (core : Core) (threads : List Thread) (world : World) (thread : Thread) (after : State)
+        → core.state ≡ running threads world
+        → get_elem? threads (length core.active) ≡ some thread
+        → is_asleep world (length core.active) ≡ false
+        → StepBy program threads world (length core.active) thread after
+        → CoreStep core (
+            after_step chip core
+              (length core.active)
+              (reply_after world.trace after (length core.active))
+              after)
+    -- A device asserts a line, which stays pending until it is taken or cleared.
+    pends : (core : Core) (threads : List Thread) (world : World) (line : ℕ)
+        → core.state ≡ running threads world
+        → chip.raises (device_view world.trace) line ≡ true
+        → CoreStep core (pended core line)
+    enters : (core : Core) (threads : List Thread) (world : World) (line : ℕ) (handler : Invocation)
+        → core.state ≡ running threads world
+        → may_take_in chip world core line ≡ true
+        → vectors line ≡ some handler
+        → CoreStep core (entered chip core threads world line handler)
+    enters_unhandled : (core : Core) (threads : List Thread) (world : World) (line : ℕ)
+        → core.state ≡ running threads world
+        → may_take_in chip world core line ≡ true
+        → vectors line ≡ none
+        → CoreStep core (record core { state = halted faulted world.trace })
+    -- The innermost handler has returned, so the context it preempted goes on.
+    exits :
+        (core : Core) (threads : List Thread) (world : World) (frame : Frame) (rest : List Frame)
+        (value : Value)
+        → core.state ≡ running threads world
+        → core.active ≡ frame ∷ rest
+        → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+        → CoreStep core (exited core world rest)
+    -- Nothing happens, so a run goes on after the program has halted.
+    pauses : (core : Core) → CoreStep core core
+
+  pub data CoreSteps : Core → Core → Type 0 where
+    no_core_steps : (a : Core) → CoreSteps a a
+    first_core_step : {a b c : Core} → CoreStep a b → CoreSteps b c → CoreSteps a c
+
+  abbrev pub StartsOnCore : Invocation → Core → Type 0
+  StartsOnCore main core = (first : State) × Starts program main first × (on_core first ≡ core)
+
+  abbrev pub MayEndOnCore : Invocation → Outcome → List Event → Type 0
+  MayEndOnCore main outcome trace =
+      (first last : Core) × StartsOnCore main first
+      × CoreSteps first last
+      × (last.state ≡ halted outcome trace)
+
+  abbrev pub MayHaveTraceOnCore : Invocation → List Event → Type 0
+  MayHaveTraceOnCore main trace =
+      (first last : Core) × StartsOnCore main first
+      × CoreSteps first last
+      × (trace_of last.state ≡ trace)

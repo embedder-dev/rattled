@@ -1,0 +1,81 @@
+use cm_program::{stack_bound, Entry, Misfit};
+
+fn entry(id: u64, frame: u64, calls: &[u64]) -> Entry {
+    Entry { id, frame, calls: calls.to_vec() }
+}
+
+/// main (0) calls 1 and 2, and 1 calls 3 twice: `tree` in `Graphs.antt`.
+fn tree() -> Vec<Entry> {
+    vec![entry(0, 16, &[1, 2]), entry(1, 32, &[3, 3]), entry(2, 8, &[]), entry(3, 24, &[])]
+}
+
+fn need(entries: &[Entry], main: u64, stack: u64) -> Result<u64, Misfit> {
+    stack_bound(entries, main, stack, 8).map(|bound| bound.need)
+}
+
+#[test]
+fn main_needs_its_deepest_chain() {
+    assert_eq!(need(&tree(), 0, 72), Ok(72));
+    assert_eq!(need(&tree(), 0, 1000), Ok(72));
+}
+
+#[test]
+fn one_byte_short_is_refused() {
+    assert_eq!(need(&tree(), 0, 71), Err(Misfit::Stack));
+}
+
+#[test]
+fn a_callee_needs_less() {
+    assert_eq!(need(&tree(), 1, 1000), Ok(56));
+    assert_eq!(need(&tree(), 3, 1000), Ok(24));
+}
+
+#[test]
+fn the_order_of_the_list_does_not_matter() {
+    let mut entries = tree();
+    entries.reverse();
+    assert_eq!(need(&entries, 0, 72), Ok(72));
+}
+
+#[test]
+fn each_callee_has_a_lower_rank() {
+    let entries = tree();
+    let bound = stack_bound(&entries, 0, 72, 8).unwrap();
+    for (i, e) in entries.iter().enumerate() {
+        for g in &e.calls {
+            let j = entries.iter().position(|x| x.id == *g).unwrap();
+            assert!(bound.ranks[j] < bound.ranks[i]);
+        }
+    }
+}
+
+#[test]
+fn a_long_chain() {
+    let entries: Vec<Entry> =
+        (0..200u64).map(|i| if i < 199 { entry(i, 4, &[i + 1]) } else { entry(i, 4, &[]) }).collect();
+    assert_eq!(need(&entries, 0, 800), Ok(800));
+    assert_eq!(need(&entries, 0, 799), Err(Misfit::Stack));
+}
+
+#[test]
+fn recursion_is_refused() {
+    assert_eq!(need(&[entry(0, 8, &[0])], 0, 1000), Err(Misfit::Recursive));
+    assert_eq!(need(&[entry(0, 8, &[1]), entry(1, 8, &[0])], 0, 1000), Err(Misfit::Recursive));
+}
+
+#[test]
+fn an_unknown_callee_is_refused() {
+    assert_eq!(need(&[entry(0, 8, &[5])], 0, 1000), Err(Misfit::Unknown));
+    assert_eq!(need(&tree(), 9, 1000), Err(Misfit::Unknown));
+}
+
+#[test]
+fn a_repeated_id_is_refused() {
+    assert_eq!(need(&[entry(0, 8, &[]), entry(0, 16, &[])], 0, 1000), Err(Misfit::Duplicate));
+}
+
+#[test]
+fn an_overflow_is_refused() {
+    let entries = [entry(0, u64::MAX, &[1]), entry(1, 1, &[])];
+    assert_eq!(need(&entries, 0, u64::MAX), Err(Misfit::Large));
+}

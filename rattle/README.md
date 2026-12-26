@@ -1,5 +1,7 @@
 # Rattle
 
+<!-- Modified by Embedder, 2026: the targets that programs can have. -->
+
 This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, build the compiler below and then read [the guide](docs/GUIDE.md).
 
 ## How it works
@@ -22,7 +24,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle only supports x86-64 Linux. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Rattle's compiler and toolchain run on x86-64 Linux only. Programs can target x86-64 Linux, and in this fork also the [STM32H563, a Cortex-M33](compiler/backend/link/baremetal/program/README.md). The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -51,6 +53,8 @@ build/bank
 ```
 
 ## Building from source
+
+To skip this, `../get-compiler.sh` downloads a compiled one.
 
 Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of memory. You will need [rustup](https://rustup.rs), network access, Bash 4.4 or later, the GNU command line tools (coreutils 8.31 or later), and the x86 model in `../x86-model`. Then run:
 

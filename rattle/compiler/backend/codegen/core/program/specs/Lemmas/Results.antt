@@ -1,0 +1,71 @@
+-- The result of each call that an item's code makes has a concrete type in the item's context. The
+-- generator says that it has a home, and the item's layouts are sound there.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cm_backend.specs.Compiled use Compiled, IsCompiled
+from Rattle.cm_backend.specs.Meaning use word_of
+from Rattle.cm_backend.types use frame-Word as Word, listing-Op as Op
+from Rattle.cm_program.specs.Image use environment_of, item_context
+from Rattle.cm_program.specs.Lemmas.Shapes use shapes_are_sound
+from Rattle.cm_program.specs.Program use IsPlain
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.layout.specs.Soundness use AreSoundOn
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from RattleCoreRefinement.Activation use Host
+from RattleCoreRefinement.Frame use no_repr, repr_of
+from RattleCoreRefinement.Shapes use AreSound
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete, instantiate
+from native.List use get_elem?
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- A type with a home is concrete in the call, and its shape describes it.
+pub housed_type : {shapes : _} {context : Context} {D : ℕ → Concrete → Type 0} (w : _)
+    → AreSound shapes context D
+    → (ty : Ty) → ¬ (repr_of w shapes ty ≡ no_repr)
+    → (n : ℕ) × (own : Concrete) × (concrete context ty ≡ some own) × D n own
+housed_type {shapes} {context} {D} w sound ty housed = go (shapes.shape ty) refl
+  where
+    go : (found : Option ℕ) → shapes.shape ty ≡ found
+        → (n : ℕ) × (own : Concrete) × (concrete context ty ≡ some own) × D n own
+    go none is = absurd (housed (rw is refl))
+    go (some n) is =
+        let (own, has_own, describes) = sound.shape ty n is in
+        (n, own, has_own, describes)
+
+mod _ (host : Host) (word : Word) (item : Item)
+    (plain : IsPlain word item.function.now item.layouts.now) where
+  pub instantiates :
+      instantiate host.setting.program.declarations (function_of item.function.now).generics []
+      ≡ some (environment_of host (function_of item.function.now))
+  instantiates = rw (plain.starts, plain.no_parameters) refl
+
+  mod _ (is_for : IsForOn host.setting.program.declarations.target item.layouts.now
+      host.setting.program.declarations (function_of item.function.now).generics) where
+    -- The item's layouts are sound in each of its calls.
+    pub sound_in_calls :
+        AreSoundOn host.setting.program.declarations.target (answers_of item.layouts.now)
+          host.setting.program.declarations (environment_of host (function_of item.function.now))
+          (StandsFor item.layouts.now host.setting.program.declarations)
+    sound_in_calls =
+        is_for.sound [] _ instantiates (is_for.has_values [] _ instantiates plain.has_values)
+
+    pub call_result : (code : Compiled)
+        → IsCompiled code word item.function.now item.layouts.now
+        → (k callee : ℕ) (ty : MirTy)
+        → get_elem? code.listing.items k ≡ some (Op.Call callee ty)
+        → (result : Concrete) × (concrete (item_context host item) (ty_of ty) ≡ some result)
+    call_result code compiled k callee ty found =
+        let context = item_context host item in
+        let (_, result, is_result, _) =
+          housed_type (word_of word)
+            (shapes_are_sound item.layouts.now context sound_in_calls)
+            (ty_of ty) (compiled.has_results k (Op.Call callee ty) found (concrete context)) in
+        (result, is_result)

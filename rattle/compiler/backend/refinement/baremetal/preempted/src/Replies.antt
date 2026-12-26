@@ -1,0 +1,215 @@
+-- MIR's side of a routine. A call of one is two steps of MIR's core (`CoreStep`): the request, and
+-- its reply, which the platform's row allows. No handler starts between them. After the reply, MIR's
+-- PRIMASK and pending lines are what the routine's one visible act made the chip's (`Matches`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Prim.Native.String use String
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Interrupts use mask_row, masked_after, masked_from, restore_row
+from RattleBaremetal.Platform use in_one_register, is_word_or_less, read_row, write_row
+from RattleBaremetal.Verified use chip_calls
+from RattleDenotation.Operations use await_reply, on_world, system_call
+from RattleDenotation.Platform use
+    Event, Exchange, OpenCall, SystemCall, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleFunction.Operations use at_builtin, resumed
+from RattleIntegers.Integer use pos, ℤ
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Core use
+    Core, CoreStep, CoreSteps, Vectors, first_core_step, last_reply, no_core_steps, replied_to,
+    reply_after, runs
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Value, fits, int
+from RattleMachine.Machine use StepBy, calls_platform, halted, is_asleep, performs, running, stopped
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-append_of_le, drop-length, get_elem?, length, set
+from native.Nat use le_refl
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Lists and traces
+
+drop-all : {A : Type 0} (xs ys : List A) → drop (length xs) (xs ++ ys) ≡ ys
+drop-all xs ys =
+    drop-append_of_le (length xs) xs ys (le_refl (length xs)) ∙ ap (λ zs. zs ++ ys) (drop-length xs)
+
+pub get-set : {A : Type 0} (xs : List A) (i : ℕ) (a b : A)
+    → get_elem? xs i ≡ some b
+    → get_elem? (set xs i a) i ≡ some a
+get-set [] i a b h = absurd (none-ne-some b h)
+get-set (x ∷ xs) zero a b h = refl
+get-set (x ∷ xs) (suc i) a b h = get-set xs i a b h
+
+pub masked-append :
+    (m : Bool) (xs ys : List Event) → masked_from m (xs ++ ys) ≡ masked_from (masked_from m xs) ys
+masked-append m [] ys = refl
+masked-append m (replied t it ∷ rest) ys = masked-append (masked_after m it) rest ys
+masked-append m (_ ∷ rest) ys = masked-append m rest ys
+
+-- ## A call that fills no buffer
+
+abbrev pub asked : World → ThreadId → SystemRequest → World
+asked world me request = record world { trace = world.trace ++ [ requested me request ] }
+
+abbrev pub exchange : SystemRequest → ℤ → Exchange
+exchange request result = record { request = request; received = []; result = result }
+
+abbrev pub answered : World → ThreadId → SystemRequest → ℤ → World
+answered world me request result = record world {
+  trace = (world.trace ++ [ requested me request ]) ++ [ replied me (exchange request result) ];
+}
+
+reply-self : (me : ThreadId) (it : Exchange) → last_reply me [ replied me it ] ≡ some it
+reply-self me it = let same : eqb me me ≡ true = grind in rw same refl
+
+-- The core once the reply has come: the thread goes on with the answer.
+abbrev pub replies :
+    Mir.Chip → Core → List Thread → World → SystemRequest → ℤ → Thread → Thread → Core
+replies chip core threads world request result waiting next =
+    let me = length core.active in
+    replied_to chip
+      (record core { state = running (set threads me waiting) (asked world me request) }) me
+      (exchange request result)
+      (running (set (set threads me waiting) me next) (answered world me request result))
+
+mod _ (program : Program) (chip : Mir.Chip) (vectors : Vectors) where
+  -- The request and the reply, as two steps of the core.
+  pub calls-and-goes :
+      (core : Core) (threads : List Thread) (world : World) (name : String) (operands : List Value)
+      (next : ℤ → Computation) (callers : List Caller) (junk : ℕ → ℕ) (it : OpenCall) (result : ℤ)
+      → core.state ≡ running threads world
+      → get_elem? threads (length core.active)
+        ≡ some (at_builtin (system_call name operands) next callers)
+      → is_asleep world (length core.active) ≡ false
+      → it.row.exits ≡ false
+      → start_call program.declarations.target
+          (length core.active)
+          (program.system_calls name)
+          name operands junk world
+        ≡ done (it, asked world (length core.active) it.request)
+      → perform program.declarations.target
+          (length core.active)
+          (await_reply it)
+          ([], result)
+          (asked world (length core.active) it.request)
+        ≡ done (result, answered world (length core.active) it.request result)
+      → CoreSteps program chip vectors core (
+          replies chip core threads world it.request result
+            (at_builtin (on_world (await_reply it)) next callers)
+            (resumed (next result) callers))
+  calls-and-goes core threads world name operands next callers junk it result state at awake stays
+        starts answers =
+      let me = length core.active in
+      let request = it.request in
+      let thread = at_builtin (system_call name operands) next callers in
+      let waiting = at_builtin (on_world (await_reply it)) next callers in
+      let after = running (set threads me waiting) (asked world me request) in
+      let mid : Core = record core { state = after } in
+      let goes = resumed (next result) callers in
+      let last =
+        running (set (set threads me waiting) me goes) (answered world me request result) in
+      let by : StepBy program threads world me thread after =
+        subst
+          (λ b.
+            StepBy program threads world me thread
+              (cond b (halted stopped (asked world me request).trace) after))
+          stays
+          (calls_platform name operands next callers junk it (asked world me request) starts) in
+      let quiet : reply_after world.trace after me ≡ none =
+        ap (last_reply me) (drop-all world.trace [ requested me request ]) in
+      let first : CoreStep program chip vectors core mid =
+        subst (λ o. CoreStep program chip vectors core (Mir.after_step chip core me o after)) quiet
+          (runs core threads world thread after state at awake by) in
+      let heard : reply_after (asked world me request).trace last me
+          ≡ some (exchange request result) =
+        ap (last_reply me)
+          (drop-all (asked world me request).trace [ replied me (exchange request result) ])
+        ∙ reply-self me (exchange request result) in
+      let second : CoreStep program chip vectors mid
+          (replies chip core threads world request result waiting goes) =
+        subst (λ o. CoreStep program chip vectors mid (Mir.after_step chip mid me o last)) heard
+          (runs mid (set threads me waiting) (asked world me request) waiting last refl
+            (get-set threads me waiting thread at) awake
+            (performs (await_reply it) next callers ([], result) result
+              (answered world me request result) answers)) in
+      first_core_step first (first_core_step second (no_core_steps _))
+
+-- ## The four calls
+
+abbrev pub mask_request : SystemRequest
+mask_request = record { name = "mask_interrupts"; arguments = []; sent = [] }
+
+abbrev pub restore_request : ℕ → SystemRequest
+restore_request m = record { name = "restore_interrupts"; arguments = [ m ]; sent = [] }
+
+abbrev pub read_request : (A z : ℕ) → SystemRequest
+read_request A z = record { name = "device_read"; arguments = [ A, z ]; sent = [] }
+
+abbrev pub write_request : (A z V : ℕ) → SystemRequest
+write_request A z V = record { name = "device_write"; arguments = [ A, z, V ]; sent = [] }
+
+mod _ (model : DeviceModel) (target : Target) (me : ThreadId) (world : World) where
+  pub mask-starts : (junk : ℕ → ℕ)
+      → start_call target me (chip_calls model "mask_interrupts") "mask_interrupts" [] junk world
+        ≡ done (record { row = mask_row; request = mask_request; filled = [] },
+            asked world me mask_request)
+  mask-starts junk = refl
+
+  pub restore-starts : (ty : IntTy) (m : ℕ) (junk : ℕ → ℕ)
+      → in_one_register ty ≡ true
+      → leb m 1 ≡ true
+      → start_call target me
+          (chip_calls model "restore_interrupts")
+          "restore_interrupts"
+          [ int ty (pos m) ]
+          junk world
+        ≡ done (record { row = restore_row; request = restore_request m; filled = [] },
+            asked world me (restore_request m))
+  restore-starts ty m junk held h = rw (held, h) refl
+
+  pub read-starts : (ty ty' : IntTy) (A z : ℕ) (junk : ℕ → ℕ)
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → is_word_or_less z ≡ true
+      → start_call target me
+          (chip_calls model "device_read")
+          "device_read"
+          [ int ty (pos A), int ty' (pos z) ]
+          junk world
+        ≡ done (record { row = read_row model; request = read_request A z; filled = [] },
+            asked world me (read_request A z))
+  read-starts ty ty' A z junk held held' h = rw (held, held', h) refl
+
+  pub write-starts : (ty ty' ty'' : IntTy) (A z V : ℕ) (junk : ℕ → ℕ)
+      → in_one_register ty ≡ true
+      → in_one_register ty' ≡ true
+      → in_one_register ty'' ≡ true
+      → (is_word_or_less z && ltb V (256 ^ z)) ≡ true
+      → start_call target me
+          (chip_calls model "device_write")
+          "device_write"
+          [ int ty (pos A), int ty' (pos z), int ty'' (pos V) ]
+          junk world
+        ≡ done (record { row = write_row model; request = write_request A z V; filled = [] },
+            asked world me (write_request A z V))
+  write-starts ty ty' ty'' A z V junk held held' held'' h =
+      rw (held, held', held'', h) refl
+
+  -- A reply that the row allows, to a call that fills no buffer.
+  pub replies-with : (row : SystemCall) (request : SystemRequest) (result : ℤ)
+      → fits (signed_word target) result
+          && row.allows (asked world me request).trace (exchange request result)
+        ≡ true
+      → perform target me
+          (await_reply (record { row = row; request = request; filled = [] }))
+          ([], result)
+          (asked world me request)
+        ≡ done (result, answered world me request result)
+  replies-with row request result ok = rw ok refl

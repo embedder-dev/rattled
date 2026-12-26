@@ -1,0 +1,176 @@
+-- What keeps a run loop's invariant `Tracked`: its start, the timer queue's `expire`, the ready set's
+-- `next`, and a poll with what it does to the task's flags and deadline.
+from RattleGenerated.Prelude use ThisTarget
+mod Loop ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.contracts use future-Future-Members
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.executor.specs use Expired, Next, Tracked, due
+from RattleGenerated.Prelude use None, Option, Poll, Some, inl, inr, ◌⊎◌
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-replicate, replicate,
+    set
+from std.Bool use Bool, false, true, false≢true
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub which : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+which true = inl refl
+which false = inr refl
+
+pub due-some : (now : ℕ) (d : Option ℕ) → due now d ≡ true → (at : ℕ) × (d ≡ Some at)
+due-some now None never = absurd (false≢true never)
+due-some now (Some at) _ = (at, refl)
+
+pub none-replicate : {A : Type 0} (n i : ℕ) (d : A) → get_or (replicate n d) i d ≡ d
+none-replicate n i d =
+    elim (dec_lt i n) [
+      yes lt ↦ get_or-replicate d d n lt
+    | no ge ↦ get_or-eq_default (replicate n d) d (omega (length-replicate n d))
+    ]
+
+mod _ {𝓁} {F T : Type 0} (reaches : F → F → Poll T → Type 𝓁) where
+
+  pub tracked-start : (n : ℕ) (starts : List F) (ready : List Bool) (ds : List (Option ℕ))
+      → ((i : ℕ) (start : F) → get_elem? starts i ≡ Some start → reaches start start Poll.Pending)
+      → ((i : ℕ) → get_or ds i None ≡ None)
+      → Tracked reaches starts starts (replicate n false) ready ds
+  tracked-start n starts ready ds fresh empty =
+      (λ i start now hs hn.
+          let same : start ≡ now = cc (hs, hn) in
+          let pending = subst (λ x. reaches start x Poll.Pending) same (fresh i start hs) in
+          ((Poll.Pending, pending), λ _. pending),
+       λ i _. none-replicate n i false,
+       λ i at _. none-replicate n i false)
+
+  pub tracked-expire : (now : ℕ) (starts tasks : List F) (done ready ready' : List Bool) (ds ds' : List (Option ℕ))
+      → Tracked reaches starts tasks done ready ds → Expired now ds ds' ready ready'
+      → Tracked reaches starts tasks done ready' ds'
+  tracked-expire now starts tasks done ready ready' ds ds' kept expired =
+      (kept.0,
+       λ i queued.
+          elim (which (due now (get_or ds i None))) [
+            inl d ↦ let some = due-some now (get_or ds i None) d in kept.2 i some.0 some.1
+          | inr d ↦ kept.1 i (sym ((expired.1 i d).1) ∙ queued)
+          ],
+       λ i at has.
+          elim (which (due now (get_or ds i None))) [
+            inl d ↦ absurd (cc ((expired.0 i d).0, has))
+          | inr d ↦ kept.2 i at (sym ((expired.1 i d).0) ∙ has)
+          ])
+
+  pub tracked-next : (n : ℕ) (starts tasks : List F) (done ready ready' : List Bool) (ds : List (Option ℕ))
+      (result : Option ℕ) → length ready ≡ n
+      → Tracked reaches starts tasks done ready ds → Next n ready ready' result
+      → Tracked reaches starts tasks done ready' ds
+  tracked-next n starts tasks done ready ready' ds None _ kept next =
+      subst (λ r. Tracked reaches starts tasks done r ds) (sym next.1) kept
+  tracked-next n starts tasks done ready ready' ds (Some t) length_is kept next =
+      (kept.0,
+       λ i queued.
+          elim (ℕ_discrete t i) [
+            yes e ↦
+              let taken : get_or ready' i false ≡ false =
+                  ap (λ l. get_or l i false) next.2 ∙ ap (λ k. get_or (set ready t false) k false) (sym e)
+                    ∙ get_or-set_same ready t false false (omega (next.0, length_is)) in
+              absurd (false≢true (sym taken ∙ queued))
+          | no ne ↦
+              kept.1 i (sym (get_or-set-ne ready t i false false ne) ∙ ap (λ l. get_or l i false) (sym next.2) ∙ queued)
+          ],
+       kept.2)
+
+  -- Queuing a task that isn't done keeps `Tracked`, whoever queued it.
+  pub tracked-wake : (starts tasks : List F) (done ready : List Bool) (ds : List (Option ℕ)) (t : ℕ)
+      → Tracked reaches starts tasks done ready ds → get_or done t false ≡ false
+      → Tracked reaches starts tasks done (set ready t true) ds
+  tracked-wake starts tasks done ready ds t kept not_done =
+      (kept.0,
+       λ i queued.
+          elim (ℕ_discrete t i) [
+            yes e ↦ ap (λ k. get_or done k false) (sym e) ∙ not_done
+          | no ne ↦ kept.1 i (sym (get_or-set-ne ready t i true false ne) ∙ queued)
+          ],
+       kept.2)
+
+  pub tracked-moved : (starts tasks tasks' : List F) (done done' ready : List Bool) (ds ds' : List (Option ℕ))
+      → tasks ≡ tasks' → done ≡ done' → ds ≡ ds'
+      → Tracked reaches starts tasks done ready ds → Tracked reaches starts tasks' done' ready ds'
+  tracked-moved starts tasks tasks' done done' ready ds ds' t_is d_is ds_is kept =
+      subst (λ l. Tracked reaches starts tasks' done' ready l) ds_is
+        (subst (λ l. Tracked reaches starts tasks' l ready ds) d_is
+          (subst (λ l. Tracked reaches starts l done ready ds) t_is kept))
+
+  -- What a poll did to the task's flag and deadline: it finished, or it is pending, with a new
+  -- deadline or none (a loop whose wakes come from handlers keeps no deadlines).
+  abbrev pub Polled : ℕ → Poll T → List Bool → List Bool → List (Option ℕ) → List (Option ℕ) → Type 0
+  Polled t result done done' ds ds' =
+      (((x : T) × (result ≡ Poll.Ready x)) × (done' ≡ set done t true) × (ds' ≡ set ds t None))
+      ⊎ ((result ≡ Poll.Pending) × (done' ≡ done) × (((at : ℕ) × (ds' ≡ set ds t (Some at))) ⊎ (ds' ≡ ds)))
+
+  pub tracked-poll : (starts tasks : List F) (done done' ready : List Bool) (ds ds' : List (Option ℕ))
+      (t : ℕ) (old_t new_t : F) (result : Poll T)
+      → Tracked reaches starts tasks done ready ds
+      → get_elem? tasks t ≡ Some old_t → get_or done t false ≡ false → get_or ready t false ≡ false
+      → t < length tasks → t < length done → get_or (set ds t None) t None ≡ None
+      → ((start : F) → reaches start old_t Poll.Pending → reaches start new_t result)
+      → Polled t result done done' ds ds'
+      → Tracked reaches starts (set tasks t new_t) done' ready ds'
+  tracked-poll starts tasks done done' ready ds ds' t old_t new_t result kept has_old not_done not_queued
+      t_tasks t_done cleared_t advances turn =
+      let done_same : (i : ℕ) → t ≢ i → get_or done' i false ≡ get_or done i false =
+          λ i ne. elim turn [
+            inl r ↦ ap (λ l. get_or l i false) r.1 ∙ get_or-set-ne done t i true false ne
+          | inr p ↦ ap (λ l. get_or l i false) p.1
+          ] in
+      let ds_same : (i : ℕ) → t ≢ i → get_or ds' i None ≡ get_or ds i None =
+          λ i ne. elim turn [
+            inl r ↦ ap (λ l. get_or l i None) r.2 ∙ get_or-set-ne ds t i None None ne
+          | inr p ↦ elim p.2 [
+              inl later ↦ ap (λ l. get_or l i None) later.1 ∙ get_or-set-ne ds t i (Some later.0) None ne
+            | inr same ↦ ap (λ l. get_or l i None) same
+            ]
+          ] in
+      (λ i start now hs hn.
+          elim (ℕ_discrete t i) [
+            yes e ↦
+              let start_t : get_elem? starts t ≡ Some start = ap (λ k. get_elem? starts k) e ∙ hs in
+              let pending = (kept.0 t start old_t start_t has_old).1 not_done in
+              let moved = advances start pending in
+              let at_t : get_elem? (set tasks t new_t) t ≡ Some now = ap (λ k. get_elem? (set tasks t new_t) k) e ∙ hn in
+              let same : new_t ≡ now = cc (at_t, at_set_same tasks t new_t t_tasks) in
+              let reached = subst (λ x. reaches start x result) same moved in
+              ((result, reached),
+               λ still.
+                  elim turn [
+                    inl r ↦
+                      let finished : get_or done' i false ≡ true =
+                          ap (λ l. get_or l i false) r.1 ∙ ap (λ k. get_or (set done t true) k false) (sym e)
+                            ∙ get_or-set_same done t true false t_done in
+                      absurd (false≢true (sym still ∙ finished))
+                  | inr p ↦ subst (λ x. reaches start now x) p.0 reached
+                  ])
+          | no ne ↦
+              let before = kept.0 i start now hs (sym (at_set_other tasks t i new_t (λ x. ne (sym x))) ∙ hn) in
+              (before.0, λ still. before.1 (sym (done_same i ne) ∙ still))
+          ],
+       λ i queued.
+          elim (ℕ_discrete t i) [
+            yes e ↦ absurd (false≢true (sym (sym (ap (λ k. get_or ready k false) e) ∙ not_queued) ∙ queued))
+          | no ne ↦ done_same i ne ∙ kept.1 i queued
+          ],
+       λ i at has.
+          elim (ℕ_discrete t i) [
+            yes e ↦
+              elim turn [
+                inl r ↦
+                  let cleared : get_or ds' i None ≡ None =
+                      ap (λ l. get_or l i None) r.2 ∙ ap (λ k. get_or (set ds t None) k None) (sym e) ∙ cleared_t in
+                  absurd (cc (cleared, has))
+              | inr p ↦ ap (λ l. get_or l i false) p.1 ∙ ap (λ k. get_or done k false) (sym e) ∙ not_done
+              ]
+          | no ne ↦ done_same i ne ∙ kept.2 i at (sym (ds_same i ne) ∙ has)
+          ])
+

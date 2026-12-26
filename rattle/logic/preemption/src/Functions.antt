@@ -1,0 +1,199 @@
+-- A handler's contract is a function's, as its crate proves it. It serves its line if it holds with
+-- no lock held, and claims that the handler returns.
+mod Functions {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleDescriptions.Callable {𝓁} use
+    Callable, Regions, Written, call_at, callable, header_at, row_at
+from RattleDescriptions.Calls use
+    Floor, MayAccess, ThisCall, Wanted, as_a_value, is_among, needs_for
+from RattleDescriptions.Function {𝓁} use FunctionContract, Instance, permissions_if
+from RattleDescriptions.Mode {𝓁} use panics_only_if, ranked_floor
+from RattleDescriptions.Use {𝓁} use Basics, UseHolds
+from RattleGuarantees.Handlers use Registers
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use no_values
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use nil
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Source {𝓁} use unit_source
+from RattleOwnership.Stage use Alive, everything
+from RattlePreemption.Handlers {𝓁, 𝓁} use ServesBy
+from RattleDenotation.Operations use
+    abort, on_world, plain, remap_pages, spawn, system_call, wait, wake
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Syntax use heap_overflow, user_abort
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Forms.Header {𝓁, 𝓁} use contract_at
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, ◌⨾◌
+from RattleSpecs.Spec {𝓁} use AreGranted
+from RattleSpecs.Tables use AreCovered
+from RattleOwnership.Stored.Setting {𝓁} use Declared
+from RattleStatements.Goal {𝓁} use AreMet
+from RattleStatements.Linking.Main {0, 0, 𝓁} use first_floor
+from RattleStatements.Mode {𝓁} use all_but_panics
+from RattleStatements.Proofs.Calls {𝓁} use IsCallable, called, declared_at
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTriples.Fold use Fold, Includes
+from RattleTriples.Measure use no_calls
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Observing use observed_always
+from RattleTypes.Stage use Reaches, reaches_in
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use Lift
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- What the core lets a handler assume: that it holds no lock, so it may take any whose level is
+-- below the limit.
+pub record AtEntry (lock_limit : ℕ) (registers : Registers) (this : ThisCall) : Type 0 where
+  pub below : lock_limit ≤ this.lock_limit
+  -- It may use every thread local, and access the registers that the program declares.
+  pub alive : this.alive ≡ record everything { registers = registers }
+
+abbrev pub all_among : (own registers : Registers) → Bool
+all_among [] _ = true
+all_among (first ∷ rest) registers = is_among first registers && all_among rest registers
+
+-- A plain `fn handler()`, whose clauses follow from that. It may panic if `main` may.
+pub record HandlerContract (may_panic : Bool) (lock_limit : ℕ) (registers : Registers) (id : ℕ)
+    : Type (𝓁 + 2) where
+  pub contract : FunctionContract
+  pub is_it : contract.id ≡ id
+  pub generics : contract.Generics
+  pub Ghost : Type 𝓁
+  pub ghost : Ghost
+  pub written : Regions → Ghost → Written [] unit_source
+  pub is_plain : (D : Declarations)
+      → contract.at_generics D generics ≡ record {
+        generic_args = [];
+        constraints = [];
+        callable = callable as_a_value 0 (λ _. []) (λ _. []) (λ _. unit_source) Ghost written;
+      }
+  pub requires : (this : ThisCall)
+      → AtEntry lock_limit registers this
+      → (written (λ _. []) ghost).requires this
+  pub is_total : (this : ThisCall)
+      → AtEntry lock_limit registers this
+      → (written (λ _. []) ghost).total_if this
+  pub allows : (this : ThisCall)
+      → AtEntry lock_limit registers this
+      → AreCovered ((written (λ _. []) ghost).allows this) (all_but_panics may_panic)
+
+abbrev callable_of : {may_panic : Bool} {lock_limit id : ℕ} {registers : Registers}
+    → HandlerContract may_panic lock_limit registers id
+    → Callable
+callable_of it = callable as_a_value 0 (λ _. []) (λ _. []) (λ _. unit_source) it.Ghost it.written
+
+abbrev wanted : (may_panic : Bool) → Wanted
+wanted may_panic = record { is_total = true; may = all_but_panics may_panic }
+
+-- `height` is above every function of the program.
+abbrev witnesses : (lock_limit : ℕ) (registers : Registers) (height : ℕ) → Floor
+witnesses lock_limit registers height = record (first_floor no_calls lock_limit) {
+  alive = record everything { registers = registers };
+  rank = height;
+  is_deep = λ _ _. tt;
+}
+
+abbrev floor_at : (lock_limit : ℕ) (registers : Registers) (height : ℕ) → Floor
+floor_at lock_limit registers height = ranked_floor height (witnesses lock_limit registers height)
+
+abbrev pub handler_fold : (may_panic : Bool) (lock_limit height : ℕ) → Fold
+handler_fold may_panic lock_limit height =
+    (needs_for (wanted may_panic) (floor_at lock_limit [] height)).fold
+
+-- What the compiler writes for a handler marked `#[total]` or `#[never_panics]`.
+pub handler_allows : (condition : Type 𝓁) (may_panic : Bool)
+    → (condition → may_panic ≡ true)
+    → AreCovered (panics_only_if condition) (all_but_panics may_panic)
+handler_allows _ _ if_it (abort user_abort) panics = if_it panics
+handler_allows _ _ _ (abort heap_overflow) _ = refl
+handler_allows _ _ _ (spawn _ _) _ = refl
+handler_allows _ _ _ (system_call _ _) _ = refl
+handler_allows _ _ _ (on_world (plain (map_pages _))) _ = refl
+handler_allows _ _ _ (on_world (plain (unmap_pages _ _))) _ = refl
+handler_allows _ _ _ (on_world (remap_pages _ _ _)) _ = refl
+handler_allows _ _ _ (on_world (wait _ _ _)) _ = refl
+handler_allows _ _ _ (on_world (wake _ _)) _ = refl
+handler_allows _ _ _ _ _ = tt
+
+-- With no mark's condition left, as `AnyOf []` is.
+pub handler_never_panics :
+    (may_panic : Bool) → AreCovered (panics_only_if (Lift {0, 𝓁} ⊥)) (all_but_panics may_panic)
+handler_never_panics may_panic = handler_allows _ may_panic λ never. absurd never.lower
+
+both_hold : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_hold true _ it = (refl, it)
+both_hold false _ never = absurd (false≢true never)
+
+-- A handler that accesses registers asks for just those that its attribute lists.
+pub may_access : {lock_limit : ℕ} {registers : Registers} (own : Registers) (this : ThisCall)
+    → AtEntry lock_limit registers this
+    → all_among own registers ≡ true
+    → MayAccess own this
+may_access {registers} own this at_entry declared =
+    subst (λ (alive : Alive). MayAccess own (record this { alive = alive })) (sym at_entry.alive)
+      (each own declared)
+  where
+    each : (own : Registers)
+        → all_among own registers ≡ true
+        → MayAccess own (record this { alive = record everything { registers = registers } })
+    each [] _ = tt
+    each [ only ] it = (both_hold _ _ it).0
+    each (first ∷ next ∷ rest) it =
+        let (here, later) = both_hold _ _ it in (here, each (next ∷ rest) later)
+
+reaches : (needed has : Registers) → has ≡ needed → Reaches needed has
+reaches [] _ _ = tt
+reaches (_ ∷ _) _ is = is
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (may_panic : Bool) (lock_limit : ℕ) (registers : Registers)
+    (G : Basics) (height : ℕ) where
+  pub serves_line : {id : ℕ} (it : HandlerContract may_panic lock_limit registers id)
+      → (the_machine).outside.registers ≡ registers
+      → UseHolds G height (calls_function it.contract)
+      → AreGranted (permissions_if it.contract.is_confined)
+      → Includes (the_machine).fold (handler_fold may_panic lock_limit height)
+      → ServesBy (suc lock_limit) id
+  serves_line {id} it declares offer granted within =
+      let D = S.declarations in
+      let total = wanted may_panic in
+      let floor = floor_at lock_limit registers height in
+      let entry : (π : Ends) → AtEntry lock_limit registers (call_at total floor π) =
+        λ _. record { below = omega; alive = refl } in
+      let plain = it.is_plain D in
+      let shown : IsCallable true floor (record { id = it.contract.id; generic_args = [] })
+          (callable_of it) =
+        subst
+          (λ (at : Instance).
+            IsCallable true floor (record { id = it.contract.id; generic_args = at.generic_args })
+              at.callable)
+          plain
+          (called G it.contract it.generics (witnesses lock_limit registers height) offer granted (
+            subst
+              (λ (at : Instance).
+                AreMet G true (witnesses lock_limit registers height) at.constraints)
+              (sym plain) tt)) in
+      record {
+        contract = contract_at (header_at (callable_of it) total floor) 0;
+        declared =
+            subst
+              (λ id.
+                Declared (record { id = id; generic_args = [] })
+                  (row_at (callable_of it) total floor))
+              it.is_it (declared_at total shown);
+        signature = refl;
+        picked =
+            λ _ _ _. (record { ghost = (λ _. [], it.ghost); models = nil; values = no_values }, tt);
+        fits = λ _ _ _ _. (refl, ⊑_refl, (omega,
+              reaches_in registers
+                (record everything { registers = (the_machine).outside.registers }) _
+                (reaches registers (the_machine).outside.registers declares) refl),
+            (within, λ _. tt, tt));
+        pre = λ _ _ _ _.
+            observed_always (λ π.
+              (it.requires _ (entry π), λ _. it.is_total _ (entry π), it.allows _ (entry π), tt))
+            ⨾ add_emp;
+      }

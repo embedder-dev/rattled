@@ -1,0 +1,189 @@
+-- What the chip with exceptions may do at a routine's load or store of a device: make the one
+-- access, of one of the H5's devices or of the NVIC's registers, or first pend a line that a device
+-- raises, or first start the handler of a pending line. `RattleBaremetalException.Steps` has the
+-- same for an instruction that touches only memory.
+
+use ChipBridge.Bridge.{known_size}
+use ChipBridge.H5.{h5}
+use ChipThumb.Exceptions.{
+  Entry, Exc, XState, XStep, branch_of, enters, is_thread, nvic, pends, returns, runs,
+}
+use ChipThumb.Memory.{readable_mem}
+use ChipThumb.Nvic.{NvicCore, h5_nvic, nvic_load, nvic_store}
+use ChipThumb.View.{same-effect}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetalException.Steps use no-return
+from RattleBaremetalH5.Steps use
+    addresses-nil, exec-load-through, exec-store-through, known-positive, load-cases, load-done,
+    store-cases, store-done
+from RattleBaremetalPreempted.Pending use core-pending
+from RattleFunction.Processor use Cpu
+from RattleInterrupts.Nvic use nvic_owns, pending_from
+from RattleThumb.Encode use decode, entry_of
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- The core's exceptions after its accesses. Only an access of the NVIC's registers can change the
+-- pending lines.
+abbrev pub accessed : Exc → List DeviceEvent → Exc
+accessed exc accesses = record exc {
+  pending = pending_from h5_nvic exc.pending accesses;
+  accesses = exc.accesses ++ accesses;
+}
+
+-- A step that isn't the code's own: a device raises a line, or a handler starts.
+pub data Intervenes {rev : Revision} (s t : XState rev) : Type 0 where
+  raised : (line : ℕ)
+      → (h5 rev).raises s.core.dev line ≡ true
+      → t.core ≡ s.core
+      → t.exc ≡ record s.exc { pending = λ other. cond (eqb other line) true (s.exc.pending other) }
+      → Intervenes s t
+  taken : (line : ℕ) → Entry rev s line t → Intervenes s t
+
+nvic-size : (a z : ℕ) → nvic_owns a z ≡ true → known_size z ≡ true
+nvic-size a z owned = grind_qf owned
+
+abbrev load_through : T.Width → Inst × ℕ
+load_through w = (T.load w T.r12 T.r12 0, (entry_of (T.load w T.r12 T.r12 0)).size)
+
+abbrev store_through : T.Width → Inst × ℕ
+store_through w = (T.store w T.r0 T.r12 0, (entry_of (T.store w T.r0 T.r12 0)).size)
+
+-- ## A load through ip
+
+abbrev pub Loads :
+    {rev : Revision} (w : T.Width) (s : XState rev) → List DeviceEvent → XState rev → Type 0
+Loads w s accesses t =
+    let c = s.core.cpu in
+    (v : ℕ) × (v < 256 ^ E.width_size w)
+    × (accesses ≡ [ device_read (value c.registers T.r12) (E.width_size w) v ])
+    × (t.core.cpu ≡ record {
+      registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v;
+      bytes = c.bytes;
+    })
+    × (t.exc ≡ accessed s.exc accesses)
+
+pub load-goes : {rev : Revision} (s : XState rev) (w : T.Width)
+    → decode s.core.cpu.bytes s.core.cpu.registers.pc ≡ some (load_through w)
+    → readable_mem (value s.core.cpu.registers T.r12) ≡ false
+    → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+    → ((accesses ≡ []) × Intervenes s t) ⊎ Loads w s accesses t
+load-goes s w found away accesses t (runs st exc) =
+    let r = load-cases s.core.cpu st.settled w found away accesses t.core st.core in
+    inr (r.0, r.1, r.2, r.3,
+      exc
+        ∙ ap (λ p. record s.exc { pending = p; accesses = s.exc.accesses ++ accesses })
+            (sym (core-pending s.exc.pending st.core)))
+load-goes s w found away accesses t (pends line raises same exc empty) =
+    inl (empty, raised line raises same exc)
+load-goes s w found away accesses t (enters line en empty) = inl (empty, taken line en)
+load-goes s w found away accesses t (returns frame rest re empty) =
+    let c = s.core.cpu in
+    let i = load_through w in
+    let is : re.fetch.found ≡ i = some-injective _ _ (sym re.fetch.decodes ∙ found) in
+    absurd (
+      no-return i.0 i.1 c.registers c.bytes _ re.branch (is_thread rest)
+        (exec-load-through w c.registers c.bytes)
+        (ap (λ f. branch_of f.0 f.1 c.registers c.bytes) (sym is) ∙ re.branches) re.names)
+load-goes {rev} s w found away accesses t (nvic st exc) =
+    let r = by st.settled st.core in inr (r.0, r.1, r.2, r.3, exc)
+  where
+    c : Cpu Registers
+    c = s.core.cpu
+
+    by : (d : (h5 rev).State)
+        → NvicCore rev (record { cpu = c; dev = d }) accesses t.core
+        → (v : ℕ) × (v < 256 ^ E.width_size w)
+          × (accesses ≡ [ device_read (value c.registers T.r12) (E.width_size w) v ])
+          × (t.core.cpu ≡ record {
+            registers = assign (with_pc c.registers (c.registers.pc + 4)) T.r12 v;
+            bytes = c.bytes;
+          })
+    by d (nvic_load a z v l made) =
+        load-done c t.core.cpu w l.fetch a z v l.probe l.effect accesses found l.probes l.reads
+          l.runs l.below l.fits made l.then
+    by d (nvic_store a z v l made) =
+        let same =
+          same-effect c.registers c.bytes (load_through w) l.fetch.found _ l.effect
+            (some-injective _ _ (sym found ∙ l.fetch.decodes))
+            (exec-load-through w c.registers c.bytes) l.runs in
+        let k = known-positive z (nvic-size a z l.owned) in
+        absurd (
+          addresses-nil a k.0
+            (subst (λ y. [] ≡ E.addresses a y) k.1 (ap (λ f. f.writes) same ∙ l.writes)))
+
+-- ## A store of r0 through ip
+
+abbrev pub Stores :
+    {rev : Revision} (w : T.Width) (s : XState rev) → List DeviceEvent → XState rev → Type 0
+Stores w s accesses t =
+    let c = s.core.cpu in
+    (accesses ≡ [ device_write (value c.registers T.r12) (E.width_size w)
+          (value c.registers T.r0) ])
+    × (t.core.cpu ≡ record {
+      registers = with_pc c.registers (c.registers.pc + 4);
+      bytes = c.bytes;
+    })
+    × (t.exc ≡ accessed s.exc accesses)
+
+pub store-goes : {rev : Revision} (s : XState rev) (w : T.Width)
+    → decode s.core.cpu.bytes s.core.cpu.registers.pc ≡ some (store_through w)
+    → readable_mem (value s.core.cpu.registers T.r12) ≡ false
+    → value s.core.cpu.registers T.r0 < 256 ^ E.width_size w
+    → (accesses : List DeviceEvent) (t : XState rev) → XStep rev s accesses t
+    → ((accesses ≡ []) × Intervenes s t) ⊎ Stores w s accesses t
+store-goes s w found away fits accesses t (runs st exc) =
+    let r = store-cases s.core.cpu st.settled w found away fits accesses t.core st.core in
+    inr (r.0, r.1,
+      exc
+        ∙ ap (λ p. record s.exc { pending = p; accesses = s.exc.accesses ++ accesses })
+            (sym (core-pending s.exc.pending st.core)))
+store-goes s w found away fits accesses t (pends line raises same exc empty) =
+    inl (empty, raised line raises same exc)
+store-goes s w found away fits accesses t (enters line en empty) = inl (empty, taken line en)
+store-goes s w found away fits accesses t (returns frame rest re empty) =
+    let c = s.core.cpu in
+    let i = store_through w in
+    let is : re.fetch.found ≡ i = some-injective _ _ (sym re.fetch.decodes ∙ found) in
+    absurd (
+      no-return i.0 i.1 c.registers c.bytes _ re.branch (is_thread rest)
+        (exec-store-through w c.registers c.bytes)
+        (ap (λ f. branch_of f.0 f.1 c.registers c.bytes) (sym is) ∙ re.branches) re.names)
+store-goes {rev} s w found away fits accesses t (nvic st exc) =
+    let r = by st.settled st.core in inr (r.0, r.1, exc)
+  where
+    c : Cpu Registers
+    c = s.core.cpu
+
+    by : (d : (h5 rev).State)
+        → NvicCore rev (record { cpu = c; dev = d }) accesses t.core
+        → (accesses ≡ [ device_write
+                (value c.registers T.r12)
+                (E.width_size w)
+                (value c.registers T.r0) ])
+          × (t.core.cpu ≡ record {
+            registers = with_pc c.registers (c.registers.pc + 4);
+            bytes = c.bytes;
+          })
+    by d (nvic_load a z v l made) =
+        let probe =
+          same-effect c.registers c.bytes (store_through w) l.fetch.found _ l.probe
+            (some-injective _ _ (sym found ∙ l.fetch.decodes))
+            (exec-store-through w c.registers c.bytes) l.probes in
+        let k = known-positive z (nvic-size a z l.owned) in
+        absurd (
+          addresses-nil a k.0
+            (subst (λ y. [] ≡ E.addresses a y) k.1 (ap (λ f. f.reads) probe ∙ l.reads)))
+    by d (nvic_store a z v l made) =
+        store-done c t.core.cpu w l.fetch a z v l.effect accesses found fits l.runs l.writes l.below
+          l.stored made l.then

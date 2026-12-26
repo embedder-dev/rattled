@@ -1,0 +1,52 @@
+-- A rule per tree shape for showing that every way a device's tree can end has some property.
+-- Twin of lean/Chip/Machine/Ensures.lean.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+use Chip.Config.Profile.{Policy-admits, Profile}
+use Chip.Machine.Request.{DevReq, DevTree}
+use Chip.Machine.Tree.{Unmodelled, ask, bind, ret, stuck}
+use Chip.Machine.Device.{Yields}
+
+-- Every result that `t` yields under `p` satisfies `Q`.
+abbrev pub Ensures : {C E α : Type 0} (p : Profile C) (t : DevTree C E α) (Q : α → Type 0) → Type 0
+Ensures {E = E} {α = α} p t Q = (es : List E) (a : α) → Yields p t es a → Q a
+
+pub Ensures-ret : {C E α : Type 0} {p : Profile C} {Q : α → Type 0} {a : α} → Q a
+    → Ensures {E = E} {α = α} p (ret a) Q
+Ensures-ret h es b Yields.ret = h
+
+pub Ensures-stuck : {C E α : Type 0} {p : Profile C} {Q : α → Type 0} {w : Unmodelled}
+    → Ensures {E = E} {α = α} p (stuck w) Q
+Ensures-stuck es b y = elim y [ ]
+
+pub Ensures-any : {C E α : Type 0} {p : Profile C} {Q : α → Type 0} {bound : ℕ}
+    {k : ℕ → DevTree C E α} → ((n : ℕ) → n ≤ bound → Ensures p (k n) Q)
+    → Ensures p (ask (DevReq.any bound) k) Q
+Ensures-any h es b (Yields.any {n = n} le rest) = h n le es b rest
+
+pub Ensures-choice : {C E α : Type 0} {p : Profile C} {Q : α → Type 0} {c : C}
+    {k : Bool → DevTree C E α} → ((x : Bool) → Policy-admits (p c) x ≡ true → Ensures p (k x) Q)
+    → Ensures p (ask (DevReq.choice c) k) Q
+Ensures-choice h es b (Yields.choice {b = x} ok rest) = h x ok es b rest
+
+pub Ensures-emit : {C E α : Type 0} {p : Profile C} {Q : α → Type 0} {e : E}
+    {k : Unit → DevTree C E α} → Ensures p (k tt) Q → Ensures p (ask (DevReq.emit e) k) Q
+Ensures-emit h _ b (Yields.emit {es = es} rest) = h es b rest
+
+pub Ensures-mono : {C E α : Type 0} {p : Profile C} {t : DevTree C E α} {Q R : α → Type 0}
+    → Ensures p t Q → ((a : α) → Q a → R a) → Ensures p t R
+Ensures-mono h w es b y = w b (h es b y)
+
+pub Ensures-bind : {C E α β : Type 0} {p : Profile C} {Q : β → Type 0} (t : DevTree C E α)
+    {f : α → DevTree C E β} → Ensures p t (λ a. Ensures p (f a) Q) → Ensures p (bind t f) Q
+unfolding bind
+Ensures-bind (ret a) h es b y = h [] a Yields.ret es b y
+Ensures-bind (stuck w) h es b y = elim y [ ]
+Ensures-bind (ask (DevReq.any bound) k) h es b (Yields.any {n = n} le rest) =
+  Ensures-bind (k n) (λ es2 a y. h es2 a (Yields.any le y)) es b rest
+Ensures-bind (ask (DevReq.choice c) k) h es b (Yields.choice {b = x} ok rest) =
+  Ensures-bind (k x) (λ es2 a y. h es2 a (Yields.choice ok y)) es b rest
+Ensures-bind (ask (DevReq.emit e) k) h _ b (Yields.emit {es = es} rest) =
+  Ensures-bind (k tt) (λ es2 a y. h (e ∷ es2) a (Yields.emit y)) es b rest

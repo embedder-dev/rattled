@@ -1,0 +1,628 @@
+-- Where a place is: the address that `PlaceCode` leaves is MIR's pointer, as a word. The core's
+-- counterpart of baseline's `lemmas/Places/Walks.antt`; on bare metal every offset is known when
+-- the code is written, so no table is read.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RattleCoreMachine.Machine use
+    View, counter_after, is_plain, memory_after, permits, registers_after
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreMachine.Ops use Register, WordSize, add, mul, r1, r2, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, PublicIn, at_address, the_context, the_declarations, the_runner
+from RattleCoreRefinement.Codegen use Address, plus
+from RattleCoreRefinement.Copies use effective
+from RattleCoreRefinement.Operands use put-same
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Invariant use Ready, Scope
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-other, ready_loaded, run_load_scalar, scratch_is_not_sp
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Representing use word_modulus
+from RattleCoreRefinement.Integers use add-to_word, mul-to_word, wrap-to_word
+from RattleCoreRefinement.Running use forget_instruction, run_is, same_core
+from RattleCoreRefinement.Frame use Plan
+from RattleCoreRefinement.Place use
+    ElementCode, FieldCode, FurtherCode, Known, PlaceCode, StepBy, element_count, element_known,
+    stride, field_address, field_known, known_nothing, known_of, known_shape,
+    place_address, place_known, static_offset
+from RattleCoreRefinement.Running use Core, placement_of
+from RattleCoreRefinement.Shapes use IsArrayOf, field_at
+use RattleCoreRefinement.Aggregates.Arrays as Arrays
+from RattleCoreRefinement.Convention use type_size
+from RattleCoreRefinement.Holding use size_of_layout
+from RattleLanguage.Options use is_some
+from RattleCoreRefinement.Values use Represents, modulus-word_type, to_word
+from RattleDenotation.Context use Action, Context, as_pointer, as_usize, concrete, with_layout
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleDenotation.Expressions use Locals, offset_by, read, with_field, with_place
+from RattleLanguage.Options use bind
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Types use array_of, simd_of, variants_of
+from native.List use get_elem?
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Operand, Place, deref, element_of, field_of, unaligned
+use RattleLanguage.Target as Target
+from RattleLanguage.Target use address_space
+from RattleIntegers.Integer use modulo, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleMachine.Thread use Computation
+from RattleCoreRefinement.Frame use ShapeId, array_kind
+from native.Nat use add-mod-mod, mod-add-mod, mod-mod
+from std.Option use Option, none, some, some-injective
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Words
+
+pub effective-plus-wrap : (w : WordSize) (a : Address) (v : View) (k : ℕ)
+    → effective w (plus w a k) v ≡ W.wrap w (effective w a v + k)
+unfolding W.wrap
+effective-plus-wrap w a v k =
+    let m = W.modulus w in
+    add-mod-mod (v a.base) (a.offset + k) m
+    ∙ ap (λ n. n % m) {x = v a.base + (a.offset + k)} {y = v a.base + a.offset + k} omega
+    ∙ sym (mod-add-mod (v a.base + a.offset) m k)
+
+pub wrap-add : (w : WordSize) (x k : ℕ) → W.wrap w (W.wrap w x + k) ≡ W.wrap w (x + k)
+unfolding W.wrap
+wrap-add w x k = mod-add-mod x (W.modulus w) k
+
+pub pointer_of : (v : Value) (pointer : Pointer) → as_pointer v ≡ some pointer → v ≡ ptr pointer
+pointer_of (ptr other) pointer found = ap ptr (some-injective other pointer found)
+pointer_of _ _ never = absurd (cc only never)
+
+-- ## Steps
+
+pub step_address : (w : WordSize) (b offset address x : ℕ)
+    → W.wrap w (b + offset) ≡ W.wrap w address
+    → W.wrap w (W.alu w add b x + offset) ≡ W.wrap w (address + x)
+unfolding W.wrap W.alu
+step_address w b offset address x same =
+    let m = W.modulus w in
+    mod-add-mod (b + x) m offset
+    ∙ ap (λ n. n % m) {x = b + x + offset} {y = b + offset + x} omega
+    ∙ sym (mod-add-mod (b + offset) m x)
+    ∙ ap (λ n. (n + x) % m) same
+    ∙ mod-add-mod address m x
+
+pub wrap-pos : (w : WordSize) (n : ℕ) → to_word w (pos n) ≡ W.wrap w n
+unfolding W.wrap
+wrap-pos w n = ap (λ m. n % m) (sym (modulus-word_type w))
+
+pub wrap-wrap : (w : WordSize) (n : ℕ) → W.wrap w (W.wrap w n) ≡ W.wrap w n
+unfolding W.wrap
+wrap-wrap w n = mod-mod n (W.modulus w)
+
+-- A word moved by `count` steps of `size` bytes, as `moved_by` moves a pointer.
+pub moved_address : (w : WordSize) (address : ℕ) (count : ℤ) (size : ℕ)
+    → W.wrap w (address + W.alu w mul (to_word w count) (W.wrap w (W.wrap w size)))
+      ≡ to_word w (pos address +ℤ count *ℤ pos size)
+unfolding W.wrap W.alu
+moved_address w address count size =
+    let sizes : W.wrap w (W.wrap w size) ≡ to_word w (pos size) =
+      wrap-wrap w size ∙ sym (wrap-pos w size) in
+    ap (λ s. W.wrap w (address + W.alu w mul (to_word w count) s)) sizes
+    ∙ ap (W.wrap w) {x = address + W.alu w mul (to_word w count) (to_word w (pos size))}
+        {y = address + to_word w (count *ℤ pos size)}
+        (ap (λ n. address + n) (mul-to_word w count (pos size)))
+    ∙ sym (wrap-add w address (to_word w (count *ℤ pos size)))
+    ∙ ap (λ a. W.alu w add a (to_word w (count *ℤ pos size))) (sym (wrap-pos w address))
+    ∙ add-to_word w (pos address) (count *ℤ pos size)
+
+pub int_of_word : (context : Context) (v : Value) (count : ℤ)
+    → as_word context v ≡ some count
+    → (ty : IntTy) × (v ≡ int ty count)
+int_of_word context (int ty n) count found = (ty, ap (int ty) (only_if_found _ n found).1)
+int_of_word _ _ _ never = absurd (cc only never)
+
+mod _ {p : Plugin} (plan : Plan) where
+  field_base : (start : Address) (known : Known) (variant index : ℕ)
+      → (field_address {p = p} plan start known variant index).base ≡ start.base
+  field_base _ (known_shape _) _ _ = refl
+  field_base _ known_nothing _ _ = refl
+
+  -- A place's address is from its base register.
+  pub place_base : (base : Register) (place : Place)
+      → (place_address {p = p} plan base place).base ≡ base
+  place_base _ (deref _ _) = refl
+  place_base base (field_of place variant index) =
+      field_base (place_address {p = p} plan base place) (place_known {p = p} plan place) variant
+        index
+      ∙ place_base base place
+  place_base base (element_of place _) = place_base base place
+  place_base base (Place.further place _) = place_base base place
+  place_base base (unaligned place) = place_base base place
+
+-- ## What the code knows of a place's type
+
+mod _ (this : Activation) where
+  abbrev pub KnownAs : Known → Concrete → Type 0
+  KnownAs (known_shape id) ty = this.Describes id ty
+  KnownAs known_nothing _ = Unit
+
+  pub known_of_found : (found : Option ShapeId) (ty : Concrete)
+      → ((id : ShapeId) → found ≡ some id → this.Describes id ty)
+      → KnownAs (known_of found) ty
+  known_of_found none _ _ = tt
+  known_of_found (some id) _ describes = describes id refl
+
+  -- The part of `with_field` that `field_at` shares.
+  pub field_next : (locals : Locals) (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+      (pointer : Pointer) (ty own : Concrete) (offset : ℕ) (layout : Layout) (a : Action)
+      → with_field (the_context this) locals variant index next pointer ty ≡ some a
+      → layout_of (the_context this).declarations ty ≡ some layout
+      → field_at (the_context this).declarations ty variant index ≡ some (offset, own)
+      → next (offset_by pointer offset) own ≡ some a
+  field_next locals variant index next pointer ty own offset layout a gives has_layout is_at =
+      let declarations = (the_context this).declarations in
+      let (shape, has_shape, rest1) = bind_found (shape_of declarations ty) _ is_at in
+      let (field, has_field, rest2) =
+        bind_found (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          rest1 in
+      let (variants, has_variants, rest3) = bind_found (variants_of declarations ty) _ rest2 in
+      let (field_type, has_type, rest4) =
+        bind_found (bind (get_elem? variants variant) λ types. get_elem? types index) _ rest3 in
+      let gives_here = rw (has_layout, has_shape, has_field, has_variants, has_type) at gives in
+      cc only (gives_here, rest4)
+
+  pub field_finds : (locals : Locals) (variant index : ℕ)
+      (next : Pointer → Concrete → Option Action) (pointer : Pointer) (ty own : Concrete)
+      (offset : ℕ) (layout : Layout)
+      → layout_of (the_context this).declarations ty ≡ some layout
+      → field_at (the_context this).declarations ty variant index ≡ some (offset, own)
+      → with_field (the_context this) locals variant index next pointer ty
+        ≡ next (offset_by pointer offset) own
+  field_finds locals variant index next pointer ty own offset layout has_layout is_at =
+      let declarations = (the_context this).declarations in
+      let (shape, has_shape, rest1) = bind_found (shape_of declarations ty) _ is_at in
+      let (field, has_field, rest2) =
+        bind_found (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          rest1 in
+      let (variants, has_variants, rest3) = bind_found (variants_of declarations ty) _ rest2 in
+      let (field_type, has_type, rest4) =
+        bind_found (bind (get_elem? variants variant) λ types. get_elem? types index) _ rest3 in
+      rw (has_layout, has_shape, has_field, has_variants, has_type) (cc only rest4)
+
+  -- What `with_field` found.
+  pub field_of_found : (locals : Locals) (variant index : ℕ)
+      (next : Pointer → Concrete → Option Action) (pointer : Pointer) (ty : Concrete) (layout : Layout)
+      (a : Action)
+      → with_field (the_context this) locals variant index next pointer ty ≡ some a
+      → layout_of (the_context this).declarations ty ≡ some layout
+      → (offset : ℕ) × (own : Concrete)
+        × (field_at (the_context this).declarations ty variant index ≡ some (offset, own))
+  field_of_found locals variant index next pointer ty layout a gives has_layout =
+      let declarations = (the_context this).declarations in
+      let here = rw has_layout at gives in
+      let (shape, has_shape, rest1) = bind_found (shape_of declarations ty) _ here in
+      let (field, has_field, rest2) =
+        bind_found (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          rest1 in
+      let (variants, has_variants, rest3) = bind_found (variants_of declarations ty) _ rest2 in
+      let (field_type, has_type, _) =
+        bind_found (bind (get_elem? variants variant) λ types. get_elem? types index) _ rest3 in
+      (field.offset, field_type, rw (has_shape, has_field, has_variants, has_type) refl)
+
+  -- An array's elements follow each other with no padding.
+  pub element_at : (id : ShapeId) (ty own element : Concrete) (count index offset : ℕ)
+      → this.Describes id ty
+      → this.plan.shapes.kind id ≡ array_kind count
+      → IsArrayOf ty element count
+      → field_at (the_context this).declarations ty 0 index ≡ some (offset, own)
+      → (own ≡ element) × (offset ≡ index * stride {p = this.host.plugin} this.plan id)
+  element_at id ty own element count index offset describes is_kind is_array found =
+      let declarations = (the_context this).declarations in
+      let (layout, has_layout, has_size, _) = this.has_shapes.layout id ty describes in
+      let (is_element, offset_is, size_is) =
+        Arrays.element_at declarations ty element own count index offset (ap is_some has_layout)
+          is_array found in
+      let whole : type_size declarations ty ≡ this.plan.shapes.size id =
+        size_of_layout declarations ty layout has_layout ∙ has_size in
+      let stride_is : stride {p = this.host.plugin} this.plan id ≡ type_size declarations element =
+        rw is_kind (ap (λ size. size / max count 1) (sym whole) ∙ size_is) in
+      (is_element, offset_is ∙ ap (λ size. index * size) (sym stride_is))
+
+pub usize_of : (context : Context) (v : Value) (index : ℕ)
+    → as_usize context v ≡ some index
+    → (ty : IntTy) × (v ≡ int ty (pos index))
+usize_of context (int ty (pos n)) index found = (ty, ap (λ m. int ty (pos m)) (only_if_found _ n found).1)
+usize_of _ _ _ never = absurd (cc only never)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- The place's address is in the core, and its type is known as the code knows it.
+  pub record Located (base : Register) (place : Place) (pointer : Pointer) (ty : Concrete)
+      (t : Core) : Type 0 where
+    pub address :
+        effective this.host.plugin.word
+          (place_address {p = this.host.plugin} this.plan base place) t.view
+        ≡ W.wrap this.host.plugin.word pointer.address
+    pub known : KnownAs this (place_known {p = this.host.plugin} this.plan place) ty
+    pub ready : Ready scope at_sp locals h.shared t
+    pub is_public : PublicIn this h.shared pointer.provenance
+    -- MIR finds the same pointer and type whatever it does next.
+    pub finds : (other : Pointer → Concrete → Option Action)
+        → with_place (the_context this) locals place other ≡ other pointer ty
+
+  abbrev pub Then : (base : Register) (place : Place) (next : Pointer → Concrete → Option Action)
+      (a : Action) (after : ℕ) → Type 0
+  Then base place next a after =
+      (pointer : Pointer) (ty : Concrete) (t : Core)
+      → next pointer ty ≡ some a
+      → Located base place pointer ty t
+      → At aim tree h after t
+
+  run_field : (base : Register) (place : Place) (variant index : ℕ)
+      (next : Pointer → Concrete → Option Action) (a : Action) {pc after : ℕ} (pointer : Pointer)
+      (ty : Concrete) (t : Core) (known : Known)
+      → place_known {p = this.host.plugin} this.plan place ≡ known
+      → FieldCode {p = this.host.plugin} this.plan known variant index
+          (placement_of (the_runner this) labels) pc after
+      → with_field (the_context this) locals variant index next pointer ty ≡ some a
+      → Located base place pointer ty t
+      → Then base (field_of place variant index) next a after
+      → At aim tree h pc t
+  run_field base place variant index next a pointer ty t (known_shape id) is_known code gives
+        located rest =
+      let w = this.host.plugin.word in
+      let offset = static_offset {p = this.host.plugin} this.plan id variant index in
+      let describes : this.Describes id ty =
+        subst (λ k. KnownAs this k ty) is_known located.known in
+      let (own, is_at, inner) =
+        this.has_shapes.field id ty variant index offset describes code.fact in
+      let (layout, has_layout, _, _) = this.has_shapes.layout id ty describes in
+      let address :
+          effective w
+            (field_address {p = this.host.plugin} this.plan
+              (place_address {p = this.host.plugin} this.plan base place) (known_shape id)
+              variant index)
+            t.view
+          ≡ W.wrap w (pointer.address + offset) =
+        effective-plus-wrap w (place_address {p = this.host.plugin} this.plan base place) t.view
+          offset
+        ∙ ap (λ x. W.wrap w (x + offset)) located.address
+        ∙ wrap-add w pointer.address offset in
+      at_address code.code
+        (rest (offset_by pointer offset) own t
+          (field_next this locals variant index next pointer ty own offset layout a gives has_layout is_at)
+          (record {
+            address =
+                subst
+                  (λ k. effective w
+                      (field_address {p = this.host.plugin} this.plan
+                        (place_address {p = this.host.plugin} this.plan base place) k variant
+                        index)
+                      t.view
+                    ≡ W.wrap w (pointer.address + offset))
+                  (sym is_known) address;
+            known =
+                subst (λ k. KnownAs this (field_known {p = this.host.plugin} this.plan k variant index) own)
+                  (sym is_known)
+                  (known_of_found this (this.plan.shapes.field id variant index) own
+                    λ inner_id found. inner inner_id found);
+            ready = located.ready;
+            is_public = located.is_public;
+            finds = λ other.
+                located.finds (with_field (the_context this) locals variant index other)
+                ∙ field_finds this locals variant index other pointer ty own offset layout
+                    has_layout is_at;
+          }))
+  run_field _ _ _ _ _ _ _ _ _ known_nothing _ never _ _ _ = absurd never
+
+  run_step_by : (base : Register) (count : Operand) (size : ℕ) (v : Value) (z : ℤ)
+      {pc after : ℕ} {t : Core}
+      → IsScratchRegister base
+      → ¬ (base ≡ r1)
+      → ¬ (base ≡ r2)
+      → StepBy {p = this.host.plugin} this.plan base count size
+          (placement_of (the_runner this) labels) pc after
+      → Ready scope at_sp locals h.shared t
+      → read (the_context this) locals count ≡ some v
+      → ((word : ℕ) → Represents this.plan.word (PublicIn this h.shared) word v
+          → word ≡ to_word this.plan.word z)
+      → ((u : Core) → Ready scope at_sp locals h.shared u
+          → u.view base
+            ≡ W.alu this.host.plugin.word add (t.view base)
+                (W.alu this.host.plugin.word mul (to_word this.host.plugin.word z)
+                  (W.wrap this.host.plugin.word (W.wrap this.host.plugin.word size)))
+          → At aim tree h after u)
+      → At aim tree h pc t
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_step_by base count size v z {t = t} scratch not_r1 not_r2 code ready found is_word rest =
+      let w = this.host.plugin.word in
+      let scratch1 : IsScratchRegister r1 = (λ e. cc only e, λ e. cc only e) in
+      let scratch2 : IsScratchRegister r2 = (λ e. cc only e, λ e. cc only e) in
+      run_load_scalar labels r1 count v scratch1 code.first ready found λ word represents ready1.
+        let t1 = loaded r1 word t in
+        let sized = W.wrap w (W.wrap w size) in
+        let t2 = loaded r2 sized t1 in
+        let product = W.alu w mul (t2.view r1) (t2.view r2) in
+        let t3 = loaded r1 product t2 in
+        let sum = W.alu w add (t3.view base) (t3.view r1) in
+        let t4 = loaded base sum t3 in
+        let ready4 =
+          ready_loaded base sum scratch
+            (ready_loaded r1 product scratch1 (ready_loaded r2 sized scratch2 ready1)) in
+        let is_z : word ≡ to_word w z = is_word word represents ∙ ap (λ ws. to_word ws z) this.has_word in
+        let at_r1 : t2.view r1 ≡ to_word w z =
+          put-other t1.view r2 sized r1 (λ e. cc only e) ∙ put-same t.view r1 word ∙ is_z in
+        let at_r2 : t2.view r2 ≡ sized = put-same t1.view r2 sized in
+        let base_was : t3.view base ≡ t.view base =
+          put-other t2.view r1 product base not_r1 ∙ put-other t1.view r2 sized base not_r2
+          ∙ put-other t.view r1 word base not_r1 in
+        let base_is : t4.view base ≡ W.alu w add (t.view base) (W.alu w mul (to_word w z) sized) =
+          put-same t3.view base sum
+          ∙ ap (λ x. W.alu w add x (t3.view r1)) base_was
+          ∙ ap (W.alu w add (t.view base))
+              (put-same t2.view r1 product
+                ∙ ap (λ x. W.alu w mul x (t2.view r2)) at_r1
+                ∙ ap (W.alu w mul (to_word w z)) at_r2) in
+        let added : At aim tree h code.rest.rest.middle t3 = record {
+          from =
+              run_is code.rest.rest.rest (rw (scratch_is_not_sp base scratch) refl)
+                (rw (scratch_is_not_sp base scratch) refl)
+                (forget_instruction (same_core refl (rest t4 ready4 base_is).from));
+        } in
+        let multiplied : At aim tree h code.rest.middle t2 = record {
+          from =
+              run_is code.rest.rest.first refl refl
+                (forget_instruction (same_core refl added.from));
+        } in
+        record {
+          from =
+              run_is code.rest.first refl refl
+                (forget_instruction (same_core refl multiplied.from));
+        }
+
+  run_further : (base : Register) (place : Place) (count : Operand)
+      (next : Pointer → Concrete → Option Action) (a : Action) (v : Value) (c : ℤ) (it : IntTy)
+      {pc after : ℕ} (pointer : Pointer) (ty : Concrete) (t : Core) (known : Known)
+      → IsScratchRegister base
+      → ¬ (base ≡ r1)
+      → ¬ (base ≡ r2)
+      → place_known {p = this.host.plugin} this.plan place ≡ known
+      → FurtherCode {p = this.host.plugin} this.plan base known count
+          (placement_of (the_runner this) labels) pc after
+      → read (the_context this) locals count ≡ some v
+      → as_word (the_context this) v ≡ some c
+      → v ≡ int it c
+      → with_layout (the_context this) ty
+          (λ layout. next (moved_by (the_context this) pointer (c *ℤ pos layout.size)) ty)
+        ≡ some a
+      → Located base place pointer ty t
+      → Then base (Place.further place count) next a after
+      → At aim tree h pc t
+  run_further base place count next a v c it pointer ty t (known_shape id) scratch not_r1 not_r2
+        is_known code found counted is_int gives located rest =
+      let w = this.host.plugin.word in
+      let start = place_address {p = this.host.plugin} this.plan base place in
+      let describes : this.Describes id ty =
+        subst (λ k. KnownAs this k ty) is_known located.known in
+      let (layout, has_layout, size_is, _) = this.has_shapes.layout id ty describes in
+      let size = this.plan.shapes.size id in
+      let moved = moved_by (the_context this) pointer (c *ℤ pos layout.size) in
+      let gives_here : next moved ty ≡ some a = rw has_layout at gives in
+      let from_base : start.base ≡ base = place_base {p = this.host.plugin} this.plan base place in
+      let was : W.wrap w (t.view base + start.offset) ≡ W.wrap w pointer.address =
+        ap (λ r. W.wrap w (t.view r + start.offset)) (sym from_base) ∙ located.address in
+      let pointer_is_word : Target.word_bytes (the_declarations this).target ≡ word_bytes w =
+        (fit_of this).pointer_is_word ∙ ap word_bytes this.has_word in
+      let space : W.modulus w ≡ address_space (the_declarations this).target =
+        sym (word_modulus w) ∙ ap (λ k. 256 ^ k) (sym pointer_is_word) in
+      let total = pos pointer.address +ℤ c *ℤ pos size in
+      let lands : to_word w total ≡ moved.address =
+        ap (modulo total) (sym (modulus-word_type w) ∙ space)
+        ∙ ap (λ n. modulo (pos pointer.address +ℤ c *ℤ pos n) (address_space (the_declarations this).target))
+            (sym size_is) in
+      run_step_by base count size v c scratch not_r1 not_r2 code located.ready found
+        (λ word represents.
+          let (_, same, _) = subst (Represents this.plan.word (PublicIn this h.shared) word) is_int
+            represents in
+          same)
+        λ u ready_u base_is.
+          rest moved ty u gives_here (record {
+            address =
+                ap (λ r. W.wrap w (u.view r + start.offset)) from_base
+                ∙ ap (λ x. W.wrap w (x + start.offset)) base_is
+                ∙ step_address w (t.view base) start.offset pointer.address _ was
+                ∙ moved_address w pointer.address c size
+                ∙ sym (wrap-to_word w total)
+                ∙ ap (W.wrap w) lands;
+            known = located.known;
+            ready = ready_u;
+            is_public = located.is_public;
+            finds = λ other.
+                let moving : Pointer → Concrete → Option Action = λ p k.
+                  with_layout (the_context this) k
+                    λ l. other (moved_by (the_context this) p (c *ℤ pos l.size)) k in
+                let unfolded :
+                    with_place (the_context this) locals (Place.further place count) other
+                    ≡ with_place (the_context this) locals place moving =
+                  rw (found, counted) refl in
+                let laid : moving pointer ty ≡ other moved ty = rw has_layout refl in
+                unfolded ∙ located.finds moving ∙ laid;
+          })
+  run_further _ _ _ _ _ _ _ _ _ _ _ known_nothing _ _ _ _ never _ _ _ _ _ _ = absurd never
+
+  abbrev pub ElementNext : (index : ℕ) (next : Pointer → Concrete → Option Action)
+      → Pointer → Concrete → Option Action
+  ElementNext index next = λ pointer. elim [
+    | array_of element count ↦
+        with_field (the_context this) locals 0 index next pointer (array_of element count)
+    | simd_of lane count ↦ with_field (the_context this) locals 0 index next pointer (simd_of lane count)
+    | _ ↦ none
+  ]
+
+  run_element : (base : Register) (place : Place) (source : Operand)
+      (next : Pointer → Concrete → Option Action) (a : Action) (v : Value) (index : ℕ) (it : IntTy)
+      {pc after : ℕ} (pointer : Pointer) (ty : Concrete) (t : Core) (known : Known)
+      → IsScratchRegister base
+      → ¬ (base ≡ r1)
+      → ¬ (base ≡ r2)
+      → place_known {p = this.host.plugin} this.plan place ≡ known
+      → ElementCode {p = this.host.plugin} this.plan base known source
+          (placement_of (the_runner this) labels) pc after
+      → read (the_context this) locals source ≡ some v
+      → as_usize (the_context this) v ≡ some index
+      → v ≡ int it (pos index)
+      → ElementNext index next pointer ty ≡ some a
+      → Located base place pointer ty t
+      → Then base (element_of place source) next a after
+      → At aim tree h pc t
+  run_element base place source next a v index it pointer ty t (known_shape id) scratch not_r1
+        not_r2 is_known code found counted is_int gives located rest =
+      let w = this.host.plugin.word in
+      let start = place_address {p = this.host.plugin} this.plan base place in
+      let describes : this.Describes id ty =
+        subst (λ k. KnownAs this k ty) is_known located.known in
+      let count = element_count {p = this.host.plugin} this.plan id in
+      let (element, is_array, inner) = this.has_shapes.element id ty count describes code.fact in
+      let (layout, has_layout, _, _) = this.has_shapes.layout id ty describes in
+      let field_gives :
+          with_field (the_context this) locals 0 index next pointer ty ≡ some a =
+        elim is_array [
+          | inl same ↦
+              subst (λ x. with_field (the_context this) locals 0 index next pointer x ≡ some a)
+                (sym same) (rw same at gives)
+          | inr same ↦
+              subst (λ x. with_field (the_context this) locals 0 index next pointer x ≡ some a)
+                (sym same) (rw same at gives)
+        ] in
+      let (offset, own, is_at) =
+        field_of_found this locals 0 index next pointer ty layout a field_gives has_layout in
+      let (is_element, offset_is) =
+        element_at this id ty own element count index offset describes code.fact is_array is_at in
+      let step = stride {p = this.host.plugin} this.plan id in
+      let from_base : start.base ≡ base = place_base {p = this.host.plugin} this.plan base place in
+      let was : W.wrap w (t.view base + start.offset) ≡ W.wrap w pointer.address =
+        ap (λ r. W.wrap w (t.view r + start.offset)) (sym from_base) ∙ located.address in
+      run_step_by base source step v (pos index) scratch not_r1 not_r2 code.code located.ready found
+        (λ word represents.
+          let (_, same, _) = subst (Represents this.plan.word (PublicIn this h.shared) word) is_int
+            represents in
+          same)
+        λ u ready_u base_is.
+          rest (offset_by pointer offset) own u
+            (field_next this locals 0 index next pointer ty own offset layout a field_gives has_layout
+              is_at)
+            (record {
+              address =
+                  ap (λ r. W.wrap w (u.view r + start.offset)) from_base
+                  ∙ ap (λ x. W.wrap w (x + start.offset)) base_is
+                  ∙ step_address w (t.view base) start.offset pointer.address _ was
+                  ∙ moved_address w pointer.address (pos index) step
+                  ∙ wrap-pos w (pointer.address + index * step)
+                  ∙ ap (λ o. W.wrap w (pointer.address + o)) (sym offset_is);
+              known =
+                  subst (λ k. KnownAs this (element_known {p = this.host.plugin} this.plan k) own)
+                    (sym is_known)
+                    (known_of_found this (this.plan.shapes.element id) own λ inner_id found_inner.
+                      subst (this.Describes inner_id) (sym is_element) (inner inner_id found_inner));
+              ready = ready_u;
+              is_public = located.is_public;
+              finds = λ other.
+                  let unfolded :
+                      with_place (the_context this) locals (element_of place source) other
+                      ≡ with_place (the_context this) locals place (ElementNext index other) =
+                    rw (found, counted) refl in
+                  let of_array :
+                      ElementNext index other pointer ty
+                      ≡ with_field (the_context this) locals 0 index other pointer ty =
+                    elim is_array [
+                      | inl same ↦
+                          subst
+                            (λ x. ElementNext index other pointer x
+                              ≡ with_field (the_context this) locals 0 index other pointer x)
+                            (sym same) refl
+                      | inr same ↦
+                          subst
+                            (λ x. ElementNext index other pointer x
+                              ≡ with_field (the_context this) locals 0 index other pointer x)
+                            (sym same) refl
+                    ] in
+                  unfolded ∙ located.finds (ElementNext index other) ∙ of_array
+                  ∙ field_finds this locals 0 index other pointer ty own offset layout has_layout
+                      is_at;
+            })
+  run_element _ _ _ _ _ _ _ _ _ _ _ known_nothing _ _ _ _ never _ _ _ _ _ _ = absurd never
+
+  pub run_place : (base : Register) (place : Place) (next : Pointer → Concrete → Option Action)
+      (a : Action) {pc after : ℕ} {s : Core}
+      → IsScratchRegister base
+      → ¬ (base ≡ r1)
+      → ¬ (base ≡ r2)
+      → PlaceCode {p = this.host.plugin} this.plan base place
+          (placement_of (the_runner this) labels) pc after
+      → Ready scope at_sp locals h.shared s
+      → with_place (the_context this) locals place next ≡ some a
+      → Then base place next a after
+      → At aim tree h pc s
+  run_place base (deref source ty0) next a {s = s} scratch _ _ code ready found rest =
+      let w = this.host.plugin.word in
+      let (pointer, pointed, given) =
+        bind_found (bind (read (the_context this) locals source) as_pointer)
+          (λ pointer. bind (concrete (the_context this) ty0) (next pointer)) found in
+      let (v, read_v, as_v) = bind_found (read (the_context this) locals source) as_pointer pointed in
+      let (ty, is_concrete, gives) = bind_found (concrete (the_context this) ty0) (next pointer) given in
+      let is_pointer : v ≡ ptr pointer = pointer_of v pointer as_v in
+      run_load_scalar labels base source v scratch code ready read_v λ word represents loaded_ready.
+        let (_, is_address, public) = subst (Represents this.plan.word _ word) is_pointer represents in
+        rest pointer ty (loaded base word s) gives (record {
+          address = ap (λ x. W.wrap w (x + 0)) (put-same s.view base word) ∙ ap (W.wrap w) (omega only is_address);
+          known =
+              known_of_found this (this.plan.shapes.shape ty0) ty λ id has_shape.
+                let (own, own_concrete, describes) = this.has_shapes.shape ty0 id has_shape in
+                subst (this.Describes id) (some-injective own ty (sym own_concrete ∙ is_concrete))
+                  describes;
+          ready = loaded_ready;
+          is_public = public;
+          finds = λ other. rw (read_v, as_v, is_concrete) refl;
+        })
+  run_place base (field_of place variant index) next a scratch not_r1 not_r2 code ready found rest =
+      run_place base place (with_field (the_context this) locals variant index next) a scratch not_r1 not_r2
+        code.first ready found
+        λ pointer ty t gives located.
+          run_field base place variant index next a pointer ty t
+            (place_known {p = this.host.plugin} this.plan place) refl code.rest gives located rest
+  run_place base (unaligned place) next a scratch not_r1 not_r2 code ready found rest =
+      run_place base place next a scratch not_r1 not_r2 code ready found
+        λ pointer ty t gives located.
+          rest pointer ty t gives (record {
+            address = located.address;
+            known = located.known;
+            ready = located.ready;
+            is_public = located.is_public;
+            finds = located.finds;
+          })
+  run_place base (element_of place source) next a scratch not_r1 not_r2 code ready found rest =
+      let (index, counted, given) =
+        bind_found (bind (read (the_context this) locals source) (as_usize (the_context this)))
+          (λ index. with_place (the_context this) locals place (ElementNext index next)) found in
+      let (v, read_v, as_v) =
+        bind_found (read (the_context this) locals source) (as_usize (the_context this)) counted in
+      let (it, is_int) = usize_of (the_context this) v index as_v in
+      run_place base place (ElementNext index next) a scratch not_r1 not_r2 code.first ready given
+        λ pointer ty t gives located.
+          run_element base place source next a v index it pointer ty t
+            (place_known {p = this.host.plugin} this.plan place) scratch not_r1 not_r2 refl code.rest
+            read_v as_v is_int gives located rest
+  run_place base (Place.further place count) next a scratch not_r1 not_r2 code ready found rest =
+      let (c, counted, given) =
+        bind_found (bind (read (the_context this) locals count) (as_word (the_context this)))
+          (λ c. with_place (the_context this) locals place λ pointer ty.
+            with_layout (the_context this) ty
+              λ layout. next (moved_by (the_context this) pointer (c *ℤ pos layout.size)) ty)
+          found in
+      let (v, read_v, as_v) =
+        bind_found (read (the_context this) locals count) (as_word (the_context this)) counted in
+      let (it, is_int) = int_of_word (the_context this) v c as_v in
+      run_place base place
+        (λ pointer ty. with_layout (the_context this) ty
+          λ layout. next (moved_by (the_context this) pointer (c *ℤ pos layout.size)) ty)
+        a scratch not_r1 not_r2 code.first ready given
+        λ pointer ty t gives located.
+          run_further base place count next a v c it pointer ty t
+            (place_known {p = this.host.plugin} this.plan place) scratch not_r1 not_r2 refl code.rest
+            read_v as_v is_int gives located rest

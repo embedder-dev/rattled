@@ -1,0 +1,286 @@
+-- Calls and returns with handlers between their instructions. A return raises sp only once it has
+-- loaded the word, so no handler overwrites it.
+
+from Prim.Native.Nat use bit_or, suc, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from RattleArmv8m.Atomic use pc-view
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Expand use expand, is_sp, reg
+from RattleArmv8m.Memory use addresses-all
+from RattleArmv8m.Plugin use keeps_trans, thumb
+from RattleArmv8m.Preempted.Jumps use by-ip-jump, ip-jumped-sp, ip-sp, ip_jumped, placed-op
+from RattleArmv8m.Preempted.Pushing use
+    by-ip-set, ip-set-ip, ip-set-keeps, ip-set-sp, ip-set-view, ip_set, linked, linked-keeps,
+    linked-sp, linked-view, lowered, pushes
+from RattleArmv8m.Preempted.Stepping use Ends, by-end, by-one, placed-rest
+from RattleArmv8m.Simulate use call-shape, far-small, far-target, not-sp-same
+from RattleArmv8m.Stack use
+    exec-add-sp, exec-load-sp, pushed-agrees, read-small, return-ip, return-keeps, return-view,
+    sp-room
+from RattleArmv8m.Straight use
+    general-ip, general-reg, jump-keeps, jump-view, not-sp, reg-not-pc, when-shape
+from RattleCoreMachine.Interrupted use Disturbs, rights_above
+from RattleCoreMachine.Machine use
+    Allowed, At, Performs, append, bytes_of, count_bytes, counter_after, memory_after, permits,
+    popped, program_counter, pushed, put, registers_after, view
+from RattleCoreMachine.Ops use Op, Register, call, call_register, return
+from RattleCoreMachine.Preempted use is_dead_from
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image
+from RattleThumb.Encode use encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use branch_target, execute, only
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+from native.Bool use all_below
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+moved-sp : (regs : Registers) (q : ℕ) → value (with_pc regs q) T.sp ≡ value regs T.sp
+unfolding value with_pc
+moved-sp regs q = refl
+
+pub pushed-lowered : (R : Registers) → pushed thumb (view thumb R) ≡ lowered R
+unfolding lowered
+pushed-lowered R = pushed-agrees R
+
+mod _ (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers) (next : ℕ)
+    (shielded : Shielded (value before.registers T.sp)) where
+  abbrev R : Registers
+  R = before.registers
+
+  abbrev at : ℕ
+  at = R.pc
+
+  abbrev MayRun : Op → Type 0
+  MayRun op = Allowed thumb (rights_above start readable writable (value R T.sp)) op before
+
+  abbrev ShieldedAfter : Op → Type 0
+  ShieldedAfter op =
+      (cpu after : Cpu Registers)
+      → Disturbs thumb start before cpu
+      → Performs thumb next op cpu after
+      → Shielded (value after.registers T.sp)
+
+  pub interrupted-call : (target : ℕ)
+      → At thumb image at (call target) next
+      → MayRun (call target)
+      → ShieldedAfter (call target)
+      → Ends start image readable writable Shielded before (call target) next false before
+  unfolding permits put RattleCoreMachine.Machine.readable_all registers_after memory_after
+      counter_after view program_counter RattleThumbMachine.Step.program_counter
+      RattleArmv8m.Plugin.link reg X.push_link X.long_jump X.append with_pc execute only encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+      entry_of assign RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry
+      RattleThumb.Encode.memory_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.bx_entry
+      count_bytes bytes_of encode RattleThumb.Encode.bytes_of append RattleThumb.Encode.dp_code
+      reg_number
+  interrupted-call target placed allowed after =
+      let op = call target in
+      let pl = pushed-lowered R in
+      let room : 4 ≤ value R T.sp = grind_qf allowed in
+      let writes : all_below 4 (λ i. writable (lowered R + i)) ≡ true =
+        subst (λ z. RattleCoreMachine.Machine.readable_all writable z 4 ≡ true) pl
+          (grind_qf allowed) in
+      elim (call-shape at target placed.0 placed.1) [
+        | inl shape ↦
+            let k = shape.0 in
+            let code =
+              placed-op {op = op} (X.append (X.push_link (at + 20)) [ T.b k ]) placed
+                (placed.1 ∙ ap some shape.2) in
+            let after_is : next ≡ at + 20 = omega only code.1 in
+            let R4 = linked R (at + 20 + 1) in
+            let to = branch_target R4.pc k 24 in
+            let sixteen : at + 16 ≡ at + 4 + 4 + 4 + 4 = omega in
+            let lands : to ≡ target =
+              subst (λ z. branch_target z k 24 ≡ target) sixteen
+                (far-target (at + 16) target k shape.1) in
+            pushes start image readable writable Shielded before op next (at + 20) [ T.b k ]
+              (with_pc R4 to) code.0 shielded after room writes
+              (moved-sp R4 to ∙ linked-sp R (at + 20 + 1))
+              (λ mem. (λ r. rw pl (pc-view R4 to r ∙ linked-view R (at + 20 + 1) r),
+                λ a. rw (pl, after_is) refl, lands, linked-keeps R (at + 20 + 1)))
+              λ base shielded_p left kept done.
+                by-end start image readable writable Shielded before op next (lowered R) shielded_p
+                  base true (T.b k) [] R4 (with_pc R4 to) left
+                  (placed-rest (placed-rest (placed-rest (placed-rest code.0))))
+                  (far-small (at + 16) target k shape.1) (linked-sp R (at + 20 + 1)) kept
+                  (λ _. refl) (moved-sp R4 to ∙ linked-sp R (at + 20 + 1)) done
+        | inr far ↦
+            let code =
+              placed-op {op = op} (X.append (X.push_link (at + 30)) (X.long_jump target)) placed
+                (placed.1 ∙ ap some far.2) in
+            let after_is : next ≡ at + 30 = omega only code.1 in
+            let R4 = linked R (at + 30 + 1) in
+            let N = ip_set R4 target in
+            let last = ip_jumped N T.r12 in
+            let y = bit_or (E.wrap (value N T.r12)) 1 in
+            let to = value N T.r12 / 2 * 2 in
+            let N_sp : value N T.sp ≡ lowered R = ip-set-sp R4 target ∙ linked-sp R (at + 30 + 1) in
+            pushes start image readable writable Shielded before op next (at + 30)
+              (X.long_jump target) last code.0 shielded after room writes
+              (ip-jumped-sp N T.r12 ∙ N_sp)
+              (λ mem.
+                (λ r. rw pl (
+                    jump-view N (N.pc + 4) y to r
+                    ∙ ip-set-view R4 target r
+                    ∙ linked-view R (at + 30 + 1) r),
+                  λ a. rw (pl, after_is) refl, rw (ip-set-ip R4 target) (omega (far.0, far.1)),
+                  keeps_trans {a = R} {b = R4} {c = last} (linked-keeps R (at + 30 + 1)) (
+                    keeps_trans {a = R4} {b = N} {c = last} (ip-set-keeps R4 target)
+                      (jump-keeps N (N.pc + 4) y to))))
+              λ base shielded_p left kept done.
+                by-ip-set start image readable writable Shielded before op next (lowered R)
+                  shielded_p base target [ T.dp_imm T.orr_op false T.r12 T.r12 1, T.bx T.r12 ] R4
+                  left (placed-rest (placed-rest (placed-rest (placed-rest code.0))))
+                  (linked-sp R (at + 30 + 1)) kept
+                  λ left' kept'.
+                    by-ip-jump start image readable writable Shielded before op next (lowered R)
+                      shielded_p base true T.r12 N left' general-ip refl
+                      (placed-rest (placed-rest (placed-rest (placed-rest (placed-rest
+                          (placed-rest code.0))))))
+                      N_sp kept' done
+      ]
+
+  pub interrupted-call-register : (r : Register)
+      → At thumb image at (call_register r) next
+      → MayRun (call_register r)
+      → ShieldedAfter (call_register r)
+      → Ends start image readable writable Shielded before (call_register r) next false before
+  unfolding permits put RattleCoreMachine.Machine.readable_all registers_after memory_after
+      counter_after view program_counter RattleThumbMachine.Step.program_counter
+      RattleArmv8m.Plugin.link reg X.push_link X.append with_pc only encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of assign
+      expand reg_number RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry
+      RattleThumb.Encode.memory_entry RattleThumb.Encode.bx_entry count_bytes bytes_of encode
+      RattleThumb.Encode.bytes_of append RattleThumb.Encode.dp_code RattleArmv8m.Plugin.code_address
+  interrupted-call-register r placed allowed after =
+      let op = call_register r in
+      let pl = pushed-lowered R in
+      let room : 4 ≤ value R T.sp = grind_qf allowed in
+      let writes : all_below 4 (λ i. writable (lowered R + i)) ≡ true =
+        subst (λ z. RattleCoreMachine.Machine.readable_all writable z 4 ≡ true) pl
+          (grind_qf allowed) in
+      let jump = [ T.dp_imm T.orr_op false T.r12 (reg r) 1, T.bx T.r12 ] in
+      let insts = X.append (X.push_link (at + 22)) jump in
+      let shape = when-shape (not (is_sp r)) insts placed.0 placed.1 in
+      let h = not-sp r shape.0 in
+      let code = placed-op {op = op} insts placed (placed.1 ∙ ap some shape.1) in
+      let after_is : next ≡ at + 22 = omega only code.1 in
+      let n = at + 22 + 1 in
+      let R4 = linked R n in
+      let y = bit_or (E.wrap (value R4 (reg r))) 1 in
+      let to = value R4 (reg r) / 2 * 2 in
+      let kept_r : value R4 (reg r) ≡ value R (reg r) =
+        linked-view R n r ∙ rw (not-sp-same r h) refl in
+      pushes start image readable writable Shielded before op next (at + 22) jump
+        (ip_jumped R4 (reg r)) code.0 shielded after room writes
+        (ip-jumped-sp R4 (reg r) ∙ linked-sp R n)
+        (λ mem. (λ q. rw pl (jump-view R4 (R4.pc + 4) y to q ∙ linked-view R n q),
+          λ a. rw (pl, after_is) refl, rw kept_r refl,
+          keeps_trans {a = R} {b = R4} {c = ip_jumped R4 (reg r)} (linked-keeps R n)
+            (jump-keeps R4 (R4.pc + 4) y to)))
+        λ base shielded_p left kept done.
+          by-ip-jump start image readable writable Shielded before op next (lowered R) shielded_p
+            base true (reg r) R4 left (general-reg r h) (reg-not-pc r)
+            (placed-rest (placed-rest (placed-rest (placed-rest code.0)))) (linked-sp R n) kept done
+
+  -- A handler leaves the word at sp as it is.
+  word-stays : (mem : ℕ → ℕ)
+      → ((a : ℕ) → is_dead_from start (value R T.sp) a ≡ false → mem a ≡ before.bytes a)
+      → W.read mem (value R T.sp) 4 ≡ W.read before.bytes (value R T.sp) 4
+  unfolding W.read
+  word-stays mem same =
+      let top = value R T.sp in
+      rw (same top grind, same (suc top) grind, same (suc (suc top)) grind,
+          same (suc (suc (suc top))) grind)
+        refl
+
+  pub interrupted-return :
+      At thumb image at return next
+      → MayRun return
+      → ShieldedAfter return
+      → Ends start image readable writable Shielded before return next false before
+  unfolding permits put RattleCoreMachine.Machine.readable_all registers_after memory_after
+      counter_after view program_counter RattleThumbMachine.Step.program_counter reg popped with_pc
+      only encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of assign expand reg_number RattleThumbMachine.Step.permits all
+      RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.memory_entry RattleThumb.Encode.bx_entry
+      count_bytes bytes_of encode RattleThumb.Encode.bytes_of append RattleThumb.Encode.dp_code
+      RattleArmv8m.Plugin.code_address
+  interrupted-return placed allowed after =
+      let top = value R T.sp in
+      let load = T.load T.word T.r12 T.sp 0 in
+      let up = T.dp_imm T.add_op false T.sp T.sp 4 in
+      let jump = [ T.dp_imm T.orr_op false T.r12 T.r12 1, T.bx T.r12 ] in
+      let code = placed-op {op = return} (load ∷ up ∷ jump) placed refl in
+      let w = W.read before.bytes top 4 in
+      let r1 = assign (with_pc R (at + 4)) T.r12 w in
+      let r2 = assign (with_pc r1 (at + 4 + 4)) T.sp (E.wrap (value r1 T.sp + 4)) in
+      let last = ip_jumped r2 T.r12 in
+      let y = bit_or (E.wrap (value r2 T.r12)) 1 in
+      let to = value r2 T.r12 / 2 * 2 in
+      let sp1 : value r1 T.sp ≡ top = ip-sp R (at + 4) w in
+      let loaded : value r2 T.r12 ≡ w =
+        return-ip R w (at + 4) (at + 4 + 4) (E.wrap (value r1 T.sp + 4))
+          (read-small before.bytes top) in
+      let may = rights_above start readable writable top in
+      by-one start image readable writable Shielded before return next false load (up ∷ jump) R
+        before.bytes code.0 refl shielded
+        λ mem1 leaves1. record {
+          effect = record { registers = r1; bytes = mem1; reads = E.addresses top 4; writes = [] };
+          ran = exec-load-sp R mem1 T.r12 general-ip ∙ rw (word-stays mem1 leaves1.same) refl;
+          allowed =
+              rw
+                (addresses-all (λ address. not (is_dead_from start top address) && readable address)
+                  top 4 (sp-room R) allowed)
+                refl;
+          shielded = subst⁻¹ Shielded sp1 shielded;
+          later = λ left1 again1.
+              by-one start image readable writable Shielded before return next true up jump r1 left1
+                (placed-rest code.0) refl (subst⁻¹ Shielded sp1 shielded)
+                λ mem leaves.
+                  let same : (a : ℕ) → is_dead_from start top a ≡ false → mem a ≡ before.bytes a =
+                    λ a live.
+                      let live1 = subst⁻¹ (λ t. is_dead_from start t a ≡ false) sp1 live in
+                      leaves.same a live1 ∙ again1.same a live1 ∙ leaves1.same a live in
+                  let cpu : Cpu Registers = record { registers = R; bytes = mem } in
+                  let done : Cpu Registers = record { registers = last; bytes = mem } in
+                  let first : Disturbs thumb start before cpu = record {
+                    same_registers = refl;
+                    same_bytes = same;
+                    has_bytes = leaves.small;
+                  } in
+                  let performs : Performs thumb next return cpu done =
+                    (λ r. return-view R w (at + 4) (at + 4 + 4) (at + 4 + 4 + 4) y to r, λ a. refl,
+                      rw (loaded, word-stays mem same) refl,
+                      return-keeps R w (at + 4) (at + 4 + 4) (E.wrap (value r1 T.sp + 4))
+                        (at + 4 + 4 + 4) y to) in
+                  let shielded_up : Shielded (value r2 T.sp) =
+                    subst Shielded (ip-jumped-sp r2 T.r12) (after cpu done first performs) in
+                  record {
+                    effect = record { registers = r2; bytes = mem; reads = []; writes = [] };
+                    ran = exec-add-sp r1 mem;
+                    allowed = refl;
+                    shielded = shielded_up;
+                    later = λ left again.
+                        by-ip-jump start image readable writable Shielded before return next
+                          (value r2 T.sp) shielded_up mem true T.r12 r2 left general-ip refl
+                          (placed-rest (placed-rest code.0)) refl again.same
+                          λ left' kept small. record {
+                            cpu = cpu;
+                            after = done;
+                            first = first;
+                            performs = performs;
+                            last = record {
+                              same_registers = refl;
+                              same_bytes = λ a live. kept a (
+                                  subst (λ t. is_dead_from start t a ≡ false)
+                                    (ip-jumped-sp r2 T.r12) live);
+                              has_bytes = small;
+                            };
+                          };
+                  };
+        }

@@ -1,0 +1,273 @@
+//! The program's functions as Thumb-2 code, one after another from `base`. `lay_program` finds
+//! each op's address, and `emit_program` writes the bytes, proved to put each op's expansion at
+//! its address (`ProgramLands`).
+
+ghost { from Rattle.cm_program_thumb.specs use Chained, FunctionLands, ProgramLands };
+ghost { from native.List use get_or };
+
+use crate::ops::{translate, Routines, StaticPlace};
+use armv8m_emit::{emit, Placement};
+use cm_backend::Compiled;
+use cm_program::stack::Entry;
+
+/// Appends one function's bytes, with its `k`th op at `row[k]` and its last op ending at
+/// `row[ops]`, which must follow on from what `out` holds from `base`.
+pub fn emit_function(
+    code: &Compiled,
+    row: &[u64],
+    entries: &[Entry],
+    starts: &[u64],
+    statics: &[StaticPlace],
+    routines: Routines,
+    base: u64,
+    out: &mut Vec<u8>,
+) -> bool
+    requires { base + length out.old ≡ get_or row.now 0 0 }
+    ensures {
+        result ≡ true
+        → (added : List ℕ) × (out.new ≡ out.old ++ added)
+          × (length row.now ≡ length code.now.listing.items + 1)
+          × (base + length out.new ≡ get_or row.now (length code.now.listing.items) 0)
+          × FunctionLands out.new base code.now row.now entries.now starts.now statics.now routines
+    }
+{
+    let ops = code.listing.ops();
+    let labels = code.listing.labels();
+    if row.len() == 0 || row.len() - 1 != ops.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < ops.len() {
+        let here = row[k];
+        if here >= 4294967296 {
+            return false;
+        }
+        let op = translate(ops[k], row, labels, entries, starts, statics, routines);
+        let before = out.len();
+        if !emit(here, &op, out) {
+            return false;
+        }
+        let next = row[k + 1];
+        if next <= here || next % 2 != 0 || next >= 4294967295 || (out.len() - before) as u64 != next - here {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The program's bytes from `base`, with each function's ops at its row of `at` and each function
+/// starting at its entry of `starts`, or `None` if an op has no expansion there or the rows don't
+/// follow on.
+pub fn emit_program(
+    functions: &[Compiled],
+    at: &[Vec<u64>],
+    entries: &[Entry],
+    starts: &[u64],
+    statics: &[StaticPlace],
+    routines: Routines,
+    base: u64,
+) -> Option<Vec<u8>>
+    ensures {
+        elim result [
+          None ↦ ⊤
+        | Some bytes ↦
+            ProgramLands bytes base functions.now at.now entries.now starts.now statics.now routines
+              × Chained base functions.now at.now ]
+    }
+{
+    if at.len() != functions.len() || starts.len() != functions.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = base;
+    let mut i = 0;
+    while i < functions.len() {
+        let row = &at[i];
+        if row.len() == 0 || row[0] != cursor || starts[i] != cursor {
+            return None;
+        }
+        if !emit_function(&functions[i], row, entries, starts, statics, routines, base, &mut out) {
+            return None;
+        }
+        cursor = row[row.len() - 1];
+        i += 1;
+    }
+    Some(out)
+}
+
+/// How many times `lay_program` lays the program out again before it gives up.
+pub const ROUNDS: usize = 8;
+
+/// The most bytes that one op's expansion may take while laying out.
+const LONGEST: usize = 4096;
+
+/// The program laid out from `base`.
+#[derive(Drop)]
+pub struct Laid {
+    /// Each function's op addresses, and where its last op ends.
+    pub at: Vec<Vec<u64>>,
+    /// Where each function starts.
+    pub starts: Vec<u64>,
+    pub bytes: Vec<u8>,
+    /// Where each function's ops went, for the debug information.
+    pub placements: Vec<Vec<Placement>>,
+}
+
+/// The addresses of one round.
+#[derive(Drop)]
+struct Round {
+    at: Vec<Vec<u64>>,
+    starts: Vec<u64>,
+}
+
+/// Each op's address from `base`, each expansion right after the one before, with the labels and
+/// callees at the addresses of the round before.
+fn lay_round(
+    functions: &[Compiled],
+    entries: &[Entry],
+    statics: &[StaticPlace],
+    routines: Routines,
+    base: u64,
+    at: &[Vec<u64>],
+    starts: &[u64],
+) -> Option<Round> {
+    let mut rows = Vec::new();
+    let mut next_starts = Vec::new();
+    let mut cursor = base;
+    let mut i = 0;
+    while i < functions.len() {
+        if i >= at.len() {
+            return None;
+        }
+        let ops = functions[i].listing.ops();
+        let labels = functions[i].listing.labels();
+        let mut row = Vec::new();
+        next_starts.push(cursor);
+        let mut k = 0;
+        while k < ops.len() {
+            if cursor >= 4294967296 {
+                return None;
+            }
+            row.push(cursor);
+            let op = translate(ops[k], &at[i], labels, entries, starts, statics, routines);
+            let mut scratch = Vec::new();
+            if !emit(cursor, &op, &mut scratch) || scratch.len() > LONGEST {
+                return None;
+            }
+            cursor += scratch.len() as u64;
+            k += 1;
+        }
+        row.push(cursor);
+        rows.push(row);
+        i += 1;
+    }
+    Some(Round { at: rows, starts: next_starts })
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if a[k] != b[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn same_rows(a: &[Vec<u64>], b: &[Vec<u64>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !same(&a[i], &b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Where each function's ops went.
+fn place(
+    functions: &[Compiled],
+    at: &[Vec<u64>],
+    entries: &[Entry],
+    starts: &[u64],
+    statics: &[StaticPlace],
+    routines: Routines,
+) -> Option<Vec<Vec<Placement>>> {
+    let mut placements = Vec::new();
+    let mut i = 0;
+    while i < functions.len() {
+        if i >= at.len() {
+            return None;
+        }
+        let row = &at[i];
+        let ops = functions[i].listing.ops();
+        let labels = functions[i].listing.labels();
+        let mut placed = Vec::new();
+        let mut k = 0;
+        while k < ops.len() {
+            if k + 1 >= row.len() {
+                return None;
+            }
+            let op = translate(ops[k], row, labels, entries, starts, statics, routines);
+            placed.push(Placement { op, start: row[k], end: row[k + 1] });
+            k += 1;
+        }
+        placements.push(placed);
+        i += 1;
+    }
+    Some(placements)
+}
+
+/// The program from `base`: each function right after the one before, each op right after the
+/// one before. A branch's size can depend on how far its target is, so this lays the program out
+/// again at the addresses it found, starting with every label and callee at `base`, until they stay the same, gives up after `ROUNDS` rounds, and
+/// then writes the bytes with `emit_program`, which checks each op's expansion.
+pub fn lay_program(
+    functions: &[Compiled],
+    entries: &[Entry],
+    statics: &[StaticPlace],
+    routines: Routines,
+    base: u64,
+) -> Option<Laid>
+    ensures {
+        elim result [
+          None ↦ ⊤
+        | Some laid ↦
+            ProgramLands laid.bytes base functions.now laid.at entries.now laid.starts statics.now routines
+              × Chained base functions.now laid.at ]
+    }
+{
+    let mut at = Vec::new();
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < functions.len() {
+        let Some(count) = functions[i].listing.ops().len().checked_add(1) else {
+            return None;
+        };
+        at.push(vec![base; count]);
+        starts.push(base);
+        i += 1;
+    }
+    let mut round: usize = 0;
+    while round < ROUNDS {
+        let next = lay_round(functions, entries, statics, routines, base, &at, &starts)?;
+        if same_rows(&next.at, &at) && same(&next.starts, &starts) {
+            let bytes = emit_program(functions, &at, entries, &starts, statics, routines, base)?;
+            let placements = place(functions, &at, entries, &starts, statics, routines)?;
+            return Some(Laid { at, starts, bytes, placements });
+        }
+        at = next.at;
+        starts = next.starts;
+        round += 1;
+    }
+    None
+}

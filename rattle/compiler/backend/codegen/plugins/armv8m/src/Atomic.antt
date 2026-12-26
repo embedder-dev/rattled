@@ -1,0 +1,296 @@
+-- A load or a store as an atomic access: with no offset it is one `ldr` or `str`, so the core runs
+-- it in one step.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Expand use expand, is_sp, reg
+from RattleArmv8m.Memory use addresses-all, read-agrees, write-agrees
+from RattleArmv8m.Offsets use
+    addw-value, exec-load, exec-store, load-size, loaded, read-below, store-size, stored
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Straight use
+    bytes-one, expansion, holds-append, holds-lies, keeps-assign, not-aligned, not-sp, size-bytes,
+    value-small, view-assign-aligned, when-shape
+from RattleCoreMachine.Isa use RunsOnce, SimulatesAtomic
+from RattleCoreMachine.Machine use
+    Allowed, At, Holds, Performs, append, bytes_of, count_bytes, counter_after, memory_after,
+    permits, program_counter, put, registers_after, view
+from RattleCoreMachine.Ops use
+    Op, Register, Width, address, alu, alu_imm, alu_pair, bits16, bits32, bits64, bits8, branch_if,
+    call, call_register, constant, count, divide, extend, hint, jump, jump_register, load, mov,
+    multiply_wide, return, same_register, select, set, shift, shift_imm, sp, store, trap, wfi,
+    width_bytes, word32
+from RattleCoreMachine.Rights use may_read, may_write
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Access, Cpu, Image, atomic
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use after_effect, fetch-inst, runs-inst-once, usable, usable-parts
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all, code_chip, is_calm
+from native.Bool use all_below, leb, leb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use some, some-ne-none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_access : Op → Bool
+is_access (load _ _ _ _) = true
+is_access (store _ _ _ _) = true
+is_access _ = false
+
+-- Only a load or a store runs with atomic rights.
+pub never : {A : Type 0} (a : Access) (op : Op) (before : Cpu Registers)
+    → is_access op ≡ false
+    → Allowed thumb (atomic a) op before
+    → A
+unfolding permits RattleCoreMachine.Machine.is_plain
+never a (mov d s) before other h = absurd (false≢true (grind h))
+never a (constant d n) before other h = absurd (false≢true (grind h))
+never a (address d base offset) before other h = absurd (false≢true (grind h))
+never a (load width d base offset) before other h = absurd (true≢false other)
+never a (store width base offset s) before other h = absurd (true≢false other)
+never a (extend signed width d) before other h = absurd (false≢true (grind h))
+never a (alu op d s) before other h = absurd (false≢true (grind h))
+never a (alu_imm op d n) before other h = absurd (false≢true (grind h))
+never a (alu_pair op dh dl sh sl) before other h = absurd (false≢true (grind h))
+never a (multiply_wide signed dh dl s) before other h = absurd (false≢true (grind h))
+never a (shift op d s) before other h = absurd (false≢true (grind h))
+never a (shift_imm op d n) before other h = absurd (false≢true (grind h))
+never a (divide op d s) before other h = absurd (false≢true (grind h))
+never a (count op d) before other h = absurd (false≢true (grind h))
+never a (set c d ra rb) before other h = absurd (false≢true (grind h))
+never a (select c d s ra rb) before other h = absurd (false≢true (grind h))
+never a (jump target) before other h = absurd (false≢true h)
+never a (branch_if c ra rb target) before other h = absurd (false≢true h)
+never a (jump_register r) before other h = absurd (false≢true h)
+never a (call target) before other h = absurd (false≢true h)
+never a (call_register r) before other h = absurd (false≢true h)
+never a return before other h = absurd (false≢true h)
+never a trap before other h = absurd (false≢true h)
+never a hint before other h = absurd (false≢true h)
+never a wfi before other h = absurd (false≢true h)
+
+pub both : (x y : Bool) → (x && y) ≡ true → (x ≡ true) × (y ≡ true)
+both true true h = (refl, refl)
+both true false h = absurd (false≢true h)
+both false y h = absurd (false≢true h)
+
+pub pc-view :
+    (regs : Registers) (q : ℕ) (r : Register) → value (with_pc regs q) (reg r) ≡ value regs (reg r)
+unfolding value with_pc
+pc-view regs q r = refl
+
+-- The one instruction of an expansion takes one step.
+one-step :
+    (image : Image) (access : Access) {Goal : Cpu Registers → Type 0} (now : Cpu Registers)
+    (i : Inst) (e : Effect)
+    → Holds image.bytes now.registers.pc (bytes_of thumb [ i ])
+    → all_below
+        (count_bytes (bytes_of thumb [ i ]))
+        (λ k. in_range image.code (now.registers.pc + k))
+      ≡ true
+    → usable is_calm i ≡ true
+    → execute i (entry_of i).size now.registers now.bytes ≡ some e
+    → RattleThumbMachine.Step.permits (atomic access) e ≡ true
+    → Goal (after_effect e)
+    → RunsOnce code_chip image (atomic access) Goal now
+unfolding bytes_of
+one-step image access {Goal} now i e here code ok ran allowed goal =
+    let at = now.registers.pc in
+    let fetched =
+      fetch-inst image at i (usable-parts is_calm i ok).1
+        (holds-lies image at (encode i) (holds-append image.bytes at (encode i) [] here).0)
+        (subst (λ n. all_below n (λ k. in_range image.code (at + k)) ≡ true)
+          (bytes-one i ∙ size-bytes i) code) in
+    runs-inst-once image (atomic access) now i (entry_of i).size e (usable-parts is_calm i ok).0
+      fetched ran allowed goal
+
+-- What the core allows an atomic load or store: no offset, the end below 2^32 and the access's bytes.
+load-parts : (access : Access) (before : Cpu Registers) (width : Width) (d base : Register)
+    → Allowed thumb (atomic access) (load width d base 0) before
+    → (W.wrap word32 (value before.registers (reg base) + 0) + width_bytes width ≤ 4294967296)
+      × (all_below (width_bytes width) (λ i.
+            may_read (atomic access) (W.wrap word32 (value before.registers (reg base) + 0) + i))
+          ≡ true)
+unfolding permits view RattleCoreMachine.Machine.readable_all W.modulus
+load-parts access before width d base h =
+    let A = W.wrap word32 (value before.registers (reg base) + 0) in
+    let n = width_bytes width in
+    let parts =
+      both (not (same_register d sp) && leb (A + n) 4294967296)
+        (all_below n λ i. may_read (atomic access) (A + i)) h in
+    let first = both (not (same_register d sp)) (leb (A + n) 4294967296) parts.0 in
+    ((leb-eq-true_iff (A + n) 4294967296).0 first.1, parts.1)
+
+store-parts : (access : Access) (before : Cpu Registers) (width : Width) (base s : Register)
+    → Allowed thumb (atomic access) (store width base 0 s) before
+    → (W.wrap word32 (value before.registers (reg base) + 0) + width_bytes width ≤ 4294967296)
+      × (all_below (width_bytes width) (λ i.
+            may_write (atomic access) (W.wrap word32 (value before.registers (reg base) + 0) + i))
+          ≡ true)
+unfolding permits view RattleCoreMachine.Machine.readable_all W.modulus
+store-parts access before width base s h =
+    let A = W.wrap word32 (value before.registers (reg base) + 0) in
+    let n = width_bytes width in
+    let parts =
+      both (leb (A + n) 4294967296) (all_below n λ i. may_write (atomic access) (A + i)) h in
+    ((leb-eq-true_iff (A + n) 4294967296).0 parts.0, parts.1)
+
+load-once :
+    (image : Image) (access : Access) (before : Cpu Registers) (width : Width) (w : T.Width)
+    (d base : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (load width d base 0) next
+    → expand (program_counter thumb before) (load width d base 0)
+      ≡ X.when (not (is_sp d)) (T.load w (reg d) (reg base) 0 ∷ [])
+    → E.width_size w ≡ width_bytes width
+    → width_bytes width ≤ 4
+    → Allowed thumb (atomic access) (load width d base 0) before
+    → RunsOnce code_chip image (atomic access) (Performs thumb next (load width d base 0) before) before
+unfolding registers_after memory_after counter_after view put with_pc
+    RattleThumbMachine.Step.permits all program_counter RattleThumbMachine.Step.program_counter
+    encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm loaded entry_of RattleThumb.Encode.memory_entry count_bytes encode
+    RattleThumb.Encode.bytes_of bytes_of append assign reg_number
+load-once image access before width w d base next placed form ws four allowed =
+    let regs = before.registers in
+    let at = program_counter thumb before in
+    let vb = value regs (reg base) in
+    let addr = W.wrap word32 (vb + 0) in
+    let size = width_bytes width in
+    let i = T.load w (reg d) (reg base) 0 in
+    let may = load-parts access before width d base allowed in
+    let shape = when-shape (not (is_sp d)) [ i ] placed.0 (sym form ∙ placed.1) in
+    let hd = not-sp d shape.0 in
+    let small = read-below before.bytes addr size four in
+    let A = E.wrap (vb + 0) in
+    let Aeq : A ≡ addr = addw-value vb 0 (value-small regs (reg base)) in
+    let agrees : E.read before.bytes A (E.width_size w) ≡ W.read before.bytes addr size =
+      rw (Aeq, ws) (read-agrees before.bytes addr size may.0) in
+    let within : (all (may_read (atomic access)) (E.addresses A (E.width_size w))
+          && all (may_write (atomic access)) [])
+        ≡ true =
+      rw (Aeq, ws, addresses-all (may_read (atomic access)) addr size may.0 may.1) refl in
+    let e = loaded regs before.bytes w d A in
+    let code =
+      expansion image at (load width d base 0) next [ i ] placed (placed.1 ∙ ap some shape.1) in
+    one-step image access before i e code.0 code.2 refl (exec-load regs before.bytes w d base 0 hd)
+      within
+      (λ r.
+          view-assign-aligned (with_pc regs (at + 4)) d r (E.read before.bytes A (E.width_size w))
+            (rw agrees small) (not-aligned d (E.read before.bytes A (E.width_size w)) hd)
+          ∙ ap (λ z. cond (same_register r d) z (value (with_pc regs (at + 4)) (reg r))) agrees
+          ∙ ap (λ z. cond (same_register r d) (W.read before.bytes addr size) z)
+              (pc-view regs (at + 4) r),
+        λ a. refl, omega only (code.1, bytes-one i, load-size w (reg d) (reg base) 0),
+        keeps-assign (with_pc regs (at + 4)) d (E.read before.bytes A (E.width_size w)))
+
+store-once :
+    (image : Image) (access : Access) (before : Cpu Registers) (width : Width) (w : T.Width)
+    (base s : Register) (next : ℕ)
+    → At thumb image (program_counter thumb before) (store width base 0 s) next
+    → expand (program_counter thumb before) (store width base 0 s)
+      ≡ X.when (not (is_sp s)) (T.store w (reg s) (reg base) 0 ∷ [])
+    → E.width_size w ≡ width_bytes width
+    → Allowed thumb (atomic access) (store width base 0 s) before
+    → RunsOnce code_chip image (atomic access) (Performs thumb next (store width base 0 s) before) before
+unfolding registers_after memory_after counter_after view put with_pc
+    RattleThumbMachine.Step.permits all program_counter RattleThumbMachine.Step.program_counter
+    encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm stored entry_of RattleThumb.Encode.memory_entry count_bytes encode
+    RattleThumb.Encode.bytes_of bytes_of append assign reg_number
+store-once image access before width w base s next placed form ws allowed =
+    let regs = before.registers in
+    let at = program_counter thumb before in
+    let vb = value regs (reg base) in
+    let addr = W.wrap word32 (vb + 0) in
+    let size = width_bytes width in
+    let i = T.store w (reg s) (reg base) 0 in
+    let may = store-parts access before width base s allowed in
+    let shape = when-shape (not (is_sp s)) [ i ] placed.0 (sym form ∙ placed.1) in
+    let hs = not-sp s shape.0 in
+    let A = E.wrap (vb + 0) in
+    let Aeq : A ≡ addr = addw-value vb 0 (value-small regs (reg base)) in
+    let written : (a : ℕ)
+        → E.write before.bytes A (E.width_size w) (value regs (reg s)) a
+          ≡ W.write before.bytes addr size (value regs (reg s)) a =
+      λ a. rw (Aeq, ws) (write-agrees before.bytes addr size (value regs (reg s)) a may.0) in
+    let within : (all (may_read (atomic access)) []
+          && all (may_write (atomic access)) (E.addresses A (E.width_size w)))
+        ≡ true =
+      rw (Aeq, ws, addresses-all (may_write (atomic access)) addr size may.0 may.1) refl in
+    let e = stored regs before.bytes w s A in
+    let code =
+      expansion image at (store width base 0 s) next [ i ] placed (placed.1 ∙ ap some shape.1) in
+    one-step image access before i e code.0 code.2 refl (exec-store regs before.bytes w s base 0 hs)
+      within (λ r. pc-view regs (at + 4) r, written,
+        omega only (code.1, bytes-one i, store-size w (reg s) (reg base) 0), λ q _. refl)
+
+-- Every op that may run as an atomic access is one step of the core.
+pub simulates-atomic : SimulatesAtomic thumb
+unfolding permits expand X.thumb_width X.with_offset E.width_size
+simulates-atomic image a before (load width d base (suc offset)) next placed allowed =
+    absurd (false≢true (grind allowed))
+simulates-atomic image a before (store width base (suc offset) s) next placed allowed =
+    absurd (false≢true (grind allowed))
+simulates-atomic image a before (load bits8 d base zero) next placed allowed =
+    load-once image a before bits8 T.byte d base next placed refl refl omega allowed
+simulates-atomic image a before (store bits8 base zero s) next placed allowed =
+    store-once image a before bits8 T.byte base s next placed refl refl allowed
+simulates-atomic image a before (load bits16 d base zero) next placed allowed =
+    load-once image a before bits16 T.half d base next placed refl refl omega allowed
+simulates-atomic image a before (store bits16 base zero s) next placed allowed =
+    store-once image a before bits16 T.half base s next placed refl refl allowed
+simulates-atomic image a before (load bits32 d base zero) next placed allowed =
+    load-once image a before bits32 T.word d base next placed refl refl omega allowed
+simulates-atomic image a before (store bits32 base zero s) next placed allowed =
+    store-once image a before bits32 T.word base s next placed refl refl allowed
+simulates-atomic image a before (load bits64 d base zero) next placed allowed =
+    absurd (some-ne-none _ (sym placed.1))
+simulates-atomic image a before (store bits64 base zero s) next placed allowed =
+    absurd (some-ne-none _ (sym placed.1))
+simulates-atomic image a before (mov d s) next placed allowed =
+    never a (mov d s) before refl allowed
+simulates-atomic image a before (constant d n) next placed allowed =
+    never a (constant d n) before refl allowed
+simulates-atomic image a before (address d base offset) next placed allowed =
+    never a (address d base offset) before refl allowed
+simulates-atomic image a before (extend signed width d) next placed allowed =
+    never a (extend signed width d) before refl allowed
+simulates-atomic image a before (alu op d s) next placed allowed =
+    never a (alu op d s) before refl allowed
+simulates-atomic image a before (alu_imm op d n) next placed allowed =
+    never a (alu_imm op d n) before refl allowed
+simulates-atomic image a before (alu_pair op dh dl sh sl) next placed allowed =
+    never a (alu_pair op dh dl sh sl) before refl allowed
+simulates-atomic image a before (multiply_wide signed dh dl s) next placed allowed =
+    never a (multiply_wide signed dh dl s) before refl allowed
+simulates-atomic image a before (shift op d s) next placed allowed =
+    never a (shift op d s) before refl allowed
+simulates-atomic image a before (shift_imm op d n) next placed allowed =
+    never a (shift_imm op d n) before refl allowed
+simulates-atomic image a before (divide op d s) next placed allowed =
+    never a (divide op d s) before refl allowed
+simulates-atomic image a before (count op d) next placed allowed =
+    never a (count op d) before refl allowed
+simulates-atomic image a before (set c d ra rb) next placed allowed =
+    never a (set c d ra rb) before refl allowed
+simulates-atomic image a before (select c d s ra rb) next placed allowed =
+    never a (select c d s ra rb) before refl allowed
+simulates-atomic image a before (jump target) next placed allowed =
+    never a (jump target) before refl allowed
+simulates-atomic image a before (branch_if c ra rb target) next placed allowed =
+    never a (branch_if c ra rb target) before refl allowed
+simulates-atomic image a before (jump_register r) next placed allowed =
+    never a (jump_register r) before refl allowed
+simulates-atomic image a before (call target) next placed allowed =
+    never a (call target) before refl allowed
+simulates-atomic image a before (call_register r) next placed allowed =
+    never a (call_register r) before refl allowed
+simulates-atomic image a before return next placed allowed = never a return before refl allowed
+simulates-atomic image a before trap next placed allowed = never a trap before refl allowed
+simulates-atomic image a before hint next placed allowed = never a hint before refl allowed
+simulates-atomic image a before wfi next placed allowed = never a wfi before refl allowed

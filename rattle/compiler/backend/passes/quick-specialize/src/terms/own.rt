@@ -12,14 +12,15 @@ ghost {
 };
 ghost {
   from Rattle.specializer.specs.Internal.Terms.Reading use
-    IsCallee, MeansOwn, Picks, PicksKnown, are_known, is_unknown
+    IsCallee, MeansOwn, Picks, PicksKnown, are_known, is_unknown, length_fits_on
 };
 ghost {
   from Rattle.specializer.specs.Internal.Terms.Steps use
     CanUse, HasMore, HasTable, IsNode, IsPicked, IsPickedType, Leaves, Steps
 };
-ghost { from Rattle.specializer.specs.Internal.Terms.Table use graph_of, value_of };
-ghost { from RattleLanguage.Types use Environment, a_const, concrete_term, part_of };
+ghost { from Rattle.layout.specs.Arch use target_of };
+ghost { from Rattle.specializer.specs.Internal.Terms.Table use graph_of, target_in, value_of };
+ghost { from RattleLanguage.Types use Environment, a_const, concrete_term, fits_usize, part_of };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from RattleTables.Table use IsIn };
@@ -32,14 +33,17 @@ use crate::terms::{
     BOOL, CLOSED, Kind, NON_NULL, NOTHING, POINTER, TermId, Terms, UNIT, USIZE, evaluate, fields,
     intern,
 };
+use layout::Arch;
 use mir::{Element, Format, FunctionRef, GenericArg, Generics, IntTy, List, Term, TermIndex, Ty};
 
-/// Starts on an item, whose terms the functions below take.
+/// Starts on an item, whose terms the functions below take. Gives false if the target's `usize`
+/// doesn't hold the length of one of its arrays, as no term stands for such a type there.
 #[never_panics]
-pub(crate) fn read(terms: &mut Terms<'_>, generics: &Generics<'_>)
+pub(crate) fn read(terms: &mut Terms<'_>, generics: &Generics<'_>) -> bool
     ensures steps {
         Steps terms.old terms.new λ declarations.
-          Reads declarations (graph_of terms.new) (generics_of generics.now) terms.new.own
+          IsTrue result
+          → Reads declarations (graph_of terms.new) (generics_of generics.now) terms.new.own
     }
     ensures aside { terms.new.aside ≡ terms.old.aside }
     ensures output { terms.new.output ≡ terms.old.output }
@@ -54,8 +58,24 @@ pub(crate) fn read(terms: &mut Terms<'_>, generics: &Generics<'_>)
         terms.own.push(parameter);
     }
     'terms: for term in generics.terms.copy() {
+        if !length_fits(terms.arch(), &term) {
+            return false;
+        }
         let id = read_term(terms, term);
         terms.own.push(id);
+    }
+    true
+}
+
+/// Whether the target's `usize` holds the length of the array that the term is, if it is one.
+#[inline]
+#[total]
+fn length_fits(arch: Arch, term: &Term<'_>) -> bool
+    ensures { result ≡ length_fits_on (target_of arch) term.now }
+{
+    match term {
+        Term::FixedArray(_, length) => arch.fits_usize(*length),
+        _ => true,
     }
 }
 
@@ -71,7 +91,7 @@ pub(crate) fn close_own(terms: &mut Terms<'_>) -> bool
               (graph_of terms.old)
               terms.old.own
               (map valued environment)
-          → Mean closed (graph_of terms.new) terms.new.own (map valued environment)
+          → Mean (closed declarations.target) (graph_of terms.new) terms.new.own (map valued environment)
             × ((term : ℕ) → IsIn term terms.new.own → CanUse declarations terms.new term)
     }
     ensures pending { terms.new.pending ≡ terms.old.pending }
@@ -245,6 +265,7 @@ fn push_known(
 
 #[never_panics]
 fn read_term(terms: &mut Terms<'_>, term: Term<'_>) -> TermId
+    requires fits { length_fits_on (target_in terms.old) term ≡ true }
     ensures steps {
         Steps terms.old terms.new λ declarations.
           MeansOwn declarations terms.new result λ depth environment. valued (
@@ -262,7 +283,13 @@ fn read_term(terms: &mut Terms<'_>, term: Term<'_>) -> TermId
 {
     match term {
         Term::Type(ty) => own_type(terms, ty),
-        Term::Const(number) => constant(terms, number),
+        Term::Const(number) => {
+            if terms.arch().fits_usize(number) {
+                constant(terms, number)
+            } else {
+                NOTHING
+            }
+        }
         Term::Named(id, arguments) => {
             let item = terms.item(id);
             of_own(terms, Kind::Named, item, List::empty(), arguments)
@@ -350,7 +377,8 @@ pub(crate) fn push_all(
 
 #[never_panics]
 fn counted(terms: &mut Terms<'_>, kind: Kind, element: Ty, count: u64) -> TermId
-    requires { IsBare kind }
+    requires bare { IsBare kind }
+    requires fits { fits_usize (target_in terms.old) count ≡ true }
     ensures steps {
         Steps terms.old terms.new λ _.
           (first : ℕ) × (second : ℕ) × IsPickedType terms.new.own element first
@@ -370,6 +398,7 @@ fn counted(terms: &mut Terms<'_>, kind: Kind, element: Ty, count: u64) -> TermId
 
 #[never_panics]
 pub(crate) fn constant(terms: &mut Terms<'_>, number: u64) -> TermId
+    requires { fits_usize (target_in terms.old) number ≡ true }
     ensures steps {
         Steps terms.old terms.new λ _. value_of terms.new result ≡ some (a_const number)
     }

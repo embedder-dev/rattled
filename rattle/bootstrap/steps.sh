@@ -50,9 +50,59 @@ require_same_crates() {
     ../antt/Cargo.lock "$1" >&2 || { echo "error: $1 has crates that antt's lock file lacks" >&2; exit 1; }
 }
 
+# cache_key [--file FILE | --text TEXT | PATH].. hashes the committed PATHs (from the repository's top), the FILEs,
+# the TEXTs, RUSTFLAGS and antt's toolchain. It prints nothing without $BOOTSTRAP_CACHE, or when a PATH isn't
+# committed as it is, so that nothing is cached for it.
+cache_key() {
+  local top path paths=() files=() texts=()
+  [ -n "${BOOTSTRAP_CACHE:-}" ] || return 0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --file) files+=("$2"); shift 2 ;;
+      --text) texts+=("$2"); shift 2 ;;
+      *) paths+=("$1"); shift ;;
+    esac
+  done
+  top=$(git rev-parse --show-toplevel 2> /dev/null) || return 0
+  [ -z "$(git -C "$top" status --porcelain --untracked-files=all -- "${paths[@]}")" ] || return 0
+  {
+    for path in "${paths[@]}"; do echo "$path $(git -C "$top" rev-parse "HEAD:$path")"; done
+    for path in "${files[@]}"; do sha256sum < "$path"; done
+    printf 'text %s\n' "${texts[@]}"
+    echo "RUSTFLAGS $RUSTFLAGS"
+    env -C ../antt rustc -vV
+    env -C ../antt cargo -V
+  } | sha256sum | cut -c1-32
+}
+
+# cached KIND OUTPUT KEY COMMAND.. runs COMMAND, which writes OUTPUT, unless $BOOTSTRAP_CACHE has KIND's OUTPUT for KEY.
+# $BOOTSTRAP_CACHE is a program: `get KIND KEY FILE` writes FILE or fails, and `put KIND KEY FILE` stores it. With
+# BOOTSTRAP_CACHE_PUT=true, what COMMAND wrote is stored. An empty KEY caches nothing.
+cached() {
+  local kind=$1 output=$2 key=$3
+  shift 3
+  if [ -z "${BOOTSTRAP_CACHE:-}" ] || [ -z "$key" ]; then
+    "$@"
+    return
+  fi
+  if "$BOOTSTRAP_CACHE" get "$kind" "$key" "$output"; then
+    echo "  took the $kind from the cache, key $key"
+    return
+  fi
+  echo "  no $kind is cached for key $key, so this builds it"
+  "$@"
+  if [ "${BOOTSTRAP_CACHE_PUT:-}" = true ]; then
+    "$BOOTSTRAP_CACHE" put "$kind" "$key" "$output" || echo "warning: couldn't cache the $kind" >&2
+  fi
+}
+
 # build_antt OPTION... Cargo runs in antt's folder, which chooses the toolchain.
-# Its copy of antt's lock file changes only in the allocator.
 build_antt() {
+  cached antt build/cargo/release/antt "$(cache_key antt rattle/bootstrap --text "$*")" cargo_build_antt "$@"
+}
+
+# Its copy of antt's lock file changes only in the allocator.
+cargo_build_antt() {
   install -D -m 644 ../antt/Cargo.lock build/cargo/antt/Cargo.lock
   env -C ../antt cargo build --release --package antt --target $musl "$@" \
     --config "resolver.lockfile-path='$PWD/build/cargo/antt/Cargo.lock'" \
@@ -121,7 +171,7 @@ hash_logic() {
   write_call_table build/call-table/src
 
   sed -En '/name = "(compiler|stated)_logic"/,/^\)/ s|.*"//(.*)": "(.*)",|\1 \2|p' bazel/BUILD.bazel | grep . |
-    sed 's|^antt:std|antt/lib|; s|^antt:native|antt/lib/native|; s|^antt:reals|antt/lib/reals|; s|^antt:|antt/port/|' |
+    sed 's|^antt:std|antt/lib|; s|^antt:native|antt/lib/native|; s|^antt:reals|antt/lib/reals|; s|^antt:text|antt/lib/native-text|; s|^antt:|antt/port/|' |
     sed 's|^logic/linux/table|build/call-table|' |
     while read -r folder library; do
       files=$(find -L "$folder/src" -name '*.antt' -printf '%P\n' | sort)
@@ -221,8 +271,13 @@ lay_out_image() {
 # From stage 2 on they share one image. So that everyone's is the same, it gets none of the caller's
 # variables. Cargo still reads its configuration files.
 build_image() {
-  lay_out_image
   require_plain_files build/stage2/{antt.shims,rattle.imports}
+  cached image $image "$(cache_key antt rattle/bootstrap rattle/compiler/antt-facade \
+    --file build/stage2/antt.shims --file build/stage2/rattle.imports)" cargo_build_image
+}
+
+cargo_build_image() {
+  lay_out_image
   cp build/stage2/{antt.shims,rattle.imports} $workspace
   env -i -C ../antt PATH="$PATH" HOME="$HOME" ${CARGO_HOME:+"CARGO_HOME=$CARGO_HOME"} ${RUSTUP_HOME:+"RUSTUP_HOME=$RUSTUP_HOME"} \
     RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="$RUSTC_WRAPPER" \

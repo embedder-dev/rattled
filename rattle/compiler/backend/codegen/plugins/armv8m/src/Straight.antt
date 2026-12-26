@@ -1,0 +1,1056 @@
+-- Expansions that run straight through, an instruction after another, and what their writes do to
+-- the view.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use all_below, all_below_of_forall, eqb, ltb, of_all_below
+from RattleArmv8m.Expand use adjusts, alu_inst, constant_into, kind, expand, is_sp, reg, when
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Plugin use Keeps, kept, keeps_trans, thumb
+from RattleCoreMachine.Isa use Leads, Runs, arrives
+from RattleCoreMachine.Machine use At, Holds, append, bytes_of, count_bytes
+from RattleCoreMachine.Ops use Condition, PairOp, add_pair, sub_pair, AluOp, Op, Register, DivideOp, ShiftOp, Width, ctz, sar, sdiv, shl, shr, srem, udiv, urem, add, bits16, bits32, bits8, and, mul, or, same_register, r0, r1, r2, r3, r4, r5, fp, sp, sub, word32, xor
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable, lies_at
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute, only
+from RattleThumbMachine.Run use after_effect, by-inst, fetch-inst, runs-inst, usable, usable-parts
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_flags, with_pc
+from RattleThumbMachine.Step use chip_of, code_bytes, code_chip, permits, is_calm
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective, some-ne-none
+from Prim.Native.Nat use bit_and, bit_or, bit_xor
+from native.Bits use
+    bit_or-zero, bit_or_step, test_bit, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit-zero, bit_and-div-two-pow, bit_and-two-pow-sub-one, bit_or-div-two-pow, bit_xor-div-two-pow
+from native.Nat use add-mul, div-add-mod', mul-sub, pow-suc, sub_self
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers
+
+pub general-reg : (r : Register) → is_sp r ≡ false → E.general (reg r) ≡ true
+unfolding is_sp reg E.general reg_number
+general-reg r h = grind (h)
+
+pub general-ip : E.general T.r12 ≡ true
+unfolding E.general reg_number
+general-ip = refl
+
+pub same-reg : (r d : Register) → eqb (reg_number (reg r)) (reg_number (reg d)) ≡ same_register r d
+unfolding reg reg_number
+same-reg r d = grind
+
+pub general_or_sp-reg : (r : Register) → E.general_or_sp (reg r) ≡ true
+unfolding reg E.general_or_sp reg_number
+general_or_sp-reg r = grind
+
+-- A write to a register of the view, other than sp, as the view sees it.
+pub view-assign :
+    (regs : Registers) (d r : Register) (x : ℕ) → is_sp d ≡ false → x < 4294967296
+    → value (assign regs (reg d) x) (reg r) ≡ cond (same_register r d) x (value regs (reg r))
+unfolding value assign reg reg_number is_sp
+view-assign regs d r x h small = grind (h, small)
+
+-- A write to ip, as the view sees it.
+pub view-ip : (regs : Registers) (r : Register) (x : ℕ) → value (assign regs T.r12 x) (reg r) ≡ value regs (reg r)
+unfolding value assign reg reg_number
+view-ip regs r x = grind
+
+pub keeps-assign : (regs : Registers) (d : Register) (x : ℕ) → Keeps regs (assign regs (reg d) x)
+unfolding kept assign reg reg_number
+keeps-assign regs d x k h = grind (h)
+
+pub keeps-ip : (regs : Registers) (x : ℕ) → Keeps regs (assign regs T.r12 x)
+unfolding kept assign reg_number
+keeps-ip regs x k h = grind (h)
+
+-- ## The bytes of an expansion
+
+pub holds-append :
+    (bytes : ℕ → Option ℕ) (at : ℕ) (xs ys : List ℕ) → Holds bytes at (append xs ys)
+    → Holds bytes at xs × Holds bytes (at + count_bytes xs) ys
+unfolding Holds append count_bytes
+holds-append bytes at [] ys h = (tt, subst (λ x. Holds bytes x ys) omega h)
+holds-append bytes at (x ∷ xs) ys h =
+    let rest = holds-append bytes (suc at) xs ys h.1 in
+    ((h.0, rest.0), subst (λ y. Holds bytes y ys) omega rest.1)
+
+pub holds-lies : (image : Image) (at : ℕ) (xs : List ℕ) → Holds image.bytes at xs → lies_at (code_bytes image) at xs
+unfolding Holds lies_at code_bytes
+holds-lies image at [] h = tt
+holds-lies image at (x ∷ xs) h = (rw (h.0) refl, holds-lies image (suc at) xs h.1)
+
+pub count-append : (xs ys : List ℕ) → count_bytes (append xs ys) ≡ count_bytes xs + count_bytes ys
+unfolding count_bytes append
+count-append [] ys = omega
+count-append (x ∷ xs) ys = let h = count-append xs ys in omega only (h)
+
+-- The code range over the first part of an expansion, and over the rest.
+pub code-head :
+    (image : Image) (at : ℕ) (xs ys : List ℕ)
+    → all_below (count_bytes (append xs ys)) (λ k. in_range image.code (at + k)) ≡ true
+    → all_below (count_bytes xs) (λ k. in_range image.code (at + k)) ≡ true
+code-head image at xs ys all =
+    let c = count-append xs ys in
+    all_below_of_forall (count_bytes xs) (λ k. in_range image.code (at + k)) λ j l.
+      of_all_below (count_bytes (append xs ys)) (λ k. in_range image.code (at + k)) all j (omega only (l, c))
+
+pub code-rest :
+    (image : Image) (at : ℕ) (xs ys : List ℕ)
+    → all_below (count_bytes (append xs ys)) (λ k. in_range image.code (at + k)) ≡ true
+    → all_below (count_bytes ys) (λ k. in_range image.code (at + count_bytes xs + k)) ≡ true
+code-rest image at xs ys all =
+    let c = count-append xs ys in
+    all_below_of_forall (count_bytes ys) (λ k. in_range image.code (at + count_bytes xs + k)) λ j l.
+      subst (λ a. in_range image.code a ≡ true) {x = at + (count_bytes xs + j)} omega
+        (of_all_below (count_bytes (append xs ys)) (λ k. in_range image.code (at + k)) all (count_bytes xs + j)
+           (omega only (l, c)))
+
+pub size-bytes : (i : Inst) → count_bytes (encode i) ≡ (entry_of i).size
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of
+    RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.plain_entry
+    RattleThumb.Encode.register_entry RattleThumb.Encode.multiply_entry RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.push_pop_entry RattleThumb.Encode.bx_entry
+    RattleThumb.Encode.cps_entry
+size-bytes i = grind
+
+-- ## Expansions
+
+-- What `At` says, for the expansion that `expand` gives.
+pub expansion :
+    (image : Image) (at : ℕ) (op : Op) (next : ℕ) (insts : List Inst)
+    → At thumb image at op next → expand at op ≡ some insts
+    → Holds image.bytes at (bytes_of thumb insts)
+      × (next ≡ at + count_bytes (bytes_of thumb insts))
+      × (all_below (count_bytes (bytes_of thumb insts)) (λ i. in_range image.code (at + i)) ≡ true)
+expansion image at op next insts placed expanded =
+    let same : placed.0 ≡ insts = some-injective _ _ (sym placed.1 ∙ expanded) in
+    subst (λ is. Holds image.bytes at (bytes_of thumb is)
+                   × (next ≡ at + count_bytes (bytes_of thumb is))
+                   × (all_below (count_bytes (bytes_of thumb is)) (λ i. in_range image.code (at + i)) ≡ true))
+      same (placed.2, placed.3, placed.4)
+
+-- ## Straight runs
+
+-- Each instruction runs within the rights, and the next starts where it ends.
+unfoldable pub Straight :
+    (may : Inst → Bool) → Rights → List Inst → (now after : Cpu Registers) → Type 0
+Straight may rights [] now after = now ≡ after
+Straight may rights (i ∷ is) now after =
+    (e : Effect) × (execute i (entry_of i).size now.registers now.bytes ≡ some e)
+      × (usable may i ≡ true) × (permits rights e ≡ true)
+      × (e.registers.pc ≡ now.registers.pc + count_bytes (encode i))
+      × Straight may rights is (after_effect e) after
+
+pub straight-leads :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0} (insts : List Inst) (now after : Cpu Registers)
+    → Holds image.bytes now.registers.pc (bytes_of thumb insts)
+    → all_below (count_bytes (bytes_of thumb insts)) (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → Straight may rights insts now after → Leads (chip_of may) image rights Goal after → Leads (chip_of may) image rights Goal now
+unfolding Straight bytes_of
+straight-leads {may} image rights {Goal} [] now after h c s g = subst (Leads (chip_of may) image rights Goal) (sym s) g
+straight-leads {may} image rights {Goal} (i ∷ is) now after h c s g =
+    let at = now.registers.pc in
+    let parts = holds-append image.bytes at (encode i) (bytes_of thumb is) h in
+    let fetched =
+        fetch-inst image at i (usable-parts may i s.2).1 (holds-lies image at (encode i) parts.0)
+          (subst (λ n. all_below n (λ k. in_range image.code (at + k)) ≡ true) (size-bytes i)
+             (code-head image at (encode i) (bytes_of thumb is) c)) in
+    let pc = s.4 in
+    by-inst image rights now i (entry_of i).size s.0 (usable-parts may i s.2).0 fetched s.1 s.3
+      (straight-leads image rights is (after_effect s.0) after
+         (subst (λ a. Holds image.bytes a (bytes_of thumb is)) (sym pc) parts.1)
+         (subst (λ a. all_below (count_bytes (bytes_of thumb is)) (λ k. in_range image.code (a + k)) ≡ true) (sym pc)
+            (code-rest image at (encode i) (bytes_of thumb is) c))
+         s.5 g)
+
+pub straight-runs :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0} (i : Inst) (is : List Inst) (now after : Cpu Registers)
+    → Holds image.bytes now.registers.pc (bytes_of thumb (i ∷ is))
+    → all_below (count_bytes (bytes_of thumb (i ∷ is))) (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → Straight may rights (i ∷ is) now after → Leads (chip_of may) image rights Goal after → Runs (chip_of may) image rights Goal now
+unfolding Straight bytes_of
+straight-runs {may} image rights {Goal} i is now after h c s g =
+    let at = now.registers.pc in
+    let parts = holds-append image.bytes at (encode i) (bytes_of thumb is) h in
+    let fetched =
+        fetch-inst image at i (usable-parts may i s.2).1 (holds-lies image at (encode i) parts.0)
+          (subst (λ n. all_below n (λ k. in_range image.code (at + k)) ≡ true) (size-bytes i)
+             (code-head image at (encode i) (bytes_of thumb is) c)) in
+    let pc = s.4 in
+    runs-inst image rights now i (entry_of i).size s.0 (usable-parts may i s.2).0 fetched s.1 s.3
+      (straight-leads image rights is (after_effect s.0) after
+         (subst (λ a. Holds image.bytes a (bytes_of thumb is)) (sym pc) parts.1)
+         (subst (λ a. all_below (count_bytes (bytes_of thumb is)) (λ k. in_range image.code (a + k)) ≡ true) (sym pc)
+            (code-rest image at (encode i) (bytes_of thumb is) c))
+         s.5 g)
+
+-- A write to a register of the view, sp too when the word is aligned, as the view sees it.
+pub view-assign-aligned :
+    (regs : Registers) (d r : Register) (x : ℕ) → x < 4294967296 → (is_sp d ≡ true → x % 4 ≡ 0)
+    → value (assign regs (reg d) x) (reg r) ≡ cond (same_register r d) x (value regs (reg r))
+unfolding value assign reg reg_number is_sp
+view-assign-aligned regs d r x small aligned = grind (small, aligned)
+
+pub value-small : (regs : Registers) (x : T.Reg) → value regs x < 4294967296
+unfolding value
+value-small regs x = grind
+
+pub when-shape :
+    (ok : Bool) (xs insts : List Inst) → when ok xs ≡ some insts → (ok ≡ true) × (insts ≡ xs)
+unfolding when
+when-shape true xs insts e = (refl, some-injective _ _ (sym e))
+when-shape false xs insts e = absurd (some-ne-none _ (sym e))
+
+pub not-sp : (r : Register) → not (is_sp r) ≡ true → is_sp r ≡ false
+not-sp r h = grind (h)
+
+-- ## Instructions, once their registers are allowed
+
+pub exec-movw :
+    (regs : Registers) (bytes : ℕ → ℕ) (t : T.Reg) (k : ℕ) → E.general t ≡ true
+    → execute (T.movw t k) 4 regs bytes ≡ only (assign (with_pc regs (regs.pc + 4)) t k) bytes
+unfolding execute
+exec-movw regs bytes t k g = rw (g) refl
+
+pub exec-movt :
+    (regs : Registers) (bytes : ℕ → ℕ) (t : T.Reg) (k : ℕ) → E.general t ≡ true
+    → execute (T.movt t k) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) t (k * 65536 + value regs t % 65536)) bytes
+unfolding execute
+exec-movt regs bytes t k g = rw (g) refl
+
+pub encodable-low : (n : ℕ) → ltb (n % 65536) 65536 ≡ true
+encodable-low n = grind
+
+pub encodable-high : (n : ℕ) → ltb (n % 4294967296 / 65536) 65536 ≡ true
+encodable-high n = grind
+
+-- `constant_into`, one instruction or two.
+pub constant-shape :
+    (t : T.Reg) (n : ℕ)
+    → ((ltb (n % 4294967296) 65536 ≡ true) × (constant_into t n ≡ T.movw t (n % 65536) ∷ []))
+      ⊎ ((ltb (n % 4294967296) 65536 ≡ false)
+         × (constant_into t n ≡ T.movw t (n % 65536) ∷ T.movt t (n % 4294967296 / 65536) ∷ []))
+unfolding constant_into
+constant-shape t n = go (ltb (n % 4294967296) 65536) refl
+  where
+    go : (c : Bool) → ltb (n % 4294967296) 65536 ≡ c
+        → ((ltb (n % 4294967296) 65536 ≡ true)
+             × (cond c (T.movw t (n % 65536) ∷ []) (T.movw t (n % 65536) ∷ T.movt t (n % 4294967296 / 65536) ∷ [])
+                ≡ T.movw t (n % 65536) ∷ []))
+          ⊎ ((ltb (n % 4294967296) 65536 ≡ false)
+             × (cond c (T.movw t (n % 65536) ∷ []) (T.movw t (n % 65536) ∷ T.movt t (n % 4294967296 / 65536) ∷ [])
+                ≡ T.movw t (n % 65536) ∷ T.movt t (n % 4294967296 / 65536) ∷ []))
+    go true h = inl (h, refl)
+    go false h = inr (h, refl)
+
+pub exec-alu :
+    (regs : Registers) (bytes : ℕ → ℕ) (op : AluOp) (d s : Register) → is_sp d ≡ false → is_sp s ≡ false
+    → execute (alu_inst op (reg d) (reg d) (reg s)) (entry_of (alu_inst op (reg d) (reg d) (reg s))).size regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (W.alu word32 op (value regs (reg d)) (value regs (reg s)))) bytes
+unfolding
+    execute entry_of RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.multiply_entry alu_inst E.data_processing E.add_with_carry E.wrap E.inverted E.bit value W.alu W.wrap W.modulus
+exec-alu regs bytes add d s hd hs = rw (general-reg d hd, general-reg s hs) (grind)
+exec-alu regs bytes sub d s hd hs = rw (general-reg d hd, general-reg s hs) (grind)
+exec-alu regs bytes and d s hd hs = rw (general-reg d hd, general-reg s hs) (grind)
+exec-alu regs bytes or d s hd hs = rw (general-reg d hd, general-reg s hs) (grind)
+exec-alu regs bytes xor d s hd hs = rw (general-reg d hd, general-reg s hs) (grind)
+exec-alu regs bytes mul d s hd hs = rw (general-reg d hd, general-reg s hs) (grind)
+
+pub word-below : (z : ℕ) → z / 4294967296 ≡ 0 → z < 4294967296
+word-below z h = omega only (h)
+
+pub mod-div : (x : ℕ) → x % 4294967296 / 4294967296 ≡ 0
+mod-div x = omega
+
+pub alu-small : (op : AluOp) (x y : ℕ) → W.alu word32 op x y < 4294967296
+unfolding W.alu W.wrap W.modulus
+alu-small add x y = grind
+alu-small sub x y = grind
+alu-small and x y = word-below (bit_and (x % 4294967296) (y % 4294967296)) (bit_and-div-two-pow 32 (x % 4294967296) (y % 4294967296) ∙ rw (mod-div x, mod-div y) refl)
+alu-small or x y = word-below (bit_or (x % 4294967296) (y % 4294967296)) (bit_or-div-two-pow 32 (x % 4294967296) (y % 4294967296) ∙ rw (mod-div x, mod-div y) refl)
+alu-small xor x y = word-below (bit_xor (x % 4294967296) (y % 4294967296)) (bit_xor-div-two-pow 32 (x % 4294967296) (y % 4294967296) ∙ rw (mod-div x, mod-div y) refl)
+alu-small mul x y = grind
+
+pub alu-encodable : (op : AluOp) (d s : Register) → usable is_calm (alu_inst op (reg d) (reg d) (reg s)) ≡ true
+unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm alu_inst reg reg_number RattleThumb.Encode.dp_code
+alu-encodable op d s = grind
+
+pub alu-size : (op : AluOp) (d s : Register) → count_bytes (encode (alu_inst op (reg d) (reg d) (reg s))) ≡ 4
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of alu_inst RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.multiply_entry
+alu-size add d s = refl
+alu-size sub d s = refl
+alu-size and d s = refl
+alu-size or d s = refl
+alu-size xor d s = refl
+alu-size mul d s = refl
+
+pub neither-sp : (a b : Register) → not (is_sp a || is_sp b) ≡ true → (is_sp a ≡ false) × (is_sp b ≡ false)
+neither-sp a b h = grind (h)
+
+pub not-aligned : (d : Register) (x : ℕ) → is_sp d ≡ false → is_sp d ≡ true → x % 4 ≡ 0
+not-aligned d x h t = absurd (false≢true (sym h ∙ t))
+
+pub exec-extend :
+    (regs : Registers) (bytes : ℕ → ℕ) (signed : Bool) (w : T.Width) (v : Width) (d : Register)
+    → is_sp d ≡ false
+    → execute (T.extend signed w (reg d) (reg d)) 4 regs bytes
+      ≡ cond (eqb (RattleThumb.Encode.width_code w) 0)
+          (only (assign (with_pc regs (regs.pc + 4)) (reg d) (W.extend word32 signed bits8 (value regs (reg d)))) bytes)
+          (cond (eqb (RattleThumb.Encode.width_code w) 1)
+             (only (assign (with_pc regs (regs.pc + 4)) (reg d) (W.extend word32 signed bits16 (value regs (reg d)))) bytes)
+             none)
+unfolding execute RattleThumb.Encode.width_code
+exec-extend regs bytes signed T.byte v d h = rw (general-reg d h) refl
+exec-extend regs bytes signed T.half v d h = rw (general-reg d h) refl
+exec-extend regs bytes signed T.word v d h = refl
+
+pub extend-small : (signed : Bool) (v : Width) (x : ℕ) → x < 4294967296 → W.extend word32 signed v x < 4294967296
+unfolding W.extend W.wrap W.modulus W.width_bits
+extend-small signed v x small = grind (small)
+
+pub extend-word : (signed : Bool) (x : ℕ) → x < 4294967296 → W.extend word32 signed bits32 x ≡ x
+unfolding W.extend W.wrap W.modulus W.width_bits
+extend-word signed x small = grind (small)
+
+pub extend-same :
+    (regs : Registers) (signed : Bool) (d r : Register)
+    → value regs (reg r) ≡ cond (same_register r d) (W.extend word32 signed bits32 (value regs (reg d))) (value regs (reg r))
+unfolding value reg reg_number W.extend W.wrap W.modulus W.width_bits
+extend-same regs signed d r = grind
+
+pub view-ip-then :
+    (regs : Registers) (d r : Register) (y x : ℕ) → x < 4294967296 → is_sp d ≡ false
+    → value (assign (with_pc (assign (with_pc regs (regs.pc + 4)) T.r12 y) (regs.pc + 4 + 4)) (reg d) x) (reg r)
+      ≡ cond (same_register r d) x (value regs (reg r))
+unfolding value assign with_pc reg reg_number is_sp
+view-ip-then regs d r y x small h = grind (small, h)
+
+pub cond-shape :
+    {A : Type 0} (c : Bool) (x y : A) → ((c ≡ true) × (cond c x y ≡ x)) ⊎ ((c ≡ false) × (cond c x y ≡ y))
+cond-shape true x y = inl (refl, refl)
+cond-shape false x y = inr (refl, refl)
+
+pub exec-shift-imm :
+    (regs : Registers) (bytes : ℕ → ℕ) (op : ShiftOp) (d : Register) (n : ℕ) → is_sp d ≡ false
+    → eqb (n % 32) 0 ≡ false
+    → execute (T.shift_imm (kind op) (reg d) (reg d) (n % 32)) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (W.shift word32 op (value regs (reg d)) n)) bytes
+unfolding execute kind E.shift_by E.wrap W.shift W.wrap W.modulus value
+exec-shift-imm regs bytes shl d n h z = rw (general-reg d h) (grind (z))
+exec-shift-imm regs bytes shr d n h z = rw (general-reg d h) (grind (z))
+exec-shift-imm regs bytes sar d n h z = rw (general-reg d h) (grind (z))
+
+pub shift-small : (op : ShiftOp) (x k : ℕ) → W.shift word32 op x k < 4294967296
+unfolding W.shift W.wrap W.modulus
+shift-small op x k = grind
+
+pub shift-zero :
+    (regs : Registers) (op : ShiftOp) (d r : Register) (n : ℕ) → eqb (n % 32) 0 ≡ true
+    → value regs (reg r) ≡ cond (same_register r d) (W.shift word32 op (value regs (reg d)) n) (value regs (reg r))
+unfolding value reg reg_number W.shift W.wrap W.modulus
+shift-zero regs op d r n z = grind (z)
+
+pub shift-imm-encodable :
+    (op : ShiftOp) (d : Register) (n : ℕ) → eqb (n % 32) 0 ≡ false
+    → usable is_calm (T.shift_imm (kind op) (reg d) (reg d) (n % 32)) ≡ true
+unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+shift-imm-encodable op d n z = grind (z)
+
+pub exec-and-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (s : Register) → is_sp s ≡ false
+    → execute (T.dp_imm T.and_op false T.r12 (reg s) 31) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) T.r12 (bit_and (E.wrap (value regs (reg s))) 31)) bytes
+unfolding execute E.expand_imm E.data_processing only E.general reg_number E.wrap
+exec-and-ip regs bytes s h = rw (general-reg s h) refl
+
+pub exec-shift-reg :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : T.ShiftKind) (d : Register) → is_sp d ≡ false
+    → execute (T.shift_reg k (reg d) (reg d) T.r12) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (E.shift_far k (value regs (reg d)) (value regs T.r12 % 256))) bytes
+unfolding execute only E.general reg_number
+exec-shift-reg regs bytes k d h = rw (general-reg d h) refl
+
+pub shift-agrees :
+    (regs : Registers) (op : ShiftOp) (d s : Register) → is_sp d ≡ false
+    → E.shift_far (kind op)
+        (value (assign (with_pc regs (regs.pc + 4)) T.r12 (bit_and (E.wrap (value regs (reg s))) 31)) (reg d))
+        (value (assign (with_pc regs (regs.pc + 4)) T.r12 (bit_and (E.wrap (value regs (reg s))) 31)) T.r12 % 256)
+      ≡ W.shift word32 op (value regs (reg d)) (value regs (reg s))
+unfolding value assign with_pc reg reg_number is_sp kind E.shift_far E.shift_by E.wrap E.negative W.shift W.wrap W.modulus
+shift-agrees regs op d s h = grind (h, bit_and-two-pow-sub-one 5 (E.wrap (value regs (reg s))))
+
+pub leading-le : (k n : ℕ) → W.leading_zeros k n ≤ k
+unfolding W.leading_zeros
+leading-le zero n = omega
+leading-le (suc k) n = let h = leading-le k n in grind (h)
+
+pub exec-clz :
+    (regs : Registers) (bytes : ℕ → ℕ) (d m : T.Reg) → E.general d ≡ true → E.general m ≡ true
+    → execute (T.clz d m) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) d (W.leading_zeros 32 (value regs m))) bytes
+unfolding execute
+exec-clz regs bytes d m gd gm = rw (gd, gm) refl
+
+pub exec-rbit :
+    (regs : Registers) (bytes : ℕ → ℕ) (d m : T.Reg) → E.general d ≡ true → E.general m ≡ true
+    → execute (T.rbit d m) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) d (E.reversed 32 (value regs m) 0)) bytes
+unfolding execute
+exec-rbit regs bytes d m gd gm = rw (gd, gm) refl
+
+pub not-true : {b : Bool} → not b ≡ true → b ≡ false
+not-true {b} h = grind (h)
+
+pub exec-divide :
+    (regs : Registers) (bytes : ℕ → ℕ) (signed : Bool) (d n m : T.Reg) → E.general d ≡ true → E.general n ≡ true
+    → E.general m ≡ true → not (eqb (value regs m) 0) ≡ true
+    → execute (cond signed (T.sdiv d n m) (T.udiv d n m)) (entry_of (cond signed (T.sdiv d n m) (T.udiv d n m))).size regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) d
+           (cond signed (W.divide word32 sdiv (value regs n) (value regs m)) (value regs n / value regs m))) bytes
+unfolding execute entry_of RattleThumb.Encode.multiply_entry
+exec-divide regs bytes true d n m gd gn gm nz = rw (gd, gn, gm, not-true nz) refl
+exec-divide regs bytes false d n m gd gn gm nz = rw (gd, gn, gm, not-true nz) refl
+
+pub exec-mls :
+    (regs : Registers) (bytes : ℕ → ℕ) (d n m a : T.Reg) → E.general d ≡ true → E.general n ≡ true
+    → E.general m ≡ true → E.general a ≡ true
+    → execute (T.mls d n m a) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) d
+           (E.wrap (value regs a + E.inverted (E.wrap (value regs n * value regs m)) + 1))) bytes
+unfolding execute
+exec-mls regs bytes d n m a gd gn gm ga = rw (gd, gn, gm, ga) refl
+
+pub div-le-self : (n m : ℕ) → n / m ≤ n
+div-le-self n m = grind
+
+pub urem-agrees :
+    (x y : ℕ) → x < 4294967296 → y < 4294967296
+    → E.wrap (x + E.inverted (E.wrap ((x / y) % 4294967296 * y)) + 1) ≡ W.divide word32 urem x y
+unfolding E.wrap E.inverted W.divide W.wrap W.modulus
+urem-agrees x y sx sy = grind (sx, sy)
+
+pub srem-agrees :
+    (x y : ℕ) → x < 4294967296 → y < 4294967296
+    → E.wrap (x + E.inverted (E.wrap (W.divide word32 sdiv x y % 4294967296 * y)) + 1) ≡ W.divide word32 srem x y
+unfolding E.wrap E.inverted W.divide W.wrap W.modulus W.is_negative W.half W.magnitude W.negate W.eqb_bool
+srem-agrees x y sx sy =
+    let mx = W.magnitude word32 x in
+    let my = W.magnitude word32 y in
+    let a = mx / my in
+    grind (sx, sy, div-add-mod' mx my, add-mul (4294967296 - a) a my, add-mul (4294967296 - a) a (4294967296 - my),
+           mul-sub a 4294967296 my, div-le-self mx my)
+
+pub exec-alu-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (op : AluOp) (d : Register) → (not (is_sp d) || adjusts op) ≡ true
+    → execute (alu_inst op (reg d) (reg d) T.r12) (entry_of (alu_inst op (reg d) (reg d) T.r12)).size regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (W.alu word32 op (value regs (reg d)) (value regs T.r12))) bytes
+unfolding
+    execute entry_of RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.multiply_entry alu_inst E.data_processing
+    E.add_with_carry E.wrap E.inverted E.bit value W.alu W.wrap W.modulus E.general reg_number adjusts reg
+    E.is_add_or_sub E.is_sp E.general_or_sp
+exec-alu-ip regs bytes add r0 h = grind
+exec-alu-ip regs bytes add r1 h = grind
+exec-alu-ip regs bytes add r2 h = grind
+exec-alu-ip regs bytes add r3 h = grind
+exec-alu-ip regs bytes add r4 h = grind
+exec-alu-ip regs bytes add r5 h = grind
+exec-alu-ip regs bytes add fp h = grind
+exec-alu-ip regs bytes add sp h = grind
+exec-alu-ip regs bytes sub r0 h = grind
+exec-alu-ip regs bytes sub r1 h = grind
+exec-alu-ip regs bytes sub r2 h = grind
+exec-alu-ip regs bytes sub r3 h = grind
+exec-alu-ip regs bytes sub r4 h = grind
+exec-alu-ip regs bytes sub r5 h = grind
+exec-alu-ip regs bytes sub fp h = grind
+exec-alu-ip regs bytes sub sp h = grind
+exec-alu-ip regs bytes and d h = rw (general-reg d (grind (h))) (grind)
+exec-alu-ip regs bytes or d h = rw (general-reg d (grind (h))) (grind)
+exec-alu-ip regs bytes xor d h = rw (general-reg d (grind (h))) (grind)
+exec-alu-ip regs bytes mul d h = rw (general-reg d (grind (h))) (grind)
+
+pub alu-ip-encodable : (op : AluOp) (d : Register) → usable is_calm (alu_inst op (reg d) (reg d) T.r12) ≡ true
+unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm alu_inst reg reg_number RattleThumb.Encode.dp_code
+alu-ip-encodable op d = grind
+
+pub alu-ip-size : (op : AluOp) (d : Register) → count_bytes (encode (alu_inst op (reg d) (reg d) T.r12)) ≡ 4
+unfolding count_bytes encode RattleThumb.Encode.bytes_of entry_of alu_inst RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.multiply_entry
+alu-ip-size add d = refl
+alu-ip-size sub d = refl
+alu-ip-size and d = refl
+alu-ip-size or d = refl
+alu-ip-size xor d = refl
+alu-ip-size mul d = refl
+
+-- The immediate, once `constant_into` has put it in ip.
+pub alu-wrapped : (op : AluOp) (x n : ℕ) → W.alu word32 op x (n % 4294967296) ≡ W.alu word32 op x n
+unfolding W.alu W.wrap W.modulus
+alu-wrapped add x n = grind
+alu-wrapped sub x n = grind
+alu-wrapped and x n = grind
+alu-wrapped or x n = grind
+alu-wrapped xor x n = grind
+alu-wrapped mul x n = grind
+
+-- ## `rbit`, then `clz`, counts trailing zeros
+
+pub rev-acc : (k n acc : ℕ) → E.reversed k n acc ≡ acc * 2 ^ k + E.reversed k n 0
+unfolding E.reversed
+rev-acc zero n acc = grind
+rev-acc (suc k) n acc =
+    let h1 = rev-acc k (n / 2) (acc * 2 + n % 2) in
+    let h2 = rev-acc k (n / 2) (0 * 2 + n % 2) in
+    grind (h1, h2, pow-suc 2 k, add-mul (acc * 2) (n % 2) (2 ^ k))
+
+pub rev-small : (k n : ℕ) → E.reversed k n 0 < 2 ^ k
+unfolding E.reversed
+rev-small zero n = grind
+rev-small (suc k) n =
+    let h = rev-acc k (n / 2) (0 * 2 + n % 2) in
+    let s = rev-small k (n / 2) in
+    grind (h, s, pow-suc 2 k)
+
+pub lz-above : (j k a b : ℕ) → j ≤ k → W.leading_zeros j (a * 2 ^ k + b) ≡ W.leading_zeros j b
+unfolding W.leading_zeros
+lz-above zero k a b h = refl
+lz-above (suc j) k a b h =
+    rw (test_bit-mul-two-pow-add_of_lt k a b j (omega only (h)), lz-above j k a b (omega only (h))) refl
+
+pub top-bit : (k n : ℕ) → test_bit (E.reversed (suc k) n 0) k ≡ test_bit n 0
+unfolding E.reversed
+top-bit k n =
+    rw (rev-acc k (n / 2) (0 * 2 + n % 2),
+        test_bit-mul-two-pow-add_of_le k (0 * 2 + n % 2) (E.reversed k (n / 2) 0) k (rev-small k (n / 2)) (omega))
+      (grind (test_bit-zero n, test_bit-zero (0 * 2 + n % 2), sub_self k))
+
+pub ctz-rev : (k n : ℕ) → W.leading_zeros k (E.reversed k n 0) ≡ W.trailing_zeros k n
+unfolding W.leading_zeros W.trailing_zeros E.reversed test_bit
+ctz-rev zero n = refl
+ctz-rev (suc k) n =
+    rw (top-bit k n) (ap (λ z. cond (test_bit n 0) 0 (suc z))
+      (ap (W.leading_zeros k) (rev-acc k (n / 2) (0 * 2 + n % 2))
+       ∙ lz-above k k (0 * 2 + n % 2) (E.reversed k (n / 2) 0) (omega)
+       ∙ ctz-rev k (n / 2)))
+
+pub ctz-agrees :
+    (regs : Registers) (d : Register) → is_sp d ≡ false
+    → W.leading_zeros 32
+        (value (assign (with_pc regs (regs.pc + 4)) T.r12 (E.reversed 32 (value regs (reg d)) 0)) T.r12)
+      ≡ W.count word32 ctz (value regs (reg d))
+unfolding value assign with_pc reg_number W.count
+ctz-agrees regs d h =
+    let small = rev-small 32 (value regs (reg d)) in
+    ap (W.leading_zeros 32) (omega only (small)) ∙ ctz-rev 32 (value regs (reg d))
+
+pub divide-nonzero :
+    (op : DivideOp) (x y : ℕ) → y < 4294967296 → W.divides word32 op x y ≡ true → not (eqb y 0) ≡ true
+unfolding W.divides W.signed_divides W.wrap W.modulus
+divide-nonzero udiv x y s h = grind (s, h)
+divide-nonzero urem x y s h = grind (s, h)
+divide-nonzero sdiv x y s h = grind (s, h)
+divide-nonzero srem x y s h = grind (s, h)
+
+pub udiv-agrees : (x y : ℕ) → x < 4294967296 → y < 4294967296 → x / y ≡ W.divide word32 udiv x y
+unfolding W.divide W.wrap W.modulus
+udiv-agrees x y sx sy = grind (sx, sy)
+
+pub divide-small : (op : DivideOp) (x y : ℕ) → x < 4294967296 → y < 4294967296 → W.divide word32 op x y < 4294967296
+unfolding W.divide W.wrap W.modulus W.negate W.magnitude W.is_negative W.half W.eqb_bool
+divide-small udiv x y sx sy = grind (sx, sy, div-le-self x y)
+divide-small urem x y sx sy = grind (sx, sy)
+divide-small sdiv x y sx sy = grind (sx, sy)
+divide-small srem x y sx sy = grind (sx, sy)
+
+-- The remainder, from the quotient in ip.
+pub rem-agrees :
+    (regs : Registers) (signed : Bool) (d s : Register) → is_sp d ≡ false → is_sp s ≡ false
+    → let q = cond signed (W.divide word32 sdiv (value regs (reg d)) (value regs (reg s)))
+                (value regs (reg d) / value regs (reg s)) in
+      let mid = assign (with_pc regs (regs.pc + 4)) T.r12 q in
+      E.wrap (value mid (reg d) + E.inverted (E.wrap (value mid T.r12 * value mid (reg s))) + 1)
+        ≡ W.divide word32 (cond signed srem urem) (value regs (reg d)) (value regs (reg s))
+unfolding value assign with_pc reg reg_number is_sp
+rem-agrees regs true d s hd hs =
+    grind (hd, hs, srem-agrees (value regs (reg d)) (value regs (reg s)) (value-small regs (reg d)) (value-small regs (reg s)))
+rem-agrees regs false d s hd hs =
+    grind (hd, hs, urem-agrees (value regs (reg d)) (value regs (reg s)) (value-small regs (reg d)) (value-small regs (reg s)))
+
+-- ## A prefix, and on from there
+
+pub append-assoc : (xs ys zs : List ℕ) → append (append xs ys) zs ≡ append xs (append ys zs)
+unfolding append
+append-assoc [] ys zs = refl
+append-assoc (x ∷ xs) ys zs = ap (λ l. x ∷ l) (append-assoc xs ys zs)
+
+pub bytes-append : (xs ys : List Inst) → bytes_of thumb (X.append xs ys) ≡ append (bytes_of thumb xs) (bytes_of thumb ys)
+unfolding bytes_of X.append append
+bytes-append [] ys = refl
+bytes-append (x ∷ xs) ys =
+    ap (append (encode x)) (bytes-append xs ys) ∙ sym (append-assoc (encode x) (bytes_of thumb xs) (bytes_of thumb ys))
+
+pub prefix-runs :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0} (i : Inst) (is rest : List Inst)
+    (now mid : Cpu Registers)
+    → Holds image.bytes now.registers.pc (bytes_of thumb (X.append (i ∷ is) rest))
+    → all_below (count_bytes (bytes_of thumb (X.append (i ∷ is) rest))) (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → Straight may rights (i ∷ is) now mid
+    → mid.registers.pc ≡ now.registers.pc + count_bytes (bytes_of thumb (i ∷ is))
+    → (Holds image.bytes mid.registers.pc (bytes_of thumb rest)
+       → all_below (count_bytes (bytes_of thumb rest)) (λ k. in_range image.code (mid.registers.pc + k)) ≡ true
+       → Leads (chip_of may) image rights Goal mid)
+    → Runs (chip_of may) image rights Goal now
+prefix-runs {may} image rights {Goal} i is rest now mid h c s pc go =
+    let at = now.registers.pc in
+    let split = bytes-append (i ∷ is) rest in
+    let h' = subst (Holds image.bytes at) split h in
+    let c' = subst (λ l. all_below (count_bytes l) (λ k. in_range image.code (at + k)) ≡ true) split c in
+    let parts = holds-append image.bytes at (bytes_of thumb (i ∷ is)) (bytes_of thumb rest) h' in
+    straight-runs image rights i is now mid parts.0 (code-head image at (bytes_of thumb (i ∷ is)) (bytes_of thumb rest) c') s
+      (go (subst (λ a. Holds image.bytes a (bytes_of thumb rest)) (sym pc) parts.1)
+          (subst (λ a. all_below (count_bytes (bytes_of thumb rest)) (λ k. in_range image.code (a + k)) ≡ true) (sym pc)
+             (code-rest image at (bytes_of thumb (i ∷ is)) (bytes_of thumb rest) c')))
+
+-- What `constant_into ip n` leaves: ip holds the word, and the rest is as it was.
+abbrev pub IpHolds : (n : ℕ) → (now mid : Cpu Registers) → Type 0
+IpHolds n now mid =
+    ((k : ℕ) → eqb k 12 ≡ false → mid.registers.r k ≡ now.registers.r k)
+      × (value mid.registers T.r12 ≡ n % 4294967296)
+      × (mid.registers.flags ≡ now.registers.flags)
+      × (mid.bytes ≡ now.bytes)
+
+pub constant-ip-runs :
+    (image : Image) (readable writable : ℕ → Bool) {Goal : Cpu Registers → Type 0} (n : ℕ) (rest : List Inst)
+    (now : Cpu Registers)
+    → Holds image.bytes now.registers.pc (bytes_of thumb (X.append (constant_into T.r12 n) rest))
+    → all_below (count_bytes (bytes_of thumb (X.append (constant_into T.r12 n) rest)))
+        (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → ((mid : Cpu Registers)
+         → mid.registers.pc ≡ now.registers.pc + count_bytes (bytes_of thumb (constant_into T.r12 n))
+         → IpHolds n now mid
+         → Holds image.bytes mid.registers.pc (bytes_of thumb rest)
+         → all_below (count_bytes (bytes_of thumb rest)) (λ k. in_range image.code (mid.registers.pc + k)) ≡ true
+         → Leads code_chip image (plain readable writable) Goal mid)
+    → Runs code_chip image (plain readable writable) Goal now
+unfolding
+    Straight only assign with_pc value encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.plain_entry
+    count_bytes bytes_of append encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm permits RattleThumbMachine.Step.all reg_number
+constant-ip-runs image readable writable {Goal} n rest now h c go =
+    let regs = now.registers in
+    let rights = plain readable writable in
+    elim (constant-shape T.r12 n) [
+      inl one ↦
+        let pre = T.movw T.r12 (n % 65536) ∷ [] in
+        let h1 = subst (λ l. Holds image.bytes regs.pc (bytes_of thumb (X.append l rest))) one.1 h in
+        let c1 = subst (λ l. all_below (count_bytes (bytes_of thumb (X.append l rest))) (λ k. in_range image.code (regs.pc + k)) ≡ true) one.1 c in
+        let e : Effect = record { registers = assign (with_pc regs (regs.pc + 4)) T.r12 (n % 65536); bytes = now.bytes; reads = []; writes = [] } in
+        prefix-runs image rights (T.movw T.r12 (n % 65536)) [] rest now (after_effect e) h1 c1
+          (e, exec-movw regs now.bytes T.r12 (n % 65536) general-ip, encodable-low n, refl, refl, refl)
+          refl
+          (λ hr cr. go (after_effect e) (rw (one.1) refl)
+             ((λ k ne. rw (ne) refl), grind (one.0), refl, refl) hr cr)
+    | inr two ↦
+        let pre = T.movw T.r12 (n % 65536) ∷ T.movt T.r12 (n % 4294967296 / 65536) ∷ [] in
+        let h1 = subst (λ l. Holds image.bytes regs.pc (bytes_of thumb (X.append l rest))) two.1 h in
+        let c1 = subst (λ l. all_below (count_bytes (bytes_of thumb (X.append l rest))) (λ k. in_range image.code (regs.pc + k)) ≡ true) two.1 c in
+        let first = assign (with_pc regs (regs.pc + 4)) T.r12 (n % 65536) in
+        let high = n % 4294967296 / 65536 in
+        let e1 : Effect = record { registers = first; bytes = now.bytes; reads = []; writes = [] } in
+        let e2 : Effect =
+            record { registers = assign (with_pc first (first.pc + 4)) T.r12 (high * 65536 + value first T.r12 % 65536);
+                     bytes = now.bytes; reads = []; writes = [] } in
+        prefix-runs image rights (T.movw T.r12 (n % 65536)) (T.movt T.r12 high ∷ []) rest now (after_effect e2) h1 c1
+          (e1, exec-movw regs now.bytes T.r12 (n % 65536) general-ip, encodable-low n, refl, refl,
+           (e2, exec-movt first now.bytes T.r12 high general-ip, encodable-high n, refl, refl, refl))
+          omega
+          (λ hr cr. go (after_effect e2) (rw (two.1) omega)
+             ((λ k ne. rw (ne) refl), grind, refl, refl) hr cr) ]
+
+-- `movw ip, #lo; movt ip, #hi`, both always, for a word that is in ip after them.
+pub pair-ip-runs :
+    (image : Image) (readable writable : ℕ → Bool) {Goal : Cpu Registers → Type 0} (n : ℕ) (rest : List Inst)
+    (now : Cpu Registers)
+    → Holds image.bytes now.registers.pc
+        (bytes_of thumb (X.append (T.movw T.r12 (n % 65536) ∷ T.movt T.r12 (n % 4294967296 / 65536) ∷ []) rest))
+    → all_below (count_bytes (bytes_of thumb
+          (X.append (T.movw T.r12 (n % 65536) ∷ T.movt T.r12 (n % 4294967296 / 65536) ∷ []) rest)))
+        (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → ((mid : Cpu Registers)
+         → mid.registers.pc ≡ now.registers.pc + 8
+         → IpHolds n now mid
+         → Holds image.bytes mid.registers.pc (bytes_of thumb rest)
+         → all_below (count_bytes (bytes_of thumb rest)) (λ k. in_range image.code (mid.registers.pc + k)) ≡ true
+         → Leads code_chip image (plain readable writable) Goal mid)
+    → Runs code_chip image (plain readable writable) Goal now
+unfolding
+    Straight only assign with_pc value encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.plain_entry
+    count_bytes bytes_of append encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm permits RattleThumbMachine.Step.all reg_number
+pair-ip-runs image readable writable {Goal} n rest now h c go =
+    let regs = now.registers in
+    let rights = plain readable writable in
+    let first = assign (with_pc regs (regs.pc + 4)) T.r12 (n % 65536) in
+    let high = n % 4294967296 / 65536 in
+    let e1 : Effect = record { registers = first; bytes = now.bytes; reads = []; writes = [] } in
+    let e2 : Effect =
+        record { registers = assign (with_pc first (first.pc + 4)) T.r12 (high * 65536 + value first T.r12 % 65536);
+                 bytes = now.bytes; reads = []; writes = [] } in
+    prefix-runs image rights (T.movw T.r12 (n % 65536)) (T.movt T.r12 high ∷ []) rest now (after_effect e2) h c
+      (e1, exec-movw regs now.bytes T.r12 (n % 65536) general-ip, encodable-low n, refl, refl,
+       (e2, exec-movt first now.bytes T.r12 high general-ip, encodable-high n, refl, refl, refl))
+      omega
+      (λ hr cr. go (after_effect e2) omega ((λ k ne. rw (ne) refl), grind, refl, refl) hr cr)
+
+pub reg-not-ip : (r : Register) → eqb (reg_number (reg r)) 12 ≡ false
+unfolding reg reg_number
+reg-not-ip r = grind
+
+pub ip-view :
+    (n : ℕ) (now mid : Cpu Registers) → IpHolds n now mid → (r : Register)
+    → value mid.registers (reg r) ≡ value now.registers (reg r)
+unfolding value
+ip-view n now mid ip r =
+    let same_r = ip.0 (reg_number (reg r)) (reg-not-ip r) in
+    let same_sp = ip.0 13 refl in
+    grind (same_r, same_sp)
+
+pub ip-keeps : (n : ℕ) (now mid : Cpu Registers) → IpHolds n now mid → Keeps now.registers mid.registers
+unfolding kept
+ip-keeps n now mid ip k h = sym (ip.0 k (grind (h)))
+
+pub ip-then-view-aligned :
+    (n : ℕ) (now mid : Cpu Registers) (p : ℕ) (d r : Register) (x : ℕ) → IpHolds n now mid → x < 4294967296
+    → (is_sp d ≡ true → x % 4 ≡ 0)
+    → value (assign (with_pc mid.registers p) (reg d) x) (reg r) ≡ cond (same_register r d) x (value now.registers (reg r))
+unfolding with_pc value
+ip-then-view-aligned n now mid p d r x ip small aligned =
+    view-assign-aligned (with_pc mid.registers p) d r x small aligned
+      ∙ ap (λ v. cond (same_register r d) x v) (ip-view n now mid ip r)
+
+pub ip-then-view :
+    (n : ℕ) (now mid : Cpu Registers) (p : ℕ) (d r : Register) (x : ℕ) → IpHolds n now mid → x < 4294967296
+    → is_sp d ≡ false
+    → value (assign (with_pc mid.registers p) (reg d) x) (reg r) ≡ cond (same_register r d) x (value now.registers (reg r))
+ip-then-view n now mid p d r x ip small h = ip-then-view-aligned n now mid p d r x ip small (not-aligned d x h)
+
+pub bytes-one : (j : Inst) → count_bytes (bytes_of thumb (j ∷ [])) ≡ count_bytes (encode j)
+unfolding bytes_of count_bytes
+bytes-one j = count-append (encode j) [] ∙ omega
+
+-- ## Conditions after `cmp`
+
+abbrev pub compared : (x y : ℕ) → Flags
+compared x y = E.arithmetic (E.add_with_carry x (E.inverted y) true)
+
+pub holds-condition :
+    (c : Condition) (x y : ℕ) → x < 4294967296 → y < 4294967296
+    → E.holds (X.condition c) (compared x y) ≡ W.compare word32 c x y
+unfolding
+    X.condition E.holds E.arithmetic E.add_with_carry E.inverted E.wrap E.negative E.bit E.same
+    W.compare W.wrap W.modulus W.biased W.half
+holds-condition c x y sx sy = grind (sx, sy)
+
+pub holds-opposite :
+    (c : Condition) (x y : ℕ) → x < 4294967296 → y < 4294967296
+    → E.holds (X.opposite c) (compared x y) ≡ not (W.compare word32 c x y)
+unfolding
+    X.opposite E.holds E.arithmetic E.add_with_carry E.inverted E.wrap E.negative E.bit E.same
+    W.compare W.wrap W.modulus W.biased W.half
+holds-opposite c x y sx sy = grind (sx, sy)
+
+pub exec-cmp :
+    (regs : Registers) (bytes : ℕ → ℕ) (a b : Register) → is_sp b ≡ false
+    → execute (T.cmp_reg (reg a) (reg b)) 4 regs bytes
+      ≡ only (with_flags (with_pc regs (regs.pc + 4)) (compared (value regs (reg a)) (value regs (reg b)))) bytes
+unfolding execute
+exec-cmp regs bytes a b h = rw (general_or_sp-reg a, general-reg b h) refl
+
+pub exec-mov-imm :
+    (regs : Registers) (bytes : ℕ → ℕ) (d : Register) (k : ℕ) → is_sp d ≡ false → k < 256
+    → execute (T.mov_imm (reg d) k) 4 regs bytes ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) k) bytes
+unfolding execute E.expand_imm
+exec-mov-imm regs bytes d k h small = rw (general-reg d h) (grind (small))
+
+pub skip-target : (at : ℕ) → at + 8 < 4294967296 → E.branch_target at 2 20 ≡ at + 8
+unfolding E.branch_target E.wrap
+skip-target at small = grind (small)
+
+-- One instruction, wherever it goes: the bytes after it are passed on for the case where it goes on.
+pub inst-leads :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0} (i : Inst) (rest : List Inst)
+    (now : Cpu Registers) (e : Effect)
+    → Holds image.bytes now.registers.pc (bytes_of thumb (i ∷ rest))
+    → all_below (count_bytes (bytes_of thumb (i ∷ rest))) (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → usable may i ≡ true
+    → execute i (entry_of i).size now.registers now.bytes ≡ some e
+    → permits rights e ≡ true
+    → (Holds image.bytes (now.registers.pc + count_bytes (encode i)) (bytes_of thumb rest)
+       → all_below (count_bytes (bytes_of thumb rest)) (λ k. in_range image.code (now.registers.pc + count_bytes (encode i) + k)) ≡ true
+       → Leads (chip_of may) image rights Goal (after_effect e))
+    → Leads (chip_of may) image rights Goal now
+unfolding bytes_of
+inst-leads {may} image rights {Goal} i rest now e h c ok ran allowed go =
+    let at = now.registers.pc in
+    let parts = holds-append image.bytes at (encode i) (bytes_of thumb rest) h in
+    let fetched =
+        fetch-inst image at i (usable-parts may i ok).1 (holds-lies image at (encode i) parts.0)
+          (subst (λ n. all_below n (λ k. in_range image.code (at + k)) ≡ true) (size-bytes i)
+             (code-head image at (encode i) (bytes_of thumb rest) c)) in
+    by-inst image rights now i (entry_of i).size e (usable-parts may i ok).0 fetched ran allowed
+      (go parts.1 (code-rest image at (encode i) (bytes_of thumb rest) c))
+
+pub three-ok :
+    (a b c : Register) (top : Bool) → (not (is_sp a || is_sp b || is_sp c) && top) ≡ true
+    → (is_sp a ≡ false) × (is_sp b ≡ false) × (is_sp c ≡ false) × (top ≡ true)
+three-ok a b c top h = grind (h)
+
+pub four-ok :
+    (a b c e : Register) (top : Bool) → (not (is_sp a || is_sp b || is_sp c || is_sp e) && top) ≡ true
+    → (is_sp a ≡ false) × (is_sp b ≡ false) × (is_sp c ≡ false) × (is_sp e ≡ false) × (top ≡ true)
+four-ok a b c e top h = grind (h)
+
+pub bool-case : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-case true = inl refl
+bool-case false = inr refl
+
+pub exec-mov-from :
+    (regs : Registers) (bytes : ℕ → ℕ) (d s : Register) → is_sp d ≡ false
+    → execute (T.mov_reg (reg d) (reg s)) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) (reg d) (value regs (reg s))) bytes
+unfolding execute E.general_or_sp E.is_sp reg reg_number is_sp
+exec-mov-from regs bytes d s h = grind (h)
+
+-- ## Two words
+
+pub exec-multiply :
+    (regs : Registers) (bytes : ℕ → ℕ) (signed : Bool) (dh dl s : Register)
+    → not (is_sp dh || is_sp dl || is_sp s || X.same dh dl) ≡ true
+    → execute (cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s)) (T.umull (reg dl) (reg dh) (reg dl) (reg s)))
+        (entry_of (cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s)) (T.umull (reg dl) (reg dh) (reg dl) (reg s)))).size
+        regs bytes
+      ≡ only (assign (assign (with_pc regs (regs.pc + 4)) (reg dl)
+                (W.wrap word32 (W.multiply_wide word32 signed (value regs (reg dl)) (value regs (reg s)))))
+              (reg dh) (W.high word32 (W.multiply_wide word32 signed (value regs (reg dl)) (value regs (reg s)))))
+           bytes
+unfolding
+    execute entry_of RattleThumb.Encode.multiply_entry E.general reg reg_number is_sp X.same X.T_number E.wrap
+    W.wrap W.high W.modulus W.multiply_wide value
+exec-multiply regs bytes true dh dl s h = grind (h)
+exec-multiply regs bytes false dh dl s h = grind (h)
+
+pub view-two :
+    (regs : Registers) (dh dl r : Register) (lo hi : ℕ) → lo < 4294967296 → hi < 4294967296
+    → is_sp dh ≡ false → is_sp dl ≡ false
+    → value (assign (assign regs (reg dl) lo) (reg dh) hi) (reg r)
+      ≡ cond (same_register r dh) hi (cond (same_register r dl) lo (value regs (reg r)))
+unfolding value assign reg reg_number is_sp
+view-two regs dh dl r lo hi sl sh hh hl = grind (sl, sh, hh, hl)
+
+pub keeps-two : (regs : Registers) (dh dl : Register) (lo hi : ℕ) → Keeps regs (assign (assign regs (reg dl) lo) (reg dh) hi)
+keeps-two regs dh dl lo hi =
+    keeps_trans {a = regs} {b = assign regs (reg dl) lo} {c = assign (assign regs (reg dl) lo) (reg dh) hi}
+      (keeps-assign regs dl lo) (keeps-assign (assign regs (reg dl) lo) dh hi)
+
+pub high-small : (n : ℕ) → W.high word32 n < 4294967296
+unfolding W.high W.modulus
+high-small n = grind
+
+pub wrap-small : (n : ℕ) → W.wrap word32 n < 4294967296
+unfolding W.wrap W.modulus
+wrap-small n = grind
+
+pub multiply-ok :
+    (dh dl s : Register) → not (is_sp dh || is_sp dl || is_sp s || X.same dh dl) ≡ true
+    → (is_sp dh ≡ false) × (is_sp dl ≡ false)
+multiply-ok dh dl s h = grind (h)
+
+pub multiply-parts :
+    (signed : Bool) (dh dl s : Register)
+    → (usable is_calm (cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s)) (T.umull (reg dl) (reg dh) (reg dl) (reg s))) ≡ true)
+      × (count_bytes (encode (cond signed (T.smull (reg dl) (reg dh) (reg dl) (reg s)) (T.umull (reg dl) (reg dh) (reg dl) (reg s)))) ≡ 4)
+unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm count_bytes encode RattleThumb.Encode.bytes_of entry_of RattleThumb.Encode.multiply_entry
+multiply-parts true dh dl s = (refl, refl)
+multiply-parts false dh dl s = (refl, refl)
+
+pub exec-dp :
+    (regs : Registers) (bytes : ℕ → ℕ) (op : T.DpOp) (s : Bool) (d n m : T.Reg)
+    → E.general d ≡ true → E.general n ≡ true → E.general m ≡ true
+    → execute (T.dp_reg op s d n m) 4 regs bytes
+      ≡ only (assign (cond s (with_flags (with_pc regs (regs.pc + 4))
+                                 (E.data_processing op (value regs n) (value regs m) regs.flags.c regs.flags).flags)
+                              (with_pc regs (regs.pc + 4)))
+                d (E.data_processing op (value regs n) (value regs m) regs.flags.c regs.flags).result) bytes
+unfolding execute
+exec-dp regs bytes op s d n m gd gn gm = rw (gd, gn, gm) refl
+
+-- The low words' op and the high words' op of a pair op.
+unfoldable pub low_op : PairOp → T.DpOp
+low_op add_pair = T.add_op
+low_op sub_pair = T.sub_op
+
+unfoldable pub high_op : PairOp → T.DpOp
+high_op add_pair = T.adc_op
+high_op sub_pair = T.sbc_op
+
+pub pair-arith :
+    (op : PairOp) (xh xl yh yl : ℕ) (c : Bool) (f : Flags)
+    → xh < 4294967296 → xl < 4294967296 → yh < 4294967296 → yl < 4294967296
+    → ((E.data_processing (low_op op) xl yl c f).result ≡ W.wrap word32 (W.alu_pair word32 op xh xl yh yl))
+      × ((E.data_processing (high_op op) xh yh (E.data_processing (low_op op) xl yl c f).flags.c
+            (E.data_processing (low_op op) xl yl c f).flags).result
+         ≡ W.high word32 (W.alu_pair word32 op xh xl yh yl))
+unfolding
+    low_op high_op E.data_processing E.add_with_carry E.arithmetic E.wrap E.inverted E.bit E.negative
+    W.alu_pair W.pair W.wrap W.high W.modulus
+pair-arith add_pair xh xl yh yl c f a b d e = (grind (a, b, d, e), grind (a, b, d, e))
+pair-arith sub_pair xh xl yh yl c f a b d e = (grind (a, b, d, e), grind (a, b, d, e))
+
+pub with_carry-shape :
+    (op : PairOp) (dh dl sh sl : T.Reg)
+    → X.with_carry op dh dl sh sl ≡ T.dp_reg (low_op op) true dl dl sl ∷ T.dp_reg (high_op op) false dh dh sh ∷ []
+unfolding X.with_carry low_op high_op
+with_carry-shape add_pair dh dl sh sl = refl
+with_carry-shape sub_pair dh dl sh sl = refl
+
+pub pair-view :
+    (R : Registers) (F : Flags) (p q : ℕ) (dh dl r : Register) (lo hi : ℕ) → lo < 4294967296 → hi < 4294967296
+    → is_sp dh ≡ false → is_sp dl ≡ false
+    → value (assign (with_pc (assign (with_flags (with_pc R p) F) (reg dl) lo) q) (reg dh) hi) (reg r)
+      ≡ cond (same_register r dh) hi (cond (same_register r dl) lo (value R (reg r)))
+unfolding value assign with_pc with_flags reg reg_number is_sp
+pair-view R F p q dh dl r lo hi sl sh hh hl = grind (sl, sh, hh, hl)
+
+pub other-value :
+    (R : Registers) (d : Register) (t : T.Reg) (x : ℕ) → eqb (reg_number t) (reg_number (reg d)) ≡ false
+    → value (assign R (reg d) x) t ≡ value R t
+unfolding value assign
+other-value R d t x h = grind (h)
+
+pub pair-ok :
+    (dh dl sh sl : Register) → not (is_sp dh || is_sp dl || is_sp sh || is_sp sl || X.same dh dl) ≡ true
+    → (is_sp dh ≡ false) × (is_sp dl ≡ false) × (is_sp sh ≡ false) × (is_sp sl ≡ false)
+      × (eqb (reg_number (reg dh)) (reg_number (reg dl)) ≡ false)
+unfolding X.same X.T_number reg reg_number is_sp
+pair-ok dh dl sh sl h = grind (h)
+
+pub distinct-reg :
+    (a b : Register) → X.same a b ≡ false → eqb (reg_number (reg a)) (reg_number (reg b)) ≡ false
+unfolding X.same X.T_number reg reg_number
+distinct-reg a b h = grind (h)
+
+pub ip-not-reg : (d : Register) → eqb (reg_number T.r12) (reg_number (reg d)) ≡ false
+unfolding reg reg_number
+ip-not-reg d = grind
+
+pub distinct-reg' :
+    (a b : Register) → X.same a b ≡ false → eqb (reg_number (reg b)) (reg_number (reg a)) ≡ false
+unfolding X.same X.T_number reg reg_number
+distinct-reg' a b h = grind (h)
+
+pub dp-encodable :
+    (op : T.DpOp) (s : Bool) (d n m : T.Reg) → eqb (reg_number d) 15 ≡ false → eqb (reg_number n) 15 ≡ false
+    → usable is_calm (T.dp_reg op s d n m) ≡ true
+unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+dp-encodable op s d n m hd hn = rw (hd, hn) (grind)
+
+pub reg-not-pc : (r : Register) → eqb (reg_number (reg r)) 15 ≡ false
+unfolding reg reg_number
+reg-not-pc r = grind
+
+pub exec-mov-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (s : Register)
+    → execute (T.mov_reg T.r12 (reg s)) 4 regs bytes ≡ only (assign (with_pc regs (regs.pc + 4)) T.r12 (value regs (reg s))) bytes
+unfolding execute E.general_or_sp E.is_sp reg reg_number
+exec-mov-ip regs bytes s = grind
+
+pub ip-copy : (R S : Registers) (s : Register) → value (assign R T.r12 (value S (reg s))) T.r12 ≡ value S (reg s)
+unfolding value assign reg_number
+ip-copy R S s = grind
+
+-- ## Into ip with the Thumb bit, then `bx ip`
+
+pub or-one : (q : ℕ) → bit_or q 1 ≡ q / 2 * 2 + 1
+or-one q = omega (bit_or_step q 1, bit_or-zero (q / 2))
+
+pub odd-ip :
+    (x : ℕ) → x < 4294967296
+    → (bit_or (E.wrap x) 1 < 4294967296) × (bit_or (E.wrap x) 1 % 2 ≡ 1) × (bit_or (E.wrap x) 1 - 1 ≡ x / 2 * 2)
+unfolding E.wrap
+odd-ip x small = let one = or-one (x % 4294967296) in (omega (one, small), omega (one, small), omega (one, small))
+
+pub exec-orr-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) (m : T.Reg) → E.general m ≡ true
+    → execute (T.dp_imm T.orr_op false T.r12 m 1) 4 regs bytes
+      ≡ only (assign (with_pc regs (regs.pc + 4)) T.r12 (bit_or (E.wrap (value regs m)) 1)) bytes
+unfolding execute E.expand_imm E.data_processing only E.general reg_number E.wrap
+exec-orr-ip regs bytes m h = rw (h) refl
+
+pub ip-value : (regs : Registers) (y : ℕ) → y < 4294967296 → value (assign regs T.r12 y) T.r12 ≡ y
+unfolding value assign reg_number
+ip-value regs y small = grind (small)
+
+pub exec-bx-ip :
+    (regs : Registers) (bytes : ℕ → ℕ) → value regs T.r12 % 2 ≡ 1
+    → execute (T.bx T.r12) 2 regs bytes ≡ only (with_pc regs (value regs T.r12 - 1)) bytes
+unfolding execute E.interworks E.general reg_number
+exec-bx-ip regs bytes odd = rw (odd) refl
+
+pub orr-usable :
+    (m : T.Reg) → eqb (reg_number m) 15 ≡ false
+    → usable is_calm (T.dp_imm T.orr_op false T.r12 m 1) ≡ true
+unfolding usable is_calm encodable RattleThumb.Encode.dp_code
+orr-usable m not_pc = rw (not_pc) refl
+
+pub bx-usable : (m : T.Reg) → usable is_calm (T.bx m) ≡ true
+unfolding usable is_calm encodable
+bx-usable m = refl
+
+-- `orr ip, m, #1` and `bx ip`: on to `m`'s value with bit 0 clear, as `code_address` says.
+pub ip-jump-runs :
+    {may : Inst → Bool} (image : Image) (readable writable : ℕ → Bool) {Goal : Cpu Registers → Type 0} (now : Cpu Registers) (m : T.Reg)
+    → usable may (T.dp_imm T.orr_op false T.r12 m 1) ≡ true
+    → usable may (T.bx T.r12) ≡ true
+    → E.general m ≡ true
+    → Holds image.bytes now.registers.pc (bytes_of thumb (T.dp_imm T.orr_op false T.r12 m 1 ∷ T.bx T.r12 ∷ []))
+    → all_below (count_bytes (bytes_of thumb (T.dp_imm T.orr_op false T.r12 m 1 ∷ T.bx T.r12 ∷ [])))
+        (λ k. in_range image.code (now.registers.pc + k)) ≡ true
+    → Goal (record {
+         registers = with_pc (assign (with_pc now.registers (now.registers.pc + 4)) T.r12 (bit_or (E.wrap (value now.registers m)) 1))
+           (value now.registers m / 2 * 2);
+         bytes = now.bytes })
+    → Runs (chip_of may) image (plain readable writable) Goal now
+unfolding
+    Straight only permits RattleThumbMachine.Step.all encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm entry_of RattleThumb.Encode.dp_imm_entry assign with_pc
+    RattleThumb.Encode.bx_entry count_bytes bytes_of encode RattleThumb.Encode.bytes_of append X.append
+    RattleThumb.Encode.dp_code
+ip-jump-runs {may} image readable writable {Goal} now m orr_ok bx_ok general here code goal =
+    let rights = plain readable writable in
+    let R = now.registers in
+    let y = bit_or (E.wrap (value R m)) 1 in
+    let orr = T.dp_imm T.orr_op false T.r12 m 1 in
+    let r1 = assign (with_pc R (R.pc + 4)) T.r12 y in
+    let e1 : Effect = record { registers = r1; bytes = now.bytes; reads = []; writes = [] } in
+    let e2 : Effect = record { registers = with_pc r1 (value R m / 2 * 2); bytes = now.bytes; reads = []; writes = [] } in
+    let facts = odd-ip (value R m) (value-small R m) in
+    let ipv = ip-value (with_pc R (R.pc + 4)) y facts.0 in
+    prefix-runs image rights orr [] (T.bx T.r12 ∷ []) now (after_effect e1) here code
+      (e1, exec-orr-ip R now.bytes m general, orr_ok, refl, refl, refl)
+      refl
+      (λ hr cr.
+        inst-leads image rights (T.bx T.r12) [] (after_effect e1) e2 hr cr bx_ok
+          (exec-bx-ip r1 now.bytes (rw (ipv) facts.1) ∙ rw (ipv, facts.2) refl) refl
+          (λ hs cs. arrives goal))
+
+pub jump-view :
+    (regs : Registers) (p y q : ℕ) (r : Register) → value (with_pc (assign (with_pc regs p) T.r12 y) q) (reg r) ≡ value regs (reg r)
+unfolding value assign with_pc reg reg_number
+jump-view regs p y q r = grind
+
+pub jump-keeps : (regs : Registers) (p y q : ℕ) → Keeps regs (with_pc (assign (with_pc regs p) T.r12 y) q)
+unfolding kept assign with_pc reg_number
+jump-keeps regs p y q k h = grind (h)

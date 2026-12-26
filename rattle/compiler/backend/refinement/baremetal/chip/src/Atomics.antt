@@ -1,0 +1,460 @@
+-- MIR's atomic operation in the simulation is the same step of MIR's machine, where one thread runs
+-- and reads the latest message. The simulation's operation works on memory alone
+-- (`RattleFunction.Operations.perform_atomic`), as the machine's does once there is no other
+-- thread (`RattleOneThread`'s `simple`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from RattleBaremetalChip.Alone use done-is, exact-done, exact-undefined
+from RattleBaremetalChip.InChip use holes-clear
+from RattleBaremetalChip.Keeps use Keeps, keeps-store_bytes, same
+from RattleCoreMachine.Rights use may_read, may_write as may_be_written
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, fence, on_world,
+    swap, update, update_if
+from RattleFunction.Agreement use has_byte, is_real
+from RattleFunction.Operations use
+    IsAtomic, at_builtin, atomic_access, is_atomic, is_fence, perform_atomic, resumed
+from RattleFunction.Processor use Access, Setting, atomic as as_atomic
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleLanguage.Bytes use
+    Bytes, Range, from_offset, in_range, is_inside, overlap, overwrite, range, read_number
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use
+    World, access_at, atomic_answer, may_write, needs_a_number, perform, written
+from RattleMemory.Memory use Block, Memory, access, block_id, load_bytes, store_bytes, write_block
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
+from RattleOneThread.Proofs.Simple use
+    Exact, IsAlone, alone as takes, bare, both_done, both_undefined, newest_is_simple, shared,
+    simple_atomic
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bind-done : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+bind-done (done a) _ gives = (a, refl, gives)
+bind-done undefined _ gives = absurd (cc only gives)
+bind-done impossible _ gives = absurd (cc only gives)
+
+require-holds : (test : Bool) {x : Unit {0}} → require test ≡ done x → test ≡ true
+require-holds true _ = refl
+require-holds false is = absurd (cc only is)
+
+require-possible : (test : Bool) → ¬ (require test ≡ impossible)
+require-possible true is = cc only is
+require-possible false is = cc only is
+
+then-possible : {A B : Type 0} (first : Result A) (next : A → Result B)
+    → ¬ (first ≡ impossible)
+    → ((a : A) → ¬ (next a ≡ impossible))
+    → ¬ ((first >>= next) ≡ impossible)
+then-possible (done a) _ _ each is = each a is
+then-possible undefined _ _ _ is = cc only is
+then-possible impossible _ first _ _ = first refl
+
+-- An operation that compares or adds needs the old bytes to be a number.
+abbrev has-number : AtomicOp → ℕ → Bytes → Bool
+has-number o size old = not (needs_a_number o) || is_some (read_number little_endian size old)
+
+loads-possible : (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → ¬ (load_bytes memory pointer size size ≡ impossible)
+loads-possible memory pointer size is = grind_qf only is
+
+stores-possible : (memory : Memory) (pointer : Pointer) (size : ℕ) (bytes : Bytes)
+    → ¬ (store_bytes memory pointer size size bytes ≡ impossible)
+stores-possible memory pointer size bytes is = grind_qf only is
+
+divisor-positive : (size : ℕ) → 8 % size ≡ 0 → eqb size 0 ≡ false
+divisor-positive zero divides = absurd (omega only divides)
+divisor-positive (suc n) _ = grind
+
+-- ## The bytes that an access is to
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
+  access-is : IfDone (access memory pointer size) λ found.
+      (block_id pointer ≡ some found.0)
+      × (get_elem? memory found.0 ≡ some found.1)
+      × (found.1.live && is_inside (range pointer.address size) found.1.addresses ≡ true)
+      × (any (overlap (range pointer.address size)) found.1.holes ≡ false)
+  access-is = grind_qf
+
+  -- A load of some bytes, and what a store there does.
+  pub record Loads (old : Bytes) : Type 0 where
+    pub id : BlockId
+    pub block : Block
+    pub has_id : block_id pointer ≡ some id
+    pub finds : get_elem? memory id ≡ some block
+    pub is_live : block.live && is_inside (range pointer.address size) block.addresses ≡ true
+    pub has_no_holes : any (overlap (range pointer.address size)) block.holes ≡ false
+    pub is_old :
+        old ≡ overwrite (range 0 size) (from_offset pointer.address block.contents) λ _. uninit
+    pub stores : (new : Bytes)
+        → store_bytes memory pointer size size new ≡ write_block memory pointer size new (id, block)
+
+  pub loads-done : (old : Bytes)
+      → eqb size 0 ≡ false
+      → load_bytes memory pointer size size ≡ done old
+      → Loads old
+  loads-done old positive loads =
+      let (_, aligned, rest) = bind-done (require (eqb (pointer.address % size) 0)) _ loads in
+      let (found, accessed, gives) =
+        bind-done (access memory pointer size) _ (rw positive at rest) in
+      let (has_id, finds, is_live, has_no_holes) =
+        subst
+          (λ r. IfDone r λ it.
+            (block_id pointer ≡ some it.0)
+            × (get_elem? memory it.0 ≡ some it.1)
+            × (it.1.live && is_inside (range pointer.address size) it.1.addresses ≡ true)
+            × (any (overlap (range pointer.address size)) it.1.holes ≡ false))
+          accessed access-is in
+      record {
+        id = found.0;
+        block = found.1;
+        has_id = has_id;
+        finds = finds;
+        is_live = is_live;
+        has_no_holes = has_no_holes;
+        is_old = sym (done-is gives);
+        stores = λ new. rw (require-holds _ aligned, positive, accessed) refl;
+      }
+
+-- ## Storing what is there
+
+set-found :
+    {A : Type 0} (list : List A) (i : ℕ) (a : A) → get_elem? list i ≡ some a → set list i a ≡ list
+set-found [] _ _ _ = refl
+set-found (first ∷ rest) zero a found = ap (λ it. it ∷ rest) (sym (some-injective first a found))
+set-found (first ∷ rest) (suc i) a found = ap (λ it. first ∷ it) (set-found rest i a found)
+
+stores-same :
+    (memory : Memory) (pointer : Pointer) (size : ℕ) (old : Bytes)
+    (it : Loads memory pointer size old)
+    → set memory it.id (record it.block {
+      contents = overwrite (range pointer.address size) old it.block.contents;
+    })
+      ≡ memory
+stores-same memory pointer size old it =
+    let same : overwrite (range pointer.address size) old it.block.contents ≡ it.block.contents =
+      fun_ext λ a.
+        by_test (in_range (range pointer.address size) a)
+          (λ inside.
+            let first : in_range (range 0 size) (a - pointer.address) ≡ true =
+              grind_qf only inside in
+            let back : pointer.address + (a - pointer.address - 0) ≡ a = grind_qf only inside in
+            rw inside (rw it.is_old (rw first (ap it.block.contents back))))
+          λ outside. rw outside refl in
+    ap (λ bytes. set memory it.id (record it.block { contents = bytes })) same
+    ∙ set-found memory it.id it.block it.finds
+
+-- ## The two sides
+
+mod _ (target : Target) (is_little : target.endianness ≡ little_endian) (o : AtomicOp)
+    (pointer : Pointer) (size : ℕ) (world : World) {next : AtomicAnswer o → Computation}
+    {callers : List Caller} where
+  -- The simulation's thread and memory after the machine's answer.
+  abbrev Follows : Bytes × World → Thread × Memory → Type 0
+  Follows (old, after) (thread, memory) =
+      (thread ≡ resumed (next (atomic_answer o old)) callers)
+      × (after ≡ record (bare world) { memory = memory })
+
+  only-loads : may_write o ≡ false → (old : Bytes) → written little_endian o size old ≡ none
+  only-loads = by_op o
+    where
+      by_op : (o : AtomicOp)
+          → may_write o ≡ false
+          → (old : Bytes) → written little_endian o size old ≡ none
+      by_op atomic_load _ _ = refl
+      by_op _ never _ = absurd (cc only never)
+
+  abbrev answers : Bytes → Memory → Thread × Memory
+  answers old after = (resumed (next (atomic_answer o old)) callers, after)
+
+  abbrev replaced : Bytes → Option Bytes → Bytes
+  replaced old change = elim change [ some bytes ↦ bytes | none ↦ old ]
+
+  finishes : (old : Bytes)
+      → Loads world.memory pointer size old
+      → Exact Follows
+          (cond (may_write o) (store_bytes world.memory pointer size size old) (done world.memory)
+            >>= λ _.
+                RattleOneThread.Proofs.Simple.finishing target pointer size old
+                  (bare world)
+                  (written little_endian o size old))
+          (cond
+              (may_write o)
+              (store_bytes world.memory pointer size size
+                (replaced old (written little_endian o size old)))
+              (done world.memory)
+            >>= λ after. done (answers old after))
+  finishes old it =
+      by_test (may_write o)
+        (λ writes.
+          let new = replaced old (written little_endian o size old) in
+          by_test it.block.writable
+            (λ may.
+              rw (writes, it.stores old ∙ put may old, it.stores new ∙ put may new)
+                (by_change (written little_endian o size old) may))
+            λ may_not. rw (writes, it.stores old, it.stores new, may_not) both_undefined)
+        λ reads_only. rw (reads_only, only-loads reads_only old) (both_done _ _ (refl, refl))
+    where
+      put :
+          it.block.writable ≡ true
+          → (bytes : Bytes)
+          → write_block world.memory pointer size bytes (it.id, it.block)
+            ≡ done (
+                set world.memory it.id (record it.block {
+                  contents = overwrite (range pointer.address size) bytes it.block.contents;
+                }))
+      put may bytes = rw may refl
+
+      by_change : (change : Option Bytes)
+          → it.block.writable ≡ true
+          → Exact Follows
+              (RattleOneThread.Proofs.Simple.finishing target pointer size old (bare world) change)
+              (done (
+                answers old (
+                  set world.memory it.id (record it.block {
+                    contents =
+                        overwrite
+                          (range pointer.address size)
+                          (replaced old change)
+                          it.block.contents;
+                  }))))
+      by_change none _ = both_done _ _ (refl,
+          ap (λ memory. record (bare world) { memory = memory })
+            (sym (stores-same world.memory pointer size old it)))
+      by_change (some bytes) may = rw (it.stores bytes ∙ put may bytes) (both_done _ _ (refl, refl))
+
+  atomic-follows : (order : Ordering)
+      → eqb size 0 ≡ false
+      → Exact Follows (simple_atomic target o pointer size (bare world)) (
+          perform_atomic
+            (at_builtin (on_world (atomic order o pointer size)) next callers)
+            world.memory)
+  atomic-follows order positive =
+      shared (load_bytes world.memory pointer size size) _ _ λ old loads.
+        let it = loads-done world.memory pointer size old positive loads in
+        rw is_little (
+          takes (required (access_at pointer size false true))
+            (record {
+              location = record { block = it.id; addresses = range pointer.address size };
+              writes = false;
+              is_atomic = true;
+            })
+            _ _ (rw it.has_id refl)
+            (shared (require (has-number o size old)) _ _ λ _ _. finishes old it))
+
+abbrev replaced-by : Option Bytes → Bytes → Bytes
+replaced-by change old = elim change [ some bytes ↦ bytes | none ↦ old ]
+
+-- The simulation's operation never asks the machine to choose again.
+pub atomic-possible : (setting : Setting) (memory : Memory) (thread : Thread) {access : Access}
+    → IsAtomic setting memory thread access
+    → ¬ (perform_atomic thread memory ≡ impossible)
+atomic-possible _ memory _ (is_atomic {o} {pointer} {size} _ _ _) never =
+    then-possible (load_bytes memory pointer size size) _ (loads-possible memory pointer size)
+      (λ old. then-possible (require (has-number o size old)) _ (require-possible _) λ _.
+        then-possible (cond (may_write o) _ _) _
+          (by_test (may_write o)
+            (λ writes. rw writes (
+              stores-possible memory pointer size
+                (replaced-by (written little_endian o size old) old)))
+            λ reads_only. rw reads_only λ is. cc only is)
+          λ _ is. cc only is)
+      never
+atomic-possible _ _ _ (is_fence _) never = cc only never
+
+-- What an atomic operation or a fence leaves of the world.
+pub record AtomicAfter (world : World) (memory : Memory) (after : World) : Type 0 where
+  pub memory_is : after.memory ≡ memory
+  pub trace_is : after.trace ≡ world.trace
+  pub sleepers_are : after.sleepers ≡ world.sleepers
+  pub alone : IsAlone after
+
+-- How the machine makes the thread's atomic operation or fence, by how the simulation's went.
+pub record AtomicRequest (target : Target) (world : World) (thread : Thread) : Type 1 where
+  pub request : RattleDenotation.Operations.Request
+  pub next : RattleDenotation.Operations.RequestAnswer request → Computation
+  pub callers : List Caller
+  pub choice : RattleMachine.World.RequestChoice request
+  pub is_at : thread ≡ at_builtin (on_world request) next callers
+  pub makes : (later : Thread) (memory : Memory)
+      → perform_atomic thread world.memory ≡ done (later, memory)
+      → (answer : RattleDenotation.Operations.RequestAnswer request) × (after : World) × (perform
+            target 0 request choice world
+          ≡ done (answer, after))
+        × (later ≡ resumed (next answer) callers)
+        × AtomicAfter world memory after
+  pub is_undefined :
+      perform_atomic thread world.memory ≡ undefined
+      → perform target 0 request choice world ≡ undefined
+
+pub atomic-request : (target : Target)
+    → target.endianness ≡ little_endian
+    → (setting : Setting) (world : World) (thread : Thread) {access : _} → IsAlone world
+    → IsAtomic setting world.memory thread access
+    → AtomicRequest target world thread
+atomic-request target is_little setting world _ alone
+      (is_atomic {order} {o} {pointer} {size} {next} {callers} _ divides _) =
+    let follows =
+      atomic-follows target is_little o pointer size world {next = next} {callers = callers} order
+        (divisor-positive size divides) in
+    let is_simple = newest_is_simple target (atomic order o pointer size) 0 world alone in
+    record {
+      request = atomic order o pointer size;
+      next = next;
+      callers = callers;
+      choice = 0;
+      is_at = refl;
+      makes = λ later memory performed.
+          let ((old, simply), simple_is, (thread_is, world_is)) =
+            exact-done (later, memory) follows performed in
+          let (pair, went, (same_answer, (same_world, still))) =
+            exact-done (atomic_answer o old, simply) is_simple (rw simple_is refl) in
+          let whole = same_world ∙ world_is in
+          (atomic_answer o old, pair.1, went ∙ ap (λ a. done (a, pair.1)) same_answer, thread_is,
+            record {
+              memory_is = ap (λ (w : World). w.memory) whole;
+              trace_is = ap (λ (w : World). w.trace) whole;
+              sleepers_are = ap (λ (w : World). w.sleepers) whole;
+              alone = still;
+            });
+      is_undefined =
+          λ performed. exact-undefined is_simple (rw (exact-undefined follows performed) refl);
+    }
+atomic-request target _ setting world _ alone (is_fence {next} {callers} _) = record {
+  request = fence;
+  next = next;
+  callers = callers;
+  choice = tt;
+  is_at = refl;
+  makes = λ later memory performed.
+      let (pair, went, (same_answer, (same_world, still))) =
+        exact-done (tt, bare world) (newest_is_simple target fence tt world alone) refl in
+      let same : (resumed (next tt) callers, world.memory) ≡ (later, memory) = done-is performed in
+      (tt, pair.1, went ∙ ap (λ a. done (a, pair.1)) same_answer,
+        sym (ap (λ (p : Thread × Memory). p.0) same),
+        record {
+          memory_is =
+              ap (λ (w : World). w.memory) same_world ∙ ap (λ (p : Thread × Memory). p.1) same;
+          trace_is = ap (λ (w : World). w.trace) same_world;
+          sleepers_are = ap (λ (w : World). w.sleepers) same_world;
+          alone = still;
+        });
+  is_undefined = λ never. absurd (cc only never);
+}
+
+-- ## Memory after it
+
+pub atomic-keeps :
+    {Fits : Range → Type 0} (setting : Setting) (memory : Memory) (thread : Thread) {access : _}
+    (later : Thread) (after : Memory)
+    → IsAtomic setting memory thread access
+    → perform_atomic thread memory ≡ done (later, after)
+    → Keeps Fits memory after
+atomic-keeps {Fits} setting memory _ later after (is_atomic {o} {pointer} {size} _ _ _) performed =
+    let (old, _, required) = bind-done (load_bytes memory pointer size size) _ performed in
+    let (_, _, storing) = bind-done (require (has-number o size old)) _ required in
+    let new : Bytes = elim (written little_endian o size old) [ some bytes ↦ bytes | none ↦ old ] in
+    let (changed, stored, gives) =
+      bind-done (cond (may_write o) (store_bytes memory pointer size size new) (done memory)) _
+        storing in
+    let keeps : Keeps Fits memory changed =
+      by_test (may_write o)
+        (λ writes.
+          subst (λ r. IfDone r (Keeps Fits memory)) (rw writes at stored)
+            (keeps-store_bytes memory pointer size size new))
+        λ reads_only. subst (Keeps Fits memory) (done-is (rw reads_only at stored)) same in
+    subst (Keeps Fits memory) (ap (λ (p : Thread × Memory). p.1) (done-is gives)) keeps
+atomic-keeps {Fits} _ memory _ _ _ (is_fence _) performed =
+    subst (Keeps Fits memory) (ap (λ (p : Thread × Memory). p.1) (done-is performed)) same
+
+-- ## The bytes that its rights cover
+
+-- Only an operation that may write is given the right to.
+pub writes-only :
+    (setting : Setting) (order : Ordering) (o : AtomicOp) (is_locked : Bool) (part : Range) (a : ℕ)
+    → may_be_written (as_atomic (atomic_access setting order o is_locked part)) a ≡ true
+    → (may_write o ≡ true) × (in_range part a ≡ true)
+writes-only _ _ atomic_load _ _ _ never = absurd (cc only never)
+writes-only _ acquire_release (atomic_store _) false _ _ inside = (refl, inside)
+writes-only _ acquire_release (atomic_store _) true _ _ inside = (refl, inside)
+writes-only _ seq_cst (atomic_store _) _ _ _ inside = (refl, inside)
+writes-only _ _ (swap _) _ _ _ inside = (refl, inside)
+writes-only _ _ (compare_exchange _ _) _ _ _ inside = (refl, inside)
+writes-only _ _ (update _) _ _ _ inside = (refl, inside)
+writes-only _ _ (update_if _ _) _ _ _ inside = (refl, inside)
+
+reads-only :
+    (setting : Setting) (order : Ordering) (o : AtomicOp) (is_locked : Bool) (part : Range) (a : ℕ)
+    → may_read (as_atomic (atomic_access setting order o is_locked part)) a ≡ true
+    → in_range part a ≡ true
+reads-only _ _ atomic_load _ _ _ inside = inside
+reads-only _ acquire_release (atomic_store _) false _ _ never = absurd (cc only never)
+reads-only _ acquire_release (atomic_store _) true _ _ inside = inside
+reads-only _ seq_cst (atomic_store _) _ _ _ inside = inside
+reads-only _ _ (swap _) _ _ _ inside = inside
+reads-only _ _ (compare_exchange _ _) _ _ _ inside = inside
+reads-only _ _ (update _) _ _ _ inside = inside
+reads-only _ _ (update_if _ _) _ _ _ inside = inside
+
+-- Each byte that they cover is a real one of memory, writable if they let the code write it, or on
+-- the stack.
+pub record Covers (setting : Setting) (memory : Memory) (access : Access) : Type 0 where
+  pub reads : (a : ℕ)
+      → may_read (as_atomic access) a ≡ true
+      → (any (has_byte a) memory ≡ true) ⊎ (in_range setting.stack a ≡ true)
+  pub writes : (a : ℕ)
+      → may_be_written (as_atomic access) a ≡ true
+      → (any (λ (b : Block). has_byte a b && b.writable) memory ≡ true)
+        ⊎ (in_range setting.stack a ≡ true)
+
+pub atomic-covers :
+    (setting : Setting) (memory : Memory) (thread : Thread) {access : Access} (later : Thread)
+    (after : Memory)
+    → IsAtomic setting memory thread access
+    → perform_atomic thread memory ≡ done (later, after)
+    → Covers setting memory access
+atomic-covers setting memory _ later after
+      (is_atomic {order} {o} {pointer} {size} is_shared divides is_locked) performed =
+    let part = range pointer.address size in
+    let (old, loads, required) = bind-done (load_bytes memory pointer size size) _ performed in
+    let it = loads-done memory pointer size old (divisor-positive size divides) loads in
+    let (_, _, storing) = bind-done (require (has-number o size old)) _ required in
+    let new : Bytes = elim (written little_endian o size old) [ some bytes ↦ bytes | none ↦ old ] in
+    let (changed, stored, _) =
+      bind-done (cond (may_write o) (store_bytes memory pointer size size new) (done memory)) _
+        storing in
+    let is_real_block : is_real it.block ≡ true = rw it.finds at (is_shared it.id it.has_id) in
+    let has : (a : ℕ) → in_range part a ≡ true → has_byte a it.block ≡ true = λ a inside.
+      grind_qf only (is_real_block, it.is_live, inside,
+        holes-clear part a it.block.holes it.has_no_holes inside) in
+    record {
+      reads = λ a may. inl (
+          any_at (has_byte a) memory it.id it.block it.finds
+            (has a (reads-only setting order o is_locked part a may)));
+      writes = λ a may.
+          let (writes, inside) = writes-only setting order o is_locked part a may in
+          let writable : it.block.writable ≡ true =
+            let (u, required, _) =
+              bind-done (require it.block.writable) _
+                (sym (it.stores new) ∙ (rw writes at stored)) in
+            require-holds _ required in
+          inl (
+            any_at (λ (b : Block). has_byte a b && b.writable) memory it.id it.block it.finds
+              (rw (has a inside, writable) refl));
+    }
+atomic-covers setting memory _ _ _ (is_fence {address} private) _ = record {
+  reads = λ a inside. inr (grind_qf only (inside, private));
+  writes = λ a inside. inr (grind_qf only (inside, private));
+}

@@ -1,0 +1,221 @@
+-- The code that the core emits for places, fields, elements and tags: the core's counterpart of
+-- baseline's `specs/Internal/Place.antt`.
+--
+-- Every type has a shape on bare metal, so a place's offsets are all known when the code is
+-- written, and none comes from a table. A tag is decoded by comparing it with each variant's.
+-- As in baseline, `r3` holds a place that is read and `r4` one that is written, `r1` an index and
+-- `r2` a stride, and `r0` the value.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌/◌, ◌≤◌
+from RattleCoreMachine.Ops use
+    Register, Width, add, address, alu, bits16, bits32, bits64, bits8, eq, mul, r0, r1, r2, r3,
+    r4, select, width_bytes, word_bytes
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Codegen use
+    Address, Load, LoadScalar, LoadWord, Read, Store, Write, home_of, plus
+from RattleCoreRefinement.Fragments use ForEach, Fragment, Given, Is, Never, Nothing, When, ◌▹◌
+from RattleCoreRefinement.Frame use
+    Plan, Repr, ShapeId, array_kind, fixed_repr, local_repr
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Ty, constant as const, copy, deref, element_of, field_of, unaligned
+from native.Bool use eqb
+from std.Bool use cond, not
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- How the code knows a type's layout.
+pub data Known : Type 0 where
+  known_shape : ShapeId → Known
+  known_nothing : Known
+
+abbrev pub known_of : Option ShapeId → Known
+known_of (some shape) = known_shape shape
+known_of none = known_nothing
+
+-- Whether the code knows the layout: an access through a place whose type has no shape is refused.
+abbrev pub IsKnown : Known → Type 0
+IsKnown (known_shape _) = Unit
+IsKnown known_nothing = ⊥
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero (some n) = n
+or_zero none = 0
+
+abbrev pub tag_width : (size : ℕ) → Width
+tag_width size =
+    cond (eqb size 1) bits8 (cond (eqb size 2) bits16 (cond (eqb size 4) bits32 bits64))
+
+abbrev pub root_ty : Place → Ty
+root_ty (deref _ ty) = ty
+root_ty (field_of place _ _) = root_ty place
+root_ty (element_of place _) = root_ty place
+root_ty (Place.further place _) = root_ty place
+root_ty (unaligned place) = root_ty place
+
+-- What a local's home holds.
+abbrev pub described : Repr → Known
+described (fixed_repr _ shape) = known_shape shape
+described _ = known_nothing
+
+mod _ {p : Plugin} (plan : Plan) where
+  -- `base += count * size`.
+  abbrev pub StepBy : (base : Register) (count : Operand) (size : ℕ) → Fragment p
+  StepBy base count size =
+      LoadScalar plan r1 count
+      ▹ LoadWord r2 size
+      ▹ Is (alu mul r1 r2)
+      ▹ Is (alu add base r1)
+
+  -- ## Fields and elements
+
+  abbrev pub static_offset : ShapeId → (variant index : ℕ) → ℕ
+  static_offset shape variant index = or_zero (plan.shapes.offset shape variant index)
+
+  abbrev pub FieldCode : Known → (variant index : ℕ) → Fragment p
+  FieldCode (known_shape shape) variant index =
+      Given (plan.shapes.offset shape variant index ≡ some (static_offset shape variant index))
+        Nothing
+  FieldCode known_nothing _ _ = Never
+
+  abbrev pub field_address : Address → Known → (variant index : ℕ) → Address
+  field_address start (known_shape shape) variant index =
+      plus p.word start (static_offset shape variant index)
+  field_address start known_nothing _ _ = start
+
+  abbrev pub field_known : Known → (variant index : ℕ) → Known
+  field_known (known_shape shape) variant index = known_of (plan.shapes.field shape variant index)
+  field_known known_nothing _ _ = known_nothing
+
+  abbrev pub element_count : ShapeId → ℕ
+  element_count shape = elim (plan.shapes.kind shape) [ array_kind count ↦ count | _ ↦ 0 ]
+
+  abbrev pub stride : ShapeId → ℕ
+  stride shape = plan.shapes.size shape / max (element_count shape) 1
+
+  abbrev pub ElementCode : (base : Register) → Known → (index : Operand) → Fragment p
+  ElementCode base (known_shape shape) index =
+      Given (plan.shapes.kind shape ≡ array_kind (element_count shape))
+        (StepBy base index (stride shape))
+  ElementCode _ known_nothing _ = Never
+
+  abbrev pub element_known : Known → Known
+  element_known (known_shape shape) = known_of (plan.shapes.element shape)
+  element_known known_nothing = known_nothing
+
+  abbrev pub FurtherCode : (base : Register) → Known → (count : Operand) → Fragment p
+  FurtherCode base (known_shape shape) count = StepBy base count (plan.shapes.size shape)
+  FurtherCode _ known_nothing _ = Never
+
+  abbrev pub place_known : Place → Known
+  place_known (deref _ ty) = known_of (plan.shapes.shape ty)
+  place_known (field_of place variant index) = field_known (place_known place) variant index
+  place_known (element_of place _) = element_known (place_known place)
+  place_known (Place.further place _) = place_known place
+  place_known (unaligned place) = place_known place
+
+  -- `place` gives this and emits `PlaceCode`.
+  abbrev pub place_address : (base : Register) → Place → Address
+  place_address base (deref _ _) = record { base = base; offset = 0 }
+  place_address base (field_of place variant index) =
+      field_address (place_address base place) (place_known place) variant index
+  place_address base (element_of place _) = place_address base place
+  place_address base (Place.further place _) = place_address base place
+  place_address base (unaligned place) = place_address base place
+
+  abbrev pub PlaceCode : (base : Register) → Place → Fragment p
+  PlaceCode base (deref pointer _) = LoadScalar plan base pointer
+  PlaceCode base (field_of place variant index) =
+      PlaceCode base place ▹ FieldCode (place_known place) variant index
+  PlaceCode base (element_of place index) =
+      PlaceCode base place ▹ ElementCode base (place_known place) index
+  PlaceCode base (Place.further place count) =
+      PlaceCode base place ▹ FurtherCode base (place_known place) count
+  PlaceCode base (unaligned place) = PlaceCode base place
+
+  -- ## Tags
+
+  abbrev pub tag_size : ShapeId → ℕ
+  tag_size shape = (plan.shapes.tag shape).size
+
+  -- The tag is one load: one, two or four bytes, or eight on 64-bit words.
+  abbrev pub AtTag : (start : Address) → ShapeId → (Width → Address → Fragment p) → Fragment p
+  AtTag start shape Then =
+      Given
+        ((width_bytes (tag_width (tag_size shape)) ≡ tag_size shape)
+          × (tag_size shape ≤ word_bytes p.word))
+        (Then (tag_width (tag_size shape)) (plus p.word start (plan.shapes.tag shape).start))
+
+  abbrev pub WriteTag : (start : Address) → ShapeId → (number : Option ℕ) → Fragment p
+  WriteTag _ _ none = Nothing
+  WriteTag start shape (some number) =
+      When (not (eqb (tag_size shape) 0))
+        (AtTag start shape λ width to. LoadWord r0 number ▹ Store width to r0)
+
+  -- With the tag in `r3`: `r0` becomes the variant if the tag is the variant's.
+  abbrev pub TestTag : (variant : ℕ) (number : Option ℕ) → Fragment p
+  TestTag _ none = Nothing
+  TestTag variant (some number) =
+      LoadWord r2 variant ▹ LoadWord r1 number ▹ Is (select eq r0 r2 r3 r1)
+
+  abbrev pub CompareTags : ShapeId → Width → (from : Address) → Fragment p
+  CompareTags shape width from =
+      Load width r3 from
+      ▹ LoadWord r0 (or_zero (plan.shapes.untagged shape))
+      ▹ ForEach (plan.shapes.variant_count shape)
+          λ variant. TestTag variant (plan.shapes.tag_of_variant shape variant)
+
+  -- Puts the variant in `r0`.
+  abbrev pub ReadVariant : (start : Address) → Known → Fragment p
+  ReadVariant start (known_shape shape) =
+      cond (eqb (tag_size shape) 0) (LoadWord r0 (or_zero (plan.shapes.variant_of_tag shape 0)))
+        (AtTag start shape (CompareTags shape))
+  ReadVariant _ known_nothing = Never
+
+  -- ## Statements and expressions
+
+  abbrev pub InField : Local → (variant index : ℕ) → (Address → Fragment p) → Fragment p
+  InField local variant index Then =
+      let whole = described (local_repr plan local) in
+      FieldCode whole variant index
+      ▹ Then (field_address (home_of {p = p} plan local) whole variant index)
+
+  abbrev pub Extract : Local → Operand → (variant index : ℕ) → Fragment p
+  Extract local (copy whole) variant index = InField whole variant index (Read plan local)
+  Extract _ (const _ _) _ _ = Never
+
+  abbrev pub WriteFields : Local → (variant : ℕ) → List Operand → (index : ℕ) → Fragment p
+  WriteFields _ _ [] _ = Nothing
+  WriteFields local variant (value ∷ rest) index =
+      InField local variant index (λ to. Write plan to value)
+      ▹ WriteFields local variant rest (suc index)
+
+  abbrev pub WriteVariant : Local → (variant : ℕ) → Fragment p
+  WriteVariant local variant = elim (described (local_repr plan local)) [
+    | known_shape shape ↦
+        WriteTag (home_of {p = p} plan local) shape (plan.shapes.tag_of_variant shape variant)
+    | known_nothing ↦ Never
+  ]
+
+  abbrev pub Construct : Local → (variant : ℕ) → List Operand → Fragment p
+  Construct local variant fields = WriteFields local variant fields 0 ▹ WriteVariant local variant
+
+  abbrev pub VariantOf : Operand → Fragment p
+  VariantOf (copy local) = ReadVariant (home_of {p = p} plan local) (described (local_repr plan local))
+  VariantOf (const _ _) = Never
+
+  abbrev pub VariantAt : Place → Fragment p
+  VariantAt place = PlaceCode r3 place ▹ ReadVariant (place_address r3 place) (place_known place)
+
+  abbrev pub AddressOfPlace : Place → Fragment p
+  AddressOfPlace place =
+      PlaceCode r3 place
+      ▹ Is (address r0 (place_address r3 place).base (place_address r3 place).offset)
+
+  abbrev pub LoadPlace : Local → Place → Fragment p
+  LoadPlace local place =
+      Given (IsKnown (place_known place)) (PlaceCode r3 place ▹ Read plan local (place_address r3 place))
+
+  abbrev pub StorePlace : Place → Operand → Fragment p
+  StorePlace place value =
+      Given (IsKnown (place_known place)) (PlaceCode r4 place ▹ Write plan (place_address r4 place) value)

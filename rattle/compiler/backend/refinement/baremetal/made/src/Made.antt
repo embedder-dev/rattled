@@ -1,0 +1,136 @@
+-- What `rattle build` makes, as the proofs see it (`Made`): what flash holds, where the code is, where
+-- each routine and static starts, `main`'s stack, the start code's settings, the stack check's frames
+-- and needs, and each line that has a handler with its veneer.
+--
+-- The chip theorem's `Build` is read off it (`RattleBaremetalBuilt.Build.build_of`), and each part of
+-- that theorem's `Facts` is stated over it (`RattleBaremetalBuilt.Parts`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalCompose.Core use IsCore
+from RattleBaremetalHandlers.Sharing.Scene use on_stack
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use mask_insts, restore_insts
+from RattleBaremetalStack.Frames use Covers
+from RattleCoreMachine.Machine use bytes_of
+from RattleCoreRefinement.Activation use Host
+from RattleThumb.RoundTrip use lies_at
+from RattleThumbMachine.Step use code_bytes
+from RattleBaremetalRuntime.Start use Settings
+from RattleBaremetalStack.Frames use Frames
+from RattleCoreMachine.Machine use Listing
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Image, Routine, Setting, function, overflow, panic, system_call
+from RattleInstances.Program use no_instances
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use FunctionId, StaticId
+from RattleMemory.Memory use Memory
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false, true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- A line that has a handler: the line's vector names the veneer at `at` (with bit 0 set), whose
+-- `b.w` holds `offset` and gets to the handler's code at `entry`.
+pub record Line : Type 0 where
+  pub line : ℕ
+  pub handler : FunctionId
+  pub at : ℕ
+  pub offset : ℕ
+  pub entry : ℕ
+
+pub record Made : Type 0 where
+  -- MIR: the program as the verdict checked it, `main`, and MIR's first memory.
+  pub program : Program
+  pub main : FunctionId
+  pub statics : Memory
+  -- Every byte of flash that the image writes: the initial stack pointer and the vector table,
+  -- `.text`, `.rodata` and `.data`'s first values. None of them changes while the program runs.
+  pub flash : ℕ → Option ℕ
+  -- What may be executed: the start code, the routines, the functions and the veneers, in `.text`.
+  -- The hook is outside it.
+  pub code : Range
+  -- Where each routine starts: each function's entry, the start code's panic routine and the four
+  -- routines for system calls. There is no other, and no overflow routine.
+  pub entry : Routine → Option ℕ
+  pub static_address : StaticId → ℕ
+  -- `main`'s stack: from the end of `.bss` to the word below `main`'s result.
+  pub stack : Range
+  -- The start code: its ops, the address of the `k`th, and what the linker filled in. `settings.hook`
+  -- is where the start code goes once `main` is over.
+  pub start : Listing
+  pub at : ℕ → ℕ
+  pub settings : Settings
+  -- The stack check: each function's frame and calls, what it needs with those it calls, and what
+  -- `main` leaves for all the handlers that may be active.
+  pub frames : Frames
+  pub need : FunctionId → ℕ
+  pub spare_main : ℕ
+  -- Each line that has a handler, as the verdict lists them.
+  pub lines : List Line
+
+-- The image, with no thread locals, cache or tables.
+abbrev pub image_of : Made → Image
+image_of m = record {
+  bytes = m.flash;
+  code = m.code;
+  entry = m.entry;
+  static_address = m.static_address;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = no_instances;
+}
+
+abbrev pub setting_of : Made → Setting
+setting_of m = record { program = m.program; image = image_of m; stack = m.stack; thread_pointer = 0 }
+
+-- The entry for `line`, if it has a handler.
+unfoldable pub line_of : List Line → ℕ → Option Line
+line_of [] _ = none
+line_of (l ∷ rest) line = cond (eqb l.line line) (some l) (line_of rest line)
+
+-- The routines that the image may have: the program's functions, the panic routine and the four that
+-- a bare-metal program calls.
+abbrev pub Known : Routine → Type 0
+Known (function _ _ _) = Unit
+Known panic = Unit
+Known (system_call name) =
+    (name ≡ "mask_interrupts")
+    ⊎ (name ≡ "restore_interrupts")
+    ⊎ (name ≡ "device_read")
+    ⊎ (name ≡ "device_write")
+Known _ = ⊥
+
+-- A routine's `size` bytes `xs` at `at`: in the code, below 2^32 and apart from the stack.
+pub record Lies (m : Made) (at : ℕ) (xs : List ℕ) (size : ℕ) : Type 0 where
+  pub in_code : (k : ℕ) → k < size → in_range m.code (at + k) ≡ true
+  pub lies : lies_at (code_bytes (image_of m)) at xs
+  pub length_is : length xs ≡ size
+  pub fits : at + size ≤ 4294967296
+  pub apart : (end_of m.stack ≤ at) ⊎ (at + size ≤ m.stack.start)
+
+-- What the core's driver and the laid-out `.text` give of what the build makes: the generated code
+-- on any part of the stack (a host for it, whose listing is the code's ops, and `IsCore`), the stack
+-- check's needs, which routines the image enters, and the routines' bytes.
+pub record CodeGiven (m : Made) : Type 1 where
+  pub hosts : (stack : Range)
+      → (host : Host) × (host.setting ≡ on_stack (setting_of m) stack) × (host.plugin ≡ thumb)
+        × IsCore host m.frames
+  pub covers : Covers m.frames m.need
+  pub only : (routine : Routine) (entry : ℕ) → m.entry routine ≡ some entry → Known routine
+  pub mask_code : (entry : ℕ)
+      → m.entry (system_call "mask_interrupts") ≡ some entry → Lies m entry (bytes_of thumb mask_insts) 24
+  pub restore_code : (entry : ℕ)
+      → m.entry (system_call "restore_interrupts") ≡ some entry
+      → Lies m entry (bytes_of thumb restore_insts) 30
+  pub read_code : (entry : ℕ)
+      → m.entry (system_call "device_read") ≡ some entry → Lies m entry (bytes_of thumb read_insts) 70
+  pub write_code : (entry : ℕ)
+      → m.entry (system_call "device_write") ≡ some entry → Lies m entry (bytes_of thumb write_insts) 86
+  pub no_overflow : m.entry overflow ≡ none
+  pub hook_off_code : in_range m.code m.settings.hook ≡ false

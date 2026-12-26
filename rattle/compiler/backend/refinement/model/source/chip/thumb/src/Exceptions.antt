@@ -1,0 +1,395 @@
+-- The chip with exceptions: the Cortex-M33's entry to an interrupt handler and its return, on top
+-- of `Chip`. Non-secure only (TrustZone off), no floating-point context, and the main stack only,
+-- since nothing the core runs can set CONTROL yet. Entry and return leave PRIMASK as it was.
+--
+-- Entry (Arm DDI0553, ExceptionEntry and PushStack): between two instructions, a pending line that
+-- may preempt the core starts its handler. The core pushes eight words (r0 to r3, r12, lr, the
+-- address of the next instruction, and xPSR) below the main stack pointer, keeping the frame
+-- 8-byte aligned and recording in xPSR bit 9 whether it had to skip a word. Then lr holds
+-- EXC_RETURN, the program counter the vector table's entry, and r0 to r3, r12 and the flags are
+-- UNKNOWN. Return (ExceptionReturn and PopStack): in a handler, `bx` or a `pop` that loads the
+-- program counter with EXC_RETURN pops the frame back. Anything that would fault on silicon, such as
+-- a frame outside SRAM, an EXC_RETURN that names another mode or stack, or a frame that the
+-- handler corrupted, has no step: the chip model has nothing to say about it.
+--
+-- Which lines may preempt follows MIR's core (`RattleInterrupts.Core.may_take_in`): the line is
+-- pending and not active, its level is above the core's, and it is the NMI or enabled while
+-- PRIMASK is clear. A program reads and writes the NVIC's registers with loads and stores
+-- (`Nvic`): the core reads enable bits and priorities from the accesses, as the semantics' NVIC does, and a
+-- write to ISPR or STIR makes a line pending and one to ICPR makes it not pending. The device
+-- model is the H5's joined with the NVIC machine (`Nvic.xmodel`).
+-- Tail-chaining and late arrival are timing: they are a return followed by an entry, or the more
+-- urgent line's entry first.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bits use test_bit
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use any_refuses, has_any, possible
+from RattleBaremetalClaim.Chip use Chip, RunsTo, from_reset, then_step
+from RattleInterrupts.Core use Frame, current, is_active
+from RattleInterrupts.Nvic use is_enabled, level_of, pending_from, preempts
+from RattleThumb.Inst use Inst, bx, pop, sp
+from RattleThumbMachine.Execute use
+    addresses, general, inverted, length_of, listed, load_all, read, wrap, write, words_from
+from RattleThumbMachine.State use Flags, Registers, assign, value, with_pc
+from RattleThumbMachine.Step use all
+use ChipThumb.Chip.{Fetch, Resets, State, Step, fetch_ready}
+use ChipThumb.Chip as C
+use ChipThumb.Memory.{readable_mem, ready, writable_mem}
+use ChipThumb.Nvic.{NvicStep, XTracks, h5_nvic, nvic-dev, nvic-tracks, xmodel, xrefused-tracked,
+    xstep-tracks, xtracks-any, xtracks-reset}
+use ChipThumb.Plain.{Calm, LeavesClocks, Plain, idle-calm, step-plain}
+use ChipBridge.H5.{h5}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+-- ## State
+
+-- What the core keeps for exceptions: the handlers that have started and not returned (innermost
+-- first), the pending lines, and the device accesses so far, which set the NVIC's enable bits and
+-- priorities.
+pub record Exc : Type 0 where
+  pub active : List Frame
+  pub pending : ℕ → Bool
+  pub accesses : List DeviceEvent
+
+abbrev pub no_exc : Exc
+no_exc = record { active = []; pending = λ _. false; accesses = [] }
+
+pub record XState (rev : Revision) : Type 0 where
+  pub core : State rev
+  pub exc : Exc
+
+-- The exception number of a line: 2 for the NMI, 16 + n for IRQn.
+abbrev pub exc_number : ℕ → ℕ
+exc_number line = cond (eqb line h5_nvic.nmi) 2 (16 + line)
+
+-- IPSR: the innermost handler's exception number, or 0 in thread mode.
+abbrev pub ipsr_of : List Frame → ℕ
+ipsr_of [] = 0
+ipsr_of (frame ∷ _) = exc_number frame.line
+
+-- EXC_RETURN for a Non-secure exception from the main stack with no floating-point context: back
+-- to thread mode (0xFFFFFFB8) or to a handler (0xFFFFFFB0).
+abbrev pub exc_return : (to_thread : Bool) → ℕ
+exc_return true = 4294967224
+exc_return false = 4294967216
+
+abbrev pub is_thread : List Frame → Bool
+is_thread [] = true
+is_thread (_ ∷ _) = false
+
+-- The vector table stays at the boot address, 0x08000000 (VTOR's reset value with TrustZone off).
+abbrev pub vector_address : ℕ → ℕ
+vector_address line = 134217728 + 4 * exc_number line
+
+-- ## Entry
+
+-- PRIMASK masks every line but the NMI.
+abbrev pub may_enter : Exc → (primask : Bool) → (line : ℕ) → Bool
+may_enter exc primask line =
+  exc.pending line
+    && not (is_active line exc.active)
+    && preempts (level_of h5_nvic exc.accesses line) (current exc.active)
+    && (eqb line h5_nvic.nmi || (is_enabled h5_nvic exc.accesses line && not primask))
+
+abbrev pub entered : Exc → (line : ℕ) → Exc
+entered exc line = record {
+  active = record { line = line; level = level_of h5_nvic exc.accesses line } ∷ exc.active;
+  pending = λ other. cond (eqb other line) false (exc.pending other);
+  accesses = exc.accesses;
+}
+
+abbrev pub bit_of : Bool → ℕ
+bit_of true = 1
+bit_of false = 0
+
+abbrev pub flags_word : Flags → ℕ
+flags_word f =
+  2147483648 * bit_of f.n + 1073741824 * bit_of f.z + 536870912 * bit_of f.c + 268435456 * bit_of f.v
+
+-- Whether the frame needs a word skipped to keep it 8-byte aligned: bit 2 of the stack pointer.
+abbrev pub frame_align : Registers → ℕ
+frame_align regs = value regs sp / 4 % 2
+
+abbrev pub frame_base : Registers → ℕ
+frame_base regs = wrap (value regs sp + inverted (32 + 4 * frame_align regs) + 1)
+
+-- xPSR as stacked: the flags, EPSR.T, the alignment bit and IPSR.
+abbrev pub stacked_xpsr : Registers → (ipsr : ℕ) → ℕ
+stacked_xpsr regs ipsr = flags_word regs.flags + 16777216 + 512 * frame_align regs + ipsr
+
+abbrev pub frame_words : Registers → (ipsr : ℕ) → List ℕ
+frame_words regs ipsr =
+  [ wrap (regs.r 0), wrap (regs.r 1), wrap (regs.r 2), wrap (regs.r 3), wrap (regs.r 12),
+    wrap (regs.r 14), regs.pc, stacked_xpsr regs ipsr ]
+
+abbrev pub put_words : (ℕ → ℕ) → (address : ℕ) → List ℕ → ℕ → ℕ
+put_words bytes address [] = bytes
+put_words bytes address (w ∷ ws) = put_words (write bytes address 4 w) (address + 4) ws
+
+-- r4 to r11, which entry keeps.
+abbrev pub callee_saved : ℕ → Bool
+callee_saved k = leb 4 k && leb k 11
+
+-- Entry to the handler of `line`. Registers that Arm leaves UNKNOWN (r0 to r3, r12, the flags) may
+-- hold anything after it.
+pub record Entry (rev : Revision) (s : XState rev) (line : ℕ) (t : XState rev) : Type 0 where
+  pub may : may_enter s.exc s.core.cpu.registers.primask line ≡ true
+  pub stacks : all writable_mem (addresses (frame_base s.core.cpu.registers) 32) ≡ true
+  pub vector_in : all readable_mem (addresses (vector_address line) 4) ≡ true
+  pub stack_ready : all (ready s.core.dev.0) (addresses (frame_base s.core.cpu.registers) 32) ≡ true
+  pub vector_ready : all (ready s.core.dev.0) (addresses (vector_address line) 4) ≡ true
+  pub thumb : read s.core.cpu.bytes (vector_address line) 4 % 2 ≡ 1
+  pub bytes : t.core.cpu.bytes ≡ put_words s.core.cpu.bytes (frame_base s.core.cpu.registers)
+      (frame_words s.core.cpu.registers (ipsr_of s.exc.active))
+  pub sp : t.core.cpu.registers.r 13 ≡ frame_base s.core.cpu.registers
+  pub lr : t.core.cpu.registers.r 14 ≡ exc_return (is_thread s.exc.active)
+  pub pc : t.core.cpu.registers.pc ≡ read s.core.cpu.bytes (vector_address line) 4 - 1
+  pub kept : (k : ℕ) → callee_saved k ≡ true
+      → t.core.cpu.registers.r k ≡ s.core.cpu.registers.r k
+  pub primask : t.core.cpu.registers.primask ≡ s.core.cpu.registers.primask
+  pub dev : t.core.dev ≡ s.core.dev
+  pub exc : t.exc ≡ entered s.exc line
+
+-- ## Return
+
+-- What an instruction that branches to a register's value leaves: the registers before the
+-- branch, its target and the bytes it read.
+pub record Branch : Type 0 where
+  pub registers : Registers
+  pub target : ℕ
+  pub reads : List ℕ
+
+-- `bx m`, and `pop` with the program counter in its list, under `execute`'s conditions.
+abbrev pub branch_of : Inst → (size : ℕ) → Registers → (bytes : ℕ → ℕ) → Option Branch
+branch_of (bx m) size regs bytes =
+  cond (general m) (some (record { registers = regs; target = value regs m; reads = [] })) none
+branch_of (pop mask) size regs bytes =
+  let rs = listed 16 0 mask in
+  let base = value regs sp in
+  let loaded = load_all (assign (with_pc regs (regs.pc + size)) sp (base + 4 * length_of rs)) bytes base rs in
+  cond (leb 2 (length_of rs) && not (test_bit mask 13) && not (test_bit mask 14)
+      && test_bit mask 15 && eqb (base % 4) 0)
+    (some (record { registers = loaded; target = loaded.pc; reads = words_from base rs }))
+    none
+branch_of _ size regs bytes = none
+
+-- The frame's words, from its base.
+abbrev pub word_at : (bytes : ℕ → ℕ) → (base i : ℕ) → ℕ
+word_at bytes base i = read bytes (base + 4 * i) 4
+
+abbrev pub bit_set : (value index : ℕ) → Bool
+bit_set value index = eqb (value / 2 ^ index % 2) 1
+
+-- The registers after popping the frame at `regs`'s stack pointer.
+abbrev pub unstacked : Registers → (bytes : ℕ → ℕ) → Registers
+unstacked regs bytes =
+  let base = value regs sp in
+  let x = word_at bytes base 7 in
+  record {
+    r = λ k. cond (eqb k 0) (word_at bytes base 0)
+      (cond (eqb k 1) (word_at bytes base 1)
+      (cond (eqb k 2) (word_at bytes base 2)
+      (cond (eqb k 3) (word_at bytes base 3)
+      (cond (eqb k 12) (word_at bytes base 4)
+      (cond (eqb k 14) (word_at bytes base 5)
+      (cond (eqb k 13) (wrap (base + 32 + 4 * (x / 512 % 2))) (regs.r k)))))));
+    pc = word_at bytes base 6;
+    flags = record { n = bit_set x 31; z = bit_set x 30; c = bit_set x 29; v = bit_set x 28 };
+    primask = regs.primask;
+  }
+
+-- The frame is sound to return through: the return address is halfword aligned, EPSR.T is set,
+-- and IPSR names the context that the handler preempted.
+abbrev pub frame_ok : Registers → (bytes : ℕ → ℕ) → (ipsr : ℕ) → Bool
+frame_ok regs bytes ipsr =
+  let base = value regs sp in
+  let x = word_at bytes base 7 in
+  eqb (word_at bytes base 6 % 2) 0 && bit_set x 24 && eqb (x % 512) ipsr
+
+-- A return from the innermost handler, `frame`, to the context it preempted, which `rest` holds.
+pub record Return (rev : Revision) (s : XState rev) (frame : Frame) (rest : List Frame)
+    (t : XState rev) : Type 0 where
+  pub fetch : Fetch s.core.cpu
+  pub branch : Branch
+  pub branches :
+      branch_of fetch.found.0 fetch.found.1 s.core.cpu.registers s.core.cpu.bytes ≡ some branch
+  pub reads : all readable_mem branch.reads ≡ true
+  pub active : s.exc.active ≡ frame ∷ rest
+  pub names : branch.target ≡ exc_return (is_thread rest)
+  pub frame_in : all writable_mem (addresses (value branch.registers sp) 32) ≡ true
+  pub fetched : fetch_ready s.core.dev.0 fetch ≡ true
+  pub reads_ready : all (ready s.core.dev.0) branch.reads ≡ true
+  pub frame_ready : all (ready s.core.dev.0) (addresses (value branch.registers sp) 32) ≡ true
+  pub sound : frame_ok branch.registers s.core.cpu.bytes (ipsr_of rest) ≡ true
+  pub then : t.core.cpu
+      ≡ record { registers = unstacked branch.registers s.core.cpu.bytes; bytes = s.core.cpu.bytes }
+  pub dev : t.core.dev ≡ s.core.dev
+  pub exc : t.exc ≡ record s.exc { active = rest }
+
+-- ## The chip
+
+pub data XStep (rev : Revision) (s : XState rev) (accesses : List DeviceEvent) (t : XState rev)
+    : Type 0 where
+  -- The core runs an instruction, as `Chip` does.
+  runs : Step rev s.core accesses t.core
+      → t.exc ≡ record s.exc { accesses = s.exc.accesses ++ accesses } → XStep rev s accesses t
+  -- A device raises a line, which stays pending until its handler starts.
+  pends : (line : ℕ) → (h5 rev).raises s.core.dev line ≡ true
+      → t.core ≡ s.core
+      → t.exc ≡ record s.exc { pending = λ other. cond (eqb other line) true (s.exc.pending other) }
+      → accesses ≡ [] → XStep rev s accesses t
+  enters : (line : ℕ) → Entry rev s line t → accesses ≡ [] → XStep rev s accesses t
+  returns : (frame : Frame) (rest : List Frame) → Return rev s frame rest t → accesses ≡ []
+      → XStep rev s accesses t
+  -- The core reads or writes the NVIC's registers. A write may enable or disable lines, set
+  -- priorities, and make lines pending or not.
+  nvic : NvicStep rev s.core accesses t.core
+      → t.exc ≡ record s.exc {
+          pending = pending_from h5_nvic s.exc.pending accesses;
+          accesses = s.exc.accesses ++ accesses
+        }
+      → XStep rev s accesses t
+
+pub record XResets (rev : Revision) (flash : ℕ → Option ℕ) (s : XState rev) : Type 0 where
+  pub core : Resets rev flash s.core
+  pub exc : s.exc ≡ no_exc
+  -- Armv8-M's reset clears PRIMASK.
+  pub unmasked : s.core.cpu.registers.primask ≡ false
+
+abbrev pub xchip : Revision → Chip
+xchip rev = record {
+  State = XState rev;
+  Resets = XResets rev;
+  Step = XStep rev;
+  program_counter = λ s. s.core.cpu.registers.pc;
+}
+
+-- ## What it keeps
+
+-- Steps that `Chip` lacks: entries, returns and accesses of the NVIC.
+abbrev pub is_extra : {rev : Revision} {s t : XState rev} {accesses : List DeviceEvent}
+    → XStep rev s accesses t → Bool
+is_extra (runs _ _) = false
+is_extra (pends _ _ _ _ _) = false
+is_extra (enters _ _ _) = true
+is_extra (returns _ _ _ _) = true
+is_extra (nvic _ _) = true
+
+abbrev pub extras : {rev : Revision} {flash : ℕ → Option ℕ} {hook : ℕ} {now : XState rev}
+    {accesses : List DeviceEvent} → RunsTo (xchip rev) flash hook now accesses → ℕ
+extras (from_reset _) = 0
+extras (then_step prev _ st) = cond (is_extra st) (suc (extras prev)) (extras prev)
+
+same-accesses : (x y earlier more : List DeviceEvent) → x ≡ y → y ≡ earlier → more ≡ []
+    → x ≡ earlier ++ more
+same-accesses x y earlier more p q r =
+  subst (λ l. x ≡ earlier ++ l) (sym r) (subst (λ z. x ≡ z) (sym (append-nil earlier)) (p ∙ q))
+
+step-accesses : (rev : Revision) (s t : XState rev) (earlier more : List DeviceEvent)
+    → s.exc.accesses ≡ earlier → XStep rev s more t → t.exc.accesses ≡ earlier ++ more
+step-accesses rev s t earlier more h (runs st e) =
+  ap (λ x. x.accesses) e ∙ ap (λ y. y ++ more) h
+step-accesses rev s t earlier more h (pends line r same e empty) =
+  same-accesses t.exc.accesses s.exc.accesses earlier more (ap (λ x. x.accesses) e) h empty
+step-accesses rev s t earlier more h (enters line en empty) =
+  same-accesses t.exc.accesses s.exc.accesses earlier more (ap (λ x. x.accesses) en.exc) h empty
+step-accesses rev s t earlier more h (returns frame rest re empty) =
+  same-accesses t.exc.accesses s.exc.accesses earlier more (ap (λ x. x.accesses) re.exc) h empty
+step-accesses rev s t earlier more h (nvic st e) =
+  ap (λ x. x.accesses) e ∙ ap (λ y. y ++ more) h
+
+-- The device accesses so far are those that the NVIC reads.
+pub keeps-accesses : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : XState rev)
+    (accesses : List DeviceEvent) → RunsTo (xchip rev) flash hook now accesses
+    → now.exc.accesses ≡ accesses
+keeps-accesses rev flash hook now accesses (from_reset r) = ap (λ e. e.accesses) r.exc
+keeps-accesses rev flash hook now accesses
+    (then_step {before = before} {earlier = earlier} {accesses = more} prev away st) =
+  step-accesses rev before now earlier more (keeps-accesses rev flash hook before earlier prev) st
+
+suc-not-zero : {n : ℕ} → suc n ≡ 0 → ⊥
+suc-not-zero {n} h = subst (λ k. elim k [ zero ↦ ⊥ | suc _ ↦ Unit {0} ]) h tt
+
+-- A run that takes no exception and never touches the NVIC is a run of `Chip`, with the same
+-- accesses.
+pub quiet : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : XState rev)
+    (accesses : List DeviceEvent) (run : RunsTo (xchip rev) flash hook now accesses)
+    → extras run ≡ 0 → RunsTo (C.chip rev) flash hook now.core accesses
+quiet rev flash hook now accesses (from_reset r) z = from_reset r.core
+quiet rev flash hook now accesses
+    (then_step {before = before} {earlier = earlier} {accesses = more} prev away (runs core e)) z =
+  then_step (quiet rev flash hook before earlier prev z) away core
+quiet rev flash hook now accesses
+    (then_step {before = before} {earlier = earlier} {accesses = more} prev away
+      (pends line r same e empty)) z =
+  subst (λ l. RunsTo (C.chip rev) flash hook now.core (earlier ++ l)) (sym empty)
+    (subst (λ l. RunsTo (C.chip rev) flash hook now.core l) (sym (append-nil earlier))
+      (subst (λ c. RunsTo (C.chip rev) flash hook c earlier) (sym same)
+        (quiet rev flash hook before earlier prev z)))
+quiet rev flash hook now accesses (then_step prev away (enters line en empty)) z =
+  absurd (suc-not-zero z)
+quiet rev flash hook now accesses (then_step prev away (returns frame rest re empty)) z =
+  absurd (suc-not-zero z)
+quiet rev flash hook now accesses (then_step prev away (nvic st e)) z =
+  absurd (suc-not-zero z)
+
+-- Every run, exceptions and all, keeps the devices where the device model says they may be: entry
+-- and return touch only the core and memory, and an access of the NVIC leaves the H5's state to
+-- its own steps, so `Model.tracked` carries over to the joint model.
+pub xtracked : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : XState rev)
+    (accesses : List DeviceEvent) → RunsTo (xchip rev) flash hook now accesses
+    → XTracks rev (possible (xmodel rev) accesses) now.core.dev
+xtracked rev flash hook now accesses (from_reset r) = xtracks-reset rev now.core.dev r.core.devices
+xtracked rev flash hook now accesses
+    (then_step {before = before} {earlier = earlier} {accesses = more} prev away st) =
+  step-tracked st (xtracked rev flash hook before earlier prev)
+  where
+    still : (l : List DeviceEvent) → l ≡ [] → (d : (h5 rev).State) → now.core.dev ≡ d
+        → XTracks rev (possible (xmodel rev) earlier) d
+        → XTracks rev (possible (xmodel rev) (earlier ++ l)) now.core.dev
+    still l empty d same tracked =
+      subst (λ k. XTracks rev (possible (xmodel rev) (earlier ++ k)) now.core.dev) (sym empty)
+        (subst (λ k. XTracks rev (possible (xmodel rev) k) now.core.dev) (sym (append-nil earlier))
+          (subst (λ e. XTracks rev (possible (xmodel rev) earlier) e) (sym same) tracked))
+    step-tracked : XStep rev before more now
+        → XTracks rev (possible (xmodel rev) earlier) before.core.dev
+        → XTracks rev (possible (xmodel rev) (earlier ++ more)) now.core.dev
+    step-tracked (runs core e) tr = xstep-tracks rev before.core now.core earlier more tr core
+    step-tracked (pends line r same e nothing) tr =
+      still more nothing before.core.dev (subst (λ c. now.core.dev ≡ c.dev) same refl) tr
+    step-tracked (enters line en nothing) tr = still more nothing before.core.dev en.dev tr
+    step-tracked (returns frame rest re nothing) tr = still more nothing before.core.dev re.dev tr
+    step-tracked (nvic st e) tr = nvic-tracks rev before.core now.core earlier more tr st
+
+-- So the model allows every run's accesses.
+pub xallowed : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : XState rev)
+    (accesses : List DeviceEvent) → RunsTo (xchip rev) flash hook now accesses
+    → has_any (possible (xmodel rev) accesses) ≡ true
+xallowed rev flash hook now accesses run =
+  xtracks-any rev (possible (xmodel rev) accesses) now.core.dev
+    (xtracked rev flash hook now accesses run)
+
+-- And a read that the devices would refuse after a run is one that the model faults on.
+pub xrefused : (rev : Revision) (flash : ℕ → Option ℕ) (hook : ℕ) (now : XState rev)
+    (accesses : List DeviceEvent) (a z : ℕ) → RunsTo (xchip rev) flash hook now accesses
+    → (h5 rev).refuses now.core.dev a z ≡ true
+    → any_refuses (xmodel rev) (possible (xmodel rev) accesses) a z ≡ true
+xrefused rev flash hook now accesses a z run r =
+  xrefused-tracked rev (possible (xmodel rev) accesses) now.core.dev a z
+    (xtracked rev flash hook now accesses run) r
+
+-- Entry, return, a raised line and an access of the NVIC leave the H5's state to its own steps,
+-- so every step whose writes leave RCC, PWR and FLASH alone keeps the chip plain, as for `Chip`.
+pub xstep-plain : {rev : Revision} (s : XState rev) (accesses : List DeviceEvent) (t : XState rev)
+    → Plain s.core → LeavesClocks accesses → XStep rev s accesses t → Plain t.core
+xstep-plain s accesses t h free (runs core e) = step-plain s.core accesses t.core h free core
+xstep-plain s accesses t h free (pends line r same e empty) = subst Plain (sym same) h
+xstep-plain s accesses t h free (enters line en empty) = subst Calm (sym en.dev) h
+xstep-plain s accesses t h free (returns frame rest re empty) = subst Calm (sym re.dev) h
+xstep-plain s accesses t h free (nvic st e) =
+  subst Calm (sym (nvic-dev st.core)) (idle-calm _ s.core.dev st.settled st.idles h)

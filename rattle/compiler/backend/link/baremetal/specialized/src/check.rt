@@ -1,0 +1,220 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks what the walk read and wrote against the crates. The specializer's contract only holds for a
+//! program that has what it read.
+
+ghost { from Rattle.codegen.specs.Internal.Index use Every };
+ghost {
+  from Rattle.link_baremetal_specialized.specs.Internal.Checks use
+    FindsMore, FitsVersion, IsChecked, IsLentFrom, IsOwned, IsReadFrom, Finds
+};
+ghost { from Rattle.link_baremetal_specialized.specs.Internal.Walking use shown_of };
+ghost { from Rattle.specializer.specs.Internal.Core use seen_entry };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleUsable.Conditions use Each };
+ghost { from std.List use map };
+
+use crate::Failure;
+use crate::walk::{Entry, Version, Walker};
+use apply::by_id::{self, ById, find};
+use apply::Misfit;
+use base::ItemId;
+use codegen::{Named, Unit};
+use layout::Item;
+use mir::{PackedDeclaration, PackedFunction};
+use specializer::Read;
+use std::collections::HashMap;
+
+/// Gives the functions that the walk wrote, if all that it read is the crates'.
+pub(crate) fn check<level l>(
+    crates: &[Unit],
+    walker: &Walker<'_>,
+) -> Result<Vec<Named<PackedFunction>>, Failure>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (IsChecked crates.now walker.now) }
+{
+    let functions = table(by_id::functions(crates))?;
+    let declarations = table(by_id::declarations(crates))?;
+    check_read(walker.session.read(), &functions, &declarations)?;
+    check_lent(walker.session.lender().lent(), &declarations)?;
+    let versions = walker.worker.versions.as_slice();
+    check_versions(versions, &functions)?;
+    check_called(
+        walker.worker.called.as_slice(),
+        versions,
+        &by_version(versions),
+    )?;
+    let shown = shown_in(versions);
+    table(by_id::of_items(&shown))?;
+    Ok(shown)
+}
+
+fn table<'a, T>(made: Result<ById<'a, T>, Misfit>) -> Result<ById<'a, T>, Failure>
+    ensures { IfOk result λ it. made ≡ Ok it }
+{
+    match made {
+        Ok(it) => Ok(it),
+        Err(Misfit::SameId(id)) => Err(Failure::SameId(id)),
+        Err(Misfit::Stale(id)) => Err(Failure::Missing(id)),
+        Err(Misfit::OtherLimits) => Err(Failure::OtherLimits),
+    }
+}
+
+fn check_read(
+    read: &[(ItemId, Read<'_>)],
+    functions: &ById<'_, PackedFunction>,
+    declarations: &ById<'_, PackedDeclaration>,
+) -> Result<(), Failure>
+    ensures {
+        IfOk result
+          λ _. Every (IsReadFrom functions.now declarations.now) (map seen_entry read.now)
+    }
+{
+    for entry in read {
+        check_entry(entry, functions, declarations)?;
+    }
+    Ok(())
+}
+
+fn check_entry(
+    entry: &(ItemId, Read<'_>),
+    functions: &ById<'_, PackedFunction>,
+    declarations: &ById<'_, PackedDeclaration>,
+) -> Result<(), Failure>
+    ensures {
+        IfOk result λ _. IsReadFrom functions.now declarations.now (seen_entry entry.now)
+    }
+{
+    let id = entry.0;
+    match entry.1 {
+        Read::Function(body) => match find(functions, id) {
+            Some(own) if own.is_same(body) => Ok(()),
+            _ => Err(Failure::Missing(id)),
+        },
+        Read::Static(item) => match find(declarations, id) {
+            Some(own) if own.is_same(item) => Ok(()),
+            _ => Err(Failure::Missing(id)),
+        },
+    }
+}
+
+fn check_lent(
+    lent: &[(ItemId, &Item)],
+    declarations: &ById<'_, PackedDeclaration>,
+) -> Result<(), Failure>
+    ensures { IfOk result λ _. Each (IsLentFrom declarations.now) lent.now }
+{
+    for entry in lent {
+        check_item(entry, declarations)?;
+    }
+    Ok(())
+}
+
+fn check_item(
+    entry: &(ItemId, &Item),
+    declarations: &ById<'_, PackedDeclaration>,
+) -> Result<(), Failure>
+    ensures { IfOk result λ _. IsLentFrom declarations.now entry.now }
+{
+    let copy = PackedDeclaration::new(&entry.1.declaration());
+    match find(declarations, entry.0) {
+        Some(own) if own.is_same(&copy) => Ok(()),
+        _ => Err(Failure::Missing(entry.0)),
+    }
+}
+
+fn check_versions(versions: &[Version], functions: &ById<'_, PackedFunction>) -> Result<(), Failure>
+    ensures { IfOk result λ _. Every (FitsVersion functions.now) versions.now }
+{
+    for version in versions {
+        check_version(version, functions)?;
+    }
+    Ok(())
+}
+
+/// An instance has an id that no function of the crates has.
+fn check_version(version: &Version, functions: &ById<'_, PackedFunction>) -> Result<(), Failure>
+    ensures { IfOk result λ _. FitsVersion functions.now version.now }
+{
+    let Some(_origin) = find(functions, version.origin) else {
+        return Err(Failure::Missing(version.origin));
+    };
+    let Some(_description) = &version.description else {
+        return Ok(());
+    };
+    match find(functions, version.shown.id()) {
+        Some(_) => Err(Failure::SameId(version.shown.id())),
+        None => Ok(()),
+    }
+}
+
+fn by_version(versions: &[Version]) -> ById<'_, Version>
+    ensures { Finds result versions.now }
+{
+    let mut table = HashMap::new();
+    for version in versions {
+        add(&mut table, version);
+    }
+    table
+}
+
+fn add<'a>(table: &mut ById<'a, Version>, version: &'a Version)
+    ensures { FindsMore table.old [ version.now ] table.new }
+{
+    table.insert(version.shown.id().to_bits(), version);
+}
+
+fn check_called(
+    called: &[Entry],
+    _versions: &[Version],
+    table: &ById<'_, Version>,
+) -> Result<(), Failure>
+    requires { Finds table.now _versions.now }
+    ensures { IfOk result λ _. Every (IsOwned _versions.now) called.now }
+{
+    for instance in called {
+        check_instance(instance, _versions, table)?;
+    }
+    Ok(())
+}
+
+/// Ids are hashes, so the descriptions say whether two instances are the same.
+fn check_instance(
+    instance: &Entry,
+    _versions: &[Version],
+    table: &ById<'_, Version>,
+) -> Result<(), Failure>
+    requires { Finds table.now _versions.now }
+    ensures { IfOk result λ _. IsOwned _versions.now instance.now }
+{
+    let id = instance.0;
+    let Some(version) = find(table, id) else {
+        return Err(Failure::Missing(id));
+    };
+    let Some(description) = &version.description else {
+        return Err(Failure::SameId(id));
+    };
+    if !description.is_same(&instance.1) {
+        return Err(Failure::SameId(id));
+    }
+    Ok(())
+}
+
+fn shown_in(versions: &[Version]) -> Vec<Named<PackedFunction>>
+    ensures { result ≡ map shown_of versions.now }
+{
+    let mut shown = Vec::new();
+    for version in versions {
+        shown.push(copy_of(&version.shown));
+    }
+    shown
+}
+
+fn copy_of(named: &Named<PackedFunction>) -> Named<PackedFunction>
+    ensures { result ≡ named.now }
+{
+    Named::new(named.id(), named.name().clone(), named.item().clone())
+}

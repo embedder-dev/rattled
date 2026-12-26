@@ -1,0 +1,71 @@
+-- What the whole-program theorem takes besides the driver's results: the MIR program that the
+-- items are, the soundness of each item's layouts, and where the image put each function's listing.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cm_backend.specs.Compiled use Compiled, pointed_in
+from Rattle.cm_backend.specs.Listing use IsPlaced
+from Rattle.cm_backend.specs.Meaning use word_of
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.mir.specs.Items use function_of
+from RattleBaremetalStack.Frames use contains
+from RattleCoreRefinement.Activation use Host, context_with, runner_of
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Running use placement_of
+from RattleDenotation.Context use Context, concrete
+from RattleFunction.Processor use function
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Types use Concrete, Environment, add_terms, part_of
+from RattleLanguage.Value use Callee
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, []
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ (host : Host) where
+  -- The values of the terms of a function with no generic parameters, in each of its calls.
+  abbrev pub environment_of : Function → Environment
+  environment_of f =
+      add_terms host.setting.program.declarations.target
+        (part_of host.setting.program.declarations
+          host.setting.program.declarations.limits.max_type_depth)
+        f.generics.terms []
+
+  -- The context of every call of an item.
+  abbrev pub item_context : Item → Context
+  item_context item = context_with host (environment_of (function_of item.function.now))
+
+  -- The context of every call of the item at an index.
+  abbrev pub context_at : List Item → ℕ → Context
+  context_at items i =
+      elim (get_elem? items i) [ some item ↦ item_context item | none ↦ context_with host [] ]
+
+  pub record Lays (word : Word) (items : List Item) (functions : List Compiled) : Type 0 where
+    pub has_word : host.plugin.word ≡ word_of word
+    -- Each item is the program's function with its id.
+    pub has_functions : (i : ℕ) (item : Item)
+        → get_elem? items i ≡ some item
+        → host.setting.program.functions item.id ≡ some (function_of item.function.now)
+    -- What the layout pass ensures of each item's layouts.
+    pub are_sound : (i : ℕ) (item : Item)
+        → get_elem? items i ≡ some item
+        → IsForOn host.setting.program.declarations.target item.layouts.now
+            host.setting.program.declarations (function_of item.function.now).generics
+    -- Where each listing is, and where each of its labels is.
+    pub labels : ℕ → Label → ℕ
+    pub address : ℕ → ℕ → ℕ
+    pub placed : (i : ℕ) (code : Compiled)
+        → get_elem? functions i ≡ some code
+        → IsPlaced (concrete (context_at items i)) (placement_of (runner_of host) (labels i)) (address i)
+            code.listing
+    -- The image enters only the items, with no generic arguments, at the start of their listing.
+    pub enters : (callee : Callee) (result : Concrete) (way pc : ℕ)
+        → host.setting.image.entry (function callee result way) ≡ some pc
+        → (callee.generic_args ≡ []) × (i : ℕ) × (item : Item) × (get_elem? items i ≡ some item)
+          × (item.id ≡ callee.id) × (address i 0 ≡ pc)
+    -- It enters one through a pointer only if the program makes a pointer to it.
+    pub points : (callee : Callee) (result : Concrete) (pc : ℕ)
+        → host.setting.image.entry (function callee result 1) ≡ some pc
+        → contains (pointed_in functions) callee.id ≡ true

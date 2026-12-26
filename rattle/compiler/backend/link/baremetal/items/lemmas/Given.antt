@@ -1,0 +1,70 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the loaded items give of the linked program, as the core's whole-program theorem takes it
+-- (`InImage`).
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Index use Every
+from Rattle.codegen.specs.Lemmas.Lists use from_mapped, same_value
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.link_baremetal_items.specs.Program use built, IsFrom, IsItemFrom, IsLoadedFrom, as_item
+from Rattle.link_baremetal_items.types use load-Loaded as Loaded
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Target use thumbv8m_main
+from RattleTables.Table use IsIn
+from native.List use get_elem?
+from Prim.Native.String use String
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+at_index : {A : Type 0} (items : List A) (i : ℕ) (it : A) → get_elem? items i ≡ some it → IsIn it items
+at_index [] zero _ found = absurd (cc only found)
+at_index [] (suc _) _ found = absurd (cc only found)
+at_index (_ ∷ _) zero _ found = inl (sym (same_value found))
+at_index (_ ∷ rest) (suc i) it found = inr (at_index rest i it found)
+
+mod _ (limits : CompilationConfig) (crates : List Crate)
+    (versions : List (Named Function)) where
+  pub items_from : {loaded : List Loaded} {items : List Item}
+      → items ≡ map as_item loaded
+      → Every (IsLoadedFrom limits crates versions) loaded
+      → Every (IsItemFrom limits crates versions) items
+  items_from {loaded} are from = subst⁻¹ (Every (IsItemFrom limits crates versions)) are (record {
+    each = λ it is_in.
+        let (one, is_one, same) = from_mapped as_item loaded is_in in
+        subst⁻¹ (IsItemFrom limits crates versions) same (from.each one is_one);
+  })
+
+  mod _ (calls : (name : String) → Option SystemCall) (program : Program)
+      (is_linked : program ≡ built limits calls crates versions) where
+    pub on_target : program.declarations.target ≡ thumbv8m_main
+    on_target = ap (λ (it : Program). it.declarations.target) is_linked
+
+    mod _ {items : List Item} (from : Every (IsItemFrom limits crates versions) items) where
+      pub has_functions : (i : ℕ) (item : Item)
+          → get_elem? items i ≡ some item
+          → program.functions item.id ≡ some (function_of item.function.now)
+      has_functions i item found =
+          ap (λ (it : Program). it.functions item.id) is_linked
+          ∙ (from.each item (at_index items i item found)).is_defined
+
+      pub are_sound : (i : ℕ) (item : Item)
+          → get_elem? items i ≡ some item
+          → IsForOn program.declarations.target item.layouts.now program.declarations
+              (function_of item.function.now).generics
+      are_sound i item found =
+          subst⁻¹
+            (λ (it : Program).
+              IsForOn it.declarations.target item.layouts.now it.declarations
+                (function_of item.function.now).generics)
+            is_linked (from.each item (at_index items i item found)).is_sound

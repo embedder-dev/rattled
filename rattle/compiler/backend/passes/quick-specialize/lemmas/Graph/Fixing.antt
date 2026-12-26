@@ -27,14 +27,15 @@ from Rattle.specializer.specs.Internal.Terms.Constants use IsScalarAt, IsWord, h
 use Rattle.specializer.specs.Internal.Terms.Fixing
 from Rattle.specializer.specs.Internal.Terms.Fixing use
     AddsCode, IsHeldFor, IsReturn, IsToDecode, IsValueFor, MayAddStatic
-from Rattle.specializer.specs.Internal.Terms.Meaning use Graph, as_value, closed, scalars
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    Graph, as_value, bound_by, closed, scalars, valued
 from Rattle.specializer.specs.Internal.Terms.Steps use IsPickedType
-from Rattle.specializer.specs.Internal.Terms.Table use function_of, graph_of, no_index
+from Rattle.specializer.specs.Internal.Terms.Table use function_of, graph_of, no_index, target_in
 from Rattle.specializer.specs.Lemmas.Decoding.Resuming use same_header
 from Rattle.specializer.specs.Lemmas.Graph.Exploring use IsSourceOf, same_generics
 from Rattle.specializer.specs.Lemmas.Sessions.Holding use changes_templates
 from Rattle.specializer.specs.Lemmas.Sessions.Records use still_decoded
-from Rattle.specializer.specs.Lemmas.Terms.Growing use looked_up
+from Rattle.specializer.specs.Lemmas.Terms.Growing use graph_on, looked_up, on_declared
 from Rattle.specializer.specs.Lemmas.Terms.Kinds use function_means
 from Rattle.specializer.specs.Lemmas.Terms.Lists use
     at_end, before_itself, before_more, front_or_end, is_below, mapped_at, not_none, or_is,
@@ -50,24 +51,30 @@ from Rattle.specializer.types use
 from Rattle.specializer_rules.specs.Building use can_be_read
 from Rattle.specializer_rules.specs.Finished use KeepsTo, ReturnsLast, operands_in
 from RattleDenotation.Constants use constant_of
-from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Context use Context, concrete, usize_value
 from RattleDenotation.Program use Program
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Options use bind, is_some
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 use RattleLanguage.Syntax as Mir
 from RattleLanguage.Syntax use Static, constant, return, skip, ◌⨾◌
-from RattleLanguage.Target use x86_64
-from RattleLanguage.Types use Concrete, Declarations, Environment, concrete_type, part_of
-from RattleLanguage.Value use Callee
+from RattleLanguage.Target use Target, address_space, bits32, bits64, unsigned_word
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, concrete_type, fits_usize, part_of
+from RattleLanguage.Value use Callee, fits, width
+use RattleLanguage.Value as Values
 from RattleLemmas.Options use MatchOption
 from RattleLists.Cases use same_some
 from RattleLists.Members use in_front_or_last
 from RattleMirOptimizer.Constants use Fetches, IsResolved, as_number, as_scalar, is_plain
 from RattleMirOptimizer.Copying use Starts
 from RattleMirOptimizer.Proofs.BlockIds.Foreign use tame_ignores_ids
-from RattleMirOptimizer.Proofs.Constants use
-    closed_refines, number_fits, returning_only, starts_closed
+from RattleMirOptimizer.Proofs.Constants use closed_refines, returning_only, starts_closed
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_constant, word_of
+from RattleDenotation.Expressions use scalar_value
+from RattleIntegers.Integer use difference, pos
+from RattleLanguage.Proofs.Value use fits_iff, fits_usize_lem
+from RattleLemmas.Proofs.Tests use lt_of_ltb
 from RattleMirOptimizer.Proofs.Copying use setting_of
 from RattleMirOptimizer.Proofs.Hiding.Calls use by_refining
 from RattleMirOptimizer.Proofs.Hiding.Confined use calls_are_confined, function_is_confined
@@ -81,7 +88,7 @@ from RattleSpecializer.Specialized use AreInstances, IsVersion, calling
 from RattleTables.Table use IsIn
 from native.Bool use ltb
 from native.List use get_elem?, get_or, length, length-append, length-map
-from std.Bool use Bool, false, false≢true, true
+from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
@@ -356,19 +363,54 @@ mod _ {old new : Store} {ty bits : ℕ} {code : Code} (it : IsReturn old new ty 
 
 -- ## What it is a version of
 
+word_fits : (target : Target) (n : ℕ)
+    → n < address_space target
+    → fits (unsigned_word target) (pos n) ≡ true
+word_fits target n =
+    elim target.pointer_size
+      as (λ size.
+        n < address_space (record target { pointer_size = size })
+        → fits (unsigned_word (record target { pointer_size = size })) (pos n) ≡ true) [
+          | bits32 ↦ λ small. (fits_iff Mir.u32 (pos n)).1 (omega, omega only small)
+          | bits64 ↦ λ small. (fits_iff Mir.u64 (pos n)).1 (omega, omega only small)
+        ]
+
+word_below : (target : Target) (n : ℕ)
+    → n < address_space target
+    → n < 2 ^ width (unsigned_word target)
+word_below target n =
+    elim target.pointer_size
+      as (λ size.
+        n < address_space (record target { pointer_size = size })
+        → n < 2 ^ width (unsigned_word (record target { pointer_size = size }))) [
+          | bits32 ↦ λ small. omega only small
+          | bits64 ↦ λ small. omega only small
+        ]
+
+number_fits_on : (c : Context) (n : ℕ)
+    → fits_usize c.declarations.target n ≡ true
+    → scalar_value c Mir.usize n ≡ some (usize_value c n)
+number_fits_on c n fit =
+    let target = c.declarations.target in
+    let small : n < address_space target =
+      lt_of_ltb n (address_space target) (sym (fits_usize_lem target n) ∙ fit) in
+    let ty = word_of c in
+    int_constant c Mir.usize ty refl n (word_below target n small)
+    ∙ ap (λ it. some (Values.int ty (cond it (pos n) (difference n (2 ^ width ty)))))
+        (word_fits target n small)
+
 fetches :
     {read : List (ℕ × Seen)} (bodies : Bodies) (context : Context) (types : List Mir.Ty)
     (ty : Mir.Ty) (held : Held) (value : Value)
-    → context.declarations.target ≡ x86_64
     → ((id : ℕ) (entry : Seen) → IsIn (id, entry) read → HasSeen bodies id entry)
-    → IsWord held × IsValueFor read held value
+    → IsWord context.declarations.target held × IsValueFor read held value
     → concrete context ty ≡ concrete context (ty_of value.ty)
     → Fetches bodies.statics context types 0 ty
         (held_of held)
         (return (constant (ty_of value.ty) value.bits) ⨾ skip)
-fetches _ context _ _ (Held.Number n) _ is_x86 _ (small, (is_word, same_bits)) _ =
-    rw (is_word, same_bits) (as_number n (number_fits context n is_x86 small))
-fetches _ _ _ _ (Held.Static id) value _ has (_, (item, listed, has_id, holds)) same =
+fetches _ context _ _ (Held.Number n) _ _ (fit, (is_word, same_bits)) _ =
+    rw (is_word, same_bits) (as_number n (number_fits_on context n fit))
+fetches _ _ _ _ (Held.Static id) value has (_, (item, listed, has_id, holds)) same =
     as_scalar id _ value.bits
       (record {
         item = Items.static_of item;
@@ -429,8 +471,9 @@ mod _ {it : Core} {program : Program} {own : Record} {reader : Reader} {value : 
       let usable = rw (← same_found decoded.has_code template.has_code) at values.are_usable in
       let (terms, started) =
         emptied.starts (graph_of it.terms) own.instance _ usable (before_itself _)
-          held.table.is_graph in
-      let begun = rw (is_emptied, same_found usable.has_arguments bound) at started in
+          (graph_on held.table) in
+      let begun = rw (is_emptied, same_found usable.has_arguments
+            (on_declared held.table (λ to. bound_by to (graph_of it.terms) own.instance ≡ some callee.generic_args) bound)) at started in
       let starts : Starts declarations f callee.generic_args terms = record {
         has_terms = begun.has_terms;
         has_layouts = begun.has_layouts;
@@ -465,8 +508,8 @@ mod _ {it : Core} {program : Program} {own : Record} {reader : Reader} {value : 
                 (grows reader.witness _ (mapped_at some _ reader.witness has_witness))
               ∙ is_held;
           fetches =
-              fetches bodies context _ _ can.held value held.table.lists.is_for_x86 has
-                (can.is_held.is_word, can.has_value)
+              fetches bodies context _ _ can.held value has
+                (can.is_held.is_word declarations callee held.table is, can.has_value)
                 (can.local.within declarations callee terms _ held.table is grows can.is_scalar
                   ∙ anywhere);
         } in
@@ -501,10 +544,13 @@ mod _ {it : Core} {program : Program} {own : Record} {reader : Reader} {value : 
     is_finished = λ bodies callee is has.
         let plain = value_is_plain can.held value can.has_value in
         let shape = form program.declarations _ plain in
-        let means = (scalar_means it.terms held.table closed scalar _ can.is_scalar).1 in
+        let means = (scalar_means it.terms held.table (closed (target_in it.terms)) scalar _ can.is_scalar).1 in
         let (spelled, same) =
           is_spelled wrote program.declarations (reading_in it) _ plain
-            (ap (λ meant. bind meant as_value) means ∙ rw (shape.is_closed [])) refl in
+            (ap (λ meant. bind meant as_value) means
+              ∙ ap (λ to. bind (valued (concrete_type to [] (ty_of value.ty))) as_value)
+                  (on_declared held.table (λ to. target_in it.terms ≡ to) refl)
+              ∙ rw (shape.is_closed [])) refl in
         rw is_open (record {
           spelled = spelled;
           is_closed = refl;

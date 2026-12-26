@@ -1,0 +1,290 @@
+-- Assignments that take a field out of an aggregate, or build one: the core's counterpart of
+-- `extract_performs` in baseline's `lemmas/Places/Wholes.antt` and of its `Places/Constructs.antt`.
+--
+-- An aggregate local has a fixed repr, so its home holds its encoding, and each field is at its
+-- static offset there. `Extract` reads a field from there into the target's home; `Construct`
+-- writes each field to the target's home and then the variant's tag.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use View
+from RattleCoreMachine.Ops use WordSize, r0, word32, word64
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, along, at_address, at_fault, the_context, the_declarations,
+    unless_fault
+from RattleCoreRefinement.Aggregates.Laws use holds_field
+from RattleCoreRefinement.Changes use local_is_own, of_in_part
+from RattleCoreRefinement.Codegen use Address, Read, home_of
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleCoreRefinement.Copies use ReadsFirst, effective, effective-plus
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fitting use fixed_value, value_moves
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use Repr, ShapeId, fixed_repr, local_repr
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Homes use homes_are_apart, place_size
+from RattleCoreRefinement.Invariant use CanHold, home_address
+from RattleCoreRefinement.Operands use private_of_frame
+from RattleCoreRefinement.Place use
+    FieldCode, Known, described, field_address, known_nothing, known_shape, static_offset
+from RattleCoreRefinement.Preempting use own_is_live
+from RattleCoreRefinement.Running use Core, assume_valid
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Stores use frame_is_addressable, home_base
+from RattleCoreRefinement.Transfers use home_at, moved_size, run_read
+from RattleCoreRefinement.Typing use by_option
+from RattleDenotation.Context use Action, gives, has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, run_action, write
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, copy, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, Values, aggregate, from_values
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use cond
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+found_lt :
+    {A : Type 0} (list : List A) (n : ℕ) {a : A} → get_elem? list n ≡ some a → n < length list
+found_lt list n {a} found =
+    by_test (ltb n (length list)) (λ is_less. grind_qf only is_less)
+      λ is_not.
+        absurd (none-ne-some a (sym (get_elem?-eq-none list (grind_qf only is_not)) ∙ found))
+
+-- A home that is described is a fixed one.
+pub described_fixed : (repr : Repr) {shape : ShapeId}
+    → described repr ≡ known_shape shape
+    → (size : ℕ) × (repr ≡ fixed_repr size shape)
+described_fixed (fixed_repr size id) same = (size, ap (fixed_repr size) (cc only same))
+described_fixed _ never = absurd (cc only never)
+
+-- Either way round, when nothing is read.
+pub reads_first_of : (target source size : ℕ)
+    → (0 < size → ReadsFirst target source size)
+    → ReadsFirst target source size
+reads_first_of target source zero _ =
+    by_test (leb target source) (λ is_le. inl (grind_qf only is_le))
+      λ is_not. inr (grind_qf only is_not)
+reads_first_of _ _ (suc _) go = go (omega only)
+
+pub effective_lt :
+    (w : WordSize) (address : Address) (v : View) → effective w address v < W.modulus w
+unfolding W.wrap W.modulus
+effective_lt word32 _ _ = omega
+effective_lt word64 _ _ = omega
+
+mod _ {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core} where
+  -- MIR writes the value to the local, if its type allows.
+  pub finish_by : (local : Local) (value : Value) (locals : Locals) (rest : Flow → Computation)
+      → (CanHold this local value → At aim (rest (normally (update locals local value))) h pc s)
+      → At aim
+          (finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest)
+          h pc s
+  finish_by local value locals rest go = unless_fault _ λ flow gives.
+      let (changed, is_write, is_flow) =
+        bind_found (write (the_context this) (local_types this.plan.f) locals local value) _
+          gives in
+      let (ty, has_ty, is_typed) =
+        bind_found (get_elem? (local_types this.plan.f) local) _ is_write in
+      let (typed, same) =
+        only_if_found (has_type (the_context this) value ty) (update locals local value) is_typed in
+      let can_hold : CanHold this local value = record {
+        exists = found_lt (local_types this.plan.f) local has_ty;
+        is_typed = rw has_ty typed;
+      } in
+      along (ap rest (sym (some-injective _ _ is_flow) ∙ ap normally (sym same))) (go can_hold)
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub extract_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (source : Operand) (variant index : ℕ)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.extract source variant index)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.extract source variant index))
+  extract_performs _ _ _ _ _ (Mir.constant _ _) _ _ code _ _ _ _ _ _ = absurd code
+  extract_performs aim here from to local (copy whole) variant index code locals h s rest ready
+        after =
+      along (bind_assoc _ _ rest) (
+        by_option (locals whole) (λ is_none. rw is_none if_fault)
+          λ found has_whole. rw has_whole (by_value found has_whole))
+    where
+      next : Value → Computation
+      next value =
+          finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest
+
+      Goes : Option Action → Type 0
+      Goes action = At aim (run_action action >>= next) h from s
+
+      if_fault : Goes none
+      if_fault = along (fault-bind next) at_fault
+
+      Finishes : Value → Type 0
+      Finishes value = At aim (rest (normally (update locals local value))) h from s
+
+      by_described : {value : Value} (known : Known)
+          → described (local_repr this.plan whole) ≡ known
+          → ((shape : ShapeId)
+              → described (local_repr this.plan whole) ≡ known_shape shape
+              → Finishes value)
+          → Finishes value
+      by_described (known_shape shape) is_known go = go shape is_known
+      by_described known_nothing is_known _ = absurd (
+          subst
+            (λ k.
+              FieldCode {p = this.host.plugin} this.plan k variant index (at labels this) from
+                code.middle)
+            is_known code.first)
+
+      field_from : (ty : Concrete) (fields : Values) (value : Value)
+          → locals whole ≡ some (aggregate ty variant fields)
+          → get_elem? (from_values fields) index ≡ some value
+          → CanHold this local value
+          → (shape : ShapeId) → described (local_repr this.plan whole) ≡ known_shape shape
+          → Finishes value
+      field_from ty fields value has_whole has_field can_hold shape is_shape =
+          let w = this.host.plugin.word in
+          let declarations = the_declarations this in
+          let field_code =
+            subst
+              (λ k.
+                FieldCode {p = this.host.plugin} this.plan k variant index (at labels this) from
+                  code.middle)
+              is_shape code.first in
+          let reading =
+            subst
+              (λ k.
+                Read {p = this.host.plugin} this.plan local
+                  (field_address {p = this.host.plugin} this.plan
+                    (home_of {p = this.host.plugin} this.plan whole) k variant index)
+                  (at labels this) code.middle to)
+              is_shape code.rest in
+          let has = ready.frame.has_values whole (aggregate ty variant fields) has_whole in
+          let exists = has.can_hold.exists in
+          let (offset, own, is_field, does_fit, holds) =
+            holds_field declarations (fit_of this).is_little _ ty variant index fields value _
+              has.holds has_field in
+          let (size, is_fixed) = described_fixed (local_repr this.plan whole) is_shape in
+          let (describes, _, _) =
+            fixed_value this whole (aggregate ty variant fields) size shape has.can_hold is_fixed in
+          let static = static_offset {p = this.host.plugin} this.plan shape variant index in
+          let (_, is_static, _) =
+            this.has_shapes.field shape ty variant index static describes field_code.fact in
+          let offset_is : offset ≡ static = cc only (is_field, is_static) in
+          let housed = here.scope.prepared.has_reprs local can_hold.exists in
+          let moved = moved_size w (local_repr this.plan local) in
+          let moves : type_size declarations (type_of value) ≡ moved =
+            value_moves this local value can_hold housed in
+          let home = home_address this whole in
+          let inside : offset + moved ≤ place_size this whole =
+            omega only (does_fit, moves, has.fits) in
+          let start =
+            field_address {p = this.host.plugin} this.plan
+              (home_of {p = this.host.plugin} this.plan whole) (known_shape shape) variant index in
+          let source = effective w start s.view in
+          let limit = frame_is_addressable ready in
+          let part = range home (place_size this whole) in
+          let when_moved : 0 < moved
+              → (source ≡ home + offset) × (home + offset + moved ≤ W.modulus w) =
+            λ positive.
+              let last = home + offset + moved - 1 in
+              let (_, last_below) =
+                local_is_own ready.frame whole last exists
+                  (of_in_part part last (omega only (positive, inside))) in
+              let at_home : effective w (home_of {p = this.host.plugin} this.plan whole) s.view
+                  ≡ home =
+                home_at whole exists (omega only (positive, inside)) ready in
+              let plus_is =
+                effective-plus w (home_of {p = this.host.plugin} this.plan whole) s.view static
+                  (omega only (at_home, offset_is, last_below, limit, positive)) in
+              let is_source : source ≡ home + offset =
+                plus_is ∙ ap (λ e. e + static) at_home ∙ ap (λ o. home + o) (sym offset_is) in
+              (is_source, omega only (last_below, limit, positive)) in
+          let source_fits : source + moved ≤ W.modulus w =
+            by_test (ltb 0 moved)
+              (λ is_positive. omega only (when_moved (grind_qf only is_positive)))
+              λ not_positive.
+                let is_zero : moved ≡ 0 = grind_qf only not_positive in
+                omega only (is_zero, effective_lt w start s.view) in
+          let reads_first : ReadsFirst (home_address this local) source moved =
+            reads_first_of (home_address this local) source moved λ positive.
+              let (is_source, _) = when_moved positive in
+              by_test (eqb local whole)
+                (λ is_same.
+                  let same : local ≡ whole = grind_qf only is_same in
+                  inl (omega only (ap (home_address this) same, is_source)))
+                λ differs.
+                  by_test (ltb local whole)
+                    (λ is_less.
+                      elim (homes_are_apart here.scope.prepared local whole (grind_qf only is_less)
+                        exists) [
+                          | inl before ↦ inl (omega only (before, is_source))
+                          | inr beyond ↦ inr (omega only (beyond, is_source, inside))
+                        ])
+                    λ not_less.
+                      elim (homes_are_apart here.scope.prepared whole local
+                        (grind_qf only (not_less, differs)) can_hold.exists) [
+                          | inl before ↦ inr (omega only (before, is_source, inside))
+                          | inr beyond ↦ inl (omega only (beyond, is_source))
+                        ] in
+          let from_base : ¬ (start.base ≡ r0) =
+            λ e. cc only (home_base {this = this} {scope = here.scope} whole, e) in
+          at_address field_code.code (record {
+            from = assume_valid λ valid.
+                (run_read labels local start source value reading ready from_base refl can_hold
+                  (omega only moves)
+                  (holds_moves _ holds λ i is_inside.
+                    let (is_source, _) = when_moved (omega only (is_inside, moves)) in
+                    ap s.bytes (omega only is_source))
+                  (λ a low high.
+                    let (is_source, _) = when_moved (omega only (low, high)) in
+                    let is_own =
+                      (local_is_own ready.frame whole a exists
+                        (of_in_part part a (omega only (low, high, is_source, inside)))).0 in
+                    grind_qf only (private_of_frame ready.frame _ valid.well_formed a (inl is_own),
+                      own_is_live {this = this} ready a is_own))
+                  reads_first source_fits
+                  λ t ready_t. after (update locals local value) h t ready_t).from;
+          })
+
+      read_field : (ty : Concrete) (fields : Values) (value : Value)
+          → locals whole ≡ some (aggregate ty variant fields)
+          → get_elem? (from_values fields) index ≡ some value
+          → At aim (next value) h from s
+      read_field ty fields value has_whole has_field = finish_by local value locals rest λ can_hold.
+          by_described (described (local_repr this.plan whole)) refl
+            (field_from ty fields value has_whole has_field can_hold)
+
+      by_value : (found : Value)
+          → locals whole ≡ some found
+          → Goes (elim found [
+            | aggregate _ own fields ↦
+                cond (eqb own variant) (bind (get_elem? (from_values fields) index) gives) none
+            | _ ↦ none
+          ])
+      by_value (aggregate ty own fields) has_whole =
+          by_test (eqb own variant)
+            (λ is_same. rw is_same (
+              by_option (get_elem? (from_values fields) index) (λ is_none. rw is_none if_fault)
+                λ value has_field.
+                  let same : own ≡ variant = grind_qf only is_same in
+                  rw has_field (
+                    along (pure-bind value next) (
+                      read_field ty fields value
+                        (has_whole ∙ ap (λ n. some (aggregate ty n fields)) same) has_field))))
+            λ differs. rw differs if_fault
+      by_value _ _ = if_fault

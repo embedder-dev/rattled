@@ -1,0 +1,55 @@
+-- The start code's runs on the chip, as `RattleBaremetalH5.Lift.lift` gives them, with one thing
+-- more at every point before the goal: the program counter is in the image's code, since the
+-- processor fetches nothing from outside it. The hook is outside the code, so the core doesn't get
+-- to it before the goal.
+
+use ChipThumb.Chip.{State, chip}
+use ChipThumb.View.{InMemory, as_processor, ran}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalH5.Leads use Leads, arrives, steps
+from RattleBaremetalH5.Lift use Agrees, Lifted, agrees-step, decode-size, decodes-same, same-made
+use RattleCoreMachine.Isa as I
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumbMachine.State use Registers
+use RattleThumbMachine.Step as TS
+from RattleThumbMachine.Step use code_bytes, step
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use of_all_below
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.List use List
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- At every point of the run: no access since `made`, and the core in the code.
+abbrev pub QuietIn : {rev : Revision} → Image → List DeviceEvent → List DeviceEvent → State rev → Type 0
+QuietIn image made now s = (now ≡ made) × (in_range image.code s.cpu.registers.pc ≡ true)
+
+pub lift-code : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → ((a k : ℕ) → in_range image.code a ≡ true → k < 4 → writable (a + k) ≡ false)
+    → {Goal : Cpu Registers → Type 0} {c : Cpu Registers}
+    → I.Leads TS.chip image (plain readable writable) Goal c
+    → (made : List DeviceEvent) (s : State rev) → s.cpu ≡ c
+    → Agrees image s.cpu.bytes
+    → Leads (chip rev) (QuietIn image made) (Lifted image Goal made) made s
+lift-code {rev} image readable writable rights fixed {Goal} (I.arrives g) made s same ag =
+    arrives (refl, subst Goal (sym same) g, ag)
+lift-code {rev} image readable writable rights fixed {Goal} {c} (I.steps may go) made s same ag =
+    let may' : TS.MayRun image (plain readable writable) s.cpu =
+      subst (TS.MayRun image (plain readable writable)) (sym same) may in
+    let r = ran image readable writable s.cpu may'.0 may'.1 in
+    let dec = decodes-same image s.cpu ag r.found r.decodes r.in_code in
+    let pc = s.cpu.registers.pc in
+    let here : in_range image.code pc ≡ true =
+      subst (λ x. in_range image.code x ≡ true) omega
+        (of_all_below r.found.1 (λ i. in_range image.code (pc + i)) r.in_code 0
+          (omega only (decode-size (code_bytes image) pc r.found r.decodes))) in
+    steps (refl, here) λ accesses t st.
+      let p = as_processor image readable writable rights s dec may' accesses t st in
+      let moved : step image (plain readable writable) c ≡ some t.cpu =
+        subst (λ x. step image (plain readable writable) x ≡ some t.cpu) same p.1 in
+      same-made made accesses t p.0 (
+        lift-code image readable writable rights fixed (go t.cpu moved) made t refl
+          (agrees-step image readable writable fixed s.cpu t.cpu ag p.1))

@@ -1,0 +1,157 @@
+-- What the ops compute, on words held as numbers below 2^W. A signed word is its two's complement.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bits use test_bit
+from native.Bool use eqb, leb, ltb
+from RattleCoreMachine.Ops use
+    AluOp, Condition, CountOp, DivideOp, PairOp, ShiftOp, Width, WordSize, add, add_pair, and, bits16,
+    bits32, bits64, bits8, clz, ctz, eq, mul, ne, or, popcount, sar, sdiv, sge, sgt, shl, shr, sle, slt,
+    srem, sub, sub_pair, udiv, uge, ugt, ule, ult, urem, word_bits, xor
+from std.Bool use Bool, cond, false, not, true
+
+unfoldable pub modulus : WordSize → ℕ
+modulus w = 2 ^ word_bits w
+
+-- The lowest negative word.
+unfoldable pub half : WordSize → ℕ
+half w = 2 ^ (word_bits w - 1)
+
+unfoldable pub wrap : WordSize → ℕ → ℕ
+wrap w n = n % modulus w
+
+unfoldable pub negate : WordSize → ℕ → ℕ
+negate w a = wrap w (modulus w - wrap w a)
+
+unfoldable pub is_negative : WordSize → ℕ → Bool
+is_negative w a = leb (half w) (wrap w a)
+
+-- Moves the signed order onto the unsigned one: the lowest negative word goes to 0.
+unfoldable pub biased : WordSize → ℕ → ℕ
+biased w a = wrap w (a + half w)
+
+-- The size of a signed word, which fits in W bits for every word but the lowest.
+unfoldable pub magnitude : WordSize → ℕ → ℕ
+magnitude w a = cond (is_negative w a) (modulus w - wrap w a) (wrap w a)
+
+unfoldable pub alu : WordSize → AluOp → ℕ → ℕ → ℕ
+alu w add a b = wrap w (a + b)
+alu w sub a b = wrap w (wrap w a + (modulus w - wrap w b))
+alu w and a b = bit_and (wrap w a) (wrap w b)
+alu w or a b = bit_or (wrap w a) (wrap w b)
+alu w xor a b = bit_xor (wrap w a) (wrap w b)
+alu w mul a b = wrap w (a * b)
+
+-- On two-word numbers `ah:al` and `bh:bl`, as one number below 2^2W.
+unfoldable pub pair : WordSize → ℕ → ℕ → ℕ
+pair w h l = wrap w h * modulus w + wrap w l
+
+unfoldable pub alu_pair : WordSize → PairOp → (ah al bh bl : ℕ) → ℕ
+alu_pair w add_pair ah al bh bl = (pair w ah al + pair w bh bl) % (modulus w * modulus w)
+alu_pair w sub_pair ah al bh bl =
+    (pair w ah al + (modulus w * modulus w - pair w bh bl)) % (modulus w * modulus w)
+
+unfoldable pub high : WordSize → ℕ → ℕ
+high w n = n / modulus w % modulus w
+
+unfoldable pub eqb_bool : Bool → Bool → Bool
+eqb_bool true b = b
+eqb_bool false b = not b
+
+-- The full product, as a two-word number.
+unfoldable pub multiply_wide : WordSize → (signed : Bool) → ℕ → ℕ → ℕ
+multiply_wide w false a b = wrap w a * wrap w b
+multiply_wide w true a b =
+    cond (eqb_bool (is_negative w a) (is_negative w b))
+      (magnitude w a * magnitude w b)
+      ((modulus w * modulus w - magnitude w a * magnitude w b) % (modulus w * modulus w))
+
+-- `sar` shifts the complement of a negative word, which is not negative, and complements it back.
+unfoldable pub shift : WordSize → ShiftOp → ℕ → (by : ℕ) → ℕ
+shift w shl a k = wrap w (wrap w a * 2 ^ (k % word_bits w))
+shift w shr a k = wrap w a / 2 ^ (k % word_bits w)
+shift w sar a k =
+    cond (is_negative w a)
+      (modulus w - 1 - (modulus w - 1 - wrap w a) / 2 ^ (k % word_bits w))
+      (wrap w a / 2 ^ (k % word_bits w))
+
+-- Truncates toward zero, and the remainder takes the dividend's sign. The divisor is not zero.
+unfoldable pub divide : WordSize → DivideOp → ℕ → ℕ → ℕ
+divide w udiv a b = wrap w a / wrap w b
+divide w urem a b = wrap w a % wrap w b
+divide w sdiv a b =
+    cond (eqb_bool (is_negative w a) (is_negative w b))
+      (wrap w (magnitude w a / magnitude w b))
+      (negate w (magnitude w a / magnitude w b))
+divide w srem a b =
+    cond (is_negative w a)
+      (negate w (magnitude w a % magnitude w b))
+      (magnitude w a % magnitude w b)
+
+-- A signed divide needs a divisor that is not zero, and not the lowest word by -1.
+unfoldable pub signed_divides : WordSize → ℕ → ℕ → Bool
+signed_divides w a b =
+    cond (eqb (wrap w b) 0) false
+      (not (cond (eqb (wrap w a) (half w)) (eqb (wrap w b) (modulus w - 1)) false))
+
+-- What a divide needs.
+unfoldable pub divides : WordSize → DivideOp → ℕ → ℕ → Bool
+divides w udiv a b = not (eqb (wrap w b) 0)
+divides w urem a b = not (eqb (wrap w b) 0)
+divides w sdiv a b = signed_divides w a b
+divides w srem a b = signed_divides w a b
+
+-- Leading zeros among the low `k` bits.
+unfoldable pub leading_zeros : (k n : ℕ) → ℕ
+leading_zeros zero n = 0
+leading_zeros (suc k) n = cond (test_bit n k) 0 (suc (leading_zeros k n))
+
+unfoldable pub trailing_zeros : (k n : ℕ) → ℕ
+trailing_zeros zero n = 0
+trailing_zeros (suc k) n = cond (test_bit n 0) 0 (suc (trailing_zeros k (n / 2)))
+
+unfoldable pub ones : (k n : ℕ) → ℕ
+ones zero n = 0
+ones (suc k) n = n % 2 + ones k (n / 2)
+
+unfoldable pub count : WordSize → CountOp → ℕ → ℕ
+count w clz a = leading_zeros (word_bits w) a
+count w ctz a = trailing_zeros (word_bits w) a
+count w popcount a = ones (word_bits w) a
+
+unfoldable pub compare : WordSize → Condition → ℕ → ℕ → Bool
+compare w eq a b = eqb (wrap w a) (wrap w b)
+compare w ne a b = not (eqb (wrap w a) (wrap w b))
+compare w ult a b = ltb (wrap w a) (wrap w b)
+compare w ule a b = leb (wrap w a) (wrap w b)
+compare w ugt a b = ltb (wrap w b) (wrap w a)
+compare w uge a b = leb (wrap w b) (wrap w a)
+compare w slt a b = ltb (biased w a) (biased w b)
+compare w sle a b = leb (biased w a) (biased w b)
+compare w sgt a b = ltb (biased w b) (biased w a)
+compare w sge a b = leb (biased w b) (biased w a)
+
+unfoldable pub width_bits : Width → ℕ
+width_bits bits8 = 8
+width_bits bits16 = 16
+width_bits bits32 = 32
+width_bits bits64 = 64
+
+-- The low bits of a word, extended over the word with zeros or with their top bit.
+unfoldable pub extend : WordSize → (signed : Bool) → Width → ℕ → ℕ
+extend w false v a = wrap w a % 2 ^ width_bits v
+extend w true v a =
+    cond (leb (2 ^ (width_bits v - 1)) (a % 2 ^ width_bits v))
+      (wrap w (a % 2 ^ width_bits v + (modulus w - 2 ^ width_bits v)))
+      (a % 2 ^ width_bits v)
+
+-- Memory is little-endian.
+unfoldable pub read : (bytes : ℕ → ℕ) → (address size : ℕ) → ℕ
+read bytes address zero = 0
+read bytes address (suc size) = bytes address % 256 + 256 * read bytes (suc address) size
+
+-- Writes the low `size` bytes of `value` at `address`.
+unfoldable pub write : (bytes : ℕ → ℕ) → (address size value : ℕ) → ℕ → ℕ
+write bytes address size value at =
+    cond (leb address at)
+      (cond (ltb at (address + size)) (value / 2 ^ (8 * (at - address)) % 256) (bytes at))
+      (bytes at)

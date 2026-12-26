@@ -1,0 +1,224 @@
+-- The veneer has called the handler, and MIR calls it too: the handler's code goes on as compiled
+-- code does.
+
+use ChipThumb.Exceptions.{XState, frame_base, ipsr_of, is_thread}
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalException.Alike use alike-refl
+from RattleBaremetalException.Handler use is-entry
+from RattleBaremetalException.Veneer use called
+from RattleBaremetalHandlers.Awake use on_awake, then_core_step
+from RattleBaremetalHandlers.Sharing.Laws use on_thinking
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasImage, Local, on_stack
+from RattleBaremetalHandlers.Within use HasRoomOver
+from RattleBaremetalInterrupted.Build use
+    Build, Describes, Facts, P, low, program, spare_of, vectors
+from RattleBaremetalInterrupted.Code use Origin, Running, inner, whole
+from RattleBaremetalInterrupted.Scene use Activity, Contexts, Goes, Pictures, Scene
+from RattleBaremetalInterrupted.Tower use
+    At, Handling, IsHandler, KnowsFrame, handler_site, handler_stack
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use Agree, is_private, own_part
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use IsEntry
+from RattleFunction.Processor use program_in
+from RattleFunction.Simulation use State
+from RattleInstances.Program use enter
+from RattleInterrupts.Core use Core, Frame, awaits_reply
+from RattleInterrupts.Preemptive use handler_call
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Value use BlockId
+from RattleMachine.Machine use trace_of
+from RattleMachine.Thread use Thread, ThreadStep, at_node, calls, new_thread
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again
+from RattleThumbMachine.State use Registers, value
+from RattleTrees.Tree use pure, root
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) {frame : Frame} {rest : List Frame} (it : Handling b frame rest)
+    {own : Local} {registers : Registers}
+    (stage : At b it called (record { registers = registers; bytes = own.bytes }))
+    (agrees : Agree (Describes b) own.memory own.bytes)
+    (is_bare : (block : BlockId)
+      → own_part (on_stack b.setting (handler_stack b it)) own.memory block ≡ none)
+    (is_mine : (address : ℕ)
+      → low b ≤ address
+      → address < frame_base it.before
+      → is_private (on_stack b.setting (handler_stack b it)) own.memory address ≡ true) where
+  abbrev pub begun : State P
+  begun = record {
+    thread = at_node (root (enter (program_in b.setting) (handler_call it.handler))) [ pure ];
+    memory = own.memory;
+    frames = [ call_frame ];
+    touched = [];
+    steps = 0;
+    cpu = record { registers = registers; bytes = own.bytes };
+    tables = tt;
+    instructions = 0;
+  }
+
+  pub enters :
+      IsEntry P
+        (inner b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+        (handler_site b it)
+        begun
+  enters =
+      is-entry it.before (ipsr_of rest) (is_thread rest) (b.veneers frame.line).at
+        (b.veneers frame.line).offset (b.veneers frame.line).entry it.fits
+        (on_stack b.setting (handler_stack b it)) (handler_site b it) begun refl
+        (record {
+          starts_below = omega only it.has_room;
+          ends_at = omega only it.has_room;
+          result_fits = omega;
+          private = λ a above under. is_mine a (omega only (above, it.has_room)) (omega only under);
+        })
+        stage (facts.has_lines frame.line it.handler it.is_handler).enters refl agrees is_bare refl
+
+  pub room :
+      HasRoomOver P
+        (inner b facts (handler_stack b it) (spare_of b (frame ∷ rest)))
+        thumb_sp
+        (spare_of b (frame ∷ rest))
+        b.need
+        (handler_site b it)
+        begun
+  unfolding value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+  room =
+      let sp_is : thumb_sp registers ≡ frame_base it.before - 24 = stage.0.sp_is in
+      (omega only (it.has_room, sp_is), omega only (it.has_room, sp_is))
+
+  abbrev pub handler_origin : Origin b facts (handler_stack b it) (spare_of b (frame ∷ rest))
+  handler_origin = record {
+    site = handler_site b it;
+    start = begun;
+    is_entry = enters;
+    has_room = room;
+  }
+
+  pub is_handler :
+      KnowsFrame b it own.bytes → HasImage b.setting own.bytes → IsHandler b facts it handler_origin
+  is_handler knows has_image = record {
+    site_is = refl;
+    stage = stage;
+    knows_frame = knows;
+    has_image = has_image;
+    is_bare = is_bare;
+    is_mine = is_mine;
+  }
+
+  pub runs_on :
+      own ≡ record {
+        stack = handler_stack b it;
+        sp = thumb_sp registers;
+        memory = own.memory;
+        touched = [];
+        bytes = own.bytes;
+      }
+      → Running b facts
+          (handler_stack b it)
+          (spare_of b (frame ∷ rest))
+          handler_origin begun.thread own registers
+  runs_on own_is =
+      let all = whole b facts (handler_stack b it) (spare_of b (frame ∷ rest)) handler_origin in
+      record {
+        now = begun;
+        from = begun;
+        stands = record { same_thread = refl; same_local = own_is; alike = alike-refl _ };
+        reaches = all.is_kept begun all.at_start;
+      }
+
+-- MIR's context takes a step by itself.
+pub thinks_so :
+    (b : Build) {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+    {locals : Pictures b} {own : Local} {Doing : Activity} (after : Thread)
+    → Scene b s core g contexts locals
+    → locals (length core.active) ≡ some own
+    → ThreadStep (program b) (contexts (length core.active)) after
+    → ((core' : Core)
+        → core'.active ≡ core.active
+        → Scene b s core' g (assigned contexts (length core.active) after) locals
+        → Doing after own s.core.cpu.registers)
+    → Goes b core contexts locals own Doing s
+thinks_so b {s = s} {core = core} {g} {contexts} {locals} {own} after scene is_own step doing =
+    let me = length core.active in
+    let went =
+      on_thinking (program b) b.chip (vectors b) b.setting (Describes b) scene.all after step in
+    let same : trace_of core.state ≡ trace_of went.0 =
+      ap trace_of scene.all.on.state
+      ∙ scene.all.on.same_trace
+      ∙ sym went.2.on.same_trace
+      ∙ sym (ap trace_of went.2.on.state) in
+    let old = scene.matches in
+    let scene' : Scene b s (record core { state = went.0 }) g (assigned contexts me after) locals =
+      record {
+        trace = scene.trace;
+        reached = then_core_step scene.reached (on_awake scene.all.on) went.1;
+        all = went.2;
+        same_bytes = scene.same_bytes;
+        matches = record {
+          same_mask = old.same_mask ∙ ap is_masked same;
+          same_active = old.same_active;
+          same_pending = old.same_pending;
+          same_accesses = old.same_accesses ∙ ap device_view same;
+          is_ready = ap awaits_reply (sym same) ∙ old.is_ready;
+        };
+        placed = scene.placed;
+      } in
+    record {
+      core' = record core { state = went.0 };
+      g' = g;
+      thread = after;
+      own' = own;
+      same_active = refl;
+      same_stack = refl;
+      scene =
+          subst
+            (λ locals'.
+              Scene b s (record core { state = went.0 }) g (assigned contexts me after) locals')
+            (fun_ext
+              λ id. assigned_again locals me id ∙ ap (λ own'. assigned locals me own' id) is_own)
+            scene';
+      doing = doing _ refl scene';
+    }
+
+pub thinks_on :
+    (b : Build) {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b}
+    {locals : Pictures b} {own : Local} {Doing : Activity} (after : Thread)
+    → Scene b s core g contexts locals
+    → locals (length core.active) ≡ some own
+    → ThreadStep (program b) (contexts (length core.active)) after
+    → Doing after own s.core.cpu.registers
+    → Goes b core contexts locals own Doing s
+thinks_on b {Doing = Doing} after scene is_own step doing =
+    thinks_so b {Doing = Doing} after scene is_own step λ _ _ _. doing
+
+-- MIR steps into the handler.
+pub calls_handler :
+    (b : Build) (facts : Facts b) {s : XState b.rev} {core : Core} {g : Global}
+    {contexts : Contexts b} {locals : Pictures b} {own : Local} {handler : FunctionId}
+    {Doing : Activity}
+    → Scene b s core g contexts locals
+    → locals (length core.active) ≡ some own
+    → contexts (length core.active) ≡ new_thread (handler_call handler)
+    → Doing
+        (at_node (root (enter (program_in b.setting) (handler_call handler))) [ pure ])
+        own s.core.cpu.registers
+    → Goes b core contexts locals own Doing s
+calls_handler b facts {core = core} {g} {contexts} {locals} {own} {handler} {Doing} scene is_own
+      is_at doing =
+    let me = length core.active in
+    let after = at_node (root (enter (program_in b.setting) (handler_call handler))) [ pure ] in
+    let step : ThreadStep (program b) (contexts me) after =
+      subst (λ before. ThreadStep (program b) before after) (sym is_at)
+        (subst
+          (λ own_program.
+            ThreadStep (program b) (new_thread (handler_call handler))
+              (at_node (root (enter own_program (handler_call handler))) [ pure ]))
+          (sym facts.plain_program) (calls (handler_call handler) pure [])) in
+    thinks_on b {Doing = Doing} after scene is_own step doing

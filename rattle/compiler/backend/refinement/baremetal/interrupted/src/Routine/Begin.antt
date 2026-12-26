@@ -1,0 +1,298 @@
+-- A call of one of the runtime's routines, as the caller's simulation has it (`Calls`). The image
+-- has no other routines than the four (`facts.routines.only`), and MIR's program calls each with
+-- operands that it can take, since MIR's core gets to the call.
+
+use ChipThumb.Memory.{writable_mem}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBaremetalChip.Routine use RoutineCode, lies-transfer
+from RattleBaremetalH5.Convention use CodeApart, StackInSram
+from RattleBaremetalH5.Script use Called
+from RattleBaremetalHandlers.Reaching use IsShielded
+from RattleBaremetalHandlers.Sharing.Scene use HasImage, on_stack
+from RattleBaremetalInterrupted.Build use Asks, Build, Facts, IsKnown, P, low
+from RattleBaremetalInterrupted.Code use Calls, Origin, Reaches
+from RattleBaremetalInterrupted.Parts use IsPart
+from RattleBaremetalInterrupted.Routine.Call use
+    Call, HasAnswered, IsFit, IsPassed, MayAct, call-follows, code_of, masks, name_of, operands_of,
+    reads, restores_to, size_of, words_of, writes
+from RattleBaremetalInterrupted.Routine.Frame use code-of, entry-of, frame-in-stack, place-is
+from RattleBaremetalInterrupted.Routine.Step use kept
+from RattleBaremetalPreempted.Follows use Follows, Keeps
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, system_call as calls
+from RattleFunction.Operations use
+    IsRoutine, at_builtin, calls_system, calls_system_with_six, maps, remaps, resumed,
+    routine_result_on, spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Cpu, Routine, Setting, system_call
+from RattleFunction.Simulation use IsCall, IsReturn, State, after_step
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Caller, Computation
+use RattleThumb.Inst as T
+from RattleThumb.RoundTrip use lies_at
+from RattleThumbMachine.State use Registers, value
+from RattleThumbMachine.Step use code_bytes
+from native.List use take
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+take-six : (call : Call) → take 6 (operands_of call) ≡ operands_of call
+take-six masks = refl
+take-six (restores_to _ _) = refl
+take-six (reads _ _ _ _) = refl
+take-six (writes _ _ _ _ _ _) = refl
+
+mod _ (b : Build) (facts : Facts b) where
+  -- The call, from its name and operands.
+  which : (name : String) (operands : List Value)
+      → IsKnown b (system_call name)
+      → Asks b name operands
+      → (call : Call) × IsFit call × (name ≡ name_of call) × (operands ≡ operands_of call)
+  which name operands (inl is) asks =
+      (masks, tt, is, facts.routines.mask_args operands (subst (λ n. Asks b n operands) is asks))
+  which name operands (inr (inl is)) asks =
+      let it = facts.routines.restore_args operands (subst (λ n. Asks b n operands) is asks) in
+      (restores_to it.ty it.m, (it.sized, it.is_bit), is, it.shape)
+  which name operands (inr (inr (inl is))) asks =
+      let it = facts.routines.read_args operands (subst (λ n. Asks b n operands) is asks) in
+      (reads it.ty it.ty' it.A it.z, (it.sized, it.sized', it.small, it.small', it.word, it.away),
+        is, it.shape)
+  which name operands (inr (inr (inr is))) asks =
+      let it = facts.routines.write_args operands (subst (λ n. Asks b n operands) is asks) in
+      (writes it.ty it.ty' it.ty'' it.A it.z it.V, (it.sized, it.sized', it.sized'', it.small,
+          it.small', it.small'', it.word, it.fits, it.away),
+        is, it.shape)
+
+  mod _ (stack : Range) (spare : ℕ) (origin : Origin b facts stack spare) where
+    abbrev inner : Setting
+    inner = on_stack b.setting stack
+
+    -- What the simulation has at a call of `routine` for the request `o`.
+    abbrev AtCall :
+        (from called : State P) (o : Builtin) (routine : Routine) (arguments : List Value)
+        (next : BuiltinAnswer o → Computation) (callers : List Caller)
+        → Type 0
+    AtCall from called o routine arguments next callers =
+        (called.thread ≡ at_builtin o next callers)
+        × IsCall P inner routine arguments called
+        × ((answer : BuiltinAnswer o) (later : State P)
+            → IsReturn P inner routine arguments called (routine_result_on P.target o answer) later
+            → Reaches b facts stack spare origin from
+                (record (after_step P inner called (resumed (next answer) callers) later.memory) {
+                  cpu = later.cpu;
+                  tables = later.tables;
+                  touched = [];
+                }))
+
+    -- The call that a routine is running for, which stays the same until it returns.
+    pub record Invoked : Type 0 where
+      pub from : State P
+      pub called : State P
+      pub call : Call
+      pub next : ℤ → Computation
+      pub callers : List Caller
+      pub fit : IsFit call
+      pub shielded : IsShielded P inner thumb_sp spare called
+      pub at_call :
+          AtCall from called
+            (calls (name_of call) (operands_of call))
+            (system_call (name_of call))
+            (operands_of call)
+            next callers
+
+    named :
+        (from called : State P) (name : String) (operands arguments : List Value)
+        (next : ℤ → Computation) (callers : List Caller)
+        → IsShielded P inner thumb_sp spare called
+        → AtCall from called (calls name operands) (system_call name) arguments next callers
+        → ((call : Call) → operands ≡ operands_of call → arguments ≡ operands_of call)
+        → Asks b name operands
+        → (it : Invoked) × (it.called ≡ called)
+    named from called name operands arguments next callers shielded at_call same asks =
+        let known = facts.routines.only (system_call name) _ at_call.1.is_at in
+        let found = which name operands known asks in
+        let by_arguments =
+          subst
+            (λ args. AtCall from called (calls name operands) (system_call name) args next callers)
+            (same found.0 found.3) at_call in
+        let by_operands =
+          subst
+            (λ ops.
+              AtCall from called (calls name ops) (system_call name) (operands_of found.0) next
+                callers)
+            found.3 by_arguments in
+        (record {
+          from = from;
+          called = called;
+          call = found.0;
+          next = next;
+          callers = callers;
+          fit = found.1;
+          shielded = shielded;
+          at_call =
+              subst
+                (λ n.
+                  AtCall from called (calls n (operands_of found.0)) (system_call n)
+                    (operands_of found.0) next callers)
+                found.2 by_operands;
+        },
+          refl)
+
+    by_routine :
+        (from called : State P) (o : Builtin) (routine : Routine) (arguments : List Value)
+        (next : BuiltinAnswer o → Computation) (callers : List Caller)
+        → IsRoutine o routine arguments
+        → IsShielded P inner thumb_sp spare called
+        → AtCall from called o routine arguments next callers
+        → ((name : String) (operands : List Value) (goes : ℤ → Computation)
+            → called.thread ≡ at_builtin (calls name operands) goes callers
+            → Asks b name operands)
+        → (it : Invoked) × (it.called ≡ called)
+    by_routine from called _ _ _ next callers maps _ at _ =
+        absurd (facts.routines.only _ _ at.1.is_at)
+    by_routine from called _ _ _ next callers unmaps _ at _ =
+        absurd (facts.routines.only _ _ at.1.is_at)
+    by_routine from called _ _ _ next callers remaps _ at _ =
+        absurd (facts.routines.only _ _ at.1.is_at)
+    by_routine from called _ _ _ next callers spawns _ at _ =
+        absurd (facts.routines.only _ _ at.1.is_at)
+    by_routine from called _ _ _ next callers waits _ at _ =
+        absurd (facts.routines.only _ _ at.1.is_at)
+    by_routine from called _ _ _ next callers wakes _ at _ =
+        absurd (facts.routines.only _ _ at.1.is_at)
+    by_routine from called _ _ _ next callers (calls_system {name = name} {operands = operands})
+          shielded at asks =
+        named from called name operands operands next callers shielded at (λ _ is. is)
+          (asks name operands next at.0)
+    by_routine from called _ _ _ next callers
+          (calls_system_with_six {name = name} {operands = operands}) shielded at asks =
+        named from called name operands (take 6 operands) next callers shielded at
+          (λ call is. ap (take 6) is ∙ take-six call) (asks name operands next at.0)
+
+    pub invoked : {from called : State P} (it : Calls b facts stack spare origin from called)
+        → ((name : String) (operands : List Value) (goes : ℤ → Computation)
+            → called.thread ≡ at_builtin (calls name operands) goes it.callers
+            → Asks b name operands)
+        → (i : Invoked) × (i.called ≡ called)
+    invoked {from} {called} it asks =
+        by_routine from called it.o it.routine it.arguments it.next it.callers it.is_routine
+          it.shielded (it.is_at, it.is_call, it.continues) asks
+
+    -- ## The routine's code and its frame
+
+    mod _ (part : IsPart b stack) (i : Invoked) where
+      abbrev pub before : Cpu Registers
+      before = i.called.cpu
+
+      in_sram : StackInSram inner
+      in_sram =
+          let whole : (address : ℕ)
+              → in_range stack address ≡ true
+              → in_range b.setting.stack address ≡ true =
+            λ address inside. grind only (inside, part.same_start, part.ends_inside) in
+          record {
+            writable = λ address inside. facts.layout.stack_in_sram address (whole address inside);
+            below =
+                let at = place-is b stack before i.call i.fit in
+                let last : ℕ = value before.registers T.sp in
+                let framed : in_range stack last ≡ true =
+                  frame-in-stack b stack i.called i.call i.fit i.at_call.1 last (grind only) in
+                let end = end_of stack - 1 in
+                let inside : in_range stack end ≡ true = grind only framed in
+                let sram : writable_mem end ≡ true =
+                  facts.layout.stack_in_sram end (whole end inside) in
+                grind only sram;
+          }
+
+      code : RoutineCode b.setting before.registers.pc (code_of i.call) (size_of i.call)
+      unfolding RattleThumbMachine.Step.program_counter
+      code = code-of b stack facts i.call before.registers.pc i.at_call.1.is_at
+
+      pub code-in-image : (address : ℕ)
+          → before.registers.pc ≤ address
+          → address < before.registers.pc + size_of i.call
+          → in_range b.setting.image.code address ≡ true
+      code-in-image address low high =
+          subst (λ a. in_range b.setting.image.code a ≡ true)
+            {x = before.registers.pc + (address - before.registers.pc)} {y = address} (omega low)
+            (code.in_code (address - before.registers.pc) (omega (low, high)))
+
+      apart : CodeApart inner before.registers.pc (size_of i.call)
+      apart = record {
+        fits = code.apart.fits;
+        apart = elim code.apart.apart [
+          | inl below ↦ inl (omega (below, part.ends_inside))
+          | inr above ↦ inr (omega (above, part.same_start))
+        ];
+      }
+
+      entry : Called before (size_of i.call) (words_of i.call) × IsPassed before i.call
+      entry = entry-of b stack i.called i.call i.fit i.at_call.1.passes in_sram apart
+
+      pub passed : IsPassed before i.call
+      passed = entry.1
+
+      in_image : (k : ℕ)
+          → k < size_of i.call
+          → is_some (b.setting.image.bytes (before.registers.pc + k)) ≡ true
+      in_image k less =
+          subst (λ a. is_some (b.setting.image.bytes a) ≡ true) {x = before.registers.pc + k + 0}
+            {y = before.registers.pc + k} omega
+            (facts.layout.code_window (before.registers.pc + k) 0 (code.in_code k less) omega)
+
+      keeps :
+          Keeps before (size_of i.call) (words_of i.call) (low b) (kept b before (words_of i.call))
+      keeps = record {
+        code = λ k less. grind_qf only (in_image k less);
+        frame = λ address framed. grind_qf only framed;
+        code_apart = elim code.apart.apart [
+          | inl below ↦
+              let at = place-is b stack before i.call i.fit in
+              let top = i.at_call.1.passes.has_result_place.is_above.1 in
+              inr (omega (below, part.ends_inside, at.0, at.1, top))
+          | inr above ↦ inl above
+        ];
+      }
+
+      lies :
+          HasImage b.setting before.bytes
+          → lies_at before.bytes before.registers.pc (code_of i.call)
+      unfolding code_bytes
+      lies has_image =
+          lies-transfer (code_bytes b.setting.image) before.bytes before.registers.pc
+            (code_of i.call)
+            (λ k less.
+              by_byte (before.registers.pc + k)
+                (in_image k (subst (λ n. k < n) code.length_is less)))
+            code.lies
+        where
+          by_byte : (address : ℕ)
+              → is_some (b.setting.image.bytes address) ≡ true
+              → code_bytes b.setting.image address ≡ before.bytes address
+          by_byte address = go (b.setting.image.bytes address) refl
+            where
+              go : (found : _)
+                  → b.setting.image.bytes address ≡ found
+                  → is_some found ≡ true
+                  → code_bytes b.setting.image address ≡ before.bytes address
+              go none _ never = absurd (grind_qf only never)
+              go (some n) found _ = rw found (sym (has_image address n found))
+
+      pub begins-following :
+          HasImage b.setting before.bytes
+          → Follows b.rev before
+              (size_of i.call)
+              (words_of i.call)
+              (low b)
+              (kept b before (words_of i.call))
+              (MayAct before i.call)
+              (HasAnswered before i.call)
+              none before
+      begins-following has_image =
+          call-follows b.rev before i.call i.fit entry.1 entry.0 keeps (lies has_image)

@@ -5,6 +5,7 @@
 
 use driver::Tests;
 use limits::{CompilationConfig, EffortConfig};
+use resolve::BuildTarget;
 use runtime::RuntimeConfig;
 
 pub const USAGE: &str = "\
@@ -137,6 +138,16 @@ options of link and verdict:
   --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
 
+option of every step of a crate:
+  --target NAME  x86_64-linux (default) or thumbv8m.main-none, which the crate has to list. Types are
+                 laid out for it, and the theorem is about it. For thumbv8m.main-none, the verdict
+                 holds on every chip and writes only --mir
+
+option of theorem and verdict for thumbv8m.main-none, both for the crate with main:
+  --chip-theorem MODULE  the verdict also checks the program's own theorem about a chip. The crate's
+                         proofs/MODULE.antt has `Statement`, a type for some limits, crates, `main` and
+                         handlers, and `on_the_chip`, which takes the verdict's theorem to it
+
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
                     too. A theorem has the code of each `asm fn` that runs on it, and a verdict
@@ -207,6 +218,8 @@ pub struct Arguments<'a> {
     pub is_trial: bool,
     pub skips_callees: bool,
     pub writes_mir: bool,
+    /// The module of the main crate's proofs that takes a chip's verdict to that chip.
+    pub chip_theorem: Option<&'a str>,
     pub refuses_fallback: bool,
     asks_for_notes: bool,
     pub checked_logic: Option<&'a str>,
@@ -225,6 +238,7 @@ pub struct Arguments<'a> {
     stack_size: u64,
     table_space: u64,
     pub uses_avx512: bool,
+    pub target: BuildTarget,
     pub foreign_stack: u64,
     search_depth: u32,
     effort: EffortConfig,
@@ -264,6 +278,7 @@ impl<'a> Arguments<'a> {
             is_trial: false,
             skips_callees: false,
             writes_mir: false,
+            chip_theorem: None,
             refuses_fallback: false,
             asks_for_notes: false,
             checked_logic: None,
@@ -281,6 +296,7 @@ impl<'a> Arguments<'a> {
             stack_size: limits::DEFAULT_STACK_BYTES,
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
+            target: BuildTarget::X64Linux,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
@@ -351,6 +367,7 @@ impl<'a> Arguments<'a> {
         arguments.check_image()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
+        arguments.check_target()?;
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
             return Err(String::from("error: only the `theorem` step takes `--trial`"));
         }
@@ -448,9 +465,35 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
+    /// Another target's crates are checked and proved, and their verdict writes MIR for its backend.
+    fn check_target(&self) -> Result<(), String> {
+        if self.target == BuildTarget::X64Linux {
+            return Ok(());
+        }
+        let is_refused = match self.step {
+            Step::Build | Step::Link | Step::Object | Step::Interpret => true,
+            Step::Verdict => !self.writes_mir || self.image.is_some(),
+            _ => false,
+        };
+        if is_refused || self.uses_avx512 {
+            return Err(format!(
+                "error: for `{}`, a crate's steps up to its theorem run, and `verdict --mir`, but not `build`, `link`, `object`, `interpret` or an executable",
+                self.target.name(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_mir(&self) -> Result<(), String> {
         if self.writes_mir && (self.image.is_some() || !matches!(self.step, Step::Verdict)) {
             return Err(String::from("error: only a verdict with no `--image` takes `--mir`"));
+        }
+        let is_of_program = matches!(self.step, Step::Theorem | Step::Verdict)
+            && self.target != BuildTarget::X64Linux;
+        if self.chip_theorem.is_some() && !is_of_program {
+            return Err(String::from(
+                "error: only the theorem and verdict steps for a chip take `--chip-theorem`",
+            ));
         }
         Ok(())
     }
@@ -607,6 +650,7 @@ impl<'a> Arguments<'a> {
             "--only" => self.only.push(value),
             "--unproved-module" => self.unproved_modules.push(value),
             "--bodies" => self.bodies.push(value),
+            "--chip-theorem" => self.chip_theorem = Some(parse_name(value)?),
             "--profile" => self.profile = Some(value),
             "--fuel" => self.fuel = Some(parse_fuel(value)?),
             "--max-type-depth" => self.limits = CompilationConfig::new(parse_limit(value)?),
@@ -614,6 +658,7 @@ impl<'a> Arguments<'a> {
             "--stack-size" => self.stack_size = parse_stack_size(value)?,
             "--table-space" => self.table_space = parse_size(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
+            "--target" => self.target = parse_target(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
@@ -829,6 +874,13 @@ fn parse_processor(word: &str) -> Result<bool, String> {
         "x86-64-v3" => Ok(false),
         "x86-64-v4+vbmi2+vnni+vpopcntdq" => Ok(true),
         _ => Err(format!("error: unknown processor `{word}`")),
+    }
+}
+
+fn parse_target(word: &str) -> Result<BuildTarget, String> {
+    match BuildTarget::named(word) {
+        Some(target) => Ok(target),
+        None => Err(format!("error: unknown target `{word}`")),
     }
 }
 

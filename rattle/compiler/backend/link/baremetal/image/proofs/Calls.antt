@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one more read or write does to the calls so far.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.baremetal_image.specs.Streams use
+    HasEnded, IsInput, OnlyStreams, Reading, Writing, is_own, is_read
+from Rattle.std.specs.Lemmas.Io use
+    all_and_one_more, append_assoc, append_nothing, count_is, is_a_read, is_a_write, or_true,
+    read_adds_input, read_adds_no_output, write_adds_no_input, write_adds_output
+from Rattle.std.specs.System.Io use
+    Exchange, Reads, StartsWith, Writes, bytes_in, bytes_out, bytes_read, bytes_scattered, decode,
+    input_of, is_transfer, is_vectored, joined
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from native.Bool use eqb
+from native.List use take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+grouped : {A : Type 0} (a b c : List A) → a ++ (b ++ c) ≡ (a ++ b) ++ c
+grouped [] _ _ = refl
+grouped (x ∷ a) b c = ap (x ∷◌) (grouped a b c)
+
+alone : {A : Type 0} (a : List A) → a ++ [] ≡ a
+alone [] = refl
+alone (x ∷ a) = ap (x ∷◌) (alone a)
+
+answered : {E : Type 0} {count : ℕ} {error : ℕ → E} (answer : ℤ)
+    → Ok count ≡ decode {A = Result ℕ E} Ok (λ n. Err (error n)) answer
+    → answer ≡ pos count
+answered (pos _) is = cc only is
+answered (negsuc _) is = absurd (cc only is)
+
+one_more_input : (file : ℕ) (calls : List Exchange) (call : Exchange)
+    → input_of file call ≡ []
+    → bytes_in file (calls ++ [ call ]) ≡ bytes_in file calls
+one_more_input file [] call none = ap (◌++ []) none
+one_more_input file (first ∷ rest) call none =
+    ap (input_of file first ++◌) (one_more_input file rest call none)
+
+-- ---- Nothing yet
+
+pub nothing_read :
+    (file : ℕ) {before : List Exchange} → OnlyStreams before → Reading file [] false before before
+nothing_read file {before} only = record {
+  only = only;
+  reads = sym (append_nothing (bytes_in file before));
+  ended = λ ends. absurd (cc only ends);
+  others = λ _ _. refl;
+  stay_ended = λ _ _ ended. ended;
+  writes = refl;
+}
+
+pub nothing_written : {before : List Exchange} → OnlyStreams before → Writing [] before before
+nothing_written {before} only = record {
+  only = only;
+  writes = sym (append_nothing (bytes_out 1 before));
+  reads = λ _. refl;
+  stay_ended = λ _ ended. ended;
+}
+
+-- ---- One more
+
+mod _ {before after : List Exchange} where
+  one_more : (call : Exchange)
+      → before ++ [ call ] ≡ after
+      → is_own call ≡ true
+      → OnlyStreams before
+      → OnlyStreams after
+  one_more call is_next passes earlier =
+      ap (all is_own) (sym is_next) ∙ all_and_one_more is_own before call passes ∙ earlier
+
+  pub read_is_own : {file size : ℕ}
+      → IsInput file
+      → OnlyStreams before
+      → Reads file size before after
+      → OnlyStreams after
+  read_is_own {size} is_input earlier it =
+      let reads = is_a_read it in
+      let writes = is_transfer "write" 1 it.call || is_transfer "write" 2 it.call in
+      let passes : is_own it.call ≡ true = elim is_input [
+        | inl is ↦
+            let own = subst (λ n. is_transfer "read" n it.call ≡ true) is reads in
+            λ i. (own i || (is_transfer "read" 3 it.call || is_transfer "read" 4 it.call)) || writes
+        | inr (inl is) ↦
+            let own = subst (λ n. is_transfer "read" n it.call ≡ true) is reads in
+            (λ i.
+              (is_transfer "read" 0 it.call || (own i || is_transfer "read" 4 it.call)) || writes)
+            ∙ ap (◌|| writes) (or_true (is_transfer "read" 0 it.call))
+        | inr (inr is) ↦
+            let own = subst (λ n. is_transfer "read" n it.call ≡ true) is reads in
+            (λ i.
+              (is_transfer "read" 0 it.call || (is_transfer "read" 3 it.call || own i)) || writes)
+            ∙ ap (λ b. (is_transfer "read" 0 it.call || b) || writes)
+                (or_true (is_transfer "read" 3 it.call))
+            ∙ ap (◌|| writes) (or_true (is_transfer "read" 0 it.call))
+      ] in
+      one_more it.call it.is_next passes earlier
+
+  pub write_is_own :
+      {bytes : List ℕ} → OnlyStreams before → Writes 1 bytes before after → OnlyStreams after
+  write_is_own earlier it =
+      one_more it.call it.is_next
+        (ap (λ own. is_read it.call || (own || is_transfer "write" 2 it.call)) (is_a_write it)
+          ∙ or_true _)
+        earlier
+
+  pub report_is_own :
+      {bytes : List ℕ} → OnlyStreams before → Writes 2 bytes before after → OnlyStreams after
+  report_is_own earlier it =
+      one_more it.call it.is_next
+        (ap (λ own. is_read it.call || (is_transfer "write" 1 it.call || own)) (is_a_write it)
+          ∙ ap (is_read it.call ||◌) (or_true _)
+          ∙ or_true _)
+        earlier
+
+  -- A call that gives a descriptor no bytes leaves its end where it was.
+  still_ended : {file : ℕ} (call : Exchange)
+      → before ++ [ call ] ≡ after
+      → bytes_in file after ≡ bytes_in file before
+      → HasEnded file before
+      → HasEnded file after
+  still_ended call is_next none it = record {
+    earlier = it.earlier;
+    last = it.last;
+    later = it.later ++ [ call ];
+    is_split = grouped _ it.later _ ∙ ap (◌++ [ call ]) it.is_split ∙ is_next;
+    is_read = it.is_read;
+    is_empty = it.is_empty;
+    is_all = none ∙ it.is_all;
+  }
+
+  elsewhere : {file size : ℕ} (other : ℕ) (it : Reads file size before after)
+      → eqb file other ≡ false
+      → input_of other it.call ≡ []
+  elsewhere {size = zero} _ it _ = absurd (omega only it.not_empty)
+  elsewhere {size = suc _} other it apart =
+      (λ i. input_of other (record it.call {
+        request = record it.call.request { name = it.name i; arguments = it.arguments i };
+      }))
+      ∙ ap (λ own. cond own (bytes_read it.call) []) apart
+
+  read_leaves : {file size : ℕ} (other : ℕ)
+      → Reads file size before after
+      → eqb file other ≡ false
+      → bytes_in other after ≡ bytes_in other before
+  read_leaves other it apart =
+      ap (bytes_in other) (sym it.is_next)
+      ∙ one_more_input other before it.call (elsewhere other it apart)
+
+  mod _ {E : Type 0} {error : ℕ → E} {result : Result ℕ E} {count : ℕ}
+      (is_ok : result ≡ Ok count) where
+    pub was_read : {file size : ℕ} {input buffer : List ℕ} {first : List Exchange}
+        → IsInput file
+        → Reading file input false first before
+        → (it : Reads file size before after) × StartsWith buffer it.call
+          × (result ≡ decode Ok (λ n. Err (error n)) it.call.result)
+        → (ends : Bool) → (ends ≡ true → count ≡ 0)
+        → Reading file (input ++ take count buffer) ends first after
+    was_read {file} {input = input} {buffer = buffer} {first = first} is_input so_far
+          (it, starts, is) ends is_last =
+        let gave = answered {error = error} it.call.result (sym is_ok ∙ is) in
+        let bytes = sym starts ∙ ap (λ n. take n buffer) (count_is it.call count gave) in
+        record {
+          only = read_is_own is_input so_far.only it;
+          reads =
+              read_adds_input it
+              ∙ (λ i. so_far.reads i ++ bytes i)
+              ∙ append_assoc (bytes_in file first) input (take count buffer);
+          ended = λ ends. record {
+            earlier = before;
+            last = it.call;
+            later = [];
+            is_split = alone _ ∙ it.is_next;
+            is_read = is_a_read it;
+            is_empty = gave ∙ ap pos (is_last ends);
+            is_all = ap (bytes_in file) (sym it.is_next);
+          };
+          others = λ other apart. read_leaves other it apart ∙ so_far.others other apart;
+          stay_ended = λ other apart ended.
+              still_ended it.call it.is_next (read_leaves other it apart)
+                (so_far.stay_ended other apart ended);
+          writes = read_adds_no_output it 1 ∙ append_nothing _ ∙ so_far.writes;
+        }
+
+    pub was_written : {output rest : List ℕ} {first : List Exchange}
+        → Writing output first before
+        → (it : Writes 1 rest before after) × (result ≡ decode Ok
+              (λ n. Err (error n))
+              it.call.result)
+        → Writing (output ++ take count rest) first after
+    was_written {output} {rest} {first} so_far (it, is) =
+        let gave = answered {error = error} it.call.result (sym is_ok ∙ is) in
+        let leaves =
+          λ (file : ℕ). write_adds_no_input it file ∙ append_nothing (bytes_in file before) in
+        record {
+          only = write_is_own so_far.only it;
+          writes =
+              write_adds_output it
+              ∙ (λ i. so_far.writes i ++ take (count_is it.call count gave i) rest)
+              ∙ append_assoc (bytes_out 1 first) output (take count rest);
+          reads = λ file. leaves file ∙ so_far.reads file;
+          stay_ended = λ file ended.
+              still_ended it.call it.is_next (leaves file) (so_far.stay_ended file ended);
+        }
+
+-- ---- All of them
+
+pub record All (mir handlers hex : List ℕ) (calls : List Exchange) : Type 0 where
+  pub mir_ended : HasEnded 0 calls
+  pub handlers_ended : HasEnded 3 calls
+  pub is_mir : bytes_in 0 calls ≡ mir
+  pub is_handlers : bytes_in 3 calls ≡ handlers
+  pub is_hex : bytes_out 1 calls ≡ hex
+
+pub one_by_one : {mir handlers plan hex : List ℕ} {first second third last : List Exchange}
+    → Reading 0 mir true [] first
+    → Reading 3 handlers true first second
+    → Reading 4 plan true second third
+    → Writing hex third last
+    → All mir handlers hex last
+one_by_one {handlers = handlers} {hex = hex} mir_read handlers_read plan_read written = record {
+  mir_ended =
+      written.stay_ended 0
+        (plan_read.stay_ended 0 refl (handlers_read.stay_ended 0 refl (mir_read.ended refl)));
+  handlers_ended = written.stay_ended 3 (plan_read.stay_ended 3 refl (handlers_read.ended refl));
+  is_mir = written.reads 0 ∙ plan_read.others 0 refl ∙ handlers_read.others 0 refl ∙ mir_read.reads;
+  is_handlers =
+      written.reads 3
+      ∙ plan_read.others 3 refl
+      ∙ handlers_read.reads
+      ∙ ap (◌++ handlers) (mir_read.others 3 refl);
+  is_hex =
+      written.writes ∙ ap (◌++ hex) (plan_read.writes ∙ handlers_read.writes ∙ mir_read.writes);
+}

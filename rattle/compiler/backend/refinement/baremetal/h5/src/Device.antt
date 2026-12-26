@@ -1,0 +1,739 @@
+-- `device_read` and `device_write` on the H5 chip: from its first instruction, every run of the chip
+-- makes exactly the access that the call's arguments ask for, of a device, and gets back to the
+-- link as the core's `return` does, with the answer in the word that the caller lent for it. Or it
+-- stops where the chip has no step. On the way, it stays inside the routine's code.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Memory use write-agrees
+from RattleArmv8m.Plugin use keeps_trans, thumb
+from RattleArmv8m.Stack use read-small
+from RattleArmv8m.Straight use exec-movw, general-ip, ip-value, value-small
+from RattleBaremetal.Device use DeviceEvent, device_read, device_write
+from RattleBaremetal.Platform use is_word_or_less
+from RattleBaremetalH5.Code use write-outside
+from RattleBaremetalH5.Leads use Leads
+from RattleBaremetalH5.Return use by-return
+from RattleBaremetalH5.Script use Script, by-load-at, by-memory-at, by-store-at, leads
+from RattleBaremetalH5.Steps use read-write
+from RattleBaremetalH5.Ways use
+    At, Called, Code, Inside, at-ip, at-move, at-pc, at-r0, at-sp, by-frame-load, code-at, cond-both, eqb-same,
+    frame-reads, frame-word, frame-writes, inside, jump, link-reads, test, value-with-pc, view-all
+from RattleBaremetalRoutines.Device use read_insts, write_insts
+from RattleBaremetalRoutines.Interrupts use Returned, exec-store-ip, read-below, read-same, wrap-small
+from RattleBaremetalRoutines.Return use return_insts
+from RattleCoreMachine.Machine use bytes_of
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu
+from RattleThumb.Encode use encode
+from RattleThumb.RoundTrip use lies_at
+use RattleThumb.Inst as T
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use after_effect
+from RattleThumbMachine.State use Registers, assign, value, with_pc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use ChipThumb.Chip.{State, chip}
+use ChipThumb.Memory.{readable_mem}
+from Stm32h5Lean.Stm32h5.Config use Revision
+
+pub width-word : (w : T.Width) (v : ℕ) → v < 256 ^ E.width_size w → v < 4294967296
+unfolding E.width_size
+width-word T.byte v h = omega (h)
+width-word T.half v h = omega (h)
+width-word T.word v h = omega (h)
+
+pub word-size : (z : ℕ) → is_word_or_less z ≡ true → eqb z 1 ≡ false → eqb z 2 ≡ false → z ≡ 4
+word-size z w one two = grind (w, one, two)
+
+-- ## `device_read`
+
+-- Nothing yet, or the read of `z` bytes at `A`.
+abbrev pub ReadMade : (A z : ℕ) → List DeviceEvent → Type 0
+ReadMade A z made = (made ≡ []) ⊎ ((v : ℕ) × (v < 256 ^ z) × (made ≡ [ device_read A z v ]))
+
+abbrev pub ReadAlong : {rev : Revision} (at A z : ℕ) → List DeviceEvent → State rev → Type 0
+ReadAlong at A z = Inside at 70 (ReadMade A z)
+
+-- Back: the read made, its answer in the result's word, and the rest as a return leaves it.
+abbrev pub ReadGoal : {rev : Revision} (before : Cpu Registers) (A z : ℕ) → List DeviceEvent → State rev → Type 0
+ReadGoal before A z made s =
+    (v : ℕ) × (v < 256 ^ z) × (made ≡ [ device_read A z v ])
+    × Returned before before.registers.primask (W.write before.bytes (value before.registers T.sp + 12) 4 v) s.cpu
+
+-- The routine was called as `read-runs` asks, and reads `z` bytes at `A`.
+pub record Reading (before : Cpu Registers) (A z : ℕ) : Type 0 where
+  pub called : Called before 70 4
+  pub code : Code before (bytes_of thumb read_insts) 70 before.bytes
+  pub address : W.read before.bytes (value before.registers T.sp + 4) 4 ≡ A
+  pub size : W.read before.bytes (value before.registers T.sp + 8) 4 ≡ z
+  pub away : readable_mem A ≡ false
+
+-- `str.w ip, [sp, #12]`, then the return.
+pub read-done :
+    {rev : Revision} (before : Cpu Registers) (A z : ℕ) → Reading before A z
+    → (made : List DeviceEvent) (s : State rev) (c : Cpu Registers) (v : ℕ)
+    → s.cpu ≡ c → At before before.bytes (value before.registers T.r0) c (before.registers.pc + 52)
+    → value c.registers T.r12 ≡ v → v < 256 ^ z → made ≡ [ device_read A z v ]
+    → Script before 70 4 none (ReadAlong before.registers.pc A z) (ReadGoal before A z) true made s
+unfolding
+    read_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.bx_entry encode
+    RattleThumb.Encode.bytes_of RattleThumb.Encode.dp_code RattleThumb.Encode.reg_number
+    RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n RattleBaremetalH5.Code.drop_n with_pc
+    RattleThumbMachine.Step.all
+read-done {rev} before A z reading made s c v is now ip fits read =
+    let called = reading.called in
+    let at = before.registers.pc in
+    let a = value before.registers T.sp in
+    let B = before.bytes in
+    let R = c.registers in
+    let spc : value R T.sp ≡ a = at-sp before B (value before.registers T.r0) c (at + 52) now in
+    let place : E.wrap (value R T.sp + 12) ≡ a + 12 = rw (spc) (wrap-small (a + 12) (omega (called.room))) in
+    let i = T.store T.word T.r12 T.sp 12 in
+    let written = E.write c.bytes (E.wrap (value R T.sp + 12)) 4 (value R T.r12) in
+    let e : Effect = record {
+        registers = with_pc R (R.pc + 4); bytes = written; reads = [];
+        writes = E.addresses (E.wrap (value R T.sp + 12)) 4 } in
+    let memory : (x : ℕ) → written x ≡ W.write B (a + 12) 4 v x =
+        λ x. rw (place, ip, now.memory) (write-agrees B (a + 12) 4 v x (omega (called.room))) in
+    let c1 = after_effect e in
+    let sp1 : value c1.registers T.sp ≡ a = value-with-pc R (R.pc + 4) T.sp ∙ spc in
+    let pc1 : c1.registers.pc ≡ at + 56 = ap (λ q. q + 4) now.here ∙ omega in
+    let kept : Code before (bytes_of thumb read_insts) 70 written = record {
+        lies = reading.code.lies;
+        kept = λ k lt.
+          memory (at + k)
+            ∙ write-outside B (a + 12) 4 v (at + k)
+                (elim called.apart [ inl below ↦ inr (omega (below)) | inr above ↦ inl (omega (above, lt)) ]) } in
+    by-memory-at made s c i e is refl
+      (code-at before (bytes_of thumb read_insts) 70 B reading.code c now.memory 52 (encode i) (omega) refl now.here)
+      (exec-store-ip R c.bytes 12) spc sp1 refl
+      (rw (spc) (frame-writes before 70 4 called 12 (omega)))
+      (inside at 70 (ReadMade A z) before B (value before.registers T.r0) c 52 made s is now (omega) (inr (v, fits, read)))
+      (λ t1 h1.
+        by-return made t1 c1 h1 sp1
+          (code-at before (bytes_of thumb read_insts) 70 written kept c1 refl 56 (bytes_of thumb return_insts)
+             (omega) refl pc1)
+          (rw (sp1) (link-reads before 70 4 called (omega)))
+          (omega (sp1, called.room))
+          (λ t lo hi. (omega (lo, pc1), omega (hi, pc1), inr (v, fits, read)))
+          (λ t back.
+            (v, fits, read, record {
+               is_back =
+                 back.is_back
+                   ∙ ap (λ q. q / 2 * 2)
+                       (rw (sp1)
+                          (read-same written (W.write B (a + 12) 4 v) a 4 memory
+                             ∙ read-below B a (a + 12) v (omega)));
+               pops = λ r.
+                 back.pops r
+                   ∙ rw (sp1, value-with-pc R (R.pc + 4) (reg r),
+                         view-all before.registers R now.like now.first r) refl;
+               keeps = keeps_trans {a = before.registers} {b = c1.registers} {c = t.cpu.registers}
+                 now.like.keeps back.keeps;
+               sets_mask = back.keeps_mask ∙ now.like.mask;
+               writes = λ x. ap (λ f. f x) back.keeps_memory ∙ memory x })))
+
+-- `ldr.w ip, [sp, #4]` at `at + k`, then the load of the device: on at `at + k + 8` with its answer
+-- in ip, the read made.
+pub read-device :
+    {rev : Revision} (before : Cpu Registers) (A z : ℕ) → Reading before A z
+    → (k : ℕ) (w : T.Width) → k + 8 ≤ 70 → E.width_size w ≡ z
+    → RattleBaremetalH5.Code.take_n (RattleCoreMachine.Machine.count_bytes (encode (T.load T.word T.r12 T.sp 4)))
+        (RattleBaremetalH5.Code.drop_n k (bytes_of thumb read_insts)) ≡ encode (T.load T.word T.r12 T.sp 4)
+    → RattleBaremetalH5.Code.take_n (RattleCoreMachine.Machine.count_bytes (encode (T.load w T.r12 T.r12 0)))
+        (RattleBaremetalH5.Code.drop_n (k + 4) (bytes_of thumb read_insts)) ≡ encode (T.load w T.r12 T.r12 0)
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before before.bytes (value before.registers T.r0) c (before.registers.pc + k)
+    → ((v : ℕ) (t : State rev) (d : Cpu Registers) → t.cpu ≡ d
+        → At before before.bytes (value before.registers T.r0) d (before.registers.pc + k + 8)
+        → value d.registers T.r12 ≡ v → v < 256 ^ z
+        → Script before 70 4 none (ReadAlong before.registers.pc A z) (ReadGoal before A z) true [ device_read A z v ] t)
+    → Script before 70 4 none (ReadAlong before.registers.pc A z) (ReadGoal before A z) false [] s
+unfolding RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry encode
+    RattleThumb.Encode.bytes_of RattleCoreMachine.Machine.count_bytes with_pc
+read-device {rev} before A z reading k w room wz cut1 cut2 s c is now next =
+    let at = before.registers.pc in
+    let B = before.bytes in
+    let r = value before.registers T.r0 in
+    by-frame-load before (bytes_of thumb read_insts) 70 4 B r reading.called reading.code (inl refl)
+      k 4 (omega) (omega (room)) refl cut1 s c is now
+      (λ t1 c1 h1 at1 ip1.
+        let ipA : value c1.registers T.r12 ≡ A = ip1 ∙ reading.address in
+        by-load-at [] t1 c1 w h1
+          (code-at before (bytes_of thumb read_insts) 70 B reading.code c1 at1.memory (k + 4)
+             (encode (T.load w T.r12 T.r12 0)) (omega (room)) cut2 (at1.here ∙ omega))
+          (rw (ipA) reading.away)
+          (inside at 70 (ReadMade A z) before B r c1 (k + 4) [] t1 h1 (at-move before B r c1 _ _ at1 (omega))
+             (omega (room)) (inl refl))
+          (λ v t2 fits h2.
+            let d : Cpu Registers = record {
+                registers = assign (with_pc c1.registers (c1.registers.pc + 4)) T.r12 v; bytes = c1.bytes } in
+            let at2 : At before B r d (at + k + 8) =
+                at-move before B r d _ _ (at-ip before B r c1 (at + k + 4) (c1.registers.pc + 4) v at1)
+                  (ap (λ q. q + 4) at1.here ∙ omega) in
+            let fits' : v < 256 ^ z = subst (λ n. v < 256 ^ n) wz fits in
+            rw (ipA, wz)
+              (next v t2 d h2 at2
+                 (ip-value (with_pc c1.registers (c1.registers.pc + 4)) v (width-word w v fits)) fits')))
+
+-- The three ways, by the size: a word from `at + 20`, a byte from `at + 32` and a halfword from
+-- `at + 44`. A word and a byte go on to `done` by a branch.
+pub read-way :
+    {rev : Revision} (before : Cpu Registers) (A z : ℕ) → Reading before A z
+    → (w : T.Width) → E.width_size w ≡ z
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before before.bytes (value before.registers T.r0) c
+        (before.registers.pc + elim w [ T.word ↦ 20 | T.byte ↦ 32 | T.half ↦ 44 ])
+    → Script before 70 4 none (ReadAlong before.registers.pc A z) (ReadGoal before A z) false [] s
+unfolding
+    read_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry encode RattleThumb.Encode.bytes_of RattleThumb.Encode.reg_number
+    RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n RattleBaremetalH5.Code.drop_n
+    RattleThumb.Encode.dp_imm_entry
+read-way before A z reading T.word wz s c is now =
+    read-device before A z reading 20 T.word (omega) wz refl refl s c is now
+      (λ v t d h atd ipd fits.
+        jump before (bytes_of thumb read_insts) 70 4 before.bytes (value before.registers T.r0)
+          reading.called reading.code (inr (v, fits, refl)) 28 10 52 (omega) (omega) (omega) (omega) refl refl t d h
+          (at-move before before.bytes _ d _ _ atd (omega))
+          (λ t' d' h' atd' ipd'. read-done before A z reading [ device_read A z v ] t' d' v h' atd' (ipd' ∙ ipd) fits refl))
+read-way before A z reading T.byte wz s c is now =
+    read-device before A z reading 32 T.byte (omega) wz refl refl s c is now
+      (λ v t d h atd ipd fits.
+        jump before (bytes_of thumb read_insts) 70 4 before.bytes (value before.registers T.r0)
+          reading.called reading.code (inr (v, fits, refl)) 40 4 52 (omega) (omega) (omega) (omega) refl refl t d h
+          (at-move before before.bytes _ d _ _ atd (omega))
+          (λ t' d' h' atd' ipd'. read-done before A z reading [ device_read A z v ] t' d' v h' atd' (ipd' ∙ ipd) fits refl))
+read-way before A z reading T.half wz s c is now =
+    read-device before A z reading 44 T.half (omega) wz refl refl s c is now
+      (λ v t d h atd ipd fits.
+        read-done before A z reading [ device_read A z v ] t d v h (at-move before before.bytes _ d _ _ atd (omega))
+          ipd fits refl)
+
+-- Past the second test: a halfword if the size is 2, else a word.
+pub read-after-two :
+    {rev : Revision} (before : Cpu Registers) (A z : ℕ) → Reading before A z
+    → is_word_or_less z ≡ true → eqb z 1 ≡ false
+    → (b : Bool) → eqb z 2 ≡ b
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before before.bytes (value before.registers T.r0) c
+        (cond b (before.registers.pc + 44) (before.registers.pc + 20))
+    → Script before 70 4 none (ReadAlong before.registers.pc A z) (ReadGoal before A z) false [] s
+unfolding E.width_size
+read-after-two before A z reading w one true two s c is now =
+    read-way before A z reading T.half (sym (eqb-same z 2 two)) s c is now
+read-after-two before A z reading w one false two s c is now =
+    read-way before A z reading T.word (sym (word-size z w one two)) s c is now
+
+-- Past the first test: a byte if the size is 1, else the second test.
+pub read-after-one :
+    {rev : Revision} (before : Cpu Registers) (A z : ℕ) → Reading before A z
+    → is_word_or_less z ≡ true
+    → (b : Bool) → eqb z 1 ≡ b
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before before.bytes (value before.registers T.r0) c
+        (cond b (before.registers.pc + 32) (before.registers.pc + 12))
+    → value c.registers T.r12 ≡ z
+    → Script before 70 4 none (ReadAlong before.registers.pc A z) (ReadGoal before A z) false [] s
+unfolding
+    E.width_size read_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry encode RattleThumb.Encode.bytes_of
+    RattleThumb.Encode.reg_number RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n
+    RattleBaremetalH5.Code.drop_n
+read-after-one before A z reading w true one s c is now ip =
+    read-way before A z reading T.byte (sym (eqb-same z 1 one)) s c is now
+read-after-one before A z reading w false one s c is now ip =
+    test before (bytes_of thumb read_insts) 70 4 before.bytes (value before.registers T.r0) z
+      reading.called reading.code (inl refl) 12 2 12 (omega) (omega) (omega) refl refl refl refl s c is now ip
+      (λ t d h atd ipd.
+        read-after-two before A z reading w one (eqb z 2) refl t d h
+          (at-move before before.bytes _ d _ _ atd (cond-both (eqb z 2) _ _ _ _ (omega) (omega))))
+
+-- `device_read`: from its first instruction, with sp at the link, the address in the word above
+-- it, the size in the next, and the word above that for the answer, every run of the H5 chip
+-- makes exactly the read of the device at the address that the size asks for, and gets back to the
+-- link with the answer in that word and the rest as a return leaves it, or stops where the chip
+-- has no step. On the way, it stays inside the routine's 70 bytes of code.
+pub read-script :
+    {rev : Revision} (s : State rev)
+    → Called s.cpu 70 4
+    → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb read_insts)
+    → is_word_or_less (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4) ≡ true
+    → readable_mem (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4) ≡ false
+    → Script s.cpu 70 4 none (ReadAlong s.cpu.registers.pc (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4))
+        (ReadGoal s.cpu (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4))
+        false [] s
+unfolding
+    read_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry encode RattleThumb.Encode.bytes_of
+    RattleThumb.Encode.reg_number RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n
+    RattleBaremetalH5.Code.drop_n
+read-script {rev} s called code w away =
+    let before = s.cpu in
+    let B = before.bytes in
+    let at = before.registers.pc in
+    let a = value before.registers T.sp in
+    let A = W.read B (a + 4) 4 in
+    let z = W.read B (a + 8) 4 in
+    let r = value before.registers T.r0 in
+    let reading : Reading before A z = record {
+        called = called; code = record { lies = code; kept = λ k _. refl };
+        address = refl; size = refl; away = away } in
+    let start : At before B r before (at + 0) = record {
+        here = omega; memory = refl;
+        like = record { view = λ x _. refl; keeps = λ k _. refl; mask = refl }; first = refl } in
+    by-frame-load before (bytes_of thumb read_insts) 70 4 B r called reading.code (inl refl)
+      0 8 (omega) (omega) refl refl s before refl start
+      (λ t1 c1 h1 at1 ip1.
+        test before (bytes_of thumb read_insts) 70 4 B r z called reading.code (inl refl)
+          4 1 10 (omega) (omega) (omega) refl refl refl refl t1 c1 h1 (at-move before B r c1 _ _ at1 (omega)) ip1
+          (λ t d h atd ipd.
+            read-after-one before A z reading w (eqb z 1) refl t d h
+              (at-move before B r d _ _ atd (cond-both (eqb z 1) _ _ _ _ (omega) (omega))) ipd))
+
+pub read-runs :
+    {rev : Revision} (s : State rev)
+    → Called s.cpu 70 4
+    → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb read_insts)
+    → is_word_or_less (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4) ≡ true
+    → readable_mem (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4) ≡ false
+    → Leads (chip rev)
+        (ReadAlong s.cpu.registers.pc (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4))
+        (ReadGoal s.cpu (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4))
+        [] s
+read-runs s called code w away = leads called (omega) (omega) (read-script s called code w away)
+
+-- ## `device_write`
+
+pub exec-store-r0 :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+    → execute (T.store T.word T.r0 T.sp k) 4 regs bytes
+      ≡ some (record {
+           registers = with_pc regs (regs.pc + 4);
+           bytes = E.write bytes (E.wrap (value regs T.sp + k)) 4 (value regs T.r0);
+           reads = []; writes = E.addresses (E.wrap (value regs T.sp + k)) 4 })
+unfolding execute E.general E.general_or_sp E.width_size RattleThumb.Encode.reg_number
+exec-store-r0 regs bytes k = refl
+
+pub exec-load-r0 :
+    (regs : Registers) (bytes : ℕ → ℕ) (k : ℕ)
+    → execute (T.load T.word T.r0 T.sp k) 4 regs bytes
+      ≡ some (record {
+           registers = assign (with_pc regs (regs.pc + 4)) T.r0 (E.read bytes (E.wrap (value regs T.sp + k)) 4);
+           bytes = bytes; reads = E.addresses (E.wrap (value regs T.sp + k)) 4; writes = [] })
+unfolding execute E.general E.general_or_sp E.width_size RattleThumb.Encode.reg_number
+exec-load-r0 regs bytes k = refl
+
+pub write-over :
+    (f g : ℕ → ℕ) (a n v x : ℕ) → ((y : ℕ) → f y ≡ g y) → W.write f a n v x ≡ W.write g a n v x
+unfolding W.write
+write-over f g a n v x same = rw (same x) refl
+
+pub write-twice : (bytes : ℕ → ℕ) (a n u v x : ℕ) → W.write (W.write bytes a n u) a n v x ≡ W.write bytes a n v x
+unfolding W.write
+write-twice bytes a n u v x = grind
+
+pub park-twice :
+    (B : ℕ → ℕ) (a r y : ℕ) → a + 20 ≤ 4294967296
+    → E.write (E.write B (E.wrap (a + 16)) 4 r) (E.wrap (a + 16)) 4 0 y ≡ W.write B (a + 16) 4 0 y
+park-twice B a r y h =
+    rw (wrap-small (a + 16) (omega (h)))
+      (write-agrees (E.write B (a + 16) 4 r) (a + 16) 4 0 y (omega (h))
+         ∙ write-over (E.write B (a + 16) 4 r) (W.write B (a + 16) 4 r) (a + 16) 4 0 y
+             (λ q. write-agrees B (a + 16) 4 r q (omega (h)))
+         ∙ write-twice B (a + 16) 4 r 0 y)
+
+-- Nothing yet, or the write of `V` in `z` bytes at `A`.
+abbrev pub WriteMade : (A z V : ℕ) → List DeviceEvent → Type 0
+WriteMade A z V made = (made ≡ []) ⊎ (made ≡ [ device_write A z V ])
+
+abbrev pub WriteAlong : {rev : Revision} (at A z V : ℕ) → List DeviceEvent → State rev → Type 0
+WriteAlong at A z V = Inside at 86 (WriteMade A z V)
+
+-- Back: the write made, 0 in the result's word, and the rest, r0 too, as a return leaves it.
+abbrev pub WriteGoal : {rev : Revision} (before : Cpu Registers) (A z V : ℕ) → List DeviceEvent → State rev → Type 0
+WriteGoal before A z V made s =
+    (made ≡ [ device_write A z V ])
+    × Returned before before.registers.primask (W.write before.bytes (value before.registers T.sp + 16) 4 0) s.cpu
+
+-- Memory once r0 is parked in the result's word.
+abbrev pub parked : Cpu Registers → ℕ → ℕ
+parked before =
+    E.write before.bytes (E.wrap (value before.registers T.sp + 16)) 4 (value before.registers T.r0)
+
+-- The routine was called as `write-runs` asks, and writes `V` in `z` bytes at `A`.
+pub record Writing (before : Cpu Registers) (A z V : ℕ) : Type 0 where
+  pub called : Called before 86 5
+  pub code : Code before (bytes_of thumb write_insts) 86 (parked before)
+  pub address : W.read (parked before) (value before.registers T.sp + 4) 4 ≡ A
+  pub size : W.read (parked before) (value before.registers T.sp + 8) 4 ≡ z
+  pub away : readable_mem A ≡ false
+  pub fits : V < 256 ^ z
+
+-- `ldr.w r0, [sp, #16]`, `movw ip, #0` and `str.w ip, [sp, #16]`, then the return.
+pub write-done :
+    {rev : Revision} (before : Cpu Registers) (A z V : ℕ) → Writing before A z V
+    → (s : State rev) (c : Cpu Registers)
+    → s.cpu ≡ c → At before (parked before) V c (before.registers.pc + 60)
+    → Script before 86 5 none (WriteAlong before.registers.pc A z V) (WriteGoal before A z V) true [ device_write A z V ] s
+unfolding
+    write_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.bx_entry
+    RattleThumb.Encode.plain_entry encode RattleThumb.Encode.bytes_of RattleThumb.Encode.dp_code
+    RattleThumb.Encode.reg_number RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n
+    RattleBaremetalH5.Code.drop_n with_pc RattleThumbMachine.Step.all E.only E.width_size
+write-done {rev} before A z V writing s c is now =
+    let called = writing.called in
+    let made = [ device_write A z V ] in
+    let so_far : WriteMade A z V made = inr refl in
+    let at = before.registers.pc in
+    let a = value before.registers T.sp in
+    let B = before.bytes in
+    let M = parked before in
+    let r = value before.registers T.r0 in
+    let R = c.registers in
+    let spc : value R T.sp ≡ a = at-sp before M V c (at + 60) now in
+    let place : E.wrap (a + 16) ≡ a + 16 = wrap-small (a + 16) (omega (called.room)) in
+    -- ldr.w r0, [sp, #16]
+    let x = E.read c.bytes (E.wrap (value R T.sp + 16)) 4 in
+    let back : x ≡ r =
+        rw (spc, now.memory) (read-write B (E.wrap (a + 16)) T.word r (value-small before.registers T.r0)) in
+    let e1 : Effect = record {
+        registers = assign (with_pc R (R.pc + 4)) T.r0 x; bytes = c.bytes;
+        reads = E.addresses (E.wrap (value R T.sp + 16)) 4; writes = [] } in
+    let c1 = after_effect e1 in
+    let at1 : At before M r c1 (at + 64) =
+        subst (λ q. At before M q c1 (at + 64)) back
+          (at-move before M x c1 _ _
+             (at-r0 before M V c (at + 60) (R.pc + 4) x now (rw (back) (value-small before.registers T.r0)))
+             (ap (λ q. q + 4) now.here ∙ omega)) in
+    -- movw ip, #0
+    let R1 = c1.registers in
+    let e2 : Effect = record {
+        registers = assign (with_pc R1 (R1.pc + 4)) T.r12 0; bytes = c1.bytes; reads = []; writes = [] } in
+    let c2 = after_effect e2 in
+    let at2 : At before M r c2 (at + 68) =
+        at-move before M r c2 _ _ (at-ip before M r c1 (at + 64) (R1.pc + 4) 0 at1) (ap (λ q. q + 4) at1.here ∙ omega) in
+    let ip2 : value c2.registers T.r12 ≡ 0 = ip-value (with_pc R1 (R1.pc + 4)) 0 (omega) in
+    -- str.w ip, [sp, #16]
+    let R2 = c2.registers in
+    let sp2 : value R2 T.sp ≡ a = at-sp before M r c2 (at + 68) at2 in
+    let written = E.write c2.bytes (E.wrap (value R2 T.sp + 16)) 4 (value R2 T.r12) in
+    let e3 : Effect = record {
+        registers = with_pc R2 (R2.pc + 4); bytes = written; reads = [];
+        writes = E.addresses (E.wrap (value R2 T.sp + 16)) 4 } in
+    let c3 = after_effect e3 in
+    let memory : (y : ℕ) → written y ≡ W.write B (a + 16) 4 0 y =
+        λ y. rw (sp2, ip2, at2.memory) (park-twice B a r y (omega (called.room))) in
+    let sp3 : value c3.registers T.sp ≡ a = value-with-pc R2 (R2.pc + 4) T.sp ∙ sp2 in
+    let pc3 : c3.registers.pc ≡ at + 72 = ap (λ q. q + 4) at2.here ∙ omega in
+    let kept : Code before (bytes_of thumb write_insts) 86 written = record {
+        lies = writing.code.lies;
+        kept = λ k lt.
+          memory (at + k)
+            ∙ write-outside B (a + 16) 4 0 (at + k)
+                (elim called.apart [ inl below ↦ inr (omega (below)) | inr above ↦ inl (omega (above, lt)) ]) } in
+    by-memory-at made s c (T.load T.word T.r0 T.sp 16) e1 is refl
+      (code-at before (bytes_of thumb write_insts) 86 M writing.code c now.memory 60
+         (encode (T.load T.word T.r0 T.sp 16)) (omega) refl now.here)
+      (exec-load-r0 R c.bytes 16) spc (at-sp before M r c1 (at + 64) at1)
+      (rw (spc) (frame-reads before 86 5 called 16 (omega))) refl
+      (inside at 86 (WriteMade A z V) before M V c 60 made s is now (omega) so_far)
+      (λ t1 h1.
+        by-memory-at made t1 c1 (T.movw T.r12 0) e2 h1 refl
+          (code-at before (bytes_of thumb write_insts) 86 M writing.code c1 at1.memory 64
+             (encode (T.movw T.r12 0)) (omega) refl at1.here)
+          (exec-movw R1 c1.bytes T.r12 0 general-ip) (at-sp before M r c1 (at + 64) at1) sp2 refl refl
+          (inside at 86 (WriteMade A z V) before M r c1 64 made t1 h1 at1 (omega) so_far)
+          (λ t2 h2.
+            by-memory-at made t2 c2 (T.store T.word T.r12 T.sp 16) e3 h2 refl
+              (code-at before (bytes_of thumb write_insts) 86 M writing.code c2 at2.memory 68
+                 (encode (T.store T.word T.r12 T.sp 16)) (omega) refl at2.here)
+              (exec-store-ip R2 c2.bytes 16) sp2 sp3 refl
+              (rw (sp2) (frame-writes before 86 5 called 16 (omega)))
+              (inside at 86 (WriteMade A z V) before M r c2 68 made t2 h2 at2 (omega) so_far)
+              (λ t3 h3.
+                by-return made t3 c3 h3 sp3
+                  (code-at before (bytes_of thumb write_insts) 86 written kept c3 refl 72
+                     (bytes_of thumb return_insts) (omega) refl pc3)
+                  (rw (sp3) (link-reads before 86 5 called (omega)))
+                  (omega (sp3, called.room))
+                  (λ t lo hi. (omega (lo, pc3), omega (hi, pc3), so_far))
+                  (λ t ret.
+                    (refl, record {
+                       is_back =
+                         ret.is_back
+                           ∙ ap (λ q. q / 2 * 2)
+                               (rw (sp3)
+                                  (read-same written (W.write B (a + 16) 4 0) a 4 memory
+                                     ∙ read-below B a (a + 16) 0 (omega)));
+                       pops = λ x.
+                         ret.pops x
+                           ∙ rw (sp3, value-with-pc R2 (R2.pc + 4) (reg x),
+                                 view-all before.registers R2 at2.like at2.first x) refl;
+                       keeps = keeps_trans {a = before.registers} {b = c3.registers} {c = t.cpu.registers}
+                         at2.like.keeps ret.keeps;
+                       sets_mask = ret.keeps_mask ∙ at2.like.mask;
+                       writes = λ y. ap (λ f. f y) ret.keeps_memory ∙ memory y })))))
+
+-- What the parked word leaves as it was.
+pub parked-read :
+    (before : Cpu Registers) (k : ℕ) → value before.registers T.sp + 20 ≤ 4294967296 → k + 4 ≤ 16
+    → W.read (parked before) (value before.registers T.sp + k) 4 ≡ W.read before.bytes (value before.registers T.sp + k) 4
+parked-read before k room below =
+    let a = value before.registers T.sp in
+    let B = before.bytes in
+    let r = value before.registers T.r0 in
+    read-same (parked before) (W.write B (a + 16) 4 r) (a + k) 4
+      (λ x. rw (wrap-small (a + 16) (omega (room))) (write-agrees B (a + 16) 4 r x (omega (room))))
+      ∙ read-below B (a + k) (a + 16) r (omega (below))
+
+pub parked-code :
+    (before : Cpu Registers) → Called before 86 5
+    → lies_at before.bytes before.registers.pc (bytes_of thumb write_insts)
+    → Code before (bytes_of thumb write_insts) 86 (parked before)
+parked-code before called code =
+    let a = value before.registers T.sp in
+    let B = before.bytes in
+    let r = value before.registers T.r0 in
+    let at = before.registers.pc in
+    record {
+      lies = code;
+      kept = λ k lt.
+        rw (wrap-small (a + 16) (omega (called.room))) (write-agrees B (a + 16) 4 r (at + k) (omega (called.room)))
+          ∙ write-outside B (a + 16) 4 r (at + k)
+              (elim called.apart [ inl below ↦ inr (omega (below)) | inr above ↦ inl (omega (above, lt)) ]) }
+
+-- `ldr.w ip, [sp, #4]` at `at + k`, then the store to the device: on at `at + k + 8`, the write made.
+pub write-device :
+    {rev : Revision} (before : Cpu Registers) (A z V : ℕ) → Writing before A z V
+    → (k : ℕ) (w : T.Width) → k + 8 ≤ 86 → E.width_size w ≡ z
+    → RattleBaremetalH5.Code.take_n (RattleCoreMachine.Machine.count_bytes (encode (T.load T.word T.r12 T.sp 4)))
+        (RattleBaremetalH5.Code.drop_n k (bytes_of thumb write_insts)) ≡ encode (T.load T.word T.r12 T.sp 4)
+    → RattleBaremetalH5.Code.take_n (RattleCoreMachine.Machine.count_bytes (encode (T.store w T.r0 T.r12 0)))
+        (RattleBaremetalH5.Code.drop_n (k + 4) (bytes_of thumb write_insts)) ≡ encode (T.store w T.r0 T.r12 0)
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before (parked before) V c (before.registers.pc + k)
+    → ((t : State rev) (d : Cpu Registers) → t.cpu ≡ d
+        → At before (parked before) V d (before.registers.pc + k + 8)
+        → Script before 86 5 none (WriteAlong before.registers.pc A z V) (WriteGoal before A z V) true [ device_write A z V ] t)
+    → Script before 86 5 none (WriteAlong before.registers.pc A z V) (WriteGoal before A z V) false [] s
+unfolding RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry encode
+    RattleThumb.Encode.bytes_of RattleCoreMachine.Machine.count_bytes with_pc
+write-device {rev} before A z V writing k w room wz cut1 cut2 s c is now next =
+    let at = before.registers.pc in
+    let M = parked before in
+    by-frame-load before (bytes_of thumb write_insts) 86 5 M V writing.called writing.code (inl refl)
+      k 4 (omega) (omega (room)) refl cut1 s c is now
+      (λ t1 c1 h1 at1 ip1.
+        let ipA : value c1.registers T.r12 ≡ A = ip1 ∙ writing.address in
+        let r0V : value c1.registers T.r0 ≡ V = at1.first in
+        by-store-at [] t1 c1 w h1
+          (code-at before (bytes_of thumb write_insts) 86 M writing.code c1 at1.memory (k + 4)
+             (encode (T.store w T.r0 T.r12 0)) (omega (room)) cut2 (at1.here ∙ omega))
+          (rw (ipA) writing.away)
+          (rw (r0V, wz) writing.fits)
+          (inside at 86 (WriteMade A z V) before M V c1 (k + 4) [] t1 h1 (at-move before M V c1 _ _ at1 (omega))
+             (omega (room)) (inl refl))
+          (λ t2 h2.
+            let d : Cpu Registers = record {
+                registers = with_pc c1.registers (c1.registers.pc + 4); bytes = c1.bytes } in
+            let at2 : At before M V d (at + k + 8) =
+                at-move before M V d _ _ (at-pc before M V c1 (at + k + 4) (c1.registers.pc + 4) at1)
+                  (ap (λ q. q + 4) at1.here ∙ omega) in
+            rw (ipA, wz, r0V) (next t2 d h2 at2)))
+
+-- The three ways, by the size: a word from `at + 28`, a byte from `at + 40` and a halfword from
+-- `at + 52`. A word and a byte go on to `done` by a branch.
+pub write-way :
+    {rev : Revision} (before : Cpu Registers) (A z V : ℕ) → Writing before A z V
+    → (w : T.Width) → E.width_size w ≡ z
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before (parked before) V c
+        (before.registers.pc + elim w [ T.word ↦ 28 | T.byte ↦ 40 | T.half ↦ 52 ])
+    → Script before 86 5 none (WriteAlong before.registers.pc A z V) (WriteGoal before A z V) false [] s
+unfolding
+    write_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry encode RattleThumb.Encode.bytes_of RattleThumb.Encode.reg_number
+    RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n RattleBaremetalH5.Code.drop_n
+    RattleThumb.Encode.dp_imm_entry
+write-way before A z V writing T.word wz s c is now =
+    write-device before A z V writing 28 T.word (omega) wz refl refl s c is now
+      (λ t d h atd.
+        jump before (bytes_of thumb write_insts) 86 5 (parked before) V
+          writing.called writing.code (inr refl) 36 10 60 (omega) (omega) (omega) (omega) refl refl t d h
+          (at-move before (parked before) V d _ _ atd (omega))
+          (λ t' d' h' atd' ipd'. write-done before A z V writing t' d' h' atd'))
+write-way before A z V writing T.byte wz s c is now =
+    write-device before A z V writing 40 T.byte (omega) wz refl refl s c is now
+      (λ t d h atd.
+        jump before (bytes_of thumb write_insts) 86 5 (parked before) V
+          writing.called writing.code (inr refl) 48 4 60 (omega) (omega) (omega) (omega) refl refl t d h
+          (at-move before (parked before) V d _ _ atd (omega))
+          (λ t' d' h' atd' ipd'. write-done before A z V writing t' d' h' atd'))
+write-way before A z V writing T.half wz s c is now =
+    write-device before A z V writing 52 T.half (omega) wz refl refl s c is now
+      (λ t d h atd. write-done before A z V writing t d h (at-move before (parked before) V d _ _ atd (omega)))
+
+-- Past the second test: a halfword if the size is 2, else a word.
+pub write-after-two :
+    {rev : Revision} (before : Cpu Registers) (A z V : ℕ) → Writing before A z V
+    → is_word_or_less z ≡ true → eqb z 1 ≡ false
+    → (b : Bool) → eqb z 2 ≡ b
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before (parked before) V c (cond b (before.registers.pc + 52) (before.registers.pc + 28))
+    → Script before 86 5 none (WriteAlong before.registers.pc A z V) (WriteGoal before A z V) false [] s
+unfolding E.width_size
+write-after-two before A z V writing w one true two s c is now =
+    write-way before A z V writing T.half (sym (eqb-same z 2 two)) s c is now
+write-after-two before A z V writing w one false two s c is now =
+    write-way before A z V writing T.word (sym (word-size z w one two)) s c is now
+
+-- Past the first test: a byte if the size is 1, else the second test.
+pub write-after-one :
+    {rev : Revision} (before : Cpu Registers) (A z V : ℕ) → Writing before A z V
+    → is_word_or_less z ≡ true
+    → (b : Bool) → eqb z 1 ≡ b
+    → (s : State rev) (c : Cpu Registers) → s.cpu ≡ c
+    → At before (parked before) V c (cond b (before.registers.pc + 40) (before.registers.pc + 20))
+    → value c.registers T.r12 ≡ z
+    → Script before 86 5 none (WriteAlong before.registers.pc A z V) (WriteGoal before A z V) false [] s
+unfolding
+    E.width_size write_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry encode RattleThumb.Encode.bytes_of
+    RattleThumb.Encode.reg_number RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n
+    RattleBaremetalH5.Code.drop_n
+write-after-one before A z V writing w true one s c is now ip =
+    write-way before A z V writing T.byte (sym (eqb-same z 1 one)) s c is now
+write-after-one before A z V writing w false one s c is now ip =
+    test before (bytes_of thumb write_insts) 86 5 (parked before) V z
+      writing.called writing.code (inl refl) 20 2 12 (omega) (omega) (omega) refl refl refl refl s c is now ip
+      (λ t d h atd ipd.
+        write-after-two before A z V writing w one (eqb z 2) refl t d h
+          (at-move before (parked before) V d _ _ atd (cond-both (eqb z 2) _ _ _ _ (omega) (omega))))
+
+-- `device_write`: from its first instruction, with sp at the link, the address in the word above
+-- it, the size in the next, the value in the one after, and the word above that for the answer,
+-- every run of the H5 chip makes exactly the write of the value to the device at the address that
+-- the size asks for, and gets back to the link with 0 in that word, r0 as it was, and the rest as
+-- a return leaves it, or stops where the chip has no step. On the way, it stays inside the
+-- routine's 86 bytes of code.
+pub write-script :
+    {rev : Revision} (s : State rev)
+    → Called s.cpu 86 5
+    → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb write_insts)
+    → is_word_or_less (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4) ≡ true
+    → readable_mem (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4) ≡ false
+    → W.read s.cpu.bytes (value s.cpu.registers T.sp + 12) 4 < 256 ^ W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4
+    → Script s.cpu 86 5 none (WriteAlong s.cpu.registers.pc (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 12) 4))
+        (WriteGoal s.cpu (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 12) 4))
+        false [] s
+unfolding
+    write_insts return_insts RattleArmv8m.Expand.append bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.RoundTrip.encodable RattleThumb.Encode.entry_of RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry encode RattleThumb.Encode.bytes_of
+    RattleThumb.Encode.reg_number RattleCoreMachine.Machine.count_bytes RattleBaremetalH5.Code.take_n
+    RattleBaremetalH5.Code.drop_n with_pc RattleThumbMachine.Step.all E.only E.width_size
+write-script {rev} s called code w away fits =
+    let before = s.cpu in
+    let B = before.bytes in
+    let at = before.registers.pc in
+    let a = value before.registers T.sp in
+    let A = W.read B (a + 4) 4 in
+    let z = W.read B (a + 8) 4 in
+    let V = W.read B (a + 12) 4 in
+    let r = value before.registers T.r0 in
+    let R = before.registers in
+    let M = parked before in
+    let room : a + 20 ≤ 4294967296 = omega (called.room) in
+    let writing : Writing before A z V = record {
+        called = called; code = parked-code before called code;
+        address = parked-read before 4 room (omega); size = parked-read before 8 room (omega);
+        away = away; fits = fits } in
+    let start : At before B r before (at + 0) = record {
+        here = omega; memory = refl;
+        like = record { view = λ x _. refl; keeps = λ k _. refl; mask = refl }; first = refl } in
+    -- str.w r0, [sp, #16]
+    let e0 : Effect = record {
+        registers = with_pc R (R.pc + 4); bytes = M; reads = [];
+        writes = E.addresses (E.wrap (a + 16)) 4 } in
+    let c0 = after_effect e0 in
+    let p0 = at-pc before B r before (at + 0) (at + 4) start in
+    let at0 : At before M r c0 (at + 4) = record { here = p0.here; memory = refl; like = p0.like; first = p0.first } in
+    -- ldr.w r0, [sp, #12]
+    let R0 = c0.registers in
+    let sp0 : value R0 T.sp ≡ a = value-with-pc R (R.pc + 4) T.sp in
+    let x = E.read M (E.wrap (value R0 T.sp + 12)) 4 in
+    let got : x ≡ V =
+        rw (sp0) (frame-word before 86 5 called M 12 (omega)) ∙ parked-read before 12 room (omega) in
+    let e1 : Effect = record {
+        registers = assign (with_pc R0 (R0.pc + 4)) T.r0 x; bytes = M;
+        reads = E.addresses (E.wrap (value R0 T.sp + 12)) 4; writes = [] } in
+    let c1 = after_effect e1 in
+    let at1 : At before M V c1 (at + 8) =
+        subst (λ q. At before M q c1 (at + 8)) got
+          (at-move before M x c1 _ _
+             (at-r0 before M r c0 (at + 4) (R0.pc + 4) x at0 (rw (got) (read-small B (a + 12))))
+             (ap (λ q. q + 4) at0.here ∙ omega)) in
+    by-memory-at [] s before (T.store T.word T.r0 T.sp 16) e0 refl refl
+      (code-at before (bytes_of thumb write_insts) 86 B (record { lies = code; kept = λ k _. refl }) before refl 0
+         (encode (T.store T.word T.r0 T.sp 16)) (omega) refl (omega))
+      (exec-store-r0 R B 16) refl sp0 refl
+      (frame-writes before 86 5 called 16 (omega))
+      (inside at 86 (WriteMade A z V) before B r before 0 [] s refl start (omega) (inl refl))
+      (λ t0 h0.
+        by-memory-at [] t0 c0 (T.load T.word T.r0 T.sp 12) e1 h0 refl
+          (code-at before (bytes_of thumb write_insts) 86 M writing.code c0 refl 4
+             (encode (T.load T.word T.r0 T.sp 12)) (omega) refl at0.here)
+          (exec-load-r0 R0 M 12) sp0 (at-sp before M V c1 (at + 8) at1)
+          (rw (sp0) (frame-reads before 86 5 called 12 (omega))) refl
+          (inside at 86 (WriteMade A z V) before M r c0 4 [] t0 h0 at0 (omega) (inl refl))
+          (λ t1 h1.
+            by-frame-load before (bytes_of thumb write_insts) 86 5 M V called writing.code (inl refl)
+              8 8 (omega) (omega) refl refl t1 c1 h1 at1
+              (λ t2 c2 h2 at2 ip2.
+                test before (bytes_of thumb write_insts) 86 5 M V z called writing.code (inl refl)
+                  12 1 10 (omega) (omega) (omega) refl refl refl refl t2 c2 h2 (at-move before M V c2 _ _ at2 (omega))
+                  (ip2 ∙ writing.size)
+                  (λ t3 d3 h3 at3 ip3.
+                    write-after-one before A z V writing w (eqb z 1) refl t3 d3 h3
+                      (at-move before M V d3 _ _ at3 (cond-both (eqb z 1) _ _ _ _ (omega) (omega))) ip3))))
+
+pub write-runs :
+    {rev : Revision} (s : State rev)
+    → Called s.cpu 86 5
+    → lies_at s.cpu.bytes s.cpu.registers.pc (bytes_of thumb write_insts)
+    → is_word_or_less (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4) ≡ true
+    → readable_mem (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4) ≡ false
+    → W.read s.cpu.bytes (value s.cpu.registers T.sp + 12) 4 < 256 ^ W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4
+    → Leads (chip rev)
+        (WriteAlong s.cpu.registers.pc (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 12) 4))
+        (WriteGoal s.cpu (W.read s.cpu.bytes (value s.cpu.registers T.sp + 4) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 8) 4)
+           (W.read s.cpu.bytes (value s.cpu.registers T.sp + 12) 4))
+        [] s
+write-runs s called code w away fits = leads called (omega) (omega) (write-script s called code w away fits)

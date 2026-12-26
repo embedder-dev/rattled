@@ -1,0 +1,402 @@
+-- On silicon revisions X and W of the STM32H5, nothing that a program does raises the NMI. The
+-- NMI's one source is ECCD in FLASH_ECCDETR, a double ECC error of the flash. That bit is 0 after
+-- reset, a write can only clear it, and only a flash read during a voltage change sets it
+-- (erratum 2.2.18), which these revisions don't do. The Lean model proves how each access keeps
+-- the register (`Stm32h5.Proofs.Frame`), and here that carries over to the device machine.
+use Chip.Config.Profile.{Policy-admits, Profile}
+use ChipBridge.Bridge.{inputs, pop, reading, settle, size_of}
+use ChipBridge.Drift.{
+  Among, Cloud, Drifts, after, done, event, false_of, holds, holds-elim, moved, raises,
+}
+use ChipBridge.H5.{h5, wiring, zeros}
+use ChipBridge.Results.{results, upto}
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌^◌
+from RattleBaremetal.Device use
+    DeviceEvent, device_input, device_output, device_read, device_tick, device_write, is_access
+from RattleBaremetal.Machine use DeviceMachine, false≢true
+use Stm32h5.Platform.{Lean-Tree, of_policy, of_size, of_tree, platform, profile, to_word}
+from Stm32h5Lean.Base.Data use Bool-coded, ℕ_coded
+from Stm32h5Lean.Base.Explicit use ¬ᵖ_intro, ∀ᵖ_elim, ∧ᵖ_left, ∧ᵖ_right, ∨ᵖ_elim, ≡ᵖ_elim, ≡ᵖ_intro
+from Stm32h5Lean.Base.Iter use Coded→set
+from Stm32h5Lean.Base.Logic use Andᵖ, Eqᵖ, Orᵖ
+from Stm32h5Lean.Base.Prop use El, El-prop, Ω
+from Stm32h5Lean.Chip.Base.Word use Chip-Size
+from Stm32h5Lean.Chip.Machine.Device use
+    DevTree-Yields, DevTree-Yields-any, DevTree-Yields-choice, DevTree-Yields-emit,
+    DevTree-Yields-ret
+from Stm32h5Lean.Chip.Machine.Ensures use DevTree-Ensures
+from Stm32h5Lean.Chip.Machine.Request use DevReq-any-con, DevReq-choice-con, DevReq-emit-con
+from Stm32h5Lean.Chip.Machine.Tree use Tree-ask-con, Tree-ret-con, Tree-stuck-con
+from Stm32h5Lean.Init.Prelude use
+    BitVec, BitVec-coded, BitVec-of_nat-nat, BitVec-to_nat, Nat-Le, Nat-Le-refl, Nat-Le-step,
+    closed-268b0b4264ec
+from Stm32h5Lean.Stm32h5.Config use
+    Choice, Choice-coded, Choice-flash_read_fails_mid_vos-con, Revision, Revision-profile-nat
+from Stm32h5Lean.Stm32h5.Desc.Registers use cfgr1-addr, cr-addr, eccdetr-addr
+from Stm32h5Lean.Stm32h5.Platform.Platform use
+    State-in_flash, State-input-nat, State-input-nat_eq, State-irq-nat, State-irq-nat_eq,
+    State-load-nat, State-load-nat_eq, State-step-nat, State-step-nat_eq, State-store-nat,
+    State-store-nat_eq, State-vos_risky, nmi_line
+from Stm32h5Lean.Stm32h5.Platform.State use Event, Event-coded, Input, Stm32h5-State, reset-nat_eq
+from Stm32h5Lean.Stm32h5.Proofs.Driver use irq_of_eccdetr
+from Stm32h5Lean.Stm32h5.Proofs.Erratum2218 use reset_eccdetr
+from Stm32h5Lean.Stm32h5.Proofs.Frame use
+    State-Keepsᵖ, State-Settlesᵖ, State-eccdetr_not_periph, State-input_ensures, State-load_ensures,
+    State-step_ensures, State-store_eccdetr
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub among-append :
+    {A : Type 0} {x : A} (xs ys : List A) → Among x (xs ++ ys) → Among x xs ⊎ Among x ys
+among-append [] ys h = inr h
+among-append (y ∷ xs) ys (inl e) = inl (inl e)
+among-append (y ∷ xs) ys (inr h) = elim (among-append xs ys h) [
+  | inl a ↦ inl (inr a)
+  | inr b ↦ inr b
+]
+
+pub among-cond :
+    {A : Type 0} {x : A} (b : Bool) (xs : List A) → Among x (cond b xs []) → (b ≡ true) × Among x xs
+among-cond true xs h = (refl, h)
+among-cond false xs h = absurd h
+
+pub among-map : {A B : Type 0} (f : A → B) (xs : List A) {y : B}
+    → Among y (map f xs)
+    → (x : A) × Among x xs × (f x ≡ y)
+among-map f [] h = absurd h
+among-map f (x ∷ xs) (inl e) = (x, inl refl, e)
+among-map f (x ∷ xs) (inr h) = let it = among-map f xs h in (it.0, inr it.1, it.2)
+
+pub among-upto : {A : Type 0} {x : A} (bound : ℕ) (f : ℕ → List A)
+    → Among x (upto bound f)
+    → (n : ℕ) × Nat-Le n bound × Among x (f n)
+among-upto zero f h = (zero, Nat-Le-refl, h)
+among-upto (suc bound) f h = elim (among-append (upto bound f) (f (suc bound)) h) [
+  | inl a ↦ let it = among-upto bound f a in (it.0, Nat-Le-step it.1, it.2)
+  | inr b ↦ (suc bound, Nat-Le-refl, b)
+]
+
+abbrev pub Lean-Profile : Type 0
+Lean-Profile = Stm32h5Lean.Chip.Config.Profile.Profile Choice
+
+abbrev pub Lean-List : Type 0
+Lean-List = Stm32h5Lean.Init.Prelude.List Event
+
+abbrev pub Lean-Yields : {α : Type 0} → Lean-Profile → Lean-Tree α → Lean-List → α → Type 0
+Lean-Yields p t es a =
+    DevTree-Yields {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄ p t es a
+
+abbrev pub Ensures : {α : Type 0} → Lean-Profile → Lean-Tree α → (α → Ω) → Type 0
+Ensures p t Q =
+    DevTree-Ensures {C = Choice} ⦃cC = Choice-coded⦄ {E = Event} ⦃cE = Event-coded⦄ p t Q
+
+abbrev pub of_lean : Lean-Profile → Profile Choice
+of_lean p c = of_policy (p c)
+
+pub admitted : (x : Stm32h5Lean.Chip.Config.Profile.Policy) (b : Bool)
+    → Policy-admits (of_policy x) b ≡ true
+    → Stm32h5Lean.Chip.Config.Profile.Policy-admits x b ≡ true
+unfolding Policy-admits
+admitted Stm32h5Lean.Chip.Config.Profile.Policy-never-con false h = refl
+admitted Stm32h5Lean.Chip.Config.Profile.Policy-never-con true h = h
+admitted Stm32h5Lean.Chip.Config.Profile.Policy-may-con b h = refl
+admitted Stm32h5Lean.Chip.Config.Profile.Policy-always-con b h = h
+
+-- Each way that a tree ends is one that Lean's tree yields.
+pub ends : {α β : Type 0} (p : Lean-Profile) (f : α → β) (t : Lean-Tree α) (r : List Event × β)
+    → Among r (results (of_lean p) (of_tree f t))
+    → (es : Lean-List) × (a : α) × Lean-Yields p t es a × (f a ≡ r.1)
+ends p f (Tree-ret-con a) r (inl e) =
+    (_, a, DevTree-Yields-ret ⦃cC = Choice-coded⦄ ⦃cE = Event-coded⦄, ap (λ x. x.1) e)
+ends p f (Tree-ret-con a) r (inr h) = absurd h
+ends p f (Tree-stuck-con why) r h = absurd h
+ends p f (Tree-ask-con (DevReq-any-con bound) k) r h =
+    let it = among-upto bound (λ n. results (of_lean p) (of_tree f (k n))) h in
+    let rest = ends p f (k it.0) r it.2 in
+    (rest.0, rest.1,
+      DevTree-Yields-any ⦃cC = Choice-coded⦄ ⦃cE = Event-coded⦄ (record { out = it.1.out }) rest.2,
+      rest.3)
+ends p f (Tree-ask-con (DevReq-choice-con c) k) r h =
+    elim (among-append
+      (cond (Policy-admits (of_lean p c) false) (results (of_lean p) (of_tree f (k false))) [])
+      (cond (Policy-admits (of_lean p c) true) (results (of_lean p) (of_tree f (k true))) []) h) [
+        | inl a ↦
+            let it = among-cond _ _ a in
+            let rest = ends p f (k false) r it.1 in
+            (rest.0, rest.1,
+              DevTree-Yields-choice ⦃cC = Choice-coded⦄ ⦃cE = Event-coded⦄
+                (admitted (p c) false it.0) rest.2,
+              rest.3)
+        | inr b ↦
+            let it = among-cond _ _ b in
+            let rest = ends p f (k true) r it.1 in
+            (rest.0, rest.1,
+              DevTree-Yields-choice ⦃cC = Choice-coded⦄ ⦃cE = Event-coded⦄
+                (admitted (p c) true it.0) rest.2,
+              rest.3)
+      ]
+ends p f (Tree-ask-con (DevReq-emit-con e) k) r h =
+    let it = among-map (λ r. (e ∷ r.0, r.1)) (results (of_lean p) (of_tree f (k _))) h in
+    let rest = ends p f (k _) it.0 it.1 in
+    (_, rest.1, DevTree-Yields-emit ⦃cC = Choice-coded⦄ ⦃cE = Event-coded⦄ rest.2,
+      sym (sym (ap (λ x. x.1) it.2) ∙ sym rest.3))
+
+pub ensured : {α β : Type 0} (p : Lean-Profile) (f : α → β) (t : Lean-Tree α) (Q : α → Ω)
+    → Ensures p t Q
+    → (r : List Event × β) → Among r (results (of_lean p) (of_tree f t))
+    → (a : α) × El (Q a) × (f a ≡ r.1)
+ensured p f t Q good r h =
+    let it = ends p f t r h in
+    (it.1, ∀ᵖ_elim _ _ (∀ᵖ_elim _ _ (∀ᵖ_elim _ _ good.out it.0) it.1) it.2.out, it.3)
+
+-- ## The device machine
+
+-- The revisions whose flash never fails a read during a voltage change.
+abbrev pub Unfailing : Revision → Type 0
+Unfailing rev =
+    Stm32h5Lean.Chip.Config.Profile.Policy-admits
+      (Revision-profile-nat rev Choice-flash_read_fails_mid_vos-con) true
+    ≡ false
+
+-- FLASH_ECCDETR shows no ECC error.
+abbrev pub NoEcc : Stm32h5-State → Type 0
+NoEcc d = d.reg eccdetr-addr ≡ closed-268b0b4264ec
+
+abbrev NoEccᵖ : Stm32h5-State → Ω
+NoEccᵖ d = Eqᵖ (BitVec 32) (d.reg eccdetr-addr) closed-268b0b4264ec
+
+keeps : (s d : Stm32h5-State) → El (State-Keepsᵖ s d) → NoEcc s → NoEcc d
+keeps s d kept clear =
+    ≡ᵖ_elim _ BitVec-coded _ _ (
+      ∀ᵖ_elim _ _ (∀ᵖ_elim _ _ (∧ᵖ_right _ _ kept) eccdetr-addr)
+        (¬ᵖ_intro _ λ h. State-eccdetr_not_periph (record { out = h })))
+    ∙ clear
+
+abbrev Ends : (rev : Revision) → Lean-Tree Stm32h5-State → Type 0
+Ends rev t =
+    (r : List Event × Stm32h5-State)
+    → Among r (results (profile rev) (of_tree (λ d. d) t))
+    → NoEcc r.1
+
+store-clear : (rev : Revision) (s : Stm32h5-State) (a : BitVec 32) (z : Chip-Size) (v : BitVec 32)
+    → NoEcc s
+    → Ends rev (State-store-nat s a z v)
+store-clear rev s a z v clear r h =
+    let it =
+      ensured (Revision-profile-nat rev) (λ d. d) (State-store-nat s a z v) NoEccᵖ
+        (subst (λ f. Ensures (Revision-profile-nat rev) (f s a z v) NoEccᵖ) State-store-nat_eq
+          (State-store_eccdetr (Revision-profile-nat rev) s a z v clear))
+        r h in
+    subst NoEcc it.2 (≡ᵖ_elim _ BitVec-coded _ _ it.1)
+
+input-clear :
+    (rev : Revision) (s : Stm32h5-State) (x : Input) → NoEcc s → Ends rev (State-input-nat s x)
+input-clear rev s x clear r h =
+    let it =
+      ensured (Revision-profile-nat rev) (λ d. d) (State-input-nat s x) _
+        (subst (λ f. Ensures (Revision-profile-nat rev) (f s x) (State-Keepsᵖ s)) State-input-nat_eq
+          (State-input_ensures (Revision-profile-nat rev) s x))
+        r h in
+    subst NoEcc it.2 (keeps s it.0 it.1 clear)
+
+step-clear : (rev : Revision) (s : Stm32h5-State) → NoEcc s → Ends rev (State-step-nat s)
+step-clear rev s clear r h =
+    let it =
+      ensured (Revision-profile-nat rev) (λ d. d) (State-step-nat s) _
+        (subst (λ f. Ensures (Revision-profile-nat rev) (f s) (State-Settlesᵖ s)) State-step-nat_eq
+          (State-step_ensures (Revision-profile-nat rev) s))
+        r h in
+    subst NoEcc it.2 (
+      ≡ᵖ_elim _ BitVec-coded _ _ (
+        ∀ᵖ_elim _ _
+          (∀ᵖ_elim _ _
+            (∀ᵖ_elim _ _ (∀ᵖ_elim _ _ (∧ᵖ_left _ _ it.1) eccdetr-addr)
+              (¬ᵖ_intro _ λ h. State-eccdetr_not_periph (record { out = h })))
+            (¬ᵖ_intro _ λ e. apart_cr (≡ᵖ_elim ℕ ℕ_coded _ _ e)))
+          (¬ᵖ_intro _ λ e. apart_cfgr1 (≡ᵖ_elim ℕ ℕ_coded _ _ e)))
+      ∙ clear)
+  where
+    apart_cr : eccdetr-addr ≡ cr-addr → ⊥
+    apart_cr = omega
+
+    apart_cfgr1 : eccdetr-addr ≡ cfgr1-addr → ⊥
+    apart_cfgr1 = omega
+
+-- What Lean says of a load: it keeps the register, or the flash read fails during a voltage change.
+abbrev Fails : Revision → Stm32h5-State → BitVec 32 → Chip-Size → Ω
+Fails rev s a z = Andᵖ (Eqᵖ Bool (State-in_flash (BitVec-to_nat a) z) true) (
+    Andᵖ (Eqᵖ Bool (State-vos_risky s) true) (
+      Eqᵖ Bool
+        (Stm32h5Lean.Chip.Config.Profile.Policy-admits
+          (Revision-profile-nat rev Choice-flash_read_fails_mid_vos-con) true)
+        true))
+
+abbrev Loads : Revision → Stm32h5-State → BitVec 32 → Chip-Size → BitVec 32 × Stm32h5-State → Ω
+Loads rev s a z x = Orᵖ (State-Keepsᵖ s x.1) (Fails rev s a z)
+
+load-clear : (rev : Revision)
+    → Unfailing rev
+    → (s : Stm32h5-State) (a : BitVec 32) (z : Chip-Size) → NoEcc s
+    → (r : List Event × (ℕ × Stm32h5-State))
+    → Among r
+        (results (profile rev) (of_tree (λ r. (BitVec-to_nat r.0, r.1)) (State-load-nat s a z)))
+    → NoEcc r.1.1
+load-clear rev good s a z clear r h =
+    let it =
+      ensured (Revision-profile-nat rev) (λ r. (BitVec-to_nat r.0, r.1)) (State-load-nat s a z)
+        (Loads rev s a z)
+        (subst (λ f. Ensures (Revision-profile-nat rev) (f s a z) (Loads rev s a z))
+          State-load-nat_eq (State-load_ensures (Revision-profile-nat rev) s a z))
+        r h in
+    subst NoEcc (ap (λ x. x.1) it.2) (
+      ≡ᵖ_elim (BitVec 32) BitVec-coded _ _ (
+        ∥∥₁_rec (El-prop (NoEccᵖ it.0.1))
+          (⊎_elim (λ kept. ≡ᵖ_intro (BitVec 32) _ _ (keeps s it.0.1 kept clear))
+            λ fails. absurd (false≢true
+                (sym good ∙ ≡ᵖ_elim Bool Bool-coded _ _ (∧ᵖ_right _ _ (∧ᵖ_right _ _ fails)))))
+          (∨ᵖ_elim (State-Keepsᵖ s it.0.1) (Fails rev s a z) _ _ (λ x. x) (λ x. x) it.1)))
+
+-- ## The device machine
+
+pub settled :
+    {rev : Revision} (q : List ℕ) (rs : List (List Event × Stm32h5-State)) (t : (h5 rev).State)
+    → Among t (settle platform (profile rev) (wiring rev) q rs)
+    → (r : List Event × Stm32h5-State) × Among r rs × (r.1 ≡ t.0)
+settled q [] t h = absurd h
+settled q (r ∷ rs) t (inl e) = (r, inl refl, ap (λ x. x.0) e)
+settled {rev} q (r ∷ rs) t (inr h) = let it = settled {rev = rev} q rs t h in (it.0, inr it.1, it.2)
+
+read :
+    {rev : Revision} (z v : ℕ) (q : List ℕ) (rs : List (List Event × (ℕ × Stm32h5-State)))
+    (t : (h5 rev).State)
+    → Among t (reading platform (profile rev) (wiring rev) z v q rs)
+    → (r : List Event × (ℕ × Stm32h5-State)) × Among r rs × (r.1.1 ≡ t.0)
+read z v q [] t h = absurd h
+read {rev} z v q (r ∷ rs) t h =
+    elim (among-append
+      (cond (eqb (r.1.0 % 256 ^ z) v) [ (r.1.1, q ++ map (wiring rev).encode r.0) ] [])
+      (reading platform (profile rev) (wiring rev) z v q rs) h) [
+        | inl a ↦ (r, inl refl,
+            elim (among-cond (eqb (r.1.0 % 256 ^ z) v) [ (r.1.1, q ++ map (wiring rev).encode r.0) ]
+              a).1 [ inl e ↦ ap (λ x. x.0) e | inr none ↦ absurd none ])
+        | inr b ↦ let it = read {rev = rev} z v q rs t b in (it.0, inr it.1, it.2)
+      ]
+
+input : (rev : Revision) (s : Stm32h5-State) (q : List ℕ) (xs : List Input) (t : (h5 rev).State)
+    → NoEcc s
+    → Among t (inputs platform (profile rev) (wiring rev) s q xs)
+    → NoEcc t.0
+input rev s q [] t clear h = absurd h
+input rev s q (x ∷ xs) t clear h =
+    elim (among-append
+      (settle platform (profile rev) (wiring rev) q (results (profile rev) (platform.input s x)))
+      (inputs platform (profile rev) (wiring rev) s q xs) h) [
+        | inl a ↦
+            let it = settled {rev = rev} q _ t a in
+            subst NoEcc it.2 (input-clear rev s x clear it.0 it.1)
+        | inr b ↦ input rev s q xs t clear b
+      ]
+
+pub popped : (rev : Revision) (s : Stm32h5-State) (c : ℕ) (q : List ℕ) (t : (h5 rev).State)
+    → Among t (pop platform (profile rev) (wiring rev) s c q)
+    → s ≡ t.0
+popped rev s c [] t h = absurd h
+popped rev s c (n ∷ q) t h = elim (among-cond (eqb n c) _ h).1 [
+  | inl e ↦ ap (λ x. x.0) e
+  | inr none ↦ absurd none
+]
+
+pub after-clear : (rev : Revision)
+    → Unfailing rev
+    → (d t : (h5 rev).State) (e : DeviceEvent) → NoEcc d.0
+    → Among t ((h5 rev).after d e)
+    → NoEcc t.0
+after-clear rev good d t (device_read a z v) clear h =
+    let it = read {rev = rev} z v d.1 _ t (among-cond _ _ h).1 in
+    subst NoEcc it.2 (load-clear rev good d.0 (to_word a) (of_size (size_of z)) clear it.0 it.1)
+after-clear rev good d t (device_write a z v) clear h =
+    let it = settled {rev = rev} d.1 _ t (among-cond _ _ h).1 in
+    subst NoEcc it.2
+      (store-clear rev d.0 (to_word a) (of_size (size_of z)) (to_word v) clear it.0 it.1)
+after-clear rev good d t device_tick clear h =
+    let it = settled {rev = rev} d.1 _ t h in subst NoEcc it.2 (step-clear rev d.0 clear it.0 it.1)
+after-clear rev good d t (device_input c) clear h =
+    input rev d.0 d.1 ((wiring rev).decode c) t clear h
+after-clear rev good d t (device_output c) clear h = subst NoEcc (popped rev d.0 c d.1 t h) clear
+
+pub reset-clear : (rev : Revision) (d : (h5 rev).State) → Among d (h5 rev).reset → NoEcc d.0
+reset-clear rev d (inl e) = subst NoEcc (ap (λ x. x.0) e) (
+    subst
+      (λ f. NoEcc (
+        f rev (λ a. BitVec-of_nat-nat 8 (zeros a)) (λ a. BitVec-of_nat-nat 8 (zeros a))
+          λ _. Stm32h5Lean.Base.Data.false))
+      reset-nat_eq
+      (reset_eccdetr rev (λ a. BitVec-of_nat-nat 8 (zeros a)) λ a. BitVec-of_nat-nat 8 (zeros a)))
+reset-clear rev d (inr none) = absurd none
+
+pub clear-quiet :
+    (rev : Revision) (d : (h5 rev).State) → NoEcc d.0 → (h5 rev).raises d nmi_line ≡ false
+clear-quiet rev d clear =
+    subst (λ f. f d.0 nmi_line ≡ false) State-irq-nat_eq (irq_of_eccdetr d.0 clear)
+
+-- ## The machine as a core sees it
+
+pub drifts-clear : (rev : Revision)
+    → Unfailing rev
+    → (d t : (h5 rev).State) → Drifts (h5 rev) d t
+    → NoEcc d.0
+    → NoEcc t.0
+drifts-clear rev good d t done clear = clear
+drifts-clear rev good d t (event {mid = mid} e quiet among rest) clear =
+    drifts-clear rev good mid t rest (after-clear rev good d mid e clear among)
+
+-- Each state that the cloud holds shows no error.
+abbrev pub ClearCloud : (rev : Revision) → Cloud (h5 rev) → Type 0
+ClearCloud rev X = (d : (h5 rev).State) → X d ≡ true → NoEcc d.0
+
+NoEcc-prop : (s : Stm32h5-State) → IsProp (NoEcc s)
+NoEcc-prop s = Coded→set BitVec-coded _ _
+
+moved-clear : (rev : Revision)
+    → Unfailing rev
+    → (X : Cloud (h5 rev)) (e : DeviceEvent) → ClearCloud rev X
+    → ClearCloud rev (moved (h5 rev) X e)
+moved-clear rev good X e clear t holds_t =
+    ∥∥₁_rec (NoEcc-prop t.0)
+      (λ next.
+        after-clear rev good next.0 t e
+          (drifts-clear rev good next.1.0 next.0 next.1.2 (clear next.1.0 next.1.1)) next.2)
+      (holds-elim holds_t)
+
+pub cloud-after : (rev : Revision)
+    → Unfailing rev
+    → (X Y : Cloud (h5 rev)) (e : DeviceEvent) → ClearCloud rev X
+    → Among Y (after (h5 rev) X e)
+    → ClearCloud rev Y
+cloud-after rev good X Y e clear h = by_access (is_access e) (holds _) h
+  where
+    by_access :
+        (a b : Bool) → Among Y (cond a (cond b [ moved (h5 rev) X e ] []) [ X ]) → ClearCloud rev Y
+    by_access true true (inl same) = subst (ClearCloud rev) same (moved-clear rev good X e clear)
+    by_access true true (inr none) = absurd none
+    by_access true false none = absurd none
+    by_access false b (inl same) = subst (ClearCloud rev) same clear
+    by_access false b (inr none) = absurd none
+
+pub cloud-reset : (rev : Revision) → ClearCloud rev λ d. holds (Among d (h5 rev).reset)
+cloud-reset rev d h = ∥∥₁_rec (NoEcc-prop d.0) (reset-clear rev d) (holds-elim h)
+
+pub cloud-quiet : (rev : Revision)
+    → Unfailing rev
+    → (X : Cloud (h5 rev)) → ClearCloud rev X
+    → raises (h5 rev) X nmi_line ≡ false
+cloud-quiet rev good X clear = false_of _ λ up.
+    ∥∥₁_rec ⊥_prop
+      (λ it. false≢true (
+        sym (clear-quiet rev it.0 (drifts-clear rev good it.1.0 it.0 it.1.2 (clear it.1.0 it.1.1)))
+        ∙ it.2))
+      (holds-elim up)

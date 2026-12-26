@@ -1,0 +1,500 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: ported from the baseline generator's lemmas, for the Core Machine.
+
+-- The word that each operator's Core Machine code computes represents MIR's result, for either word
+-- size: the core's counterpart of baseline's `lemmas/Scalars/Operators.antt`.
+
+use Prim.Native.Nat
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌
+from RattleCoreMachine.Ops use
+    Condition, WordSize, add, and, eq, mul, ne, or, shl, sub, word32, word64, word_bits, xor
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Codegen use bits_width, has_sign, int_bits
+from RattleCoreRefinement.Frame use Scalar, a_bool, an_int, unsigned_word
+from RattleCoreRefinement.Integers use
+    FitsWord, add-to_word, and-to_word, at_least, at_least-to_word, at_most, at_most-to_word,
+    can_divide-to_word, equal-to_word, extend-low_bits, fits_word, greater, greater-to_word, less,
+    less-to_word, low_bits-to_word, mul-to_word, or-to_word, quotient, quotient-to_word, remainder,
+    remainder-to_word, shift_left-to_word, shift_right, shift_right-to_word, sub-to_word,
+    to_word-lt, unequal-to_word, xor-to_word
+from RattleCoreRefinement.Ranges use
+    fits-bit_and, fits-bit_or, fits-bit_xor, fits-floor_div, fits-not, fits-rem, fits-wrap,
+    to_bits-neg, to_bits-wrap
+from RattleCoreRefinement.Values use IsWordSized, Represents, modulus-word_type, to_word
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Operators use binary_value, comparison, exact, int_binary, is_shift, unary_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, UnaryOp, bit_and, bit_or, bit_xor, ge, gt, i128, i16, i32, i64, i8, le,
+    lt, rotate_left, rotate_right, strict, three_way, u128, u16, u32, u64, u8, wrapping
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, eqb_IntTy, fits, float, from_bits, int, is_signed, ptr,
+    to_bits, width
+from native.Bits use bit_not_of_lt, bit_xor-two-pow-sub-one, two-pow-pos
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+use std.Bool as B
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What the code computes
+
+-- What `Extend` leaves in a register.
+abbrev pub extended_word : WordSize → Scalar → ℕ → ℕ
+extended_word _ a_bool x = x
+extended_word w (an_int ty) x =
+    cond (ltb (int_bits ty) (word_bits w)) (W.extend w (is_signed ty) (bits_width (int_bits ty)) x)
+      x
+
+-- What `set` leaves.
+abbrev pub bit_of : WordSize → Condition → (x y : ℕ) → ℕ
+bit_of w c x y = cond (W.compare w c x y) 1 0
+
+-- What a unary operator leaves. `neg` multiplies by -1.
+abbrev pub unary_word : WordSize → Scalar → UnaryOp → ℕ → ℕ
+unary_word w a_bool UnaryOp.not x = W.alu w xor x 1
+unary_word w (an_int ty) UnaryOp.not x =
+    extended_word w (an_int ty) (W.alu w xor x (W.modulus w - 1))
+unary_word w _ UnaryOp.neg x = W.alu w mul x (W.modulus w - 1)
+unary_word _ _ _ _ = 0
+
+-- With the left operand `x` and the right one `y`. Only a `wrapping` result is extended: a `strict`
+-- one that doesn't fit is undefined.
+abbrev pub binary_word : WordSize → Scalar → BinaryOp → (x y : ℕ) → ℕ
+binary_word w kind (BinaryOp.add wrapping) x y = extended_word w kind (W.alu w add x y)
+binary_word w kind (BinaryOp.sub wrapping) x y = extended_word w kind (W.alu w sub x y)
+binary_word w kind (BinaryOp.mul wrapping) x y = extended_word w kind (W.alu w mul x y)
+binary_word w _ (BinaryOp.add _) x y = W.alu w add x y
+binary_word w _ (BinaryOp.sub _) x y = W.alu w sub x y
+binary_word w _ (BinaryOp.mul _) x y = W.alu w mul x y
+binary_word w kind (BinaryOp.div _) x y = W.divide w (quotient (has_sign kind)) x y
+binary_word w kind (BinaryOp.rem _) x y = W.divide w (remainder (has_sign kind)) x y
+binary_word w kind (BinaryOp.shl _) x y = extended_word w kind (W.shift w shl x y)
+binary_word w kind (BinaryOp.shr _) x y = W.shift w (shift_right (has_sign kind)) x y
+binary_word w _ bit_and x y = W.alu w and x y
+binary_word w _ bit_or x y = W.alu w or x y
+binary_word w _ bit_xor x y = W.alu w xor x y
+binary_word w _ BinaryOp.eq x y = bit_of w eq x y
+binary_word w _ BinaryOp.ne x y = bit_of w ne x y
+binary_word w kind lt x y = bit_of w (less (has_sign kind)) x y
+binary_word w kind le x y = bit_of w (at_most (has_sign kind)) x y
+binary_word w kind gt x y = bit_of w (greater (has_sign kind)) x y
+binary_word w kind ge x y = bit_of w (at_least (has_sign kind)) x y
+binary_word _ _ _ _ _ = 0
+
+-- What the code needs to run: a `divide` needs a divisor that it allows.
+abbrev pub CanApply : WordSize → Scalar → BinaryOp → (x y : ℕ) → Type 0
+CanApply w kind (BinaryOp.div _) x y = W.divides w (quotient (has_sign kind)) x y ≡ true
+CanApply w kind (BinaryOp.rem _) x y = W.divides w (remainder (has_sign kind)) x y ≡ true
+CanApply _ _ _ _ _ = Unit {0}
+
+-- The operators that `Number` compiles.
+abbrev pub IsWordUnary : UnaryOp → Type 0
+IsWordUnary UnaryOp.not = Unit {0}
+IsWordUnary UnaryOp.neg = Unit {0}
+IsWordUnary _ = ⊥
+
+abbrev pub IsWordBinary : BinaryOp → Type 0
+IsWordBinary (BinaryOp.add wrapping) = Unit {0}
+IsWordBinary (BinaryOp.sub wrapping) = Unit {0}
+IsWordBinary (BinaryOp.mul wrapping) = Unit {0}
+IsWordBinary (BinaryOp.add strict) = Unit {0}
+IsWordBinary (BinaryOp.sub strict) = Unit {0}
+IsWordBinary (BinaryOp.mul strict) = Unit {0}
+IsWordBinary (BinaryOp.div strict) = Unit {0}
+IsWordBinary (BinaryOp.rem strict) = Unit {0}
+IsWordBinary (BinaryOp.shl strict) = Unit {0}
+IsWordBinary (BinaryOp.shr strict) = Unit {0}
+IsWordBinary bit_and = Unit {0}
+IsWordBinary bit_or = Unit {0}
+IsWordBinary bit_xor = Unit {0}
+IsWordBinary BinaryOp.eq = Unit {0}
+IsWordBinary BinaryOp.ne = Unit {0}
+IsWordBinary lt = Unit {0}
+IsWordBinary le = Unit {0}
+IsWordBinary gt = Unit {0}
+IsWordBinary ge = Unit {0}
+IsWordBinary _ = ⊥
+
+-- ## Extending
+
+-- A word whose low bits are a number's, extended, is the number's word.
+pub extended-low_bits : (w : WordSize) (ty : IntTy) (n : ℤ) (word : ℕ)
+    → IsWordSized w ty
+    → fits ty n ≡ true
+    → word < W.modulus w
+    → word % 2 ^ width ty ≡ to_bits ty n
+    → extended_word w (an_int ty) word ≡ to_word w n
+unfolding W.modulus
+extended-low_bits word32 u8 n word sized in_range is_word low =
+    extend-low_bits word32 u8 n word sized in_range is_word low
+extended-low_bits word32 i8 n word sized in_range is_word low =
+    extend-low_bits word32 i8 n word sized in_range is_word low
+extended-low_bits word32 u16 n word sized in_range is_word low =
+    extend-low_bits word32 u16 n word sized in_range is_word low
+extended-low_bits word32 i16 n word sized in_range is_word low =
+    extend-low_bits word32 i16 n word sized in_range is_word low
+extended-low_bits word32 u32 n word sized in_range is_word low = omega only (low, is_word)
+extended-low_bits word32 i32 n word sized in_range is_word low = omega only (low, is_word)
+extended-low_bits word64 u8 n word sized in_range is_word low =
+    extend-low_bits word64 u8 n word sized in_range is_word low
+extended-low_bits word64 i8 n word sized in_range is_word low =
+    extend-low_bits word64 i8 n word sized in_range is_word low
+extended-low_bits word64 u16 n word sized in_range is_word low =
+    extend-low_bits word64 u16 n word sized in_range is_word low
+extended-low_bits word64 i16 n word sized in_range is_word low =
+    extend-low_bits word64 i16 n word sized in_range is_word low
+extended-low_bits word64 u32 n word sized in_range is_word low =
+    extend-low_bits word64 u32 n word sized in_range is_word low
+extended-low_bits word64 i32 n word sized in_range is_word low =
+    extend-low_bits word64 i32 n word sized in_range is_word low
+extended-low_bits word64 u64 n word sized in_range is_word low = omega only (low, is_word)
+extended-low_bits word64 i64 n word sized in_range is_word low = omega only (low, is_word)
+extended-low_bits _ _ n word sized _ _ _ = absurd (grind_qf only sized)
+
+pub extended-to_word : (w : WordSize) (ty : IntTy) (n : ℤ)
+    → IsWordSized w ty
+    → extended_word w (an_int ty) (to_word w n) ≡ to_word w (Mir.wrap ty n)
+extended-to_word w ty n sized =
+    extended-low_bits w ty (Mir.wrap ty n) (to_word w n) sized (fits-wrap ty n) (to_word-lt w n)
+      (low_bits-to_word w ty n sized ∙ sym (to_bits-wrap ty n))
+
+low_bits-invert : (w : WordSize) (ty : IntTy) (word : ℕ)
+    → IsWordSized w ty
+    → word < W.modulus w
+    → (W.modulus w - 1 - word) % 2 ^ width ty ≡ 2 ^ width ty - 1 - word % 2 ^ width ty
+unfolding W.modulus
+low_bits-invert word32 u64 _ sized _ = absurd (grind_qf only sized)
+low_bits-invert word32 i64 _ sized _ = absurd (grind_qf only sized)
+low_bits-invert word32 u128 _ sized _ = absurd (grind_qf only sized)
+low_bits-invert word32 i128 _ sized _ = absurd (grind_qf only sized)
+low_bits-invert word64 u128 _ sized _ = absurd (grind_qf only sized)
+low_bits-invert word64 i128 _ sized _ = absurd (grind_qf only sized)
+low_bits-invert word32 _ word _ is_word = omega
+low_bits-invert word64 _ word _ is_word = omega
+
+-- `xor` with all ones flips a word's bits.
+pub xor-all_ones : (w : WordSize) (word : ℕ)
+    → word < W.modulus w
+    → W.alu w xor word (W.modulus w - 1) ≡ W.modulus w - 1 - word
+unfolding W.alu W.wrap W.modulus
+xor-all_ones w word is_word =
+    let flipped = bit_xor-two-pow-sub-one (word_bits w) word in
+    rw (mod-eq_of_lt {n = 2 ^ word_bits w - 1} (omega only (two-pow-pos (word_bits w))))
+      (flipped ∙ bit_not_of_lt (word_bits w) word is_word)
+
+-- `not` flips the bits, and the extension mends those above the type's.
+pub not-to_word : (w : WordSize) (ty : IntTy) (a : ℤ)
+    → IsWordSized w ty
+    → extended_word w (an_int ty) (W.alu w xor (to_word w a) (W.modulus w - 1))
+      ≡ to_word w (from_bits ty (2 ^ width ty - 1 - to_bits ty a))
+not-to_word w ty a sized =
+    let inverted = 2 ^ width ty - 1 - to_bits ty a in
+    let is_word = to_word-lt w a in
+    let low : (W.modulus w - 1 - to_word w a) % 2 ^ width ty ≡ to_bits ty (from_bits ty inverted) =
+      low_bits-invert w ty (to_word w a) sized is_word
+      ∙ rw (low_bits-to_word w ty a sized,
+            to_bits-from_bits ty inverted (omega only (to_bits-lt ty a, two-pow-pos (width ty))))
+          refl in
+    ap (extended_word w (an_int ty)) (xor-all_ones w (to_word w a) is_word)
+    ∙ extended-low_bits w ty (from_bits ty inverted) _ sized (fits-not ty a) (omega only is_word)
+        low
+
+pub bool_not_word : (w : WordSize) (a : Bool) → W.alu w xor (cond a 1 0) 1 ≡ cond (B.not a) 1 0
+unfolding W.alu W.wrap W.modulus
+bool_not_word word32 true = refl
+bool_not_word word32 false = refl
+bool_not_word word64 true = refl
+bool_not_word word64 false = refl
+
+-- Times -1, as a word.
+pub negate-to_word :
+    (w : WordSize) (a : ℤ) → W.alu w mul (to_word w a) (W.modulus w - 1) ≡ to_word w (neg_ℤ a)
+unfolding W.alu W.wrap W.modulus
+negate-to_word word32 a = omega (to_bits-neg u32 a, to_word-lt word32 a)
+negate-to_word word64 a = omega (to_bits-neg u64 a, to_word-lt word64 a)
+
+-- A shift's amount is its own word.
+pub to_word-small : (w : WordSize) (n : ℕ) → n < W.modulus w → to_word w (pos n) ≡ n
+to_word-small w n small = mod-eq_of_lt (rw (modulus-word_type w) at small)
+
+-- A remainder may run where the quotient may.
+pub divides-remainder : (w : WordSize) (signed : Bool) (x y : ℕ)
+    → W.divides w (quotient signed) x y ≡ W.divides w (remainder signed) x y
+unfolding W.divides
+divides-remainder w true x y = refl
+divides-remainder w false x y = refl
+
+pub word_bits-lt_modulus : (w : WordSize) (n : ℕ) → n < word_bits w → n < W.modulus w
+unfolding W.modulus
+word_bits-lt_modulus word32 n small = omega only small
+word_bits-lt_modulus word64 n small = omega only small
+
+-- ## Why that is right
+
+-- A value that a scalar of this kind holds. A pointer is an unsigned word.
+abbrev pub OfKind : WordSize → Scalar → Value → Type 0
+OfKind _ a_bool (bool _) = Unit {0}
+OfKind _ (an_int ty) (int other _) = other ≡ ty
+OfKind w (an_int ty) (ptr _) = ty ≡ unsigned_word w
+OfKind _ _ _ = ⊥
+
+mod _ (w : WordSize) (Public : Provenance → Type 0) where
+  -- Unless the result is undefined, the code `Can` run and `word` represents the result.
+  abbrev pub Agrees : (Can : Type 0) (word : ℕ) → Option Value → Type 0
+  Agrees _ _ none = Unit {0}
+  Agrees Can word (some result) = Can × Represents w Public word result
+
+  abbrev pub OperatorAgrees : Scalar → BinaryOp → (x y : ℕ) → Option Value → Type 0
+  OperatorAgrees kind operator x y =
+      Agrees (CanApply w kind operator x y) (binary_word w kind operator x y)
+
+  agrees_if : (Can : Type 0) (word : ℕ) (defined : Bool) (result : Value)
+      → (defined ≡ true → Can × Represents w Public word result)
+      → Agrees Can word (only_if defined result)
+  agrees_if Can word true result agrees = agrees refl
+  agrees_if Can word false result agrees = tt
+
+  pub exact_agrees : (ty : IntTy) (n : ℤ) (word : ℕ)
+      → IsWordSized w ty
+      → word ≡ to_word w n
+      → Agrees Unit word (exact ty n)
+  exact_agrees ty n word sized same =
+      agrees_if Unit word (fits ty n) (int ty n) λ does_fit. (tt, (does_fit, same, sized))
+
+  pub wrapped_represents : (ty : IntTy) (n : ℤ) (word : ℕ)
+      → IsWordSized w ty
+      → word ≡ to_word w n
+      → Represents w Public (extended_word w (an_int ty) word) (int ty (Mir.wrap ty n))
+  wrapped_represents ty n word sized same =
+      (fits-wrap ty n, ap (extended_word w (an_int ty)) same ∙ extended-to_word w ty n sized, sized)
+
+  -- A `strict` shift by less than the type's width.
+  shift_agrees : (ty : IntTy) (b : ℤ) (on_word : ℕ → ℕ) (on_int : ℕ → ℤ)
+      → IsWordSized w ty
+      → ((amount : ℕ)
+          → amount < word_bits w
+          → Represents w Public (on_word amount) (int ty (on_int amount)))
+      → Agrees Unit (on_word (to_word w b)) (Mir.shift strict ty b on_int)
+  shift_agrees _ (negsuc _) _ _ _ _ = tt
+  shift_agrees ty (pos amount) on_word on_int sized shifts =
+      agrees_if Unit _ (ltb amount (width ty)) (int ty (on_int amount)) λ is_small.
+        let small : amount < word_bits w = grind_qf only (is_small, sized) in
+        let is_word : amount < W.modulus w = word_bits-lt_modulus w amount small in
+        (tt, rw (to_word-small w amount is_word) (shifts amount small))
+
+  mod _ (ty : IntTy) (a b : ℤ) (sized : IsWordSized w ty) (a_fits : fits ty a ≡ true) where
+    abbrev IntAgrees : BinaryOp → Type 0
+    IntAgrees operator =
+        OperatorAgrees (an_int ty) operator (to_word w a) (to_word w b) (int_binary operator ty a b)
+
+    shl_agrees : (mode : Mode) → IsWordBinary (BinaryOp.shl mode) → IntAgrees (BinaryOp.shl mode)
+    shl_agrees strict _ =
+        shift_agrees ty b
+          (λ amount. extended_word w (an_int ty) (W.shift w shl (to_word w a) amount))
+          (λ amount. Mir.wrap ty (a *ℤ pos (2 ^ amount))) sized
+          λ amount small.
+            wrapped_represents ty (a *ℤ pos (2 ^ amount)) _ sized
+              (shift_left-to_word w a amount small)
+    shl_agrees _ never = absurd never
+
+    shr_agrees : (mode : Mode) → IsWordBinary (BinaryOp.shr mode) → IntAgrees (BinaryOp.shr mode)
+    shr_agrees strict _ =
+        shift_agrees ty b (λ amount. W.shift w (shift_right (is_signed ty)) (to_word w a) amount)
+          (λ amount. floor_div a (2 ^ amount)) sized
+          λ amount small. (fits-floor_div ty a (2 ^ amount) a_fits,
+            shift_right-to_word w (is_signed ty) a amount small (fits_word w ty a sized a_fits),
+            sized)
+    shr_agrees _ never = absurd never
+
+    mod _ (b_fits : fits ty b ≡ true) where
+      at_operands : {P : Bool → ℤ → ℤ → Type 0}
+          → ((signed : Bool) (m n : ℤ) → FitsWord w signed m → FitsWord w signed n → P signed m n)
+          → P (is_signed ty) a b
+      at_operands lemma =
+          lemma (is_signed ty) a b (fits_word w ty a sized a_fits) (fits_word w ty b sized b_fits)
+
+      -- For a result that is defined when the quotient is.
+      by_quotient : (P : Option Value → Type 0) (is_zero does_fit : Bool)
+          → eqb_ℤ b (pos 0) ≡ is_zero
+          → fits ty (a /ℤ b) ≡ does_fit
+          → P none
+          → (W.divides w (quotient (is_signed ty)) (to_word w a) (to_word w b) ≡ true
+              → eqb_ℤ b (pos 0) ≡ false
+              → fits ty (a /ℤ b) ≡ true
+              → P (some (int ty (a /ℤ b))))
+          → P (cond is_zero none (only_if does_fit (int ty (a /ℤ b))))
+      by_quotient _ false true not_zero does_fit _ defined =
+          defined
+            (at_operands (can_divide-to_word w) not_zero (fits_word w ty (a /ℤ b) sized does_fit))
+            not_zero does_fit
+      by_quotient _ _ _ _ _ if_none _ = if_none
+
+      int_binary_agrees : (operator : BinaryOp) → IsWordBinary operator → IntAgrees operator
+      int_binary_agrees (BinaryOp.add wrapping) _ =
+          (tt, wrapped_represents ty (a +ℤ b) _ sized (add-to_word w a b))
+      int_binary_agrees (BinaryOp.sub wrapping) _ =
+          (tt, wrapped_represents ty (a -ℤ b) _ sized (sub-to_word w a b))
+      int_binary_agrees (BinaryOp.mul wrapping) _ =
+          (tt, wrapped_represents ty (a *ℤ b) _ sized (mul-to_word w a b))
+      int_binary_agrees (BinaryOp.add strict) _ =
+          exact_agrees ty (a +ℤ b) _ sized (add-to_word w a b)
+      int_binary_agrees (BinaryOp.sub strict) _ =
+          exact_agrees ty (a -ℤ b) _ sized (sub-to_word w a b)
+      int_binary_agrees (BinaryOp.mul strict) _ =
+          exact_agrees ty (a *ℤ b) _ sized (mul-to_word w a b)
+      int_binary_agrees (BinaryOp.div strict) _ =
+          by_quotient (OperatorAgrees (an_int ty) (BinaryOp.div strict) (to_word w a) (to_word w b))
+            (eqb_ℤ b (pos 0)) (fits ty (a /ℤ b)) refl refl tt
+            λ can not_zero does_fit.
+              (can, (does_fit, at_operands (quotient-to_word w) not_zero, sized))
+      int_binary_agrees (BinaryOp.rem strict) _ =
+          by_quotient
+            (λ found.
+              OperatorAgrees (an_int ty) (BinaryOp.rem strict) (to_word w a) (to_word w b)
+                (bind found λ _. some (int ty (a %ℤ b))))
+            (eqb_ℤ b (pos 0)) (fits ty (a /ℤ b)) refl refl tt
+            λ can not_zero _. (sym (divides-remainder w (is_signed ty) _ _) ∙ can,
+              (fits-rem ty a b a_fits, at_operands (remainder-to_word w) not_zero, sized))
+      int_binary_agrees (BinaryOp.shl mode) is_word = shl_agrees mode is_word
+      int_binary_agrees (BinaryOp.shr mode) is_word = shr_agrees mode is_word
+      int_binary_agrees bit_and _ =
+          (tt, (fits-bit_and ty a b, and-to_word w ty a b sized a_fits b_fits, sized))
+      int_binary_agrees bit_or _ =
+          (tt, (fits-bit_or ty a b, or-to_word w ty a b sized a_fits b_fits, sized))
+      int_binary_agrees bit_xor _ =
+          (tt, (fits-bit_xor ty a b, xor-to_word w ty a b sized a_fits b_fits, sized))
+      int_binary_agrees BinaryOp.eq _ = (tt, ap (λ c. cond c 1 0) (at_operands (equal-to_word w)))
+      int_binary_agrees BinaryOp.ne _ = (tt, ap (λ c. cond c 1 0) (at_operands (unequal-to_word w)))
+      int_binary_agrees lt _ = (tt, ap (λ c. cond c 1 0) (at_operands (less-to_word w)))
+      int_binary_agrees le _ = (tt, ap (λ c. cond c 1 0) (at_operands (at_most-to_word w)))
+      int_binary_agrees gt _ = (tt, ap (λ c. cond c 1 0) (at_operands (greater-to_word w)))
+      int_binary_agrees ge _ = (tt, ap (λ c. cond c 1 0) (at_operands (at_least-to_word w)))
+      int_binary_agrees _ never = absurd never
+
+  unsigned_is_unsigned : (w : WordSize) → is_signed (unsigned_word w) ≡ false
+  unsigned_is_unsigned word32 = refl
+  unsigned_is_unsigned word64 = refl
+
+  -- A shift's amount may have another type.
+  ints_agree : (ty other : IntTy) (a b : ℤ) (operator : BinaryOp)
+      → IsWordBinary operator
+      → IsWordSized w ty
+      → fits ty a ≡ true
+      → fits other b ≡ true
+      → (alike : Bool) → eqb_IntTy ty other ≡ alike
+      → OperatorAgrees
+          (an_int ty)
+          operator
+          (to_word w a)
+          (to_word w b)
+          (cond (is_shift operator || alike) (int_binary operator ty a b) none)
+  ints_agree ty _ a b (BinaryOp.shl mode) is_word sized a_fits _ _ _ =
+      shl_agrees ty a b sized a_fits mode is_word
+  ints_agree ty _ a b (BinaryOp.shr mode) is_word sized a_fits _ _ _ =
+      shr_agrees ty a b sized a_fits mode is_word
+  ints_agree _ _ _ _ rotate_left never _ _ _ _ _ = absurd never
+  ints_agree _ _ _ _ rotate_right never _ _ _ _ _ = absurd never
+  ints_agree ty other a b operator is_word sized a_fits b_fits true same =
+      int_binary_agrees ty a b sized a_fits
+        (subst⁻¹ (λ t. fits t b ≡ true) (eq_of_eqb_IntTy ty other same) b_fits) operator is_word
+  ints_agree _ _ _ _ _ _ _ _ _ false _ = tt
+
+  int_agrees : (operator : BinaryOp) (b : Value) (ty : IntTy) (a : ℤ) (y : ℕ)
+      → IsWordBinary operator
+      → IsWordSized w ty
+      → fits ty a ≡ true
+      → Represents w Public y b
+      → OperatorAgrees (an_int ty) operator (to_word w a) y (binary_value operator (int ty a) b)
+  int_agrees operator (int other b) ty a y is_word sized a_fits (b_fits, is_b, _) =
+      rw is_b (ints_agree ty other a b operator is_word sized a_fits b_fits _ refl)
+  int_agrees _ (float _ _) _ _ _ _ _ _ is_b = absurd is_b
+  int_agrees _ _ _ _ _ _ _ _ _ = tt
+
+  bools_agree : (a b : Bool) (operator : BinaryOp)
+      → IsWordBinary operator
+      → OperatorAgrees a_bool operator
+          (cond a 1 0)
+          (cond b 1 0)
+          (binary_value operator (bool a) (bool b))
+  unfolding W.alu W.compare W.wrap W.modulus B.xor
+  bools_agree a b operator is_word = grind_qf
+
+  bool_agrees : (operator : BinaryOp) (b : Value) (a : Bool) (y : ℕ)
+      → IsWordBinary operator
+      → Represents w Public y b
+      → OperatorAgrees a_bool operator (cond a 1 0) y (binary_value operator (bool a) b)
+  bool_agrees operator (bool b) a y is_word is_b = rw is_b (bools_agree a b operator is_word)
+  bool_agrees _ (float _ _) _ _ _ is_b = absurd is_b
+  bool_agrees _ _ _ _ _ _ = tt
+
+  -- Pointers compare by address.
+  pointers_agree : (operator : BinaryOp) (x y : ℕ)
+      → IsWordBinary operator
+      → x < W.modulus w
+      → y < W.modulus w
+      → OperatorAgrees (an_int (unsigned_word w)) operator x y (comparison operator (pos x) (pos y))
+  unfolding W.compare W.wrap
+  pointers_agree lt x y _ x_is_word y_is_word =
+      (tt, rw (unsigned_is_unsigned w) (grind_qf (mod-eq_of_lt x_is_word, mod-eq_of_lt y_is_word)))
+  pointers_agree le x y _ x_is_word y_is_word =
+      (tt, rw (unsigned_is_unsigned w) (grind_qf (mod-eq_of_lt x_is_word, mod-eq_of_lt y_is_word)))
+  pointers_agree gt x y _ x_is_word y_is_word =
+      (tt, rw (unsigned_is_unsigned w) (grind_qf (mod-eq_of_lt x_is_word, mod-eq_of_lt y_is_word)))
+  pointers_agree ge x y _ x_is_word y_is_word =
+      (tt, rw (unsigned_is_unsigned w) (grind_qf (mod-eq_of_lt x_is_word, mod-eq_of_lt y_is_word)))
+  pointers_agree BinaryOp.eq x y _ x_is_word y_is_word =
+      (tt, grind_qf (mod-eq_of_lt x_is_word, mod-eq_of_lt y_is_word))
+  pointers_agree BinaryOp.ne x y _ x_is_word y_is_word =
+      (tt, grind_qf (mod-eq_of_lt x_is_word, mod-eq_of_lt y_is_word))
+  pointers_agree three_way _ _ never _ _ = absurd never
+  pointers_agree _ _ _ _ _ _ = tt
+
+  pointer_agrees : (operator : BinaryOp) (b : Value) (a : Pointer) (y : ℕ)
+      → IsWordBinary operator
+      → a.address < W.modulus w
+      → Represents w Public y b
+      → OperatorAgrees
+          (an_int (unsigned_word w))
+          operator a.address y
+          (binary_value operator (ptr a) b)
+  pointer_agrees operator (ptr b) a y is_word a_is_word (y_is_word, is_b, _) =
+      rw is_b (pointers_agree operator a.address b.address is_word a_is_word (rw is_b at y_is_word))
+  pointer_agrees _ (float _ _) _ _ _ _ is_b = absurd is_b
+  pointer_agrees _ _ _ _ _ _ _ = tt
+
+  pub binary_agrees : (kind : Scalar) (operator : BinaryOp) (a b : Value) (x y : ℕ)
+      → IsWordBinary operator
+      → OfKind w kind a
+      → Represents w Public x a
+      → Represents w Public y b
+      → OperatorAgrees kind operator x y (binary_value operator a b)
+  binary_agrees (an_int ty) operator (int other a) b x y is_word same (a_fits, is_a, sized) is_b =
+      rw (is_a, ← same) (int_agrees operator b other a y is_word sized a_fits is_b)
+  binary_agrees a_bool operator (bool a) b x y is_word _ is_a is_b =
+      rw is_a (bool_agrees operator b a y is_word is_b)
+  binary_agrees (an_int ty) operator (ptr a) b x y is_word same (x_is_word, is_a, _) is_b =
+      rw (is_a, same) (pointer_agrees operator b a y is_word (rw is_a at x_is_word) is_b)
+  binary_agrees _ _ _ _ _ _ _ never _ _ = absurd never
+
+  pub unary_agrees : (kind : Scalar) (operator : UnaryOp) (a : Value) (x : ℕ)
+      → IsWordUnary operator
+      → OfKind w kind a
+      → Represents w Public x a
+      → Agrees Unit (unary_word w kind operator x) (unary_value operator a)
+  unary_agrees (an_int ty) UnaryOp.not (int other a) x _ same (a_fits, is_a, sized) =
+      rw (is_a, ← same) (tt, (fits-not other a, not-to_word w other a sized, sized))
+  unary_agrees (an_int ty) UnaryOp.neg (int other a) x _ same (a_fits, is_a, sized) =
+      rw is_a (exact_agrees other (neg_ℤ a) _ sized (negate-to_word w a))
+  unary_agrees a_bool UnaryOp.not (bool a) x _ _ is_a = rw is_a (tt, bool_not_word w a)
+  unary_agrees a_bool UnaryOp.neg (bool _) _ _ _ _ = tt
+  unary_agrees (an_int _) UnaryOp.not (ptr _) _ _ _ _ = tt
+  unary_agrees (an_int _) UnaryOp.neg (ptr _) _ _ _ _ = tt
+  unary_agrees _ UnaryOp.not _ _ _ never _ = absurd never
+  unary_agrees _ UnaryOp.neg _ _ _ never _ = absurd never
+  unary_agrees _ _ _ _ never _ _ = absurd never

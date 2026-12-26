@@ -581,7 +581,7 @@ for library in $(cut -d ' ' -f 1 "$LOGIC_HASHES"); do
     declare_edit "$library"
     refuses verdict "built with another logic.*$library"
   fi
-  [[ $library != RattleSwapping ]] || is_the_compilers=false
+  [[ $library != RattlePreemption ]] || is_the_compilers=false
 done
 
 # A step needs every library that is declared, and every one that is the compiler's.
@@ -704,8 +704,8 @@ echo 'pub from Added use anything' > "$work/Specs.antt"
 refuses contracts "axiom.*anything" --antt "Lib.antt=$work/Specs.antt" "$work/main.rt"
 
 # A build may declare an edit to any other library, but the real logic then refuses that build's files.
-edit_library RattleReordering
-declare_edit RattleReordering
+edit_library RattleLinuxDescriptors
+declare_edit RattleLinuxDescriptors
 step contracts
 step theorem --contracts "$work/contracts"
 run typing "$work/theorem"

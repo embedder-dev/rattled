@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes a number or a pointer takes: baseline's `lemmas/Statics/Writing.antt`, for 4-byte
+-- pointers and no tables.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use stored
+from Rattle.link_baremetal_statics.specs.Bytes use final_byte, with_addresses
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    Reference, Written, nothing_written, write_number, write_reference
+from Rattle.x64_refinement.specs.Lemmas.Values use digits-word_bytes, word_bytes-stored
+from RattleCoreRefinement.Aggregates.Digits use HasDigits
+from RattleCoreRefinement.Representing use byte_of, digits-byte_of
+from RattleLanguage.Bytes use byte_number
+from RattleLanguage.Value use no_provenance
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub same_byte : (n i : ℕ) → byte_of n i ≡ word_bytes n i
+same_byte n i =
+    some-injective _ _ (
+      ap byte_number (sym (digits-byte_of n no_provenance i) ∙ digits-word_bytes n no_provenance i))
+
+pub stored_alike : (count place word : ℕ) (old new : ℕ → ℕ) (i : ℕ)
+    → new i ≡ old i
+    → stored count place word new i ≡ stored count place word old i
+unfolding stored
+stored_alike zero _ _ _ _ _ same = same
+stored_alike (suc count) place word old new i same =
+    ap (cond (eqb i place) (word % 256))
+      (stored_alike count (place + 1) (word / 256) old new i same)
+
+stored_zero : (count place : ℕ) (old : ℕ → ℕ) (i : ℕ) → old i ≡ 0 → stored count place 0 old i ≡ 0
+unfolding stored
+stored_zero zero _ _ _ blank = blank
+stored_zero (suc count) place old i blank =
+    grind_qf only (stored_zero count (place + 1) old i blank)
+
+mod _ (address : Symbol → ℕ) where
+  pub filled_alike : (references : List Reference) (old new : ℕ → ℕ) (i : ℕ)
+      → new i ≡ old i
+      → with_addresses address references new i ≡ with_addresses address references old i
+  filled_alike [] _ _ _ same = same
+  filled_alike (latest ∷ earlier) old new i same =
+      stored_alike 4 latest.offset _ (with_addresses address earlier old)
+        (with_addresses address earlier new) i (filled_alike earlier old new i same)
+
+  -- Nothing was written at this offset in between.
+  pub record SameAt (before after : Written) (i : ℕ) : Type 0 where
+    pub bytes : after.bytes i ≡ before.bytes i
+    pub references : (under : ℕ → ℕ)
+        → with_addresses address after.references under i
+          ≡ with_addresses address before.references under i
+
+  pub same_at_once : (it : Written) (i : ℕ) → SameAt it it i
+  same_at_once _ _ = record { bytes = refl; references = λ _. refl }
+
+  pub same_at_both : {a b c : Written} {i : ℕ} → SameAt a b i → SameAt b c i → SameAt a c i
+  same_at_both first second = record {
+    bytes = second.bytes ∙ first.bytes;
+    references = λ under. second.references under ∙ first.references under;
+  }
+
+  pub loads_alike : {before after : Written} {i : ℕ}
+      → SameAt before after i
+      → final_byte address after i ≡ final_byte address before i
+  loads_alike {before} {after} {i} same =
+      ap (λ n. n % 256)
+        (same.references after.bytes
+          ∙ filled_alike before.references before.bytes after.bytes i same.bytes)
+
+  abbrev pub IsBlank : Written → (offset size : ℕ) → Type 0
+  IsBlank it offset size =
+      (i : ℕ) → (offset ≤ i) × (i < offset + size) → SameAt nothing_written it i
+
+  abbrev pub SameOutside : (before after : Written) (offset size : ℕ) → Type 0
+  SameOutside before after offset size =
+      (i : ℕ) → (i < offset) ⊎ (offset + size ≤ i) → SameAt before after i
+
+  pub number_stays_inside : (offset size : ℕ) (number : Option ℕ) (before : Written)
+      → SameOutside before (write_number offset size number before) offset size
+  number_stays_inside _ _ none before i _ = same_at_once before i
+  number_stays_inside offset size (some n) before i outside = record {
+    bytes = (stored_writes size offset n before.bytes).keeps i outside;
+    references = λ _. refl;
+  }
+
+  pub number_is_there : (offset size n : ℕ) (before : Written)
+      → IsBlank before offset size
+      → HasDigits size n
+          λ i. final_byte address (write_number offset size (some n) before) (offset + i)
+  number_is_there offset size n before blank i inside =
+      let written = stored size offset n before.bytes in
+      let is_digit =
+        (blank (offset + i) (omega only inside)).references written
+        ∙ word_bytes-stored size offset n i before.bytes inside in
+      omega only (same_byte n i, is_digit)
+
+  pub zero_is_there : (offset size : ℕ) (it : Written)
+      → IsBlank it offset size
+      → HasDigits size 0 λ i. final_byte address it (offset + i)
+  zero_is_there offset _ _ blank i inside =
+      same_byte 0 i
+      ∙ ap (λ n. n % 256) (native.Nat.zero-div (256 ^ i))
+      ∙ sym (loads_alike (blank (offset + i) (omega only inside)))
+
+  pub zero_changes_nothing : (offset size : ℕ) (number : Option ℕ) (it : Written) (i : ℕ)
+      → ((n : ℕ) → number ≡ some n → n ≡ 0)
+      → SameAt nothing_written it i
+      → SameAt (write_number offset size number it) it i
+  zero_changes_nothing _ _ none it i _ _ = same_at_once it i
+  zero_changes_nothing offset size (some n) it i is_zero blank = record {
+    bytes =
+        subst⁻¹ (λ m. it.bytes i ≡ stored size offset m it.bytes i) (is_zero n refl)
+          (blank.bytes ∙ sym (stored_zero size offset it.bytes i blank.bytes));
+    references = λ _. refl;
+  }
+
+  mod _ (offset : ℕ) (target : Symbol) (addend : ℕ) (before : Written) where
+    pub reference_stays_inside :
+        SameOutside before (write_reference offset target addend before) offset 4
+    reference_stays_inside i outside = record {
+      bytes = refl;
+      references = λ under.
+          (stored_writes 4 offset (address target + addend)
+              (with_addresses address before.references under)).keeps
+            i outside;
+    }
+
+    pub reference_is_there :
+        HasDigits 4
+          (address target + addend)
+          λ i. final_byte address (write_reference offset target addend before) (offset + i)
+    reference_is_there i inside = omega only (same_byte (address target + addend) i,
+        word_bytes-stored 4 offset (address target + addend) i
+          (with_addresses address before.references before.bytes) inside)

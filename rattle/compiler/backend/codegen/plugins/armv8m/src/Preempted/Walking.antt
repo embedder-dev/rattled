@@ -1,0 +1,524 @@
+-- An op whose instructions but the last leave the stack pointer and memory alone. A handler
+-- between two of them changes only bytes below `sp`, which the ones before it neither read nor
+-- wrote. So the processor is where it would be if the handler had come before the op, and there
+-- `simulates` says how the op goes on.
+--
+-- That proof only has the processor get to where the op has been performed. That this is at the end
+-- of the op's own code, and not before or after, is because the op ends at `next`, and because
+-- `simulates` holds too of an image with no other code (`only_code`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Preempted.Still use does-still, falls_through, goes-on, is_still
+from RattleArmv8m.Simulate use simulates
+from RattleArmv8m.Straight use count-append, holds-append, holds-lies, size-bytes
+use RattleCoreMachine.Interrupted as P
+from RattleCoreMachine.Interrupted use Disturbs, Endures, HasPerformed, rights_above
+from RattleCoreMachine.Isa use Leads, arrives, steps
+from RattleCoreMachine.Machine use
+    Allowed, At, Holds, Performs, bytes_of, count_bytes, counter_after, program_counter, view
+from RattleCoreMachine.Ops use Op
+from RattleCoreMachine.Preempted use is_dead_from
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range, range
+from RattleThumb.Encode use decode, encode, entry_of, table, word_at
+from RattleThumb.Format use Entry, decode_with, unpack
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Execute use Effect, branch_target, execute, holds, only
+from RattleThumbMachine.Run use after_effect, fetch-inst, step-inst, usable, usable-parts
+from RattleThumbMachine.State use Registers, value, with_pc
+from RattleThumbMachine.Step use
+    applied, code_bytes, code_chip, fetch, is_calm, permits, step_of
+from native.Bool use all_below, all_below_of_forall, of_all_below
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps
+
+pub step-parts : (image : Image) (rights : Rights) (now after : Cpu Registers) (i : Inst) (size : ℕ)
+    → is_calm i ≡ true
+    → fetch image now.registers.pc ≡ some (i, size)
+    → step_of is_calm image rights now ≡ some after
+    → (e : Effect) × (execute i size now.registers now.bytes ≡ some e)
+      × (permits rights e ≡ true)
+      × (after ≡ after_effect e)
+unfolding step_of RattleThumbMachine.Step.run_fetched RattleThumbMachine.Step.applied
+step-parts image rights now after i size calm fetched stepped =
+    let found =
+      subst (λ f. RattleThumbMachine.Step.run_fetched is_calm rights now f ≡ some after) fetched
+        stepped in
+    go (execute i size now.registers now.bytes) refl
+      (subst
+        (λ ok.
+          cond ok (applied rights (execute i size now.registers now.bytes)) none ≡ some after)
+        calm found)
+  where
+    allowed : (e : Effect) (ok : Bool)
+        → permits rights e ≡ ok
+        → cond ok (some (after_effect e)) none ≡ some after
+        → (permits rights e ≡ true) × (after ≡ after_effect e)
+    allowed e true is it = (is, sym (some-injective _ _ it))
+    allowed e false is it = absurd (none-ne-some _ it)
+
+    go : (o : Option Effect)
+        → execute i size now.registers now.bytes ≡ o
+        → RattleThumbMachine.Step.applied rights o ≡ some after
+        → (e : Effect) × (execute i size now.registers now.bytes ≡ some e)
+          × (permits rights e ≡ true)
+          × (after ≡ after_effect e)
+    go none is it = absurd (none-ne-some _ it)
+    go (some e) is it = let its = allowed e (permits rights e) refl it in (e, is, its.0, its.1)
+
+unfoldable Sized : List (Entry Inst) → Type 0
+Sized [] = Unit {0}
+Sized (e ∷ rest) = (0 < e.size) × Sized rest
+
+decode-sized : (entries : List (Entry Inst))
+    → Sized entries
+    → (word : ℕ) (found : Inst × ℕ) → decode_with entries word ≡ some found
+    → 0 < found.1
+unfolding decode_with Sized
+decode-sized [] sized word found is = absurd (none-ne-some _ is)
+decode-sized (e ∷ rest) sized word found is =
+    go (decode-sized rest sized.1 word found) (unpack e.format word) is
+  where
+    built : (o : Option Inst)
+        → elim o [ none ↦ none | some a ↦ some (a, e.size) ] ≡ some found
+        → 0 < found.1
+    built none is = absurd (none-ne-some _ is)
+    built (some a) is = subst (λ n. 0 < n) (ap (λ f. f.1) (some-injective _ _ is)) sized.0
+
+    go :
+        (decode_with rest word ≡ some found → 0 < found.1)
+        → (o : Option (List ℕ))
+        → elim o [
+          | none ↦ decode_with rest word
+          | some vs ↦ elim (e.build vs) [ none ↦ none | some a ↦ some (a, e.size) ]
+        ]
+          ≡ some found
+        → 0 < found.1
+    go later none is = later is
+    go later (some vs) is = built (e.build vs) is
+
+-- Nothing runs where the image has no code.
+pub no-code : (image : Image) (at : ℕ) → in_range image.code at ≡ false → fetch image at ≡ none
+unfolding fetch decode table Sized RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.dp_imm_entry
+    RattleThumb.Encode.plain_entry RattleThumb.Encode.register_entry
+    RattleThumb.Encode.multiply_entry RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.push_pop_entry RattleThumb.Encode.bx_entry
+    RattleThumb.Encode.cps_entry
+no-code image at outside =
+    go (decode (code_bytes image) at)
+      λ found is. decode-sized table sized (word_at (code_bytes image) at) found is
+  where
+    sized : Sized table
+    sized =
+        (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))))))
+
+    none_there : (size : ℕ)
+        → 0 < size
+        → (ok : Bool) → all_below size (λ i. in_range image.code (at + i)) ≡ ok
+        → ok ≡ false
+    none_there size positive false is = refl
+    none_there size positive true is = absurd (false≢true (
+          sym outside
+          ∙ subst (λ a. in_range image.code a ≡ true) omega
+              (of_all_below size (λ i. in_range image.code (at + i)) is 0 positive)))
+
+    go : (o : Option (Inst × ℕ))
+        → ((found : Inst × ℕ) → o ≡ some found → 0 < found.1)
+        → elim o [
+          | none ↦ none
+          | some found ↦
+              cond (all_below found.1 λ i. in_range image.code (at + i)) (some found) none
+        ]
+          ≡ none
+    go none _ = refl
+    go (some found) positive =
+        rw
+          (none_there found.1 (positive found refl)
+            (all_below found.1 λ i. in_range image.code (at + i)) refl)
+          refl
+
+-- ## Expansions of still instructions
+
+-- A conditional branch to the end of the op.
+abbrev pub Skips : (next at : ℕ) → Inst → Type 0
+Skips next at i = (c : T.Cond) × (k : ℕ) × (i ≡ T.b_cond c k) × (branch_target at k 20 ≡ next)
+
+-- At `at` in the op's code, which ends at `next`: every instruction but the last is still, or skips
+-- the rest, and the last goes on to the next op.
+unfoldable pub Calm : (next at : ℕ) → List Inst → Type 0
+Calm next at [] = ⊥
+Calm next at [ i ] = (usable is_calm i ≡ true) × (falls_through i ≡ true)
+Calm next at (i ∷ j ∷ is) =
+    (usable is_calm i ≡ true)
+    × ((is_still i ≡ true) ⊎ Skips next at i)
+    × Calm next (at + (entry_of i).size) (j ∷ is)
+
+size-positive : (i : Inst) → 0 < (entry_of i).size
+unfolding entry_of RattleThumb.Encode.dp_reg_entry RattleThumb.Encode.dp_imm_entry
+    RattleThumb.Encode.plain_entry RattleThumb.Encode.register_entry
+    RattleThumb.Encode.multiply_entry RattleThumb.Encode.memory_entry
+    RattleThumb.Encode.branch_entry RattleThumb.Encode.push_pop_entry RattleThumb.Encode.bx_entry
+    RattleThumb.Encode.cps_entry
+size-positive i = grind
+
+mod _ (image : Image) (i : Inst) (is : List Inst) (at : ℕ) where
+  -- The first instruction of code that is there, in an image with the same bytes.
+  pub fetches :
+      Holds image.bytes at (bytes_of thumb (i ∷ is))
+      → usable is_calm i ≡ true
+      → (code : _)
+      → ((k : ℕ) → k < count_bytes (bytes_of thumb (i ∷ is)) → in_range code (at + k) ≡ true)
+      → fetch (record image { code = code }) at ≡ some (i, (entry_of i).size)
+  unfolding bytes_of
+  fetches here ok code covered =
+      let parts = holds-append image.bytes at (encode i) (bytes_of thumb is) here in
+      fetch-inst (record image { code = code }) at i (usable-parts is_calm i ok).1
+        (holds-lies (record image { code = code }) at (encode i) parts.0)
+        (all_below_of_forall (entry_of i).size (λ k. in_range code (at + k))
+          λ k l.
+            covered k (omega only (l, size-bytes i, count-append (encode i) (bytes_of thumb is))))
+
+  pub rest-holds :
+      Holds image.bytes at (bytes_of thumb (i ∷ is))
+      → Holds image.bytes (at + (entry_of i).size) (bytes_of thumb is)
+  unfolding bytes_of
+  rest-holds here =
+      subst (λ n. Holds image.bytes (at + n) (bytes_of thumb is)) (size-bytes i)
+        (holds-append image.bytes at (encode i) (bytes_of thumb is) here).1
+
+  pub rest-size :
+      count_bytes (bytes_of thumb (i ∷ is)) ≡ (entry_of i).size + count_bytes (bytes_of thumb is)
+  unfolding bytes_of
+  rest-size = count-append (encode i) (bytes_of thumb is) ∙ rw (size-bytes i) refl
+
+-- ## Walking
+
+does-branch : (c : T.Cond) (k size : ℕ) (regs : Registers) (bytes : ℕ → ℕ)
+    → execute (T.b_cond c k) size regs bytes
+      ≡ only
+          (with_pc regs (cond (holds c regs.flags) (branch_target regs.pc k 20) (regs.pc + size)))
+          bytes
+unfolding execute
+does-branch c k size regs bytes = refl
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+mod _ (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers) (op : Op) (next : ℕ)
+    (placed : At thumb image before.registers.pc op next)
+    (allowed : Allowed thumb
+      (rights_above start readable writable (value before.registers T.sp))
+      op before)
+    (shielded : Shielded (value before.registers T.sp))
+    (shielded_after : (cpu after : Cpu Registers)
+      → Disturbs thumb start before cpu
+      → Performs thumb next op cpu after
+      → Shielded (value after.registers T.sp))
+    (ends : (bytes : ℕ → ℕ)
+      → counter_after thumb op (view thumb before.registers) bytes next ≡ next) where
+  abbrev at : ℕ
+  at = before.registers.pc
+
+  abbrev rights : Rights
+  rights = rights_above start readable writable (value before.registers T.sp)
+
+  -- The image with only the op's code to run.
+  abbrev only_code : Image
+  only_code = record image { code = range at (next - at) }
+
+  abbrev from : (bytes : ℕ → ℕ) → Cpu Registers
+  from bytes = record { registers = before.registers; bytes = bytes }
+
+  abbrev Runs : (bytes : ℕ → ℕ) → Cpu Registers → Type 0
+  Runs bytes = Leads code_chip only_code rights (Performs thumb next op (from bytes))
+
+  in_code : (a : ℕ) → at ≤ a → a < next → in_range (range at (next - at)) a ≡ true
+  in_code a low high = grind_qf only (low, high)
+
+  from-start : (bytes : ℕ → ℕ) → Runs bytes (from bytes)
+  unfolding program_counter RattleThumbMachine.Step.program_counter view reg
+  from-start bytes =
+      let size = count_bytes (bytes_of thumb placed.0) in
+      let runs =
+        simulates only_code rights (from bytes) op next (placed.0, placed.1, placed.2, placed.3,
+            all_below_of_forall size (λ i. in_range (range at (next - at)) (at + i))
+              λ i l. in_code (at + i) omega (omega only (l, placed.3)))
+          allowed in
+      steps runs.0 runs.1
+
+  -- Past the op's code, the op has been performed.
+  landed : (bytes : ℕ → ℕ) (now : Cpu Registers)
+      → now.registers.pc ≡ next
+      → Runs bytes now
+      → Performs thumb next op (from bytes) now
+  unfolding step_of RattleThumbMachine.Step.run_fetched
+  landed bytes now is_next (arrives performs) = performs
+  landed bytes now is_next (steps may later) =
+      let outside : in_range (range at (next - at)) now.registers.pc ≡ false =
+        grind_qf only is_next in
+      absurd (
+        none-ne-some _ (
+          subst (λ f. RattleThumbMachine.Step.run_fetched is_calm rights now f ≡ some may.0)
+            (no-code only_code now.registers.pc outside) may.1))
+
+  -- Within the op's code, it hasn't been.
+  not-yet : (bytes : ℕ → ℕ) (now : Cpu Registers)
+      → now.registers.pc < next
+      → Runs bytes now
+      → code_chip.MayRun only_code rights now
+        × ((after : Cpu Registers) → code_chip.Step only_code rights now after → Runs bytes after)
+  unfolding program_counter RattleThumbMachine.Step.program_counter
+  not-yet bytes now inside (arrives performs) =
+      let there : now.registers.pc ≡ next = performs.2 ∙ ends bytes in
+      absurd (omega only (inside, there))
+  not-yet bytes now inside (steps may go) = (may, go)
+
+  -- What the op's instruction here does, from the memory that a handler leaves.
+  record Takes (i : Inst) (regs : Registers) (bytes : ℕ → ℕ) : Type 0 where
+    effect : Effect
+    ran : execute i (entry_of i).size regs bytes ≡ some effect
+    in_image :
+        step_of is_calm image rights (record { registers = regs; bytes = bytes })
+        ≡ some (after_effect effect)
+    later : Runs bytes (after_effect effect)
+
+  takes : (i : Inst) (is : List Inst) (regs : Registers) (bytes : ℕ → ℕ)
+      → at ≤ regs.pc
+      → regs.pc + count_bytes (bytes_of thumb (i ∷ is)) ≡ next
+      → Holds image.bytes regs.pc (bytes_of thumb (i ∷ is))
+      → usable is_calm i ≡ true
+      → Runs bytes (record { registers = regs; bytes = bytes })
+      → Takes i regs bytes
+  takes i is regs bytes low until here ok runs =
+      let now : Cpu Registers = record { registers = regs; bytes = bytes } in
+      let calm = (usable-parts is_calm i ok).0 in
+      let positive : 0 < (entry_of i).size = size-positive i in
+      let size = count_bytes (bytes_of thumb placed.0) in
+      let all_in : (k : ℕ)
+          → k < count_bytes (bytes_of thumb (i ∷ is))
+          → in_range (range at (next - at)) (regs.pc + k) ≡ true =
+        λ k l. in_code (regs.pc + k) (omega only low) (omega only (l, until)) in
+      let there = fetches image i is regs.pc here ok (range at (next - at)) all_in in
+      let whole = fetches image i is regs.pc here ok image.code λ k l.
+        subst (λ a. in_range image.code a ≡ true) {x = at + (regs.pc + k - at)} (omega only low)
+          (of_all_below size (λ i. in_range image.code (at + i)) placed.4 (regs.pc + k - at)
+            (omega only (low, l, until, placed.3))) in
+      let (may, go) =
+        not-yet bytes now (omega only (until, positive, rest-size image i is regs.pc)) runs in
+      let parts = step-parts only_code rights now may.0 i (entry_of i).size calm there may.1 in
+      record {
+        effect = parts.0;
+        ran = parts.1;
+        in_image = step-inst image rights now i (entry_of i).size parts.0 calm whole parts.1 parts.2;
+        later =
+            go (after_effect parts.0)
+              (step-inst only_code rights now i (entry_of i).size parts.0 calm there parts.1 parts.2);
+      }
+
+  -- A handler that came before the op may have left these.
+  abbrev Leaves : (bytes : ℕ → ℕ) → Type 0
+  Leaves bytes =
+      (a : ℕ)
+      → is_dead_from start (value before.registers T.sp) a ≡ false
+      → bytes a ≡ before.bytes a
+
+  abbrev Ends : Bool → Cpu Registers → Type 0
+  Ends =
+      Endures thumb start image readable writable Shielded (HasPerformed thumb start op next before)
+
+  -- One instruction of the walk.
+  one : (started : Bool) (i : Inst) (is : List Inst) (regs : Registers) (bytes : ℕ → ℕ)
+      → at ≤ regs.pc
+      → regs.pc + count_bytes (bytes_of thumb (i ∷ is)) ≡ next
+      → Holds image.bytes regs.pc (bytes_of thumb (i ∷ is))
+      → usable is_calm i ≡ true
+      → value regs T.sp ≡ value before.registers T.sp
+      → Leaves bytes
+      → ((other : ℕ → ℕ) → Runs other (record { registers = regs; bytes = other }))
+      → ((other : ℕ → ℕ)
+          → Disturbs thumb start before (from other)
+          → (took : Takes i regs other)
+          → Shielded (value took.effect.registers T.sp)
+            × ((left : Cpu Registers)
+                → Disturbs thumb start (after_effect took.effect) left
+                → Ends true left))
+      → Ends started (record { registers = regs; bytes = bytes })
+  unfolding view reg
+  one started i is regs bytes low until here ok same_sp leaves runs then =
+      let now : Cpu Registers = record { registers = regs; bytes = bytes } in
+      let rights_same : P.rights_above start readable writable (value regs T.sp) ≡ rights =
+        ap (rights_above start readable writable) same_sp in
+      let first : (cpu : Cpu Registers)
+          → Disturbs thumb start now cpu
+          → Disturbs thumb start before (from cpu.bytes) =
+        λ cpu disturbs. record {
+          same_registers = refl;
+          same_bytes = λ a live.
+              disturbs.same_bytes a (subst⁻¹ (λ top. is_dead_from start top a ≡ false) same_sp live)
+              ∙ leaves a live;
+          has_bytes = disturbs.has_bytes;
+        } in
+      let it_is : (cpu : Cpu Registers)
+          → Disturbs thumb start now cpu
+          → cpu ≡ record { registers = regs; bytes = cpu.bytes } =
+        λ cpu disturbs.
+          ap (λ r. record { registers = r; bytes = cpu.bytes }) disturbs.same_registers in
+      let took = λ (other : ℕ → ℕ). takes i is regs other low until here ok (runs other) in
+      let goes : (cpu : Cpu Registers)
+          → Disturbs thumb start now cpu
+          → step_of is_calm image (rights_above start readable writable (value regs T.sp)) cpu
+            ≡ some (after_effect (took cpu.bytes).effect) =
+        λ cpu disturbs.
+          ap (λ r. step_of is_calm image r cpu) rights_same
+          ∙ ap (step_of is_calm image rights) (it_is cpu disturbs)
+          ∙ (took cpu.bytes).in_image in
+      P.steps (subst⁻¹ Shielded same_sp shielded)
+        (λ cpu disturbs. (after_effect (took cpu.bytes).effect, goes cpu disturbs))
+        (λ cpu after disturbs stepped.
+          subst (λ c. Shielded (value c.registers T.sp))
+            (some-injective _ _ (sym (goes cpu disturbs) ∙ stepped))
+            (then cpu.bytes (first cpu disturbs) (took cpu.bytes)).0)
+        λ cpu after left disturbs stepped again.
+          (then cpu.bytes (first cpu disturbs) (took cpu.bytes)).1 left (
+            subst⁻¹ (λ c. Disturbs thumb start c left)
+              (some-injective _ _ (sym (goes cpu disturbs) ∙ stepped)) again)
+
+  landed-ends : (other : ℕ → ℕ)
+      → Disturbs thumb start before (from other)
+      → (after : Cpu Registers) → Performs thumb next op (from other) after
+      → Shielded (value after.registers T.sp)
+        × ((left : Cpu Registers) → Disturbs thumb start after left → Ends true left)
+  landed-ends other first after performs = (shielded_after (from other) after first performs,
+      λ left again. P.arrives (record {
+        cpu = from other;
+        after = after;
+        first = first;
+        performs = performs;
+        last = again;
+      }))
+
+  -- An instruction that does the same to the registers from every memory, and leaves it alone.
+  onward : (i : Inst) (is : List Inst) (regs then : Registers)
+      → at ≤ regs.pc
+      → regs.pc + count_bytes (bytes_of thumb (i ∷ is)) ≡ next
+      → Holds image.bytes regs.pc (bytes_of thumb (i ∷ is))
+      → usable is_calm i ≡ true
+      → ((other : ℕ → ℕ) → Runs other (record { registers = regs; bytes = other }))
+      → ((other : ℕ → ℕ) → execute i (entry_of i).size regs other ≡ only then other)
+      → value then T.sp ≡ value before.registers T.sp
+      → ((bytes : ℕ → ℕ)
+          → Leaves bytes
+          → ((other : ℕ → ℕ) → Runs other (record { registers = then; bytes = other }))
+          → Ends true (record { registers = then; bytes = bytes }))
+      → (other : ℕ → ℕ) → Disturbs thumb start before (from other)
+      → (took : Takes i regs other)
+      → Shielded (value took.effect.registers T.sp)
+        × ((left : Cpu Registers)
+            → Disturbs thumb start (after_effect took.effect) left
+            → Ends true left)
+  unfolding view reg only
+  onward i is regs then low until here ok runs every same_sp rest other first took =
+      let after_is : (other : ℕ → ℕ) (took : Takes i regs other)
+          → after_effect took.effect ≡ record { registers = then; bytes = other } =
+        λ other took. ap after_effect (some-injective _ _ (sym took.ran ∙ every other)) in
+      let family : (other : ℕ → ℕ) → Runs other (record { registers = then; bytes = other }) =
+        λ other.
+          let took = takes i is regs other low until here ok (runs other) in
+          subst (Runs other) (after_is other took) took.later in
+      (subst⁻¹ (λ c. Shielded (value c.registers T.sp)) (after_is other took)
+          (subst⁻¹ Shielded same_sp shielded),
+        λ left again.
+          let again' : Disturbs thumb start (record { registers = then; bytes = other }) left =
+            subst (λ c. Disturbs thumb start c left) (after_is other took) again in
+          subst⁻¹ (λ r. Ends true (record { registers = r; bytes = left.bytes }))
+            again'.same_registers
+            (rest left.bytes
+              (λ a live.
+                again'.same_bytes a (subst⁻¹ (λ top. is_dead_from start top a ≡ false) same_sp live)
+                ∙ first.same_bytes a live)
+              family))
+
+  pub walk : (started : Bool) (is : List Inst) (regs : Registers) (bytes : ℕ → ℕ)
+      → at ≤ regs.pc
+      → regs.pc + count_bytes (bytes_of thumb is) ≡ next
+      → Holds image.bytes regs.pc (bytes_of thumb is)
+      → Calm next regs.pc is
+      → value regs T.sp ≡ value before.registers T.sp
+      → Leaves bytes
+      → ((other : ℕ → ℕ) → Runs other (record { registers = regs; bytes = other }))
+      → Ends started (record { registers = regs; bytes = bytes })
+  unfolding Calm with_pc value only
+  walk started [] regs bytes low until here calm same_sp leaves runs = absurd calm
+  walk started [ i ] regs bytes low until here calm same_sp leaves runs =
+      one started i [] regs bytes low until here calm.0 same_sp leaves runs λ other first took.
+        let pc = goes-on i (entry_of i).size regs other took.effect calm.1 took.ran in
+        let size = rest-size image i [] regs.pc in
+        let none : count_bytes (bytes_of thumb []) ≡ 0 = unfold count_bytes bytes_of in refl in
+        landed-ends other first (after_effect took.effect)
+          (landed other (after_effect took.effect) (omega only (pc, size, until, none)) took.later)
+  walk started (i ∷ j ∷ is) regs bytes low until here calm same_sp leaves runs =
+      let size = rest-size image i (j ∷ is) regs.pc in
+      one started i (j ∷ is) regs bytes low until here calm.0 same_sp leaves runs
+        λ other first took. elim calm.1 [
+          | inl still ↦
+              let does = does-still i (entry_of i).size regs other took.effect still took.ran in
+              onward i (j ∷ is) regs took.effect.registers low until here calm.0 runs does.0
+                (does.2 ∙ same_sp)
+                (λ bytes leaves family.
+                  walk true (j ∷ is) took.effect.registers bytes (omega only (does.1, low))
+                    (omega only (does.1, size, until))
+                    (subst⁻¹ (λ a. Holds image.bytes a (bytes_of thumb (j ∷ is))) does.1
+                      (rest-holds image i (j ∷ is) regs.pc here))
+                    (subst⁻¹ (λ a. Calm next a (j ∷ is)) does.1 calm.2) (does.2 ∙ same_sp) leaves
+                    family)
+                other first took
+          | inr (c, k, is_branch, target) ↦
+              let after = λ (taken : Bool).
+                with_pc regs
+                  (cond taken (branch_target regs.pc k 20) (regs.pc + (entry_of i).size)) in
+              let every : (mem : ℕ → ℕ)
+                  → execute i (entry_of i).size regs mem ≡ only (after (holds c regs.flags)) mem =
+                λ mem.
+                  subst⁻¹
+                    (λ it.
+                      execute it (entry_of i).size regs mem ≡ only (after (holds c regs.flags)) mem)
+                    is_branch (does-branch c k (entry_of i).size regs mem) in
+              elim (either (holds c regs.flags)) [
+                | inl holds_it ↦
+                    let there : took.effect ≡ record {
+                      registers = after true;
+                      bytes = other;
+                      reads = [];
+                      writes = [];
+                    } =
+                      some-injective _ _
+                        (sym took.ran ∙ every other ∙ ap (λ t. only (after t) other) holds_it) in
+                    landed-ends other first (after_effect took.effect) (
+                      landed other (after_effect took.effect)
+                        (ap (λ e. e.registers.pc) there ∙ target) took.later)
+                | inr fails ↦
+                    onward i (j ∷ is) regs (after false) low until here calm.0 runs
+                      (λ mem. every mem ∙ ap (λ t. only (after t) mem) fails) same_sp
+                      (λ bytes leaves family.
+                        walk true (j ∷ is) (after false) bytes (omega only low)
+                          (omega only (size, until)) (rest-holds image i (j ∷ is) regs.pc here)
+                          calm.2 same_sp leaves family)
+                      other first took
+              ]
+        ]
+
+  -- The whole op.
+  pub walk-op : Calm next at placed.0 → Ends false before
+  walk-op calm =
+      walk false placed.0 before.registers before.bytes omega (sym placed.3) placed.2 calm refl
+        (λ _ _. refl) from-start

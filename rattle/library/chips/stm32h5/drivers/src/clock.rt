@@ -1,0 +1,110 @@
+//! The system clock. `boost` runs it at 250 MHz from PLL1 on the HSI, which RM0481 allows only in VOS0.
+//!
+//! ES0565 2.2.18 (revisions A and Z): a flash read may fail with a double ECC error, and raise the NMI, while
+//! VOS1 or VOS2 is selected or VCORE is still moving to the range selected. So `boost` goes from VOS3 straight to
+//! VOS0, never through VOS1 or VOS2, and the code that runs from its VOSCR write until VOSRDY has to be in SRAM.
+//! Each function's contract lists every VOSCR write it makes. They run at start-up: CR and CFGR1 are read and
+//! written with interrupts on, so no handler may change them meanwhile.
+
+use stm32h5_registers::{flash, pwr, rcc};
+use stm32h5_access::{flash as flash_access, pwr as pwr_access, rcc as rcc_access};
+
+use crate::poll;
+
+/// FLASH_ACR with 5 wait states and WRHIGHFREQ 2, for 250 MHz in VOS0, which also suit the 32 MHz reset clock
+/// in VOS3 (RM0481 Table 48).
+const WAIT_STATES: u32 = 0x25;
+
+/// PWR_VOSCR selecting VOS0.
+const VOS0: u32 = 0x30;
+
+/// PLL1 from the HSI (PLL1SRC 1), with DIVM1 8: a 4 MHz reference from the 32 MHz HSI, in PLL1RGE 2 (4 to
+/// 8 MHz), the wide VCO, and only the P output on.
+const PLL1_SETUP: u32 = 0x0001_0809;
+
+/// PLL1N 124 for a VCO of 4 MHz × 125 = 500 MHz, PLL1P 1 to divide it by 2, for 250 MHz. Q and R keep their
+/// reset division by 2.
+const PLL1_DIVIDERS: u32 = 0x0101_027C;
+
+/// Gives flash the wait states for 250 MHz: one write of FLASH_ACR.
+#[partial]
+pub fn set_wait_states()
+    ensures io { specs.Does io.old io.new [ specs.device_write 1073881088 4 37 ] }
+{
+    flash_access::write_acr(flash::FLASH, WAIT_STATES);
+}
+
+/// Selects VOS0 and waits until VCORE gets there: one write of PWR_VOSCR, then reads of PWR_VOSSR until VOSRDY.
+/// Flash reads may fail from the write until VOSRDY (ES0565 2.2.18), so this has to run from SRAM.
+#[partial]
+pub fn select_vos0()
+    ensures io {
+        (busy : List ℕ) × (ready : ℕ) × specs.Does io.old io.new (
+            [ specs.device_write 1140983824 4 48 ]
+            ++ (specs.polls 1140983828 busy ++ [ specs.device_read 1140983828 4 ready ]))
+        × specs.AllBit 3 0 busy × (ready / 2 ^ 3 % 2 ≡ 1)
+    }
+{
+    pwr_access::write_voscr(pwr::PWR, VOS0);
+    poll::until(pwr::PWR + pwr::VOSSR, 3, true);
+}
+
+/// Sets PLL1 up for 250 MHz and starts it: PLL1CFGR, PLL1DIVR, RCC_CR with PLL1ON set, then reads of RCC_CR until
+/// PLL1RDY. PLL1 has to be off.
+#[partial]
+pub fn start_pll1()
+    ensures io {
+        (cr : ℕ) × (busy : List ℕ) × (locked : ℕ) × specs.Does io.old io.new (
+            ([ specs.device_write 1140984872 4 67593, specs.device_write 1140984884 4 16843388 ]
+            ++ [ specs.device_read 1140984832 4 cr, specs.device_write 1140984832 4 (specs.with_field cr 24 1 1) ])
+            ++ (specs.polls 1140984832 busy ++ [ specs.device_read 1140984832 4 locked ]))
+        × specs.AllBit 25 0 busy × (locked / 2 ^ 25 % 2 ≡ 1)
+    }
+{
+    rcc_access::write_pll1cfgr(rcc::RCC, PLL1_SETUP);
+    rcc_access::write_pll1divr(rcc::RCC, PLL1_DIVIDERS);
+    let cr = rcc_access::read_cr(rcc::RCC);
+    rcc_access::write_cr(rcc::RCC, rcc::with_cr_pll1on(cr, true));
+    poll::until(rcc::RCC + rcc::CR, 25, true);
+}
+
+/// Switches the system clock to PLL1: RCC_CFGR1 with SW set to PLL1, then reads of it until SWS shows PLL1.
+#[partial]
+pub fn switch_to_pll1()
+    ensures io {
+        (cfgr1 : ℕ) × (busy : List ℕ) × (switched : ℕ) × specs.Does io.old io.new (
+            [ specs.device_read 1140984860 4 cfgr1, specs.device_write 1140984860 4 (specs.with_field cfgr1 0 2 3) ]
+            ++ (specs.polls 1140984860 busy ++ [ specs.device_read 1140984860 4 switched ]))
+        × specs.AllOther 3 2 3 busy × (switched / 2 ^ 3 % 2 ^ 2 ≡ 3)
+    }
+{
+    let cfgr1 = rcc_access::read_cfgr1(rcc::RCC);
+    rcc_access::write_cfgr1(rcc::RCC, rcc::with_cfgr1_sw(cfgr1, rcc::SystemClock::Pll1));
+    poll::until_field(rcc::RCC + rcc::CFGR1, 3, 2, 3);
+}
+
+/// From reset, runs the system clock at 250 MHz: the wait states, VOS0, PLL1, then the switch. Its only VOSCR write
+/// selects VOS0. Run it from SRAM (ES0565 2.2.18).
+#[partial]
+pub fn boost()
+    ensures io {
+        (vos_busy : List ℕ) × (ready : ℕ) × (cr : ℕ) × (pll_busy : List ℕ) × (locked : ℕ)
+        × (cfgr1 : ℕ) × (switch_busy : List ℕ) × (switched : ℕ) × specs.Does io.old io.new (
+            (([ specs.device_write 1073881088 4 37 ]
+            ++ ([ specs.device_write 1140983824 4 48 ]
+                ++ (specs.polls 1140983828 vos_busy ++ [ specs.device_read 1140983828 4 ready ])))
+            ++ (([ specs.device_write 1140984872 4 67593, specs.device_write 1140984884 4 16843388 ]
+                ++ [ specs.device_read 1140984832 4 cr, specs.device_write 1140984832 4 (specs.with_field cr 24 1 1) ])
+                ++ (specs.polls 1140984832 pll_busy ++ [ specs.device_read 1140984832 4 locked ])))
+            ++ ([ specs.device_read 1140984860 4 cfgr1, specs.device_write 1140984860 4 (specs.with_field cfgr1 0 2 3) ]
+                ++ (specs.polls 1140984860 switch_busy ++ [ specs.device_read 1140984860 4 switched ])))
+        × specs.AllBit 3 0 vos_busy × (ready / 2 ^ 3 % 2 ≡ 1)
+        × specs.AllBit 25 0 pll_busy × (locked / 2 ^ 25 % 2 ≡ 1)
+        × specs.AllOther 3 2 3 switch_busy × (switched / 2 ^ 3 % 2 ^ 2 ≡ 3)
+    }
+{
+    set_wait_states();
+    select_vos0();
+    start_pll1();
+    switch_to_pll1();
+}

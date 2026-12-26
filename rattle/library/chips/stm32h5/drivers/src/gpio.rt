@@ -1,0 +1,107 @@
+//! GPIO pins. `port` is a port's base address, such as `stm32h5_registers::gpio::GPIOA`, and its clock is on
+//! (`rcc::enable_ahb2`); a pin is 0 to 15.
+
+ghost { from native.Bits use bit_not };
+
+use stm32h5_registers::gpio::{self, Mode};
+use stm32h5_access::gpio as access;
+
+/// Drives `pin` high: one write of BSRR, so a handler that drives another pin between can't be undone by it.
+#[partial]
+pub fn set_high(port: u32, pin: u32)
+    requires { pin < 16 × port + 24 < 2 ^ 32 }
+    ensures io { specs.Does io.old io.new [ specs.device_write (port + 24) 4 (2 ^ pin) ] }
+{
+    access::write_bsrr(port, gpio::bs_of(pin));
+}
+
+/// Drives `pin` low, the same way.
+#[partial]
+pub fn set_low(port: u32, pin: u32)
+    requires { pin < 16 × port + 24 < 2 ^ 32 }
+    ensures io { specs.Does io.old io.new [ specs.device_write (port + 24) 4 (2 ^ (16 + pin)) ] }
+{
+    access::write_bsrr(port, gpio::bsrr_br_of(pin));
+}
+
+/// Whether `pin`'s input is high: one read of IDR.
+#[partial]
+pub fn is_high(port: u32, pin: u32) -> bool
+    requires { pin < 16 × port + 16 < 2 ^ 32 }
+    ensures io {
+        (idr : ℕ) × specs.Does io.old io.new [ specs.device_read (port + 16) 4 idr ]
+        × (result ≡ eqb (idr / 2 ^ pin % 2) 1)
+    }
+{
+    gpio::id(access::read_idr(port), pin)
+}
+
+/// Sets `pin`'s mode and keeps the other pins': a read of MODER, then a write of it, with interrupts masked, so
+/// that a handler that sets another pin's mode between can't be undone.
+#[partial]
+pub fn set_mode(port: u32, pin: u32, mode: Mode)
+    requires { pin < 16 }
+    ensures io {
+        (moder : ℕ) × specs.DoesMasked io.old io.new [
+            specs.device_read port 4 moder,
+            specs.device_write port 4 (specs.with_field moder (2 * pin) 2 (specs.registers.gpio.mode mode)),
+        ]
+    }
+{
+    let gave = device::mask();
+    write_mode(port, pin, mode);
+    device::restore_interrupts(gave);
+}
+
+#[partial]
+fn write_mode(port: u32, pin: u32, mode: Mode)
+    requires { pin < 16 }
+    ensures io {
+        (moder : ℕ) × specs.Does io.old io.new [
+            specs.device_read port 4 moder,
+            specs.device_write port 4 (specs.with_field moder (2 * pin) 2 (specs.registers.gpio.mode mode)),
+        ]
+    }
+{
+    let moder = access::read_moder(port);
+    access::write_moder(port, gpio::with_mode(moder, pin, mode));
+}
+
+/// Gives `pin` to alternate function `af`, such as TIM1's channel 1 on PE9 (AF1): a read of AFRL (pins 0 to 7)
+/// or AFRH (pins 8 to 15, the word after AFRL) and a write of it with the pin's AFSEL set, then a read of
+/// MODER and a write with the pin's mode Alternate (2), all with interrupts masked. The function is chosen
+/// before the pin leaves its mode, so the pin never shows another one.
+#[partial]
+pub fn set_alternate(port: u32, pin: u32, af: u32)
+    requires { pin < 16 × af < 16 × port + 40 < 2 ^ 32 }
+    ensures io {
+        (afr : ℕ) × (moder : ℕ) × specs.DoesMasked io.old io.new [
+            specs.device_read (port + 4 * (pin / 8) + 32) 4 afr,
+            specs.device_write (port + 4 * (pin / 8) + 32) 4 (specs.with_field afr (4 * (pin % 8)) 4 af),
+            specs.device_read port 4 moder,
+            specs.device_write port 4 (specs.with_field moder (2 * pin) 2 2),
+        ]
+    }
+{
+    let gave = device::mask();
+    route(port, pin, af);
+    device::restore_interrupts(gave);
+}
+
+#[partial]
+fn route(port: u32, pin: u32, af: u32)
+    requires { pin < 16 × af < 16 × port + 40 < 2 ^ 32 }
+    ensures io {
+        (afr : ℕ) × (moder : ℕ) × specs.Does io.old io.new [
+            specs.device_read (port + 4 * (pin / 8) + 32) 4 afr,
+            specs.device_write (port + 4 * (pin / 8) + 32) 4 (specs.with_field afr (4 * (pin % 8)) 4 af),
+            specs.device_read port 4 moder,
+            specs.device_write port 4 (specs.with_field moder (2 * pin) 2 2),
+        ]
+    }
+{
+    let afr = access::read_afrl(port + 4 * (pin / 8));
+    access::write_afrl(port + 4 * (pin / 8), hal::bits::with_field(afr, 4 * (pin % 8), 4, af));
+    let moder = access::read_moder(port);
+    access::write_moder(port, hal::bits::with_field(moder, 2 * pin, 2, 2));
+}

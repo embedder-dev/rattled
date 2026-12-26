@@ -1,0 +1,116 @@
+-- A placed listing gives each of its ops and labels, and the listings it grew from are placed too.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Lemmas.Labels use bound_at, slice_get-set, with_label_at
+from Rattle.cm_backend.specs.Listing use
+    AreAimed, Appends, AppendsTo, Draft, IsAimedAt, IsAimedTo, IsMadeIn, IsPlaced, Label, draft,
+    op_code
+from Rattle.cm_backend.types use listing-Op as Op
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Fragments use Binds, Fragment, Nothing, Placement
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-push
+from RattleLemmas.Proofs.Quantifiers use All-push
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLists.Elements use at_front, is_below
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {p : Plugin} (concrete : Ty → Option Concrete) (at : Placement p) (address : ℕ → ℕ) where
+  pub placed_op : (ops : List Op) (op : Op) (labels : List (Option ℕ))
+      → IsPlaced concrete at address (draft (ops ++ [ op ]) labels)
+      → IsPlaced concrete at address (draft ops labels)
+        × op_code concrete op at (address (length ops)) (address (suc (length ops)))
+  placed_op ops op labels placed = (
+    record {
+      each = λ index it found.
+          placed.each index it (at_front ops [ op ] index (is_below ops index found) ∙ found);
+      labels = placed.labels;
+    },
+    placed.each (length ops) op (get_elem?-push ops op (length ops) refl))
+
+  pub placed_label : (items : List Op) (labels : List (Option ℕ)) (entry : Option ℕ)
+      → IsPlaced concrete at address (draft items (labels ++ [ entry ]))
+      → IsPlaced concrete at address (draft items labels)
+  placed_label items labels entry placed = record {
+    each = placed.each;
+    labels = λ label index found.
+        placed.labels label index (at_front labels [ entry ] label (is_below labels label found) ∙ found);
+  }
+
+  pub placed_bound : (items : List Op) (labels : List (Option ℕ)) (label : Label) (index : ℕ)
+      → get_elem? labels label ≡ some none
+      → IsPlaced concrete at address (draft items (set labels label (some index)))
+      → IsPlaced concrete at address (draft items labels) × (at.address_of label ≡ address index)
+  placed_bound items labels label index is_open placed = (
+    record {
+      each = placed.each;
+      labels = λ other bound found.
+          placed.labels other bound
+            (grind_qf only (slice_get-set labels label other none (some index) is_open, is_open,
+              found));
+    },
+    placed.labels label index
+      (grind_qf only (slice_get-set labels label label none (some index) is_open)))
+
+-- ## What each of the listing's methods appends
+
+pub appends_op : (ops : List Op) (labels : List (Option ℕ)) (op : Op)
+    → Appends (draft ops labels) (draft (ops ++ [ op ]) labels) (λ _ concrete. op_code concrete op)
+appends_op ops labels op p concrete at address placed =
+    let parts = placed_op concrete at address ops op labels placed in
+    (parts.0, rw (length-push ops op) parts.1)
+  where
+    length-push : (xs : List Op) (x : Op) → length (xs ++ [ x ]) ≡ suc (length xs)
+    length-push xs x = omega (length-append xs [ x ])
+
+pub aimed_op : (ops : List Op) (labels : List (Option ℕ)) (op : Op)
+    → AreAimed (draft ops labels)
+    → IsAimedAt labels op
+    → AreAimed (draft (ops ++ [ op ]) labels)
+aimed_op ops labels op = All-push (IsAimedAt labels) ops op
+
+pub appends_label : (ops : List Op) (labels : List (Option ℕ))
+    → Appends (draft ops labels) (draft ops (labels ++ [ none ])) (λ _ _. Nothing)
+appends_label ops labels p concrete at address placed =
+    (placed_label concrete at address ops labels none placed, refl)
+
+pub appends_label_here : (ops : List Op) (labels : List (Option ℕ))
+    → Appends (draft ops labels) (draft ops (labels ++ [ some (length ops) ]))
+        (λ _ _. Binds (length labels))
+appends_label_here ops labels p concrete at address placed = (
+  placed_label concrete at address ops labels _ placed,
+  record {
+    is_here = placed.labels (length labels) (length ops)
+      (get_elem?-push labels (some (length ops)) (length labels) refl);
+    is_empty = refl;
+  })
+
+pub appends_bound : (ops : List Op) (labels : List (Option ℕ)) (label : Label)
+    → get_elem? labels label ≡ some none
+    → Appends (draft ops labels) (draft ops (set labels label (some (length ops))))
+        (λ _ _. Binds label)
+appends_bound ops labels label is_open p concrete at address placed =
+    let parts = placed_bound concrete at address ops labels label (length ops) is_open placed in
+    (parts.0, record { is_here = parts.1; is_empty = refl })
+
+-- ## Aims
+
+aimed_to_more : (labels more : List (Option ℕ)) (aim : Option Label)
+    → length labels ≤ length more
+    → IsAimedTo labels aim
+    → IsAimedTo more aim
+aimed_to_more labels more (some label) longer is_made = omega
+aimed_to_more labels more none longer _ = tt
+
+pub aimed_more : (ops : List Op) (labels more : List (Option ℕ))
+    → length labels ≤ length more
+    → AreAimed (draft ops labels)
+    → AreAimed (draft ops more)
+aimed_more ops labels more longer aimed i default is_index =
+    aimed_to_more labels more _ longer (aimed i default is_index)

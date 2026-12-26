@@ -1,0 +1,119 @@
+-- Polling a task of `Task<A, B>` through its variant: what the poll does to the task, and why it ends
+-- and doesn't panic.
+from RattleGenerated.Prelude use ThisTarget
+mod Polls ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.contracts use future-Future-Members
+from Rattle.executor.specs use AllReach, EitherReaches, PollEnds, PollPanics, SomePollPanics
+from Rattle.executor.types use First, Second, Task
+from RattleDescriptions.Calls use ThisCall, panic
+from RattleGenerated.Prelude use None, Option, Poll, Some, inl, inr
+from RattleOwnership.References use MutValue
+from native.List use get_elem?
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+mod _ {𝓁} {A B T : Type 0} (first : future-Future-Members {𝓁, 𝓁} A T)
+    (second : future-Future-Members {𝓁, 𝓁} B T) where
+
+  -- A poll of the first variant's future moves the task as it moves that future.
+  pub first-advances : (a a' : A) (result : Poll T)
+      → ((s : A) → first.reaches s a Poll.Pending → first.reaches s a' result)
+      → (start : Task A B) → EitherReaches first second start (First a) Poll.Pending
+      → EitherReaches first second start (First a') result
+  first-advances a a' result moves (First s) reached = moves s reached
+  first-advances a a' result moves (Second s) reached = reached
+
+  pub second-advances : (b b' : B) (result : Poll T)
+      → ((s : B) → second.reaches s b Poll.Pending → second.reaches s b' result)
+      → (start : Task A B) → EitherReaches first second start (Second b) Poll.Pending
+      → EitherReaches first second start (Second b') result
+  second-advances b b' result moves (First s) reached = reached
+  second-advances b b' result moves (Second s) reached = moves s reached
+
+  -- The task after a poll, with the state it moved to and the poll's result.
+  pub moved : (old new : Task A B) (value result : Poll T) (inner_old inner_new : Task A B)
+      → old ≡ inner_old → new ≡ inner_new → value ≡ result
+      → ((start : Task A B) → EitherReaches first second start inner_old Poll.Pending
+        → EitherReaches first second start inner_new result)
+      → (start : Task A B) → EitherReaches first second start old Poll.Pending
+      → EitherReaches first second start new value
+  moved old new value result inner_old inner_new old_is new_is value_is moves start reached =
+      subst (λ v. EitherReaches first second start new v) (sym value_is)
+        (subst (λ t. EitherReaches first second start t result) (sym new_is)
+          (moves start (subst (λ t. EitherReaches first second start t Poll.Pending) old_is reached)))
+
+  pub finished : (new inner_new : Task A B) (value result : Poll T) → new ≡ inner_new → value ≡ result
+      → (x : Task A B) × EitherReaches first second x inner_new result
+      → (x : Task A B) × EitherReaches first second x new value
+  finished new inner_new value result new_is value_is found =
+      (found.0,
+       subst (λ v. EitherReaches first second found.0 new v) (sym value_is)
+         (subst (λ t. EitherReaches first second found.0 t result) (sym new_is) found.1))
+
+
+mod _ {𝓁} {A B T : Type 0} (first : future-Future-Members {𝓁, 𝓁} A T)
+    (second : future-Future-Members {𝓁, 𝓁} B T) (this : ThisCall) where
+
+  -- A pending task in the first variant: its future's poll ends, and if it panics, some poll does.
+  pub first-ends : (start : Task A B) (a : A) → EitherReaches first second start (First a) Poll.Pending
+      → PollEnds first second this start → (self : MutValue A) → self.old ≡ a → (context : _)
+      → first.poll-total_if this self context
+  first-ends (First s) a reached ends self at context =
+      ends self context (subst (λ x. first.reaches s x Poll.Pending) (sym at) reached)
+  first-ends (Second s) a reached ends self at context = absurd reached.lower
+
+  pub second-ends : (start : Task A B) (b : B) → EitherReaches first second start (Second b) Poll.Pending
+      → PollEnds first second this start → (self : MutValue B) → self.old ≡ b → (context : _)
+      → second.poll-total_if this self context
+  second-ends (First s) b reached ends self at context = absurd reached.lower
+  second-ends (Second s) b reached ends self at context =
+      ends self context (subst (λ x. second.reaches s x Poll.Pending) (sym at) reached)
+
+  pub first-panics : (start : Task A B) (a : A) → EitherReaches first second start (First a) Poll.Pending
+      → (self : MutValue A) → self.old ≡ a → (context : _) → first.poll-allows this self context panic
+      → PollPanics first second this start
+  first-panics (First s) a reached self at context panics =
+      (self, context, subst (λ x. first.reaches s x Poll.Pending) (sym at) reached, panics)
+  first-panics (Second s) a reached self at context panics = absurd reached.lower
+
+  pub second-panics : (start : Task A B) (b : B) → EitherReaches first second start (Second b) Poll.Pending
+      → (self : MutValue B) → self.old ≡ b → (context : _) → second.poll-allows this self context panic
+      → PollPanics first second this start
+  second-panics (First s) b reached self at context panics = absurd reached.lower
+  second-panics (Second s) b reached self at context panics =
+      (self, context, subst (λ x. second.reaches s x Poll.Pending) (sym at) reached, panics)
+
+mod _ {𝓁} {A B T : Type 0} (first : future-Future-Members {𝓁, 𝓁} A T)
+    (second : future-Future-Members {𝓁, 𝓁} B T) (this : ThisCall) where
+  abbrev PanicsAt : Option (Task A B) → Type 𝓁
+  PanicsAt None = Lift {0, 𝓁} ⊥
+  PanicsAt (Some t) = PollPanics first second this t
+
+  calm-at : (a b c : Task A B) → (PollPanics first second this a → Lift {0, 𝓁} ⊥)
+      → (PollPanics first second this b → Lift {0, 𝓁} ⊥)
+      → (PollPanics first second this c → Lift {0, 𝓁} ⊥)
+      → (i : ℕ) → PanicsAt (get_elem? (a ∷ b ∷ c ∷ []) i) → Lift {0, 𝓁} ⊥
+  calm-at a b c calm_a calm_b calm_c zero panics = calm_a panics
+  calm-at a b c calm_a calm_b calm_c (suc zero) panics = calm_b panics
+  calm-at a b c calm_a calm_b calm_c (suc (suc zero)) panics = calm_c panics
+  calm-at a b c calm_a calm_b calm_c (suc (suc (suc k))) panics = panics
+
+  -- No poll of three tasks panics when none of their polls can.
+  pub calm-three : (a b c : Task A B) → (PollPanics first second this a → Lift {0, 𝓁} ⊥)
+      → (PollPanics first second this b → Lift {0, 𝓁} ⊥)
+      → (PollPanics first second this c → Lift {0, 𝓁} ⊥)
+      → SomePollPanics first second this (a ∷ b ∷ c ∷ []) → Lift {0, 𝓁} ⊥
+  calm-three a b c calm_a calm_b calm_c panics =
+      calm-at a b c calm_a calm_b calm_c panics.0 (subst PanicsAt (sym panics.2) panics.3)
+
+mod _ {𝓁} {F T : Type 0} (reaches : F → F → Poll T → Type 𝓁) where
+  -- Where `run` left the three tasks that `main` then takes out one by one.
+  pub reach-three : (a b c x y z : F) (tasks rest : List F) → AllReach reaches (a ∷ b ∷ c ∷ []) tasks
+      → tasks ≡ x ∷ y ∷ z ∷ rest
+      → ((r : Poll T) × reaches a x r) × ((r : Poll T) × reaches b y r) × ((r : Poll T) × reaches c z r)
+  reach-three a b c x y z tasks rest all at =
+      (all 0 a x refl (ap (λ l. get_elem? l 0) at), all 1 b y refl (ap (λ l. get_elem? l 1) at),
+       all 2 c z refl (ap (λ l. get_elem? l 2) at))

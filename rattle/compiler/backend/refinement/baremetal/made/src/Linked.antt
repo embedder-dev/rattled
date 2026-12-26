@@ -1,0 +1,153 @@
+-- What the linker's crates give of what the build makes (`Linked`), with no chip model, so that
+-- the crate that assembles `Made` can state it: `lay_out`'s image (`LaidOut`), what flash holds
+-- (`flashed`), and the start code's bytes (`laid`), each restated as its crate's spec has it.
+-- `RattleBaremetalBuilt.Start` proves the chip theorem's layout and start-code facts from it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RattleArmv8m.Expand as X
+from RattleBaremetalMade.Made use Made
+use RattleBaremetalRuntime.Start as S
+from RattleBaremetalRuntime.Start use Settings
+use RattleCoreMachine.Ops as Ops
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Processor use function, panic, system_call
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId, Ty, u8
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use scalar
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Result use done
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, replicate, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The start code's bytes
+
+-- `link_baremetal_start`'s `specs.laid`: the bytes of the first `k` ops, each one's expansion at
+-- `at` of its position, if each has one and ends where the next begins.
+abbrev pub laid : (at : ℕ → ℕ) → Settings → ℕ → Option (List ℕ)
+laid at s zero = some []
+laid at s (suc k) = elim (laid at s k) [
+  | none ↦ none
+  | some sofar ↦ elim (S.op at s k) [
+    | none ↦ none
+    | some o ↦ elim (X.expansion_bytes (at k) o) [
+      | none ↦ none
+      | some bytes ↦ cond (eqb (at (suc k)) (at k + length bytes)) (some (sofar ++ bytes)) none
+    ]
+  ]
+]
+
+-- ## What flash holds
+
+-- `link_baremetal`'s `specs.resized`: `xs`, cut or padded with zeros to `n` bytes.
+abbrev pub resized : List ℕ → ℕ → List ℕ
+resized xs n = take n xs ++ replicate (n - length xs) 0
+
+-- `core`'s `little_endian`: the low `count` bytes of `n`, lowest first.
+abbrev pub little_endian : (count n : ℕ) → List ℕ
+little_endian zero _ = []
+little_endian (suc count) n = n % 256 ∷ little_endian count (n / 256)
+
+-- `lay_out`'s image: its parts, where each starts, and what `lay_out` makes sure of. The first six
+-- facts are its contract's (`laid_out`). The others are what it checks or computes but its contract
+-- doesn't say yet, with the H563's flash (0x0800_0000 to 0x0820_0000) and SRAM (to 0x200A_0000)
+-- for the chip's regions, and the stack's top below the word for `main`'s result.
+pub record LaidOut : Type 0 where
+  pub vectors : List ℕ
+  pub text : List ℕ
+  pub rodata : List ℕ
+  pub «data» : List ℕ
+  pub bss : ℕ
+  pub stack : ℕ
+  pub flash : ℕ
+  pub text_at : ℕ
+  pub rodata_at : ℕ
+  pub load : ℕ
+  pub data_at : ℕ
+  pub bss_at : ℕ
+  pub stack_top : ℕ
+  pub after_vectors : flash + 4 + length vectors ≡ text_at
+  pub after_text : text_at + length text ≤ rodata_at
+  pub after_rodata : rodata_at + length rodata ≤ load
+  pub in_word : load + length «data» < 4294967296
+  pub after_data : data_at + length «data» ≤ bss_at
+  pub after_bss : bss_at + bss ≤ stack_top
+  pub at_flash : flash ≡ 134217728
+  pub flash_fits : load + length «data» ≤ 136314880
+  pub data_in_sram : 536870912 ≤ data_at
+  pub reserves : bss_at + bss + stack ≤ stack_top
+  pub top_in_sram : stack_top + 4 ≤ 537526272
+  pub top_aligned : stack_top % 8 ≡ 0
+
+-- `link_baremetal`'s `specs.read_only`: from `flash` to `load`, the initial stack pointer, the
+-- vector table, `.text` and `.rodata`, with zeros between them.
+abbrev pub read_only : LaidOut → List ℕ
+read_only l =
+    resized
+      (resized (little_endian 4 l.stack_top ++ l.vectors ++ l.text) (l.rodata_at - l.flash)
+        ++ l.rodata)
+      (l.load - l.flash)
+
+-- What the image writes to flash: `read_only`, then `.data`'s first values, and nothing else.
+abbrev pub flashed : LaidOut → ℕ → Option ℕ
+flashed l a = cond (leb l.flash a) (get_elem? (read_only l ++ l.«data») (a - l.flash)) none
+
+-- ## What the linker gives
+
+-- What the build's crates give of what it makes, and how that sets `m`'s flash, code, stack, start
+-- code and settings:
+--
+-- - `lay_out`'s image (`out`), whose bytes are all that flash holds (`flash_is`);
+-- - `lay_text`'s start code: its 30 ops laid at `m.at` with `m.settings` (`laid`), first in `.text`;
+-- - the vector table, whose reset entry is the start code with bit 0 set;
+-- - the code, from the start code to the hook's stub (`wfi; b .`), which follows the veneers in
+--   `.text`;
+-- - the settings, from `lay_out`'s addresses, and `main`'s stack, from the end of `.bss` to the
+--   word for `main`'s result, with `spare_main` left for handlers;
+-- - where the image enters the panic routine, `mask_interrupts` and `main`.
+--
+-- The statics' fields restate `Laid`'s. Those that need the chip's memory map are
+-- `RattleBaremetalBuilt`'s `StaticsLinked`. `link/baremetal/statics` proves both.
+pub record Linked (m : Made) : Type 0 where
+  pub out : LaidOut
+  pub flash_is : (a : ℕ) → m.flash a ≡ flashed out a
+  -- `.text` and the vector table.
+  pub start : List ℕ
+  pub laid : laid m.at m.settings 30 ≡ some start
+  pub base : m.at 0 ≡ out.text_at
+  pub begins : (j : ℕ) → j < length start → get_elem? out.text j ≡ get_elem? start j
+  pub reset : (k : ℕ) → k < 4 → get_elem? out.vectors k ≡ some ((m.at 0 + 1) / 2 ^ (8 * k) % 256)
+  pub vectors_even : length out.vectors % 2 ≡ 0
+  pub code_is : m.code ≡ range (m.at 0) (m.settings.hook - m.at 0)
+  pub start_in_code : m.at 0 + length start ≤ m.settings.hook
+  pub stub_in_text : m.settings.hook + 4 ≤ out.text_at + length out.text
+  pub listed :
+      (k : ℕ) → k < 30 → (o : Ops.Op) → S.op m.at m.settings k ≡ some o → m.start (m.at k) ≡ some o
+  -- The settings and the stack.
+  pub top : m.settings.stack_top ≡ out.stack_top
+  pub load : m.settings.load ≡ out.load
+  pub data_start : m.settings.data_start ≡ out.data_at
+  pub data_end : m.settings.data_end ≡ out.data_at + length out.«data»
+  pub bss_start : m.settings.bss ≡ out.bss_at
+  pub bss_end : m.settings.bss_end ≡ out.bss_at + out.bss
+  pub stack_is : m.stack ≡ range (out.bss_at + out.bss) (out.stack_top + 4 - (out.bss_at + out.bss))
+  pub needs : m.need m.main + m.spare_main ≤ out.stack
+  pub spare_below : m.spare_main + 4 ≤ out.stack
+  pub spare : 8 ≤ m.spare_main
+  -- Where the image enters.
+  pub panic_at : m.entry panic ≡ some (m.at 25)
+  pub mask_at : m.entry (system_call "mask_interrupts") ≡ some m.settings.mask
+  pub enters_main :
+      m.entry (function (record { id = m.main; generic_args = [] }) (scalar (Ty.int u8)) 0)
+      ≡ some m.settings.main
+  -- The statics.
+  pub on_target : m.program.declarations.target ≡ thumbv8m_main
+  pub placement : Placement m.program.declarations.target
+  pub places : (id : StaticId) → placement.of_static id ≡ m.static_address id
+  pub has_statics : initial_memory m.program placement ≡ done m.statics
+  pub statics_off_stack : (a : ℕ) → any (has_byte a) m.statics ≡ true → in_range m.stack a ≡ false

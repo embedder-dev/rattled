@@ -1,0 +1,79 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The program's interrupt handlers: each `#[interrupt]` function of its crates, by its line. They are
+//! roots beside `main`, so each has its MIR in the verdict, and the chip's vector table names them.
+
+use crate::{Error, Theorem};
+use base::{ItemId, Name};
+use std::collections::BTreeMap;
+
+/// An interrupt handler, with its line and the path that its contract is named by.
+#[derive(Clone, Drop)]
+pub struct Handler {
+    pub line: u32,
+    pub id: ItemId,
+    pub path: Name,
+    /// Whether it's total, needs nothing but its registers and does no IO. The verdict has only such
+    /// handlers run.
+    pub is_plain: bool,
+    /// Those that it may access, each an address and a size in bytes.
+    pub registers: Vec<(u32, u32)>,
+}
+
+/// Each line with its handler, by line. No two handlers share a line, and each has proved MIR.
+#[never_panics]
+pub fn table(theorems: &[Theorem]) -> Result<Vec<Handler>, Vec<Error>> {
+    let (mut lines, mut errors): (BTreeMap<u32, Handler>, Vec<Error>) = (BTreeMap::new(), Vec::new());
+    for theorem in theorems {
+        for (id, (line, (path, (is_plain, registers)))) in theorem.handlers.0.as_slice() {
+            if !has_function(theorems, *id) {
+                errors.push(Error::NotProved(path.clone(), None));
+            }
+            match lines.get(line) {
+                Some(first) => errors.push(Error::SharedLine(*line, first.path.clone(), path.clone())),
+                None => {
+                    let handler = Handler {
+                        line: *line,
+                        id: *id,
+                        path: path.clone(),
+                        is_plain: *is_plain,
+                        registers: registers.as_slice().to_vec(),
+                    };
+                    lines.insert(*line, handler);
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(lines.into_values().collect())
+}
+
+/// The registers that the program's handlers may access: each handler's, by line.
+#[never_panics]
+pub fn registers_of(table: &[Handler]) -> Vec<(u32, u32)> {
+    let mut registers = Vec::new();
+    for handler in table {
+        registers.extend_from_slice(&handler.registers);
+    }
+    registers
+}
+
+/// Each line with its handler's id.
+#[never_panics]
+pub fn lines_of(table: &[Handler]) -> Vec<(u32, ItemId)> {
+    let mut lines = Vec::new();
+    for handler in table {
+        lines.push((handler.line, handler.id));
+    }
+    lines
+}
+
+#[never_panics]
+fn has_function(theorems: &[Theorem], id: ItemId) -> bool {
+    theorems
+        .iter()
+        .any(|it| it.mir.functions().iter().any(|own| own.id() == id))
+}

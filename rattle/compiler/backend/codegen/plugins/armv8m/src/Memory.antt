@@ -1,0 +1,64 @@
+-- The Thumb model's memory, which wraps each address, against the Core Machine's `Words`, which
+-- doesn't: the two agree on bytes that end at or below 2^32.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use all_below, all_below_of_forall, of_all_below
+from native.Nat use div-div-eq-div-mul, pow-add
+use RattleCoreMachine.Words as W
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Step use all
+from std.Bool use Bool, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub read-agrees : (bytes : ℕ → ℕ) (a n : ℕ) → a + n ≤ 4294967296 → E.read bytes a n ≡ W.read bytes a n
+unfolding E.read W.read E.wrap
+read-agrees bytes a zero h = refl
+read-agrees bytes a (suc n) h =
+    let rest = read-agrees bytes (a + 1) n omega in
+    let up : a + 1 ≡ suc a = omega in
+    let low : a % 4294967296 ≡ a = omega in
+    rw (low, rest, up) refl
+
+pub write-step :
+    (v k : ℕ) → v / 256 / 2 ^ (8 * k) ≡ v / 2 ^ (8 * (k + 1))
+write-step v k =
+    let e8 : 8 * (k + 1) ≡ 8 * k + 8 = omega in
+    let pw : 2 ^ (8 * (k + 1)) ≡ 2 ^ (8 * k) * 2 ^ 8 = ap (λ z. 2 ^ z) e8 ∙ pow-add 2 (8 * k) 8 in
+    let comm : 256 * 2 ^ (8 * k) ≡ 2 ^ (8 * (k + 1)) = rw (pw) omega in
+    div-div-eq-div-mul v 256 (2 ^ (8 * k)) ∙ ap (λ z. v / z) comm
+
+pub write-agrees :
+    (bytes : ℕ → ℕ) (a n v x : ℕ) → a + n ≤ 4294967296 → E.write bytes a n v x ≡ W.write bytes a n v x
+unfolding E.write W.write E.wrap
+write-agrees bytes a zero v x h = grind
+write-agrees bytes a (suc n) v x h =
+    let rest = write-agrees bytes (a + 1) n (v / 256) x omega in
+    let step = write-step v (x - (a + 1)) in
+    grind (rest, step)
+
+pub addresses-all :
+    (p : ℕ → Bool) (a n : ℕ) → a + n ≤ 4294967296 → all_below n (λ i. p (a + i)) ≡ true
+    → all p (E.addresses a n) ≡ true
+unfolding E.addresses E.wrap all
+addresses-all p a zero h ok = refl
+addresses-all p a (suc n) h ok =
+    let each = of_all_below (suc n) (λ i. p (a + i)) ok in
+    let low : a % 4294967296 ≡ a + 0 = omega in
+    let first : p (a % 4294967296) ≡ true = rw (low) (each 0 omega) in
+    let later : all_below n (λ i. p (a + 1 + i)) ≡ true =
+        all_below_of_forall n (λ i. p (a + 1 + i))
+          (λ i l. let shift : a + 1 + i ≡ a + suc i = omega in rw (shift) (each (suc i) omega)) in
+    let rest = addresses-all p (a + 1) n omega later in
+    rw (first, rest) refl
+
+pub low-byte : (x k : ℕ) → k < 4 → x % 4294967296 / 2 ^ (8 * k) % 256 ≡ x / 2 ^ (8 * k) % 256
+low-byte x zero h = omega
+low-byte x (suc zero) h = omega
+low-byte x (suc (suc zero)) h = omega
+low-byte x (suc (suc (suc zero))) h = omega
+low-byte x (suc (suc (suc (suc k)))) h = absurd omega
+
+-- A word write keeps only the value's low 32 bits.
+pub write-low : (bytes : ℕ → ℕ) (a x y : ℕ) → W.write bytes a 4 (x % 4294967296) y ≡ W.write bytes a 4 x y
+unfolding W.write
+write-low bytes a x y = grind (low-byte x (y - a))

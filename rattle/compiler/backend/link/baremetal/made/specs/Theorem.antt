@@ -1,0 +1,196 @@
+-- The chip theorem for the image that `assemble` makes, on the STM32H5: from reset, the image does only what MIR's core allows. `assemble`'s contract gives the
+-- parts that the build proves (`CodeGiven`, `Linked`, the lines' table); the rest is MIR's (the
+-- verdict, its program and statics) and the chip's regions (`ChipFits`).
+
+use ChipThumb.Exceptions.{XState, xchip}
+use ChipThumb.Nvic.{h5_nvic, xmodel}
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_made.specs.Assembles use Assembles
+from Rattle.link_baremetal_made.specs.Code use MirGiven, code_given
+from Rattle.link_baremetal_made.specs.Lines use pair_of
+from Rattle.link_baremetal_made.specs.Linked use ChipFits, StaticsGiven, linked
+from Rattle.link_baremetal_made.specs.Made use line_from, made_of
+from Rattle.link_baremetal_made.specs.Table use handled, table
+from Rattle.link_baremetal_made.types use Assembled, Statics, lines-Line as Line
+from Rattle.link_baremetal_start.types use Settings
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use device_view
+from RattleBaremetal.Verified use chip_calls, without_device_faults
+from RattleBaremetalBuilt.Handled use core_verdict_facts, starts_on_core
+from RattleBaremetalBuilt.Lines use Table, line_facts
+from RattleBaremetalBuilt.Parts use b as made_build, built_explained, code_facts
+from RattleBaremetalBuilt.Start use StaticsLinked, start_facts
+from RattleBaremetalBuilt.Verdict use Sound, h5_chip, verdict_facts
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalHandlers.Awake use AwakeSteps
+from RattleBaremetalHandlers.Sound use SoundOnCore
+from RattleBaremetalInterrupted.Build use IsKnown, first, vectors
+from RattleBaremetalInterrupted.Parts use IsExplainedAwake
+from RattleBaremetalMade.Made use Made
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use system_call
+from RattleGuarantees.Crates use with_id
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleInterrupts.Core use Core, Frame, StartsOnCore, Vectors
+from RattleInterrupts.Nvic use is_enabled, raises_of_machine
+from RattleInterrupts.Preemptive use handler_calls
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use MayHaveTrace, is_asleep, running
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use ret
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false
+from std.List use List, [], cons≢nil, map, ◌∷◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (word : Word) (items : List Item) (main : ℕ) (handlers : List (ℕ × ℕ)) (chip : Chip)
+    (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled)
+    (a : Assembles word items main handlers chip settings statics stack it) (program : Program)
+    (memory : Memory) (fit : ChipFits chip) where
+  abbrev m : Made
+  m = made_of word chip settings statics it program main memory
+
+  below_ram : chip.flash.start + chip.flash.size ≤ chip.ram.start
+  below_ram = omega only (fit.flash_end, fit.ram_at)
+
+  lines_table : Table m
+  lines_table =
+      table word items main handlers chip settings statics stack it program memory a fit below_ram
+
+  -- The chip runs the handlers that the program lists.
+  pub vectors_are :
+      (rev : Revision) → vectors (made_build rev (h5_chip rev) m) ≡ handler_calls (with_id handlers)
+  vectors_are _ = ap handler_calls (fun_ext (handled it.lines handlers a.are_lines.handlers_are))
+
+  no_lines : handlers ≡ [] → m.lines ≡ []
+  no_lines none_listed = go it.lines (a.are_lines.handlers_are ∙ none_listed)
+    where
+      go : (xs : List Line) → map pair_of xs ≡ [] → map line_from xs ≡ []
+      go [] _ = refl
+      go (_ ∷ _) never = absurd (cons≢nil never)
+
+  -- For a program with no handlers, from a verdict on the machine's runs.
+  pub assembled_explained {κ μ} : (rev : Revision) {claim : Claim {κ, μ}}
+      → handlers ≡ []
+      → MirGiven m word items
+      → StaticsGiven m
+      → StaticsLinked m
+      → Sound m.program m.main (without_device_faults (of_machine (xmodel rev)) claim)
+      → ((name : String)
+          → IsKnown (made_build rev (h5_chip rev) m) (system_call name)
+          → m.program.system_calls name ≡ chip_calls (of_machine (xmodel rev)) name)
+      → ((trace : List Event)
+          → MayHaveTrace m.program (main_call m.main) trace
+          → (line : ℕ) → is_enabled h5_nvic (device_view trace) line ≡ false)
+      → ((trace : List Event)
+          → MayHaveTrace m.program (main_call m.main) trace
+          → raises_of_machine (xmodel rev) (device_view trace) h5_nvic.nmi ≡ false)
+      → (now : XState rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip rev) m.flash m.settings.hook now accesses
+      → ∥ IsExplainedAwake m.program
+          (h5_chip rev)
+          (vectors (made_build rev (h5_chip rev) m))
+          m.main accesses
+          (eqb ((xchip rev).program_counter now) m.settings.hook) ∥₁
+  assembled_explained rev none_listed mir statics_given statics_linked correct row no_enables
+        no_raise =
+      let c = code_facts rev (h5_chip rev) m (
+        code_given word items main handlers chip settings statics stack it a program memory
+          below_ram mir) in
+      let linked =
+        linked word items main handlers chip settings statics stack it program memory a fit
+          statics_given in
+      let s = start_facts rev (h5_chip rev) m linked statics_linked c.mask_code in
+      let v = verdict_facts rev m (no_lines none_listed) s correct row no_enables no_raise in
+      let l = line_facts m lines_table rev (h5_chip rev) in
+      built_explained rev (h5_chip rev) m c s v l
+
+  -- For any handlers, from a verdict on the core's runs, in which each handler returns unmasked.
+  abbrev pub Unmasking : (rev : Revision) → Vectors → Type 0
+  Unmasking rev table =
+      (first core : Core) (threads : List Thread) (world : World) (frame : Frame)
+      (rest : List Frame) (value : Value)
+      → StartsOnCore m.program (h5_chip rev) table (main_call m.main) first
+      → AwakeSteps m.program (h5_chip rev) table first core
+      → core.state ≡ running threads world
+      → core.active ≡ frame ∷ rest
+      → get_elem? threads (length core.active) ≡ some (at_node (ret value) [])
+      → is_asleep world (length core.active) ≡ false
+      → is_masked world.trace ≡ false
+
+  pub handled_explained {κ μ} : (rev : Revision) {claim : Claim {κ, μ}}
+      → MirGiven m word items
+      → StaticsGiven m
+      → StaticsLinked m
+      → ((name : String)
+          → IsKnown (made_build rev (h5_chip rev) m) (system_call name)
+          → m.program.system_calls name ≡ chip_calls (of_machine (xmodel rev)) name)
+      → ((events : List Event)
+          → claim.always events
+          → raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false)
+      → SoundOnCore m.program
+          (h5_chip rev)
+          (handler_calls (with_id handlers))
+          m.main
+          (without_device_faults (of_machine (xmodel rev)) claim)
+      → Unmasking rev (handler_calls (with_id handlers))
+      → (now : XState rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip rev) m.flash m.settings.hook now accesses
+      → ∥ IsExplainedAwake m.program
+          (h5_chip rev)
+          (handler_calls (with_id handlers))
+          m.main accesses
+          (eqb ((xchip rev).program_counter now) m.settings.hook) ∥₁
+  handled_explained rev {claim} mir statics_given statics_linked row calm =
+      subst
+        (λ (table : Vectors).
+          SoundOnCore m.program (h5_chip rev) table m.main
+            (without_device_faults (of_machine (xmodel rev)) claim)
+          → Unmasking rev table
+          → (now : XState rev) (accesses : List DeviceEvent)
+          → RunsTo (xchip rev) m.flash m.settings.hook now accesses
+          → ∥ IsExplainedAwake m.program (h5_chip rev) table m.main accesses
+              (eqb ((xchip rev).program_counter now) m.settings.hook) ∥₁)
+        (vectors_are rev) as_built
+    where
+      as_built :
+          SoundOnCore m.program
+            (h5_chip rev)
+            (vectors (made_build rev (h5_chip rev) m))
+            m.main
+            (without_device_faults (of_machine (xmodel rev)) claim)
+          → Unmasking rev (vectors (made_build rev (h5_chip rev) m))
+          → (now : XState rev) (accesses : List DeviceEvent)
+          → RunsTo (xchip rev) m.flash m.settings.hook now accesses
+          → ∥ IsExplainedAwake m.program
+              (h5_chip rev)
+              (vectors (made_build rev (h5_chip rev) m))
+              m.main accesses
+              (eqb ((xchip rev).program_counter now) m.settings.hook) ∥₁
+      as_built sound returns =
+          let b = made_build rev (h5_chip rev) m in
+          let c = code_facts rev (h5_chip rev) m (
+            code_given word items main handlers chip settings statics stack it a program memory
+              below_ram mir) in
+          let linked =
+            linked word items main handlers chip settings statics stack it program memory a fit
+              statics_given in
+          let s = start_facts rev (h5_chip rev) m linked statics_linked c.mask_code in
+          let begins = starts_on_core b s.start_code.laid in
+          let v =
+            core_verdict_facts rev m s sound row calm λ core threads world frame rest value reached.
+              returns (first b) core threads world frame rest value begins reached in
+          let l = line_facts m lines_table rev (h5_chip rev) in
+          built_explained rev (h5_chip rev) m c s v l

@@ -1,0 +1,153 @@
+-- What a verdict on the source says of the program that the specializer makes of it.
+--
+-- Each trace that the new program may have, the source may have too, and no run of the new one
+-- faults. So whatever the verdict says of every trace holds of the program that the build
+-- compiles, and a trace that the image shows is one that the source explains.
+
+from Prim.Native.Nat use ◌%◌
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Verified use chip_calls
+from RattleBaremetalClaim.Claim use HasEnded
+from RattleBaremetalSpecialized.Calls use chip_ignores_ids
+from RattleBaremetalSpecialized.Hides use leeway, specialized_refines
+from RattleBaremetalSpecialized.Traces use run_of_source
+from RattleBehavior.Behavior use IsSafe, Shows, Source, Status, exited
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, main_call
+from RattleInstances.Declaring use plain
+from RattleInstances.Program use no_instances
+use RattleInstances.Proofs.FromMir
+use RattleInstances.Proofs.ToMir
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use thumbv8m_main
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Outcome, Starts, State, Steps, aborted, faulted, halted, returned, stopped,
+    trace_of
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Proofs.Declaring use Change, ProgramSetting, after_change
+from RattleMirOptimizer.Proofs.Programs.Moods use excuses_all
+from RattleMirOptimizer.Proofs.Programs.Runs use shown_is_no_fault, source_of
+from RattleSpecializer.Proofs.Theorem use specializing_composes
+from RattleSpecializer.Specialized use AreSpecialized
+from std.Bool use false
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_map
+from std.Option use none, none-ne-some
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- A bare machine gives a program no input, and the theorem's traces don't depend on the rest.
+abbrev pub any_config : RuntimeConfig
+any_config = record {
+  stack_size = 0;
+  thread_overhead = 0;
+  table_space = 0;
+  uses_avx512 = false;
+  inputs = none;
+}
+
+abbrev pub source_for : Program → FunctionId → Source
+source_for program main = source_of program (main_call main) any_config
+
+mod _ {κ μ} {program : Program} {main : FunctionId} {claim : Claim {κ, μ}} where
+  shows_end : (outcome : Outcome) (trace : List Event)
+      → MayEndAs claim outcome trace
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  shows_end (returned _) trace (status, _, is, _) =
+      let shown = calls_in trace in
+      (exited status, shown,
+        subst (λ value. Shows (halted (returned value) trace) (exited status) shown) is
+          Shows.has_returned)
+  shows_end stopped _ (earlier, last, status, whole, exit, _) =
+      let shown = calls_in earlier in
+      (exited (status % 256), shown,
+        subst (λ trace. Shows (halted stopped trace) (exited (status % 256)) shown)
+          ((λ i. earlier ++ [ exit.is_it i ]) ∙ whole)
+          (Shows.has_exited earlier exit.thread exit.request exit.arguments))
+  shows_end (aborted _) _ _ = (_, _, Shows.has_aborted)
+  shows_end faulted _ never = absurd never.lower
+
+  -- A correct program is safe, as the compiler's theorems ask.
+  pub is_safe : IsCorrect program main claim → IsSafe (source_for program main)
+  is_safe correct outcome trace ends =
+      ∥∥₁_map (correct.ends_well outcome trace ends) (shows_end outcome trace)
+
+-- What the chip theorem needs of a program that stands for the verdict's.
+pub record Follows (new source : Program) (main : FunctionId) : Type 0 where
+  -- Whatever the new program may have done so far, the source may have done too. Where the new one
+  -- has returned or panicked, so has the source.
+  pub has_run : {first last : State}
+      → Starts new (main_call main) first
+      → Steps new first last
+      → (end : State) × Steps source first end × (trace_of end ≡ trace_of last)
+        × (HasEnded last → HasEnded end)
+  pub same_start :
+      {first : State} → Starts new (main_call main) first → Starts source (main_call main) first
+  pub never_faulted : (trace : List Event) → MayEnd new (main_call main) faulted trace → ⊥
+
+pub has_trace : {new source : Program} {main : FunctionId}
+    → Follows new source main
+    → (trace : List Event) → MayHaveTrace new (main_call main) trace
+    → MayHaveTrace source (main_call main) trace
+has_trace follows trace (first, last, starts, steps, is) =
+    let (end, runs, same, _) = follows.has_run starts steps in
+    (first, end, follows.same_start starts, runs, same ∙ is)
+
+-- What the claim says of every trace of the source, it says of the new program's.
+pub always {κ μ} : {new source : Program} {main : FunctionId} {claim : Claim {κ, μ}}
+    → Follows new source main
+    → IsCorrect source main claim
+    → (trace : List Event) → MayHaveTrace new (main_call main) trace
+    → ∥ claim.always (calls_in trace) ∥₁
+always follows correct trace has = correct.always trace (has_trace follows trace has)
+
+pub follows {κ μ} :
+    {source : Program} {functions : Functions} {main : FunctionId} {claim : Claim {κ, μ}}
+    → AreSpecialized source functions
+    → CallsIgnoreIds source.system_calls
+    → IsCorrect source main claim
+    → Follows (with_functions source functions) source main
+follows {source} {functions} {main} it ignore_ids correct = record {
+  never_faulted = λ trace ends.
+      ∥∥₁_elim
+        ((specializing_composes any_config source functions (main_call main) it (λ _. refl)
+            ignore_ids (is_safe correct)).0
+          faulted trace ends)
+        ⊥_prop λ shown. shown_is_no_fault shown.2;
+  same_start = λ starts. starts;
+  has_run = λ starts steps.
+      let setting : ProgramSetting = record {
+        source = plain source;
+        leeway = leeway it;
+        begins = none;
+      } in
+      let change : Change = record { functions = functions; instance = no_instances } in
+      let (end, runs, same, ended) =
+        run_of_source setting (Unit {0}) change any_config it.are_instances.is_tame ignore_ids
+          (specialized_refines it) (excuses_all setting (after_change (plain source) change),
+            λ _ _ _ _ never. absurd (none-ne-some _ never.1))
+          (main_call main) (λ _. refl) (ToMir.was_safe (source_for source main) (is_safe correct))
+          starts tt (FromMir.steps steps) in
+      (end, ToMir.steps runs, same, ended);
+}
+
+-- The program that a verdict for a chip is about.
+abbrev pub checked : CompilationConfig → DeviceModel → List CrateCode → Program
+checked limits model = link thumbv8m_main limits (chip_calls model)
+
+-- The program that the build compiles, from the verdict on the crates' own.
+pub follows_the_verdict {κ μ} :
+    (limits : CompilationConfig) (model : DeviceModel) (crates : List CrateCode)
+    {functions : Functions} {main : FunctionId} {claim : Claim {κ, μ}} {program : Program}
+    → program ≡ with_functions (checked limits model crates) functions
+    → AreSpecialized (checked limits model crates) functions
+    → IsCorrect (checked limits model crates) main claim
+    → Follows program (checked limits model crates) main
+follows_the_verdict limits model crates {main = main} is it correct =
+    subst⁻¹ (λ program. Follows program (checked limits model crates) main) is
+      (follows it (chip_ignores_ids model) correct)

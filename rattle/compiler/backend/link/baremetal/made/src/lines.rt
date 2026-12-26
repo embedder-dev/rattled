@@ -1,0 +1,166 @@
+//! The lines that have a handler: where each one's veneer goes, the vector table, and the stack that
+//! `main` leaves for the handlers.
+
+ghost { from Rattle.cm_program.specs.Program use link_of };
+ghost { from Rattle.cm_program.specs.Stack use frames_of };
+ghost { from Rattle.link_baremetal_made.specs.Lines use AreLines, AreSmall, on_line, table, taken, vector_of, veneers_of };
+ghost { from RattleBaremetalStack.Frames use Ranked, need };
+ghost { from native.List use get_elem?, length };
+
+use crate::veneer::{self, offset_to};
+use base::ItemId;
+use cm_backend::Word;
+use cm_program::stack::{index_of, stack_bound, Entry};
+use cm_program_thumb::text::{address_of, Text};
+
+/// A line that has a handler. The line's vector names the veneer at `at`, whose `b.w` holds `offset`
+/// and gets to the handler's code at `entry`.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub line: u32,
+    pub handler: ItemId,
+    pub at: u64,
+    pub offset: u32,
+    pub entry: u64,
+}
+
+/// The index of the first of `lines` that is for `line`.
+fn position(lines: &[Line], line: u64) -> Option<usize>
+    ensures {
+        elim result [
+          None ↦ on_line lines.now line ≡ None
+        | Some i ↦ (i < length lines.now) × (on_line lines.now line ≡ get_elem? lines.now i) ]
+    }
+{
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].line as u64 == line {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Each handler's line, with the veneers one after the other from `first`. `None` if two handlers have
+/// the same line, the vector table of `count` words has no entry for one, a handler isn't listed, or a
+/// veneer has an odd address, doesn't end below 2^32 or can't reach its handler.
+pub fn place(
+    handlers: &[(u32, ItemId)],
+    first: u64,
+    count: u32,
+    text: &Text,
+    entries: &[Entry],
+) -> Option<Vec<Line>>
+    ensures {
+        elim result [
+          None ↦ Unit {0}
+        | Some lines ↦ AreLines count entries.now text.now.program.starts handlers.now first lines ]
+    }
+{
+    let mut lines: Vec<Line> = Vec::new();
+    let mut at = first;
+    let mut j = 0;
+    while j < handlers.len() {
+        let (line, handler) = handlers[j];
+        if line as u64 + 15 >= count as u64 || at % 2 != 0 || at >= 4294967264 {
+            return None;
+        }
+        if position(&lines, line as u64).is_some() || index_of(entries, handler.to_bits()).is_none() {
+            return None;
+        }
+        let entry = address_of(text, entries, handler.to_bits());
+        let offset = offset_to(at, entry)?;
+        lines.push(Line { line, handler, at, offset, entry });
+        at += veneer::SIZE;
+        j += 1;
+    }
+    Some(lines)
+}
+
+/// The lines' veneers, one after the other.
+pub fn veneers(lines: &[Line]) -> Vec<u8>
+    requires { AreSmall lines.now }
+    ensures { result ≡ veneers_of lines.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        out.extend_from_slice(&veneer::veneer(lines[i].at, lines[i].offset));
+        i += 1;
+    }
+    out
+}
+
+/// The vector table of `count` words: the reset vector `reset`, each line's veneer, with the Thumb bit,
+/// and `other` for every exception with no handler.
+pub fn vectors(count: u32, reset: u32, other: u32, lines: &[Line]) -> Vec<u8>
+    requires { AreSmall lines.now }
+    ensures { result ≡ table count (vector_of reset other lines.now) }
+{
+    let mut out = Vec::new();
+    let mut k: u32 = 0;
+    while k < count {
+        let entry = vector(k, reset, other, lines);
+        out.extend_from_slice(&entry.to_le_bytes());
+        k += 1;
+    }
+    out
+}
+
+/// The table's word `k`, which is for exception `k + 1`. Line `n` is exception `n + 16`.
+fn vector(k: u32, reset: u32, other: u32, lines: &[Line]) -> u32
+    requires { AreSmall lines.now }
+    ensures { result ≡ vector_of reset other lines.now k }
+{
+    if k == 0 {
+        return reset;
+    }
+    if k < 15 {
+        return other;
+    }
+    match position(lines, k as u64 - 15) {
+        Some(i) => (lines[i].at + 1) as u32,
+        None => other,
+    }
+}
+
+/// What the start code's call of `mask_interrupts` uses below the `sp` where `main` panicked: the
+/// answer's word and the link.
+pub const MASK_CALL: u64 = 8;
+
+/// What a line takes of the stack besides what its handler needs: the 36 bytes that the exception
+/// entry may stack (eight words, as the core never uses floating point, and a word that aligns it),
+/// the veneer's 24, and the 8 that the end of a preempted context may use below its `sp`.
+pub const PER_LINE: u64 = 68;
+
+/// What `main` leaves of the stack: room for a call of `mask_interrupts` after a panic, and for every
+/// line, since handlers have no priorities here and any of them may preempt any other, once each.
+/// `None` if that is more than `stack`, or a handler's calls have no bound within it.
+pub fn spare(lines: &[Line], word: Word, entries: &[Entry], stack: u64) -> Option<u64>
+    ensures {
+        elim result [
+          None ↦ Unit {0}
+        | Some it ↦
+            (it ≤ stack)
+            × ((rank : ℕ → ℕ)
+              → Ranked (frames_of (link_of word) entries.now) rank
+              → it ≡ 8 + taken (need (frames_of (link_of word) entries.now) rank) lines.now) ]
+    }
+{
+    if stack < MASK_CALL {
+        return None;
+    }
+    let mut total = MASK_CALL;
+    let mut i = 0;
+    while i < lines.len() {
+        let bound = stack_bound(entries, lines[i].handler.to_bits(), stack, 2 * word.bytes()).ok()?;
+        let left = stack - total;
+        if left < PER_LINE || left - PER_LINE < bound.need {
+            return None;
+        }
+        total += PER_LINE + bound.need;
+        i += 1;
+    }
+    Some(total)
+}

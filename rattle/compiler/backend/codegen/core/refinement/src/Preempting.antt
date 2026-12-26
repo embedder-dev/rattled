@@ -1,0 +1,272 @@
+-- What a handler may do to the code that it preempts: it overwrites the stack below `sp`. Nothing
+-- of the function's lies there, so its frame stands, and the code reads none of it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use IsShieldedOver, is_dead_below
+from RattleCoreMachine.Ops use sp
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Activation, DescribedIn, Shared, the_runner
+from RattleCoreRefinement.Changes use arguments_in_stack, scope_order, with_scratch
+from RattleCoreRefinement.Invariant use
+    IsFrame, IsOwn, Ready, Scope, arguments_top, stack_limit, the_start
+from RattleCoreRefinement.Representing use written-inside, written-outside
+from RattleCoreRefinement.Running use Agrees, Core, IsValidWorld, World, is_live_from
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsWellFormedOn, has_byte, is_own, lies_on, own_part
+from RattleFunction.Operations use IsShared
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    any_at, any_found, by_equality, by_test, set_changes, store_writes
+from RattleFunction.Proofs.Frame use InFrame, Slots, byte_is_in_range, own_at, own_view, whose_block
+from RattleFunction.Proofs.Moves use has_reached_bytes
+from RattleLanguage.Bytes use Bytes, end_of, in_range, overwrite, range
+from RattleLanguage.Options use any, is_some, only_if
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMemory.Memory use Memory, store_bytes
+from RattleMemory.Result use done
+from native.Bool use leb, ltb
+from std.Bool use cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some
+from std.Path use ap, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+dead_is : (setting : Setting) (top address : ℕ)
+    → is_dead_below setting top address ≡ true
+    → (setting.stack.start ≤ address) × (address < top)
+dead_is _ _ _ dead = grind_qf only dead
+
+pub above_is_live :
+    (setting : Setting) (top address : ℕ) → top ≤ address → is_live_from setting top address ≡ true
+above_is_live _ _ _ above = grind_qf only above
+
+-- What the core's memory is known to be, from the processor's, which stands for it.
+pub record IsKnown (this : Activation) (shared : Shared) (s : Core) : Type 0 where
+  pub bytes : ℕ → ℕ
+  pub well_formed : IsWellFormedOn this.host.plugin.target this.host.setting shared.memory bytes
+  pub agrees : Agrees {runner = the_runner this} s bytes
+  pub is_shielded : IsShieldedOver this.host.setting this.spare shared.memory (s.view sp)
+
+pub known_of : {this : Activation} {w : World (the_runner this)} {s : Core}
+    → IsValidWorld w s
+    → IsKnown this (record { memory = w.memory }) s
+known_of valid = record {
+  bytes = valid.bytes;
+  well_formed = valid.well_formed;
+  agrees = valid.stands.agrees;
+  is_shielded = valid.stands.is_shielded;
+}
+
+mod _ {this : Activation} {shared : Shared} {s : Core} (known : IsKnown this shared s) where
+  -- MIR's bytes on the stack are the thread's own, from `sp` up.
+  pub real_is_live : (address : ℕ)
+      → any (has_byte address) shared.memory ≡ true
+      → is_live_from this.host.setting (s.view sp) address ≡ true
+  real_is_live address taken =
+      by_test (is_dead_below this.host.setting (s.view sp) address)
+        (λ dead.
+          let shield = known.is_shielded in
+          let on_stack : in_range this.host.setting.stack address ≡ true =
+            grind_qf only (dead, shield.below) in
+          let it = any_found (has_byte address) shared.memory taken in
+          let own =
+            known.well_formed.owns_stack it.0 it.1 address it.2 (grind_qf only it.3)
+              (grind_qf only on_stack) in
+          let part =
+            own_at this.host.setting shared.memory it.0 it.1 it.2 (grind_qf only (it.3, own)) in
+          let within = byte_is_in_range part.0 address (sym (part.3 address) ∙ it.3) in
+          let above = shield.blocks it.0 part.0 part.1 in
+          absurd (grind_qf only (dead, within, above)))
+        λ alive. grind_qf only alive
+
+  pub image_is_live : (address : ℕ)
+      → is_some (this.host.setting.image.bytes address) ≡ true
+      → is_live_from this.host.setting (s.view sp) address ≡ true
+  image_is_live address listed =
+      let apart = known.well_formed.image_is_apart address (grind_qf only listed) in
+      let shield = known.is_shielded in grind_qf only (apart, shield.below)
+
+  -- The core has bytes where the code may read.
+  pub live_is_small : (address : ℕ)
+      → is_live_from this.host.setting (s.view sp) address ≡ true
+      → s.bytes address < 256
+  live_is_small address alive =
+      let same = known.agrees address (grind_qf only alive) in
+      omega only (same, known.well_formed.has_bytes address)
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared} where
+  -- The frame lies from the scope's bottom up.
+  pub frame_shields : {bytes : ℕ → ℕ}
+      → IsFrame scope locals shared bytes
+      → (at_sp : ℕ) → (stack_limit this ≤ at_sp) × (at_sp ≤ scope.bottom)
+      → IsShieldedOver this.host.setting this.spare shared.memory at_sp
+  frame_shields frame at_sp bounds =
+      let order = scope_order frame in
+      record {
+        above = omega only (order, bounds);
+        below = omega only (order, bounds, arguments_in_stack this);
+        blocks = λ id part found. elim (whose_block frame.in_frame id part found) [
+          | inl is_slot ↦
+              let taken = frame.is_scope.has_blocks id part is_slot in
+              let high : at_sp ≤ part.addresses.start = omega only (taken, order, bounds) in
+              let low : end_of part.addresses ≤ at_sp + (end_of this.host.setting.stack - at_sp) =
+                omega only (taken, order, bounds, arguments_in_stack this) in
+              grind_qf only (high, low)
+          | inr is_old ↦
+              let top = arguments_top this in
+              let end = end_of this.host.setting.stack in
+              let free : lies_on (range top (end - top)) part.addresses ≡ true =
+                this.is_entry.is_call.stack_is_free id part is_old in
+              let high : at_sp ≤ top = omega only (order, bounds) in
+              let low : top + (end - top) ≤ at_sp + (end - at_sp) =
+                omega only (order, bounds, arguments_in_stack this) in
+              grind_qf only (free, high, low)
+        ];
+      }
+
+  -- What stands for the core's memory holds the same frame.
+  pub frame_stands : {some_bytes : ℕ → ℕ} {at_sp : ℕ} {s : Core}
+      → IsWellFormedOn this.host.plugin.target this.host.setting shared.memory some_bytes
+      → Ready scope at_sp locals shared s
+      → (bytes : ℕ → ℕ) → Agrees {runner = the_runner this} s bytes
+      → Ready scope at_sp locals shared (record s { bytes = bytes })
+  frame_stands {at_sp = at_sp} {s = s} well_formed ready bytes agrees = record {
+    frame = with_scratch ready.frame well_formed bytes λ address.
+        by_test (is_dead_below this.host.setting (s.view sp) address)
+          (λ dead.
+            let low = dead_is this.host.setting (s.view sp) address dead in
+            inr (inl (omega only (low, ready.has_sp)),
+              omega only (low, ready.has_sp, scope_order ready.frame)))
+          λ alive. inl (agrees address alive);
+    has_sp = ready.has_sp;
+    has_fp = ready.has_fp;
+  }
+
+  -- The function's own bytes are from the scope's bottom up.
+  pub own_is_live : {at_sp : ℕ} {s : Core}
+      → Ready scope at_sp locals shared s
+      → (address : ℕ) → IsOwn scope address
+      → is_live_from this.host.setting (s.view sp) address ≡ true
+  own_is_live {s = s} ready address is_own =
+      let order = scope_order ready.frame in
+      above_is_live this.host.setting (s.view sp) address (elim is_own [
+        | inl in_homes ↦ omega only (in_homes, order, ready.has_sp)
+        | inr (n, is_pinned) ↦
+            let (is_taken, _) = ready.frame.is_scope.has_pinned address n is_pinned in
+            omega only (is_taken, order, ready.has_sp)
+      ])
+
+mod _ {this : Activation} {slots : Slots} {shared : Shared} where
+  -- What the function did to memory is as it was from `sp` up.
+  pub in_frame_stands : {s : Core}
+      → InFrame (the_start this) (DescribedIn this) slots shared.memory s.bytes
+      → IsKnown this shared s
+      → s.view sp ≤ arguments_top this
+      → (bytes : ℕ → ℕ) → Agrees {runner = the_runner this} s bytes
+      → InFrame (the_start this) (DescribedIn this) slots shared.memory bytes
+  in_frame_stands {s = s} frame known is_low bytes agrees = record {
+    agree = λ id it address is_at has_it.
+        let alive =
+          real_is_live {this = this} known address
+            (any_at (has_byte address) shared.memory id it is_at has_it) in
+        subst⁻¹ (Encodes (DescribedIn this) shared.memory (it.contents address))
+          (agrees address (grind_qf only alive)) (frame.agree id it address is_at has_it);
+    grows = frame.grows;
+    blocks = frame.blocks;
+    are_new = frame.are_new;
+    keeps_callers = λ address is_above is_theirs.
+        let alive =
+          above_is_live this.host.setting (s.view sp) address (omega only (is_low, is_above)) in
+        agrees address (grind_qf only alive) ∙ frame.keeps_callers address is_above is_theirs;
+  }
+
+  -- With its own blocks freed, only the callers' are left.
+  pub freed_shields : {bytes : ℕ → ℕ}
+      → InFrame (the_start this) (DescribedIn this) slots shared.memory bytes
+      → ((id : BlockId) → slots id ≡ none)
+      → (at_sp : ℕ) → (this.host.setting.stack.start + this.spare ≤ at_sp) × (at_sp ≤ arguments_top this)
+      → IsShieldedOver this.host.setting this.spare shared.memory at_sp
+  freed_shields frame all_freed at_sp bounds = record {
+    above = bounds.0;
+    below = omega only (bounds, arguments_in_stack this);
+    blocks = λ id part found. elim (whose_block frame id part found) [
+      | inl is_slot ↦ absurd (none-ne-some part (sym (all_freed id) ∙ is_slot))
+      | inr is_old ↦
+          let top = arguments_top this in
+          let end = end_of this.host.setting.stack in
+          let free : lies_on (range top (end - top)) part.addresses ≡ true =
+            this.is_entry.is_call.stack_is_free id part is_old in
+          let low : top + (end - top) ≤ at_sp + (end - at_sp) =
+            omega only (bounds, arguments_in_stack this) in
+          grind_qf only (free, bounds, low)
+    ];
+  }
+
+-- MIR's stores keep the thread's blocks.
+pub store_keeps_own :
+    (setting : Setting) (memory : Memory) (pointer : Pointer) (size align : ℕ) (new : Bytes)
+    (after : Memory)
+    → IsShared memory pointer
+    → 0 < size
+    → store_bytes memory pointer size align new ≡ done after
+    → (id : BlockId) → own_part setting after id ≡ own_part setting memory id
+store_keeps_own setting memory pointer size align new after is_shared is_positive stores id =
+    let (at, old, points, same) =
+      store_writes memory pointer size align new after is_positive stores in
+    let block = record old { contents = overwrite (range pointer.address size) new old.contents } in
+    let reached = has_reached_bytes memory pointer size at old is_shared points in
+    let changes = set_changes memory at old block points.1 in
+    let erased = record old { contents = λ _. uninit; exposed = false } in
+    ap (λ it. own_part setting it id) (sym same)
+    ∙ by_equality id at
+        (λ here.
+          ap (own_part setting _) here
+          ∙ ap (own_view setting) changes.here
+          ∙ ap (only_if (old.live && is_own setting old)) (
+              ap (λ it. cond it erased block) reached.0
+              ∙ ap (λ it. cond it erased old) (sym reached.0))
+          ∙ ap (own_view setting) (sym points.1)
+          ∙ ap (own_part setting memory) (sym here))
+        λ differs. elim (changes.elsewhere id differs) [
+          | inl kept ↦ ap (own_view setting) kept
+          | inr (missing, filler) ↦
+              ap (own_view setting) filler ∙ ap (own_view setting) (sym missing)
+        ]
+
+-- A shield depends on the thread's blocks alone.
+pub still_shielded : {setting : Setting} {spare : ℕ} {memory after : Memory} {top : ℕ}
+    → ((id : BlockId) → own_part setting after id ≡ own_part setting memory id)
+    → IsShieldedOver setting spare memory top
+    → IsShieldedOver setting spare after top
+still_shielded same shield = record {
+  above = shield.above;
+  below = shield.below;
+  blocks = λ id block found. shield.blocks id block (sym (same id) ∙ found);
+}
+
+-- A call writes its link below `sp` and lowers `sp` to it. What a handler wrote before that, and
+-- what one writes after, lies below the link.
+pub link_stays : (setting : Setting) (top at size link : ℕ) (before between bytes : ℕ → ℕ)
+    → at + size ≡ top
+    → ((address : ℕ) → is_dead_below setting top address ≡ false → between address ≡ before address)
+    → ((address : ℕ)
+        → is_dead_below setting at address ≡ false
+        → bytes address ≡ W.write between at size link address)
+    → (address : ℕ) → is_dead_below setting at address ≡ false
+    → bytes address ≡ W.write before at size link address
+link_stays setting top at size link before between bytes is_top first second address alive =
+    second address alive
+    ∙ by_test (leb at address && ltb address (at + size))
+        (λ inside.
+          let i = address - at in
+          let is_i : at + i ≡ address = grind_qf only inside in
+          let is_in : i < size = grind_qf only inside in
+          subst (λ a. W.write between at size link a ≡ W.write before at size link a) is_i
+            (written-inside between at size link i is_in
+              ∙ sym (written-inside before at size link i is_in)))
+        λ outside.
+          let apart : (address < at) ⊎ (at + size ≤ address) =
+            by_test (ltb address at) (λ low. inl (grind_qf only low))
+              λ high. inr (grind_qf only (high, outside)) in
+          written-outside between at size link address apart
+          ∙ first address (grind_qf only (alive, outside, is_top))
+          ∙ sym (written-outside before at size link address apart)

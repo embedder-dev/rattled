@@ -1,0 +1,120 @@
+-- The chip's system calls touch only what their operands point to, which the specializer's theorem
+-- asks of the platform.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleBaremetal.Device use DeviceModel
+from RattleBaremetal.Interrupts use
+    interrupt_calls, mask_footprint, mask_row, restore_footprint, restore_row
+from RattleBaremetal.Platform use
+    device_calls, empty_footprint, in_one_register, is_word_or_less, read_footprint, read_row, same_name,
+    with_devices, write_footprint, write_row
+from RattleBaremetal.Verified use chip_calls, its_text, reports, silent_report
+from RattleDenotation.Platform use Footprint, SystemCall
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Target use is_report
+from RattleLanguage.Value use Value, int, ptr
+from RattleMirOptimizer.BlockIds use
+    CallsIgnoreIds, in_buffer, in_byte, in_footprint, in_value, map_some
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev IgnoresIds : SystemCall → Type 0
+IgnoresIds row =
+    (f : ℕ → ℕ) (operands : List Value)
+    → let moved = map (in_value f) operands in
+      let in_bytes = λ (bytes : Bytes) (i : ℕ). in_byte f (bytes i) in
+      (row.header moved ≡ in_buffer f (row.header operands))
+      × ((header : Bytes)
+          → row.list (in_bytes header) moved ≡ in_buffer f (row.list header operands))
+      × ((header list : Bytes)
+          → row.footprint (in_bytes header) (in_bytes list) moved
+            ≡ map_some (in_footprint f) (row.footprint header list operands))
+
+mod _ (f : ℕ → ℕ) where
+  abbrev Follows : (new old : Option Footprint) → Type 0
+  Follows new old = new ≡ map_some (in_footprint f) old
+
+  if_numbers : (test : Bool) (arguments : List ℕ)
+      → Follows
+          (cond test (empty_footprint arguments) none)
+          (cond test (empty_footprint arguments) none)
+  if_numbers true _ = refl
+  if_numbers false _ = refl
+
+  read_follows : (operands : List Value)
+      → Follows (read_footprint (map (in_value f) operands)) (read_footprint operands)
+  read_follows [ int ty (pos address), int ty' (pos size) ] =
+      if_numbers (in_one_register ty && in_one_register ty' && is_word_or_less size)
+        [ address, size ]
+  read_follows _ = refl
+
+  write_follows : (operands : List Value)
+      → Follows (write_footprint (map (in_value f) operands)) (write_footprint operands)
+  write_follows [ int ty (pos address), int ty' (pos size), int ty'' (pos value) ] =
+      if_numbers
+        (in_one_register ty && in_one_register ty' && in_one_register ty''
+          && is_word_or_less size
+          && ltb value (256 ^ size))
+        [ address, size, value ]
+  write_follows _ = refl
+
+  mask_follows : (operands : List Value)
+      → Follows (mask_footprint (map (in_value f) operands)) (mask_footprint operands)
+  mask_follows [] = refl
+  mask_follows (_ ∷ _) = refl
+
+  restore_follows : (operands : List Value)
+      → Follows (restore_footprint (map (in_value f) operands)) (restore_footprint operands)
+  restore_follows [ int ty (pos value) ] =
+      if_numbers (in_one_register ty && leb value 1) [ value ]
+  restore_follows _ = refl
+
+  text_follows :
+      (operands : List Value) → Follows (its_text (map (in_value f) operands)) (its_text operands)
+  text_follows [ ptr _, int _ (pos _) ] = refl
+  text_follows _ = refl
+
+mod _ (Holds : SystemCall → Type 0) where
+  if_row : (test : Bool) (first : SystemCall) (others : Option SystemCall)
+      → Holds first
+      → ((row : SystemCall) → others ≡ some row → Holds row)
+      → (row : SystemCall) → cond test (some first) others ≡ some row
+      → Holds row
+  if_row true first _ holds _ row is = subst Holds (some-injective first row is) holds
+  if_row false _ _ _ rest row is = rest row is
+
+  no_row : (row : SystemCall) → none ≡ some row → Holds row
+  no_row row never = absurd (none-ne-some row never)
+
+  either_row : (first others : Option SystemCall)
+      → ((row : SystemCall) → first ≡ some row → Holds row)
+      → ((row : SystemCall) → others ≡ some row → Holds row)
+      → (row : SystemCall) → elim first [ some it ↦ some it | none ↦ others ] ≡ some row
+      → Holds row
+  either_row (some _) _ holds _ row is = holds row is
+  either_row none _ _ holds row is = holds row is
+
+pub chip_ignores_ids : (model : DeviceModel) → CallsIgnoreIds (chip_calls model)
+chip_ignores_ids model f _ name row operands found = all row found f operands
+  where
+    all : (row : SystemCall) → chip_calls model name ≡ some row → IgnoresIds row
+    all =
+        either_row IgnoresIds (interrupt_calls name) (with_devices model reports name)
+          (if_row IgnoresIds (same_name name "mask_interrupts") mask_row _
+            (λ f operands. (refl, λ _. refl, λ _ _. mask_follows f operands))
+            (if_row IgnoresIds (same_name name "restore_interrupts") restore_row none
+              (λ f operands. (refl, λ _. refl, λ _ _. restore_follows f operands))
+              (no_row IgnoresIds)))
+          (either_row IgnoresIds (device_calls model name) (reports name)
+            (if_row IgnoresIds (same_name name "device_read") (read_row model) _
+              (λ f operands. (refl, λ _. refl, λ _ _. read_follows f operands))
+              (if_row IgnoresIds (same_name name "device_write") (write_row model) none
+                (λ f operands. (refl, λ _. refl, λ _ _. write_follows f operands))
+                (no_row IgnoresIds)))
+            (if_row IgnoresIds (is_report name) silent_report none
+              (λ f operands. (refl, λ _. refl, λ _ _. text_follows f operands))
+              (no_row IgnoresIds)))

@@ -1,0 +1,63 @@
+-- Statements that make a label, emit code, and bind the label at its end; and the targets that
+-- nested bodies may exit to.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Emits use Agrees, Codegen, Emits, Keeps, Piece, Writes
+from Rattle.cm_backend.specs.Labels use Closes, IsMade, Opens, without
+from Rattle.cm_backend.specs.Listing use Draft
+from Rattle.cm_backend.specs.Statements use CanJump, RunNesting
+from Rattle.cm_backend.types use listing-Label as Label
+from RattleCoreRefinement.Fragments use Binds, ◌▹◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.List use ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub keeps_then : (a b c : Codegen) → Keeps a b → Keeps b c → Keeps a c
+keeps_then a b c before after = (
+    after.0
+      ∙ ap (λ (x : Codegen). record x {
+          listing = c.listing;
+          greatest_depth = c.greatest_depth;
+          room = c.room;
+          calls = c.calls;
+        })
+        before.0,
+    omega (before.1, after.1))
+
+-- Makes a label, emits the middle, and binds the label.
+pub open_close : (a b c d : Codegen) (label : ℕ) (middle : Piece)
+    → Writes a b (λ _ _ _ from to. to ≡ from) → Opens a.listing b.listing label
+    → Emits b c middle
+    → Writes c d (λ _ _. Binds label) → Closes c.listing d.listing label
+    → Emits a d (λ p plan. middle p plan ▹ Binds label)
+open_close a b c d label middle opening opens body closing closes = record {
+  keeps = keeps_then a c d (keeps_then a b c opening.keeps body.keeps) closing.keeps;
+  settles =
+      (closes.0 ∙ ap (without label) (body.settles.0 ∙ opens.0) ∙ rw ((eqb-eq-true_iff label label).1 refl) refl,
+        omega (opens.1, opens.2, body.settles.1, closes.1));
+  grows = λ plan agrees room p same at address placed.
+      let agrees_b : Agrees plan b = subst (Agrees plan) (sym opening.keeps.0) agrees in
+      let agrees_c : Agrees plan c = subst (Agrees plan) (sym body.keeps.0) agrees_b in
+      let later = closing.grows plan agrees_c room p same at address placed in
+      let inner =
+        body.grows plan agrees_b (omega (closing.keeps.1, room)) p same at address later.0 in
+      let first =
+        opening.grows plan agrees (omega (body.keeps.1, closing.keeps.1, room)) p same at address
+          inner.0 in
+      (first.0, record {
+        middle = address (length c.listing.items);
+        first = subst (λ x. middle p plan at x (address (length c.listing.items))) first.1 inner.1;
+        rest = later.1;
+      });
+}
+
+-- A nested body may also exit to a label that has been made.
+pub can_jump_into : (old new : Draft) (nesting : RunNesting) (label : Label)
+    → CanJump old nesting → IsMade new label.index → length old.labels ≤ length new.labels
+    → CanJump new (record nesting { targets = label ∷ nesting.targets })
+can_jump_into old new nesting label jumps made more = step
+  where
+    step : CanJump new (record nesting { targets = label ∷ nesting.targets })
+    step zero default inside = made
+    step (suc i) default inside = omega (jumps i default omega, more)

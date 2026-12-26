@@ -1,0 +1,96 @@
+-- Running the Thumb core an instruction at a time: when the bytes at the program counter are an
+-- instruction and its effect is within the rights, the core takes that one step.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use all_below
+from RattleCoreMachine.Isa use Leads, Runs, RunsOnce, steps
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use entry_of, encode
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable, lies_at, round_trip
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use chip_of, code_bytes, fetch, permits, step_of
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Option use some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The instruction at `at`, when its bytes are there and are code.
+pub fetch-inst :
+    (image : Image) (at : ℕ) (i : Inst) → encodable i ≡ true → lies_at (code_bytes image) at (encode i)
+    → all_below (entry_of i).size (λ k. in_range image.code (at + k)) ≡ true
+    → fetch image at ≡ some (i, (entry_of i).size)
+unfolding fetch
+fetch-inst image at i ok here code = rw (round_trip i ok (code_bytes image) at here, code) refl
+
+-- An instruction that the code may have, with an encoding.
+unfoldable pub usable : (may : Inst → Bool) → Inst → Bool
+usable may i = cond (may i) (encodable i) false
+
+pub usable-parts : (may : Inst → Bool) (i : Inst)
+    → usable may i ≡ true → (may i ≡ true) × (encodable i ≡ true)
+unfolding usable
+usable-parts may i ok = by_may (may i) (encodable i) ok
+  where
+    by_may : (a b : Bool) → cond a b false ≡ true → (a ≡ true) × (b ≡ true)
+    by_may true b ok = (refl, ok)
+    by_may false b never = absurd (false≢true never)
+
+abbrev pub after_effect : Effect → Cpu Registers
+after_effect e = record { registers = e.registers; bytes = e.bytes }
+
+pub step-inst :
+    {may : Inst → Bool} (image : Image) (rights : Rights) (now : Cpu Registers) (i : Inst)
+    (size : ℕ) (e : Effect)
+    → may i ≡ true
+    → fetch image now.registers.pc ≡ some (i, size)
+    → execute i size now.registers now.bytes ≡ some e
+    → permits rights e ≡ true
+    → step_of may image rights now ≡ some (after_effect e)
+unfolding step_of RattleThumbMachine.Step.run_fetched RattleThumbMachine.Step.applied
+step-inst image rights now i size e okay fetched ran allowed = rw (fetched, okay, ran, allowed) refl
+
+-- One instruction, then on to the goal.
+pub by-inst :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0}
+    (now : Cpu Registers) (i : Inst) (size : ℕ) (e : Effect)
+    → may i ≡ true
+    → fetch image now.registers.pc ≡ some (i, size)
+    → execute i size now.registers now.bytes ≡ some e
+    → permits rights e ≡ true
+    → Leads (chip_of may) image rights Goal (after_effect e)
+    → Leads (chip_of may) image rights Goal now
+by-inst {may} image rights {Goal} now i size e okay fetched ran allowed go =
+    let stepped = step-inst image rights now i size e okay fetched ran allowed in
+    steps (after_effect e, stepped)
+      (λ next s. subst (Leads (chip_of may) image rights Goal) (some-injective _ _ (sym stepped ∙ s)) go)
+
+pub runs-inst :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0}
+    (now : Cpu Registers) (i : Inst) (size : ℕ) (e : Effect)
+    → may i ≡ true
+    → fetch image now.registers.pc ≡ some (i, size)
+    → execute i size now.registers now.bytes ≡ some e
+    → permits rights e ≡ true
+    → Leads (chip_of may) image rights Goal (after_effect e)
+    → Runs (chip_of may) image rights Goal now
+runs-inst {may} image rights {Goal} now i size e okay fetched ran allowed go =
+    let stepped = step-inst image rights now i size e okay fetched ran allowed in
+    ( (after_effect e, stepped)
+    , λ next s. subst (Leads (chip_of may) image rights Goal) (some-injective _ _ (sym stepped ∙ s)) go )
+
+-- One instruction, which gets to the goal by itself.
+pub runs-inst-once :
+    {may : Inst → Bool} (image : Image) (rights : Rights) {Goal : Cpu Registers → Type 0}
+    (now : Cpu Registers) (i : Inst) (size : ℕ) (e : Effect)
+    → may i ≡ true
+    → fetch image now.registers.pc ≡ some (i, size)
+    → execute i size now.registers now.bytes ≡ some e
+    → permits rights e ≡ true
+    → Goal (after_effect e)
+    → RunsOnce (chip_of may) image rights Goal now
+runs-inst-once {may} image rights {Goal} now i size e okay fetched ran allowed goal =
+    let stepped = step-inst image rights now i size e okay fetched ran allowed in
+    ( (after_effect e, stepped)
+    , λ next s. subst Goal (some-injective _ _ (sym stepped ∙ s)) goal )

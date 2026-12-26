@@ -1,0 +1,109 @@
+-- A `with_storage` block's room in the fixed part of the frame, and the scope that holds it.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleCoreRefinement.Frame use deeper
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use leb
+from native.Nat use
+    dvd-sub, dvd_of_mod-eq-zero, dvd_trans, lt-div-mul-add, mod-eq-sub-mod, mod-eq-zero_of_dvd,
+    mul-mod_left, zero-mod
+from RattleCoreRefinement.Activation use Activation
+from RattleCoreRefinement.Invariant use Scope
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Denotation use Flow, run_action
+from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Expressions use begin_storage, end_storage
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleFunction.Proofs.Frame use with_slot
+from RattleLanguage.Bytes use range
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Pointer, Value, ptr, uninit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block, new_block, stack
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, fun_ext, sym, ◌∙◌, ◌≡◌
+
+abbrev pub storage_block : (address size : ℕ) → Block
+storage_block address size = new_block stack (range address size) λ _. uninit
+
+mod _ {this : Activation} where
+  abbrev pub holding : Scope this → (depth : ℕ) → BlockId → (address size : ℕ) → Scope this
+  holding scope depth id address size = record scope {
+    depth = depth;
+    blocks = with_slot scope.blocks id (some (storage_block address size));
+  }
+
+-- What MIR does once a storage block's body is done.
+abbrev pub after_storage :
+    Context → Ty → Pointer → (rest : Flow → Computation) → Flow → Computation
+after_storage context ty pointer rest flow =
+    (run_action (end_storage context ty (ptr pointer)) >>= λ _. pure flow) >>= rest
+
+-- It frees the block, and goes on.
+pub freeing : (context : Context) (ty : Ty) (layout : Layout) (pointer : Pointer)
+    (rest : Flow → Computation) (flow : Flow)
+    → type_layout context ty ≡ some layout
+    → after_storage context ty pointer rest flow
+      ≡ node (op (inl (on_memory (free_stack pointer layout.size))) λ _. rest flow)
+freeing context ty layout pointer rest flow has_layout =
+    rw has_layout (
+      bind_assoc _ _ rest
+      ∙ node-bind _ _
+      ∙ ap (λ next. node (op (inl (on_memory (free_stack pointer layout.size))) next))
+          (fun_ext λ _. pure-bind _ _ ∙ pure-bind flow rest))
+
+-- MIR makes the block with its type's layout.
+pub allocating : {B : Type 0} (context : Context) (ty : Ty) (own : Concrete) (layout : Layout)
+    (next : Value → Tree (Op ⊕ Call) B)
+    → concrete context ty ≡ some own
+    → layout_of context.declarations own ≡ some layout
+    → run_action (begin_storage context ty) >>= next
+      ≡ node (op (inl (on_memory (allocate_stack layout.size layout.align))) λ pointer.
+          next (ptr pointer))
+allocating context ty own layout next is_concrete has_layout =
+    rw (is_concrete, has_layout) (
+      node-bind _ _
+      ∙ ap (λ after. node (op (inl (on_memory (allocate_stack layout.size layout.align))) after))
+          (fun_ext λ pointer. pure-bind (ptr pointer) next))
+
+-- ## Where the room is
+
+-- The room starts deep enough for the block, at a multiple of its align.
+pub room_fits : (depth size align : ℕ)
+    → 0 < align
+    → (depth + size ≤ deeper depth size align) × (deeper depth size align % align ≡ 0)
+room_fits depth size align positive =
+    let n = depth + size + align - 1 in
+    (omega only (lt-div-mul-add {a = n} {b = align} positive),
+      mul-mod_left (n / align) align)
+
+-- A multiple of the align, below an address that is.
+pub aligned_below : (base depth align word : ℕ)
+    → base % word ≡ 0
+    → word % align ≡ 0
+    → depth % align ≡ 0
+    → (base - depth) % align ≡ 0
+aligned_below base depth align word base_aligned word_aligned depth_aligned =
+    mod-eq-zero_of_dvd align
+      (dvd-sub align
+        (dvd_trans align (dvd_of_mod-eq-zero align word_aligned)
+          (dvd_of_mod-eq-zero word base_aligned))
+        (dvd_of_mod-eq-zero align depth_aligned))
+
+-- The word below an aligned address is aligned.
+pub word_below : (top word : ℕ) → top % word ≡ 0 → (top - word) % word ≡ 0
+word_below top word aligned =
+    by_test (leb word top)
+      (λ is_below. sym (mod-eq-sub-mod (grind_qf only is_below)) ∙ aligned)
+      λ is_above. ap (λ n. n % word) (grind_qf only is_above) ∙ zero-mod word
+
+pub storage_align-is : (align : ℕ) → 0 < align → max align 1 ≡ align
+storage_align-is align positive = grind_qf only positive

@@ -1,0 +1,66 @@
+//! A task's future, pinned in a box from the program's allocator and polled with a waker that does
+//! nothing, with no `std`. An executor keeps its tasks like this: an `async fn`'s future isn't
+//! `Unpin`, and only the global allocator's boxes can be pinned.
+
+#![total]
+
+use alloc::boxed::Box;
+use alloc::pin::PinBox;
+use bump::PerThread;
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+
+#[global_allocator]
+static HEAP: PerThread = PerThread;
+
+/// Is pending once, and then ready.
+#[derive(Drop)]
+struct Pause {
+    is_over: bool,
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+async fn answer() -> u8
+    ensures { result ≡ 42 }
+{
+    Pause { is_over: false }.await;
+    42
+}
+
+/// Polls the task at most `polls` times through its pin, and then cancels it.
+fn run_for<F: Future + Drop>(mut polls: u32, mut task: PinBox<F>) -> Option<F::Output>
+    requires { F-Future.reaches task task Poll.Pending }
+    ensures { (last : F) × F-Future.reaches task last (specs.as_poll result) × F-Drop.dropped last }
+    total_if { specs.EveryCallEnds F-Future F-Drop this-call task }
+    panics_only_if { specs.SomeCallPanics F-Future F-Drop this-call task }
+{
+    let mut context = Context::from_waker(Waker::noop());
+
+    while polls > 0 {
+        if let Poll::Ready(output) = F::poll(task.as_mut(), &mut context) {
+            return Some(output);
+        }
+        polls -= 1;
+    }
+    None
+}
+
+fn main() -> u8 {
+    match run_for(2, Box::pin(answer())) {
+        Some(answer) => answer,
+        None => 1,
+    }
+}

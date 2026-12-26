@@ -1,0 +1,282 @@
+-- What one step of a program adds to its trace: at most one event, and a call's is by the thread that
+-- stepped. So what every such event keeps holds of each trace (`step_holds`).
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, atomic, await_reply, find_thread_local, plain, remap_pages, wait
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, Footprint, OpenCall, SystemCall, map_refused, replied, requested,
+    spawn_refused
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Pointer, Value, fits, uninit
+from RattleMachine.History use
+    History, Message, insert_message, join, learn, message_at_age, messages_at, record_access
+from RattleMachine.Machine use State, StepBy, calls_platform, performs, spawn_fails, trace_of
+from RattleMachine.Thread use Thread
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
+    perform, perform_atomic, perform_plain, plain_access, reads, refusals, send_buffers,
+    skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use MemoryChoice, ThreadId, load_bytes, perform_memory, store_bytes
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use own_copy
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_request : Event → Bool
+is_request (requested _ _) = true
+is_request _ = false
+
+past : {A B : Type 0} (first : Result A) (next : A → Result B) (Q : B → Type 0)
+    → ((a : A) → IfDone (next a) Q)
+    → IfDone (first >>= next) Q
+past first next Q rest = if_done-bind Q first next λ a _. rest a
+
+beyond : {A B : Type 0} (first : Result A) (next : A → Result B) (P : A → Type 0) (Q : B → Type 0)
+    → IfDone first P
+    → ((a : A) → P a → IfDone (next a) Q)
+    → IfDone (first >>= next) Q
+beyond (done a) _ _ _ holds rest = rest a holds
+beyond undefined _ _ _ _ _ = tt
+beyond impossible _ _ _ _ _ = tt
+
+by_option : {A G : Type 0} (it : Option A) → (it ≡ none → G) → ((a : A) → it ≡ some a → G) → G
+by_option none missing _ = missing refl
+by_option (some a) _ found = found a refl
+
+-- The caller of an event is the thread that stepped.
+abbrev pub IsBy : ThreadId → Event → Type 0
+IsBy me (requested who _) = who ≡ me
+IsBy me (replied who _) = who ≡ me
+IsBy _ _ = Unit {0}
+
+mod _ (Holds : List Event → Type 0) (target : Target) (me : ThreadId)
+    (goes_on : (trace : List Event) (event : Event)
+      → is_request event ≡ false
+      → IsBy me event
+      → Holds trace
+      → Holds (trace ++ [ event ])) where
+  abbrev Clear : {A : Type 0} → A × World → Type 0
+  Clear it = Holds it.1.trace
+
+  after_atomic : (o : AtomicOp) (p : Pointer) (size age : ℕ) (w : World)
+      → Holds w.trace
+      → IfDone (perform_atomic target me o p size age w) Clear
+  after_atomic o p size age w old = past (load_bytes w.memory p size size) _ Clear λ current.
+      past (required (access_at p size false true)) _ Clear λ as_read.
+        let messages = messages_at as_read.location current w.history in
+        past (message_at_age (w.history.views me) age messages) _ Clear λ found.
+          let acquired = cond (reads o) (learn me found.view w.history) w.history in
+          let number = read_number target.endianness size found.bytes in
+          past (require (not (needs_a_number o) || is_some number)) _ Clear λ _.
+            past (cond (may_write o) (store_bytes w.memory p size size current) (done w.memory)) _
+              Clear
+              λ _.
+                by_option (written target.endianness o size found.bytes)
+                  (λ only_reads.
+                    rw only_reads (past (record_access me as_read acquired) _ Clear λ _. old))
+                  λ bytes writes. rw writes (
+                    past (insert_message found age messages) _ Clear λ _.
+                      past (record_access me (record as_read { writes = true }) acquired) _ Clear
+                        λ history.
+                          let new : Message = record {
+                            access = length w.history.accesses;
+                            bytes = overwrite (range 0 size) bytes λ _. uninit;
+                            view = history.views me;
+                            is_update = reads o;
+                          } in
+                          past (insert_message new age messages) _ Clear λ _.
+                            past (store_bytes w.memory p size size (cond (eqb age 0) bytes current))
+                              _ Clear λ _. old)
+
+  mod _ (w : World) (old : Holds w.trace) where
+    refusing : (o : MemoryOp) (answer : MemoryAnswer o) → Holds (refusals o answer w.trace)
+    refusing (map_pages size) none = goes_on w.trace (map_refused size) refl tt old
+    refusing (map_pages _) (some _) = old
+    refusing _ _ = old
+
+    after_plain :
+        (o : MemoryOp) (choice : MemoryChoice o) → IfDone (perform_plain target me o choice w) Clear
+    after_plain o choice = past (perform_memory target o choice w.memory) _ Clear λ result.
+        past
+          (elim (plain_access o result.0) as (λ _. Result History) [
+            | some new ↦ record_access me new w.history
+            | none ↦ done w.history
+          ])
+          _ Clear λ _. refusing o result.0
+
+    beyond_plain :
+        {A : Type 0} (o : MemoryOp) (choice : MemoryChoice o)
+        (next : MemoryAnswer o × World → Result (A × World))
+        → ((it : MemoryAnswer o × World) → Clear it → IfDone (next it) Clear)
+        → IfDone (perform_plain target me o choice w >>= next) Clear
+    beyond_plain o choice next =
+        beyond (perform_plain target me o choice w) next Clear Clear (after_plain o choice)
+
+  mod _ (w : World) (old : Holds w.trace) where
+    pub after_request : (request : Request) (choice : RequestChoice request)
+        → IfDone (perform target me request choice w) Clear
+    after_request (plain o) choice = after_plain w old o choice
+    after_request (remap_pages _ _ _) none = old
+    after_request (remap_pages p size new_size) (some address) =
+        beyond_plain w old (load p size 1) tt _ λ loaded once.
+          beyond_plain loaded.1 once (unmap_pages p size) tt _ λ freed twice.
+            beyond_plain freed.1 twice (map_pages new_size) (some address) _ λ mapped thrice.
+              past (assumed mapped.0) _ Clear λ moved.
+                beyond_plain mapped.1 thrice (store moved new_size 1 loaded.0) tt _ λ _ still. still
+    after_request (atomic acquire_release o p size) age =
+        beyond (perform_atomic target me o p size age w) _ Clear Clear
+          (after_atomic o p size age w old) λ _ still. still
+    after_request (atomic seq_cst o p size) age =
+        let fenced = before_seq_cst target me o w in
+        past (assume (skips_nothing_fenced w p size age)) _ Clear λ _.
+          beyond (perform_atomic target me o p size age fenced) _ Clear Clear
+            (after_atomic o p size age fenced old) λ _ still. still
+    after_request (find_thread_local id size align) address =
+        past (own_copy target me id size align address w.memory) _ Clear λ _. old
+    after_request (wait p _ _) age = past (assume (skips_nothing_fenced w p 4 age)) _ Clear λ _.
+        past (load_bytes w.memory p 4 4) _ Clear λ current.
+          past (required (access_at p 4 false true)) _ Clear λ new.
+            past
+              (message_at_age (join (w.history.views me) (w.history.woken p.address)) age
+                (messages_at new.location current w.history))
+              _ Clear
+              λ found.
+                past (required (read_number target.endianness 4 found.bytes)) _ Clear
+                  λ _. past (record_access me new w.history) _ Clear λ _. old
+    after_request (await_reply call) (received, result) =
+        let it : Exchange = record {
+          request = call.request;
+          received = received;
+          result = result;
+        } in
+        past (fill_buffers target me call.filled received w) _ Clear λ _.
+          past (assume (fits (signed_word target) result && call.row.allows w.trace it)) _ Clear
+            λ _. goes_on w.trace (replied me it) refl refl old
+    after_request _ _ = old
+
+is_there : {A : Type 0} (it : Option A) → IfDone (required it) λ a. it ≡ some a
+is_there (some a) = refl
+is_there none = tt
+
+-- What a call's request leaves: the row that it found, and a world whose trace has the request.
+pub record IsAsked (me : ThreadId) (found : Option SystemCall) (name : String)
+    (operands : List Value) (before : World) (it : OpenCall) (after : World) : Type 0 where
+  pub its_row : found ≡ some it.row
+  pub its_name : it.request.name ≡ name
+  pub trace : after.trace ≡ before.trace ++ [ requested me it.request ]
+  pub sleepers : after.sleepers ≡ before.sleepers
+  pub header : Bytes
+  pub list : Bytes
+  pub footprint : Footprint
+  pub has_it : it.row.footprint header list operands ≡ some footprint
+  pub filled : it.filled ≡ footprint.filled
+  pub arguments : it.request.arguments ≡ footprint.arguments
+
+mod _ (target : Target) (me : ThreadId) (junk : ℕ → ℕ) where
+  abbrev Same : {A : Type 0} → World → A × World → Type 0
+  Same before it = it.1.sleepers ≡ before.sleepers
+
+  loads_same : (buffer : Buffer) (w : World)
+      → IfDone (perform_plain target me (load buffer.start buffer.size 1) tt w) (Same w)
+  loads_same buffer w =
+      let o = load buffer.start buffer.size 1 in
+      past (perform_memory target o tt w.memory) _ (Same w) λ result.
+        past
+          (elim (plain_access o result.0) as (λ _. Result History) [
+            | some new ↦ record_access me new w.history
+            | none ↦ done w.history
+          ])
+          _ (Same w) λ _. refl
+
+  sends_same :
+      (buffers : List Buffer) (w : World) → IfDone (send_buffers target me junk buffers w) (Same w)
+  sends_same [] _ = refl
+  sends_same (buffer ∷ rest) w =
+      beyond (perform_plain target me (load buffer.start buffer.size 1) tt w) _ (Same w) (Same w)
+        (loads_same buffer w)
+        λ loaded one.
+          beyond (send_buffers target me junk rest loaded.1) _ (Same loaded.1) (Same w)
+            (sends_same rest loaded.1) λ _ two. two ∙ one
+
+  pub asked : (found : Option SystemCall) (name : String) (operands : List Value) (w : World)
+      → IfDone
+          (start_call target me found name operands junk w)
+          λ it. IsAsked me found name operands w it.0 it.1
+  asked found name operands w =
+      let Goal = λ (it : OpenCall × World). IsAsked me found name operands w it.0 it.1 in
+      let loading = λ (it : Buffer). perform_plain target me (load it.start it.size 1) tt in
+      beyond (required found) _ (λ row. found ≡ some row) Goal (is_there found)
+        λ row its_row.
+          beyond (loading (row.header operands) w) _ (Same w) Goal
+            (loads_same (row.header operands) w)
+            λ header one.
+              beyond (loading (row.list header.0 operands) header.1) _ (Same header.1) Goal
+                (loads_same (row.list header.0 operands) header.1)
+                λ list two.
+                  beyond (required (row.footprint header.0 list.0 operands)) _
+                    (λ footprint. row.footprint header.0 list.0 operands ≡ some footprint) Goal
+                    (is_there _)
+                    λ footprint has_it.
+                      beyond (send_buffers target me junk footprint.sent list.1) _ (Same list.1)
+                        Goal (sends_same footprint.sent list.1)
+                        λ sent three. past (require (row.accepts sent.0)) _ Goal λ _. record {
+                          its_row = its_row;
+                          its_name = refl;
+                          trace = refl;
+                          sleepers = three ∙ two ∙ one;
+                          header = header.0;
+                          list = list.0;
+                          footprint = footprint;
+                          has_it = has_it;
+                          filled = refl;
+                          arguments = refl;
+                        }
+
+pub if_done :
+    {A : Type 0} {a : A} (P : A → Type 0) (it : Result A) → IfDone it P → it ≡ done a → P a
+if_done P it holds is = subst (λ r. IfDone r P) is holds
+
+mod _ (Holds : List Event → Type 0) {program : Program} {me : ThreadId}
+    (goes_on : (trace : List Event) (event : Event)
+      → IsBy me event
+      → Holds trace
+      → Holds (trace ++ [ event ])) where
+  either : (first : Bool) (one two : State)
+      → Holds (trace_of one)
+      → Holds (trace_of two)
+      → Holds (trace_of (cond first one two))
+  either true _ _ it _ = it
+  either false _ _ _ it = it
+
+  pub step_holds : {threads : List Thread} {w : World} {thread : Thread} {after : State}
+      → StepBy program threads w me thread after
+      → Holds w.trace
+      → Holds (trace_of after)
+  step_holds {w = w} (performs request _ _ choice _ _ e) old =
+      if_done (λ it. Holds it.1.trace) _
+        (after_request Holds program.declarations.target me (λ trace event _. goes_on trace event) w
+          old request choice)
+        e
+  step_holds {w = w} (calls_platform name operands _ _ junk call later e) old =
+      let found = program.system_calls name in
+      let it =
+        if_done (λ it. IsAsked me found name operands w it.0 it.1) _
+          (asked program.declarations.target me junk found name operands w) e in
+      let holds =
+        subst Holds (sym it.trace) (goes_on w.trace (requested me call.request) refl old) in
+      either call.row.exits _ _ holds holds
+  step_holds {w = w} (spawn_fails {stack_size} _ _ _) old =
+      goes_on w.trace (spawn_refused stack_size) tt old
+  step_holds _ old = old

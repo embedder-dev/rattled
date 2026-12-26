@@ -1,0 +1,113 @@
+//! N tasks of different types, pinned once from the startup allocator, run by the executor crate's ready set and timer
+//! queue. A task that is pending asks to be queued again two ticks later, as a timer would, until
+//! the executor has wakers. The clock is a count of the loop's turns.
+
+#![total]
+
+use alloc::boxed::Box;
+use alloc::pin::PinBox;
+use bump::PerThread;
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+use executor::{ReadySet, Task, Timers};
+
+ghost {
+    from native.List use get_elem?, get_or, set
+};
+ghost { from Rattle.executor.specs use AllReach, EitherReaches, EveryPollEnds, SomePollPanics };
+
+#[global_allocator]
+static HEAP: PerThread = PerThread;
+
+/// Polls the tasks in the ready set's order, for at most `polls` ticks of the clock, and gives how
+/// many finished. A task that is pending gets a deadline two ticks on.
+fn run<A: Future<Output = ()> + Drop, B: Future<Output = ()> + Drop, const N: usize>(
+    mut polls: u32,
+    tasks: &mut [PinBox<Task<A, B>>; N],
+) -> usize
+    requires { 0 < N }
+    requires { (i : ℕ) (start : _) → get_elem? tasks.old i ≡ Some start → EitherReaches A-Future B-Future start start Poll.Pending }
+    ensures { result ≤ N }
+    ensures { AllReach (EitherReaches A-Future B-Future) tasks.old tasks.new }
+    total_if { EveryPollEnds A-Future B-Future this-call tasks.old }
+    panics_only_if { SomePollPanics A-Future B-Future this-call tasks.old }
+{
+    let mut queue: ReadySet<N> = ReadySet::full();
+    let mut timers: Timers<N> = Timers::empty();
+    let mut done = [false; N];
+    let mut now: u64 = 0;
+    let mut context = Context::from_waker(Waker::noop());
+
+    while polls > 0 {
+        polls -= 1;
+        now += 1;
+        timers.expire(now, &mut queue);
+        if let Some(i) = queue.next() {
+            let result = match tasks[i].as_mut() {
+                Task::First(first) => A::poll(first, &mut context),
+                Task::Second(second) => B::poll(second, &mut context),
+            };
+            if let Poll::Ready(()) = result {
+                done[i] = true;
+                timers.cancel(i);
+            } else {
+                timers.set(i, now + 2);
+            }
+        }
+    }
+
+    let mut finished = 0;
+    let mut i = 0;
+    while i < N {
+        if done[i] {
+            finished += 1;
+        }
+        i += 1;
+    }
+    finished
+}
+
+/// Is pending once, and then ready.
+#[derive(Drop)]
+struct Pause {
+    is_over: bool,
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+async fn once() {
+    Pause { is_over: false }.await;
+}
+
+async fn twice() {
+    Pause { is_over: false }.await;
+    Pause { is_over: false }.await;
+}
+
+fn main() -> u8 {
+    let mut tasks = [
+        Box::pin(Task::First(twice())),
+        Box::pin(Task::Second(once())),
+        Box::pin(Task::First(twice())),
+    ];
+    let finished = run(16, &mut tasks);
+    // Each task is dropped on its own, where `run` says what state its polls left it in. An array's
+    // drop would need every task's drop to end in any state.
+    let [first, second, third] = tasks;
+    drop(first);
+    drop(second);
+    drop(third);
+    if finished == 3 { 42 } else { 1 }
+}

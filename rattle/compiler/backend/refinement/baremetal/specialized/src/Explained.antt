@@ -1,0 +1,180 @@
+-- What the chip shows of a program with no interrupt handlers, as the claim about its source.
+--
+-- The chip theorem explains the image's accesses by a run of the core (`IsExplainedOnCore`). With no
+-- handlers, such a run is one of the machine, up to an unhandled line. The source has a run with the
+-- same accesses, and the verdict's claim holds of that.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Platform use device_events, device_view
+from RattleBaremetalClaim.Claim use HasEnded, IsExplained, KeepsClaim, has_panicked, has_returned
+from RattleBaremetalClaim.Handlers use IsExplainedOnCore
+from RattleBaremetalSpecialized.Sound use Follows
+from RattleDenotation.Platform use Event, calls_in, map_refused, replied, requested, spawn_refused
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs
+from RattleInterrupts.Core use
+    Chip, Core, CoreSteps, Vectors, enters, enters_unhandled, exits, first_core_step, no_core_steps,
+    pauses, pends, reply_after, runs
+from RattleInterrupts.Proofs.Core use after_step-active, after_step-completed, after_step-state
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleMachine.Machine use
+    Outcome, State, Steps, aborted, faulted, first_step, halted, no_steps, returned, schedules,
+    trace_of
+from native.List use length
+from std.Bool use Bool, true
+from std.List use List, [], cons≢nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use none, none-ne-some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {program : Program} {chip : Chip} {vectors : Vectors} where
+  -- Once the program has halted, only pauses are left.
+  stays_halted : {a b : Core} {outcome : Outcome} {trace : List Event}
+      → CoreSteps program chip vectors a b
+      → a.state ≡ halted outcome trace
+      → b.state ≡ halted outcome trace
+  stays_halted (no_core_steps _) is = is
+  stays_halted (first_core_step (runs _ _ _ _ _ now _ _ _) _) is = absurd (cc only (now, is))
+  stays_halted (first_core_step (pends _ _ _ _ now _) _) is = absurd (cc only (now, is))
+  stays_halted (first_core_step (enters _ _ _ _ _ now _ _) _) is = absurd (cc only (now, is))
+  stays_halted (first_core_step (enters_unhandled _ _ _ _ now _ _) _) is =
+      absurd (cc only (now, is))
+  stays_halted (first_core_step (exits _ _ _ _ _ _ now _ _) _) is = absurd (cc only (now, is))
+  stays_halted (first_core_step (pauses _) rest) is = stays_halted rest is
+
+  not_faulted :
+      {state : State} {trace : List Event} → state ≡ halted faulted trace → HasEnded state → ⊥
+  not_faulted is (has_returned _ _) = absurd (cc only is)
+  not_faulted is (has_panicked _) = absurd (cc only is)
+
+  -- With no handlers, the machine gets as far as the core does. A line that no handler takes is
+  -- undefined on the core, and the machine is then just before it.
+  pub on_the_machine :
+      ((line : ℕ) → vectors line ≡ none)
+      → {a b : Core} → CoreSteps program chip vectors a b
+      → a.active ≡ []
+      → a.completed ≡ []
+      → (c : State) × Steps program a.state c
+        × (trace_of c ≡ trace_of b.state)
+        × (HasEnded b.state → HasEnded c)
+  on_the_machine _ (no_core_steps a) _ _ = (a.state, no_steps a.state, refl, λ ended. ended)
+  on_the_machine unhandled
+        (first_core_step (runs core threads world thread after is_running found awake moved) rest)
+        idle none_done =
+      let me = length core.active in
+      let reply = reply_after world.trace after me in
+      let (c, steps, same, ended) =
+        on_the_machine unhandled rest (after_step-active chip core me reply after ∙ idle)
+          (after_step-completed chip core me reply after ∙ none_done) in
+      (c,
+        first_step
+          (rw (is_running, after_step-state chip core me reply after none_done)
+            (schedules threads world me thread found awake moved))
+          steps,
+        same, ended)
+  on_the_machine unhandled (first_core_step (pends _ _ _ _ _ _) rest) idle none_done =
+      on_the_machine unhandled rest idle none_done
+  on_the_machine unhandled (first_core_step (enters _ _ _ line handler _ _ handled) _) _ _ =
+      absurd (none-ne-some handler (sym (unhandled line) ∙ handled))
+  on_the_machine unhandled
+        (first_core_step (enters_unhandled core threads world _ is_running _ _) rest) _ _ =
+      let is = stays_halted rest refl in
+      (core.state, no_steps core.state, ap trace_of is_running ∙ sym (ap trace_of is),
+        λ ended. absurd (not_faulted is ended))
+  on_the_machine _ (first_core_step (exits _ _ _ _ _ _ _ nested _) _) idle _ =
+      absurd (cons≢nil (sym nested ∙ idle))
+  on_the_machine unhandled (first_core_step (pauses _) rest) idle none_done =
+      on_the_machine unhandled rest idle none_done
+
+-- What the core explains by a program with no handlers, the machine explains by its source.
+pub explained_by_source :
+    {new source : Program} {main : FunctionId} {chip : Chip} {vectors : Vectors}
+    {accesses : List DeviceEvent} {at_hook : Bool}
+    → Follows new source main
+    → ((line : ℕ) → vectors line ≡ none)
+    → IsExplainedOnCore new chip vectors main accesses at_hook
+    → IsExplained source main accesses at_hook
+explained_by_source {new} follows unhandled it =
+    let (first, starts, is_first) = it.starts in
+    let (last, steps, same, ended) =
+      on_the_machine unhandled it.steps (sym (ap (λ (c : Core). c.active) is_first))
+        (sym (ap (λ (c : Core). c.completed) is_first)) in
+    let (end, moves, alike, ends) =
+      follows.has_run starts (subst (λ (c : Core). Steps new c.state last) (sym is_first) steps) in
+    record {
+      first = first;
+      last = end;
+      starts = follows.same_start starts;
+      steps = moves;
+      same_accesses = ap device_view (alike ∙ same) ∙ it.same_accesses;
+      has_ended = λ at_hook. ends (ended (it.has_ended at_hook));
+    }
+
+-- The devices don't see what the system refused.
+view_of_calls : (trace : List Event) → device_view (calls_in trace) ≡ device_view trace
+view_of_calls [] = refl
+view_of_calls (requested _ _ ∷ rest) = view_of_calls rest
+view_of_calls (replied _ it ∷ rest) = ap (λ seen. device_events it ++ seen) (view_of_calls rest)
+view_of_calls (map_refused _ ∷ rest) = view_of_calls rest
+view_of_calls (spawn_refused _ ∷ rest) = view_of_calls rest
+
+-- So the devices see what the verdict's claim allows of a run that got to `last`.
+pub keeps_at {κ μ} :
+    {claim : Claim {κ, μ}} {accesses : List DeviceEvent} {at_hook : Bool} (last : State)
+    → device_view (trace_of last) ≡ accesses
+    → (at_hook ≡ true → HasEnded last)
+    → ∥ claim.always (calls_in (trace_of last)) ∥₁
+    → ((outcome : Outcome) (trace : List Event)
+        → last ≡ halted outcome trace
+        → ∥ MayEndAs claim outcome trace ∥₁)
+    → KeepsClaim claim accesses at_hook
+keeps_at {claim} {accesses} last same ended holds ends_as = record {
+  always = ∥∥₁_map holds λ holds. (calls_in (trace_of last), seen (trace_of last) same, holds);
+  ends_well = λ at_hook. ends last same (ended at_hook) ends_as;
+}
+  where
+    seen : (trace : List Event)
+        → device_view trace ≡ accesses
+        → device_view (calls_in trace) ≡ accesses
+    seen trace is = view_of_calls trace ∙ is
+
+    ends : (last : State)
+        → device_view (trace_of last) ≡ accesses
+        → HasEnded last
+        → ((outcome : Outcome) (trace : List Event)
+            → last ≡ halted outcome trace
+            → ∥ MayEndAs claim outcome trace ∥₁)
+        → ∥ (
+            (trace : List Event) × (device_view trace ≡ accesses)
+            × ((claim.may_panic ≡ true) ⊎ ((status : ℕ) × claim.ensures status trace))) ∥₁
+    ends _ is (has_returned value trace) ends_as =
+        ∥∥₁_map (ends_as (returned value) trace refl)
+          λ (status, _, _, holds). (calls_in trace, seen trace is, inr (status, holds))
+    ends _ is (has_panicked trace) ends_as =
+        ∥∥₁_map (ends_as (aborted user_abort) trace refl)
+          λ may. (calls_in trace, seen trace is, inl may.lower)
+
+keeps_one {κ μ} :
+    {program : Program} {main : FunctionId} {claim : Claim {κ, μ}} {accesses : List DeviceEvent}
+    {at_hook : Bool}
+    → IsCorrect program main claim
+    → IsExplained program main accesses at_hook
+    → KeepsClaim claim accesses at_hook
+keeps_one {program} correct it =
+    keeps_at it.last it.same_accesses it.has_ended
+      (correct.always (trace_of it.last) (it.first, it.last, it.starts, it.steps, refl))
+      λ outcome trace is.
+        correct.ends_well outcome trace
+          (it.first, it.starts, subst (Steps program it.first) is it.steps)
+
+pub keeps_claim {κ μ} :
+    {program : Program} {main : FunctionId} {claim : Claim {κ, μ}} {accesses : List DeviceEvent}
+    {at_hook : Bool}
+    → IsCorrect program main claim
+    → ∥ IsExplained program main accesses at_hook ∥₁
+    → KeepsClaim claim accesses at_hook
+keeps_claim correct explained = record {
+  always = ∥∥₁_elim explained ∥∥₁_prop λ it. (keeps_one correct it).always;
+  ends_well = λ at_hook. ∥∥₁_elim explained ∥∥₁_prop λ it. (keeps_one correct it).ends_well at_hook;
+}

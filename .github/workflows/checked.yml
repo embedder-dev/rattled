@@ -1,0 +1,113 @@
+name: Checked proofs
+
+# Packs the logic's and the library's proof results for main's compiler (rattle/bootstrap/pack-checked.sh)
+# and adds them to its draft release, once per compiler. A machine without the shared cache can then take
+# them with --define checked=take instead of checking std and everything below it again (docs/ci.md).
+# It runs apart from CI so that main's next CI run doesn't wait for it.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A compiler-KEY release to pack for, instead of the one for main's head
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: checked
+  cancel-in-progress: true
+
+jobs:
+  find:
+    name: Find main's compiler release
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag=${TAG:-compiler-$(bazel/compiler-key.sh)}
+          assets=$(gh api "repos/{owner}/{repo}/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .assets[].name")
+          if ! grep -qx rattle <<< "$assets"; then
+            echo "No release $tag with a compiler yet"
+          elif grep -qx checked.tar.gz <<< "$assets"; then
+            echo "$tag has its proof results already"
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            # Drafts are visible only with write access, which the heavy job doesn't get.
+            mkdir compiler
+            gh release download "$tag" --pattern rattle --pattern rattle.sha256 --pattern provenance.json --dir compiler
+            (cd compiler && sha256sum --check --quiet rattle.sha256)
+            # The results are for the source the compiler was built from.
+            echo "commit=$(jq -r .commit compiler/provenance.json)" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.find.outputs.tag != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-compiler
+          path: compiler/rattle
+          retention-days: 1
+          if-no-files-found: error
+
+  pack:
+    name: Check and pack
+    needs: find
+    if: needs.find.outputs.tag != ''
+    runs-on: ${{ vars.HEAVY_RUNNER }}
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ needs.find.outputs.commit }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-compiler
+          path: rattle/build
+      - run: chmod +x rattle/build/rattle
+      - uses: ./.github/actions/setup-bazel
+      # Every step runs again with no cache, so the results come from this compiler alone.
+      - run: rattle/bootstrap/pack-checked.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rattle-checked
+          path: rattle/build/checked.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  upload:
+    name: Add to the release
+    needs: [find, pack]
+    runs-on: ${{ vars.LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rattle-checked
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.find.outputs.tag }}
+        run: |
+          sha256sum checked.tar.gz > checked.tar.gz.sha256
+          gh release upload "$TAG" checked.tar.gz checked.tar.gz.sha256
+          echo "::notice title=Checked proofs::$TAG, sha256 $(cut -d' ' -f1 checked.tar.gz.sha256)"

@@ -1,0 +1,67 @@
+-- Code that an interrupt may preempt before any of its instructions: `Leads` (`Isa`) when a handler
+-- may run between each two steps. The processor stacks a frame below `sp`, and the handler's code
+-- runs below that, so when the code goes on its registers and the stack from `sp` up are as they
+-- were, and each byte of the stack below `sp` may be anything (`Clobbers`). This is the same as
+-- `RattleBaremetalHandlers.Reaching.Clobbers`, for a `Chip` rather than a MIR state: the Core
+-- Machine's, where a step is an op, or Thumb's, where it is an instruction.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleCoreMachine.Isa use arrives, steps
+from RattleCoreMachine.Plugin use Chip
+from RattleFunction.Processor use Cpu, Image, Rights
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, ◌&&◌
+from std.Path use ◌≡◌
+
+-- Below `sp` and from the stack's start `start` up: what a handler may overwrite.
+abbrev pub is_dead_from : (start sp address : ℕ) → Bool
+is_dead_from start sp address = leb start address && ltb address sp
+
+mod _ (P : Chip) (start : ℕ) (sp_of : P.Registers → ℕ) where
+  -- What the processor may be when a handler returns to it.
+  pub record Clobbers (before after : Cpu P.Registers) : Type 0 where
+    pub same_registers : after.registers ≡ before.registers
+    pub same_bytes : (address : ℕ)
+        → is_dead_from start (sp_of before.registers) address ≡ false
+        → after.bytes address ≡ before.bytes address
+    pub has_bytes : (address : ℕ) → after.bytes address < 256
+
+  -- What a handler can't change.
+  abbrev pub Stable : (Cpu P.Registers → Type 0) → Type 0
+  Stable G = (before after : Cpu P.Registers) → Clobbers before after → G before → G after
+
+  -- The processor gets to the goal after finitely many steps, whichever way each one goes, and
+  -- whatever a handler leaves before each. `sp` is `Shielded` wherever a handler may come.
+  pub data Anyway (image : Image) (rights : Rights) (Shielded : (top : ℕ) → Type 0)
+      (Goal : Cpu P.Registers → Type 0)
+      : Cpu P.Registers → Type 0 where
+    arrives : {now : Cpu P.Registers} → Goal now → Anyway image rights Shielded Goal now
+    steps : {now : Cpu P.Registers}
+        → Shielded (sp_of now.registers)
+        → ((cpu : Cpu P.Registers) → Clobbers now cpu → P.MayRun image rights cpu)
+        → ((cpu next : Cpu P.Registers) → Clobbers now cpu → P.Step image rights cpu next
+            → Anyway image rights Shielded Goal next)
+        → Anyway image rights Shielded Goal now
+
+  -- One step to `Post`, whichever way it goes.
+  abbrev pub Once : Image → Rights → (Cpu P.Registers → Type 0) → Cpu P.Registers → Type 0
+  Once image rights Post now =
+      P.MayRun image rights now × ((next : Cpu P.Registers) → P.Step image rights now next → Post next)
+
+  mod _ (image : Image) (rights : Rights) (Shielded : (top : ℕ) → Type 0) where
+    pub anyway-map : {G H : Cpu P.Registers → Type 0}
+        → ((c : Cpu P.Registers) → G c → H c)
+        → {now : Cpu P.Registers}
+        → Anyway image rights Shielded G now
+        → Anyway image rights Shielded H now
+    anyway-map f (arrives {now = c} g) = arrives (f c g)
+    anyway-map f (steps shield may go) = steps shield may (λ c n cl s. anyway-map f (go c n cl s))
+
+    -- Once at a midpoint, go on to the goal.
+    pub anyway-then : {Mid Goal : Cpu P.Registers → Type 0}
+        → ((c : Cpu P.Registers) → Mid c → Anyway image rights Shielded Goal c)
+        → {now : Cpu P.Registers}
+        → Anyway image rights Shielded Mid now
+        → Anyway image rights Shielded Goal now
+    anyway-then f (arrives {now = c} m) = f c m
+    anyway-then f (steps shield may go) = steps shield may (λ c n cl s. anyway-then f (go c n cl s))

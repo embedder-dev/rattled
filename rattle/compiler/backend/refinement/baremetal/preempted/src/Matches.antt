@@ -1,0 +1,207 @@
+-- The chip's exceptions beside MIR's core: the same PRIMASK, the same handlers active, the same
+-- pending lines and the same accesses. MIR has PRIMASK and the accesses in its trace. A routine's
+-- act keeps this, once MIR's core has made the call's request and got its reply (`Replies`). So
+-- what the chip lets preempt the routine's caller next is what MIR's core does.
+
+use ChipThumb.Exceptions.{Exc, entered, may_enter}
+use ChipThumb.Nvic.{h5_nvic}
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked, masked_after
+from RattleBaremetal.Platform use device_events, device_view, same_name
+from RattleBaremetalH5.Convention use device_view-append
+from RattleBaremetalPreempted.Access use accessed
+from RattleBaremetalPreempted.Replies use exchange, masked-append, replies
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleIntegers.Integer use ℤ
+use RattleInterrupts.Core as Mir
+from RattleInterrupts.Core use Core, acquire, awaits_reply
+from RattleInterrupts.Nvic use pending_from
+from RattleMachine.History use View
+from RattleMachine.Machine use State, halted, running, trace_of
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Matches (masked : Bool) (exc : Exc) (core : Core) : Type 0 where
+  pub same_mask : masked ≡ is_masked (trace_of core.state)
+  pub same_active : exc.active ≡ core.active
+  pub same_pending : exc.pending ≡ core.pending
+  pub same_accesses : exc.accesses ≡ device_view (trace_of core.state)
+  -- MIR's core isn't between a request and its reply, so a handler may start.
+  pub is_ready : awaits_reply (trace_of core.state) ≡ false
+
+-- ## A reply
+
+awaits-replied : (xs : List Event) (me : ThreadId) (it : Exchange)
+    → awaits_reply (xs ++ [ replied me it ]) ≡ false
+awaits-replied [] me it = refl
+awaits-replied [ _ ] me it = refl
+awaits-replied (_ ∷ x ∷ xs) me it = awaits-replied (x ∷ xs) me it
+
+trace-acquire : (me : ThreadId) (views : List View) (state : State)
+    → trace_of (acquire me views state) ≡ trace_of state
+trace-acquire me [] state = refl
+trace-acquire me (view ∷ views) (running threads world) = refl
+trace-acquire me (view ∷ views) (halted outcome trace) = refl
+
+trace-cond : (test : Bool) (a b : State) (trace : List Event)
+    → trace_of a ≡ trace
+    → trace_of b ≡ trace
+    → trace_of (cond test a b) ≡ trace
+trace-cond true a b trace ha hb = ha
+trace-cond false a b trace ha hb = hb
+
+abbrev pub answered_trace : List Event → ThreadId → Exchange → List Event
+answered_trace trace me it = (trace ++ [ requested me it.request ]) ++ [ replied me it ]
+
+view-answered : (trace : List Event) (me : ThreadId) (it : Exchange)
+    → device_view (answered_trace trace me it) ≡ device_view trace ++ device_events it
+view-answered trace me it =
+    device_view-append (trace ++ [ requested me it.request ]) [ replied me it ]
+    ∙ ap (λ xs. xs ++ (device_events it ++ []))
+        (device_view-append trace [ requested me it.request ] ∙ append-nil (device_view trace))
+    ∙ ap (λ xs. device_view trace ++ xs) (append-nil (device_events it))
+
+mask-answered : (trace : List Event) (me : ThreadId) (it : Exchange)
+    → is_masked (answered_trace trace me it) ≡ masked_after (is_masked trace) it
+mask-answered trace me it =
+    masked-append false (trace ++ [ requested me it.request ]) [ replied me it ]
+    ∙ ap (λ m. masked_after m it) (masked-append false trace [ requested me it.request ])
+
+mod _ (chip : Mir.Chip) (on_nvic : chip.nvic ≡ h5_nvic) where
+  -- The chip's act and MIR's reply, when the one is the other's exchange. `after` is MIR's core once
+  -- the reply has come, whatever contexts have learned from it.
+  pub answered-match :
+      (masked masked' : Bool) (exc exc' : Exc) (core after : Core) (trace : List Event)
+      (it : Exchange) (accesses : List DeviceEvent)
+      → trace_of core.state ≡ trace
+      → trace_of after.state ≡ answered_trace trace (length core.active) it
+      → after.active ≡ core.active
+      → after.pending ≡ pending_from chip.nvic core.pending (device_events it)
+      → Matches masked exc core
+      → exc' ≡ accessed exc accesses
+      → accesses ≡ device_events it
+      → masked' ≡ masked_after masked it
+      → Matches masked' exc' after
+  answered-match masked masked' exc exc' core after trace it accesses before now same_active pending
+        same exc_is made mask_is =
+      let me = length core.active in
+      record {
+        same_mask =
+            mask_is
+            ∙ ap (λ m. masked_after m it) (same.same_mask ∙ ap is_masked before)
+            ∙ sym (ap is_masked now ∙ mask-answered trace me it);
+        same_active = ap (λ e. e.active) exc_is ∙ same.same_active ∙ sym same_active;
+        same_pending =
+            ap (λ e. e.pending) exc_is ∙ rw (same.same_pending, made, ← on_nvic) (sym pending);
+        same_accesses =
+            ap (λ e. e.accesses) exc_is
+            ∙ rw (same.same_accesses, before, made) refl
+            ∙ sym (ap device_view now ∙ view-answered trace me it);
+        is_ready =
+            ap awaits_reply now ∙ awaits-replied (trace ++ [ requested me it.request ]) me it;
+      }
+
+  pub replies-match :
+      (masked masked' : Bool) (exc exc' : Exc) (core : Core) (threads : List Thread) (world : World)
+      (request : SystemRequest) (result : ℤ) (waiting next : Thread) (accesses : List DeviceEvent)
+      → core.state ≡ running threads world
+      → Matches masked exc core
+      → exc' ≡ accessed exc accesses
+      → accesses ≡ device_events (exchange request result)
+      → masked' ≡ masked_after masked (exchange request result)
+      → Matches masked' exc' (replies chip core threads world request result waiting next)
+  replies-match masked masked' exc exc' core threads world request result waiting next accesses is
+        it exc_is made mask_is =
+      let me = length core.active in
+      let ex = exchange request result in
+      answered-match masked masked' exc exc' core
+        (replies chip core threads world request result waiting next) world.trace ex accesses
+        (ap trace_of is)
+        (trace-cond (same_name request.name "mask_interrupts") _ _
+          (answered_trace world.trace me ex) (trace-acquire me core.completed _) refl)
+        refl refl it exc_is made mask_is
+
+-- ## The other steps
+
+-- An instruction that makes no access and leaves PRIMASK as it was.
+pub works-match :
+    (masked masked' : Bool) (exc exc' : Exc) (core : Core) (accesses : List DeviceEvent)
+    → Matches masked exc core
+    → accesses ≡ []
+    → exc' ≡ accessed exc accesses
+    → masked' ≡ masked
+    → Matches masked' exc' core
+works-match masked masked' exc exc' core accesses it empty exc_is mask_is =
+    subst (λ m. Matches m exc' core) (sym mask_is)
+      (subst (λ e. Matches masked e core)
+        (sym (
+          exc_is
+          ∙ ap (accessed exc) empty
+          ∙ ap (λ xs. record exc { accesses = xs }) (append-nil exc.accesses)))
+        it)
+
+-- A device raises a line, on both sides.
+pub pends-match : (masked : Bool) (exc : Exc) (core : Core) (line : ℕ)
+    → Matches masked exc core
+    → Matches masked
+        (record exc { pending = λ other. cond (eqb other line) true (exc.pending other) })
+        (Mir.pended core line)
+pends-match masked exc core line it = record {
+  same_mask = it.same_mask;
+  same_active = it.same_active;
+  same_pending = ap (λ p other. cond (eqb other line) true (p other)) it.same_pending;
+  same_accesses = it.same_accesses;
+  is_ready = it.is_ready;
+}
+
+mod _ (chip : Mir.Chip) (on_nvic : chip.nvic ≡ h5_nvic) where
+  -- A line that may preempt the chip may preempt MIR's core.
+  pub enters-allowed :
+      (masked : Bool) (exc : Exc) (core : Core) (threads : List Thread) (world : World) (line : ℕ)
+      → core.state ≡ running threads world
+      → Matches masked exc core
+      → may_enter exc masked line ≡ true
+      → Mir.may_take_in chip world core line ≡ true
+  enters-allowed masked exc core threads world line is it may =
+      let here : trace_of core.state ≡ world.trace = ap trace_of is in
+      rw (← it.same_active, ← it.same_pending, on_nvic, ← here, ← it.same_accesses, ← it.same_mask,
+          it.is_ready)
+        (grind_qf may)
+
+  -- Its handler starts on both sides.
+  pub enters-match :
+      (masked : Bool) (exc : Exc) (core : Core) (threads : List Thread) (world : World) (line : ℕ)
+      (handler : Invocation)
+      → core.state ≡ running threads world
+      → Matches masked exc core
+      → Matches masked (entered exc line) (Mir.entered chip core threads world line handler)
+  enters-match masked exc core threads world line handler is it =
+      let here : trace_of core.state ≡ world.trace = ap trace_of is in
+      record {
+        same_mask = it.same_mask ∙ ap is_masked here;
+        same_active = rw (it.same_active, it.same_accesses, here, on_nvic) refl;
+        same_pending = ap (λ p other. cond (eqb other line) false (p other)) it.same_pending;
+        same_accesses = it.same_accesses ∙ ap device_view here;
+        is_ready = ap awaits_reply (sym here) ∙ it.is_ready;
+      }
+
+-- And it returns on both sides.
+pub returns-match :
+    (masked : Bool) (exc : Exc) (core : Core) (world : World) (rest : List Mir.Frame)
+    → Matches masked exc core
+    → Matches masked (record exc { active = rest }) (Mir.exited core world rest)
+returns-match masked exc core world rest it = record {
+  same_mask = it.same_mask;
+  same_active = refl;
+  same_pending = it.same_pending;
+  same_accesses = it.same_accesses;
+  is_ready = it.is_ready;
+}

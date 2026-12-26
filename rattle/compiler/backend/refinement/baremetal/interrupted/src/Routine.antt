@@ -1,0 +1,540 @@
+-- The four routines of the runtime beside MIR's core, where a handler may come before any of their
+-- instructions: `RoutinePart`.
+--
+-- While a routine runs, MIR's thread waits at the call, until the routine's act: there MIR's core
+-- takes its request and reply, the context synchronizes, and the answer is settled. The rest of the
+-- routine writes the answer and returns. `InRoutine` keeps the undisturbed core `c`
+-- (`RattleBaremetalPreempted.Follows`) and what the context knows of memory, which is on the chip
+-- wherever the routine relies on it.
+
+pub mod Call
+pub mod Reply
+pub mod Step
+pub mod Frame
+pub mod Return
+pub mod Begin
+use ChipThumb.Exceptions.{XState, XStep}
+use ChipThumb.Nvic.{xmodel}
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetalException.Alike use alike-sp, alike-sym, alike-trans
+from RattleBaremetalH5.Script use in_frame
+from RattleBaremetalHandlers.Awake use joined_awake
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Laws use AllKnow, assigned_twice, moves_alone
+from RattleBaremetalHandlers.Sharing.Renewal use released
+from RattleBaremetalHandlers.Sharing.Scene use Global, HasImage, Local, Shared, on_stack
+from RattleBaremetalInterrupted.Build use
+    Asks, Build, Describes, Facts, P, Reached, low, program, vectors
+from RattleBaremetalInterrupted.Code use Calling, Origin, Running, Stands as StandsAt, local_of
+from RattleBaremetalInterrupted.Parts use IsPart, RoutinePart
+from RattleBaremetalInterrupted.Routine.Begin use
+    Invoked, begins-following, code-in-image, invoked, passed
+from RattleBaremetalInterrupted.Routine.Call use
+    HasAnswered, IsAnswer, MayAct, answers, link-below, result_of, size_of, words_below, words_of
+from RattleBaremetalInterrupted.Routine.Frame use
+    Became, SameOwn, became-afresh, became-nothing, became-stepped, frame-private, place-is,
+    shielded-in
+from RattleBaremetalInterrupted.Routine.Reply use Acted, acted
+from RattleBaremetalInterrupted.Routine.Return use is-return, popped-to
+use RattleBaremetalInterrupted.Routine.Step as S
+from RattleBaremetalInterrupted.Routine.Step use HasFrame, chip-beside, kept, sp-is
+from RattleBaremetalInterrupted.Scene use
+    Activity, After, Carries, Contexts, Goes, IsAllowed, IsPlaced, Pictures, Rests, Scene, goes,
+    intervened
+from RattleBaremetalPreempted.Access use accessed
+from RattleBaremetalPreempted.Follows use
+    Disturbed, Follows, Next, Own, Stands, acts, at_instruction, back, intervenes, works
+from RattleBaremetalPreempted.Matches use Matches, works-match
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleDenotation.Operations use system_call as calls
+from RattleDenotation.Platform use Event
+from RattleFunction.Agreement use Agree
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Cpu
+from RattleInterrupts.Core use Core
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_again, assigned_at
+use RattleThumb.Inst as T
+from RattleThumbMachine.State use Registers, value
+from native.List use length
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) (stack : Range) (spare : ℕ)
+    (origin : Origin b facts stack spare) where
+  -- What the context knows of memory while the undisturbed core is `c`.
+  abbrev picture :
+      (c : Cpu Registers) (memory : Memory) (touched : List History.Access) (bytes : ℕ → ℕ) → Local
+  picture c memory touched bytes = record {
+    stack = stack;
+    sp = thumb_sp c.registers;
+    memory = memory;
+    touched = touched;
+    bytes = bytes;
+  }
+
+  mod _ (i : Invoked b facts stack spare origin) where
+    abbrev before : Cpu Registers
+    before = i.called.cpu
+
+    abbrev Runs : Option ℕ → Cpu Registers → Type 0
+    Runs =
+        Follows b.rev before (size_of i.call) (words_of i.call) (low b)
+          (kept b before (words_of i.call)) (MayAct before i.call) (HasAnswered before i.call)
+
+    abbrev NextRun :
+        Option ℕ → Cpu Registers → XState b.rev → List DeviceEvent → XState b.rev → Type 0
+    NextRun =
+        Next b.rev before (size_of i.call) (words_of i.call) (low b)
+          (kept b before (words_of i.call)) (MayAct before i.call) (HasAnswered before i.call)
+
+    abbrev Near : Cpu Registers → Cpu Registers → Type 0
+    Near = Disturbed (low b) (kept b before (words_of i.call))
+
+    abbrev HasBecome : Memory → (bytes : ℕ → ℕ) → Type 0
+    HasBecome = Became b stack i.called i.call i.fit i.at_call.1
+
+    -- The undisturbed core is before one of the routine's instructions.
+    record Going (answer : Option ℕ) (c : Cpu Registers) : Type 0 where
+      pub start : before.registers.pc ≤ c.registers.pc
+      pub end : c.registers.pc < before.registers.pc + size_of i.call
+      pub stands : Stands before (words_of i.call) c.registers
+      pub step : (s : XState b.rev) (accesses : List DeviceEvent) (t : XState b.rev)
+          → Near c s.core.cpu
+          → XStep b.rev s accesses t
+          → NextRun answer c s accesses t
+
+    -- MIR waits at the call until the act, and then has the answer.
+    abbrev Phase : Option ℕ → Cpu Registers → Thread → List History.Access → Type 0
+    Phase none c thread _ =
+        (thread ≡ i.called.thread) × (c.registers.primask ≡ before.registers.primask)
+    Phase (some v) _ thread touched =
+        (thread ≡ resumed (i.next (result_of i.call v)) i.callers)
+        × (touched ≡ [])
+        × IsAnswer before i.call v
+
+    phase-kept :
+        (answer : Option ℕ) {c d : Cpu Registers} {thread : Thread} {touched : List History.Access}
+        → d.registers.primask ≡ c.registers.primask
+        → Phase answer c thread touched
+        → Phase answer d thread touched
+    phase-kept none same phase = (phase.0, same ∙ phase.1)
+    phase-kept (some _) _ phase = phase
+
+    going-or-back : {answer : Option ℕ} {c : Cpu Registers}
+        → Runs answer c
+        → ((v : ℕ) × (answer ≡ some v) × HasAnswered before i.call v c) ⊎ Going answer c
+    going-or-back (back {v = v} done) = inl (v, refl, done)
+    going-or-back (at_instruction start end stands step) =
+        inr (record { start = start; end = end; stands = stands; step = step })
+
+  record InRoutine (thread : Thread) (own : Local) (registers : Registers) : Type 0 where
+    pub i : Invoked b facts stack spare origin
+    pub answer : Option ℕ
+    pub c : Cpu Registers
+    pub memory : Memory
+    pub touched : List History.Access
+    pub bytes : ℕ → ℕ
+    pub own_is : own ≡ picture c memory touched bytes
+    pub going : Going i answer c
+    pub near : Near i c (record { registers = registers; bytes = bytes })
+    pub became : HasBecome i memory bytes
+    pub agrees : Agree (Describes b) memory bytes
+    pub phase : Phase i answer c thread touched
+
+  abbrev Continues : Activity
+  Continues thread own registers =
+      InRoutine thread own registers ⊎ Running b facts stack spare origin thread own registers
+
+  -- ## The return
+
+  mod _ (i : Invoked b facts stack spare origin) where
+    has-returned :
+        (v : ℕ) (c : Cpu Registers) (memory : Memory) (touched : List History.Access)
+        (bytes : ℕ → ℕ) (thread : Thread) (registers : Registers)
+        → HasAnswered i.called.cpu i.call v c
+        → Near i c (record { registers = registers; bytes = bytes })
+        → HasBecome i memory bytes
+        → Agree (Describes b) memory bytes
+        → Phase i (some v) c thread touched
+        → Running b facts stack spare origin thread (picture c memory touched bytes) registers
+    has-returned v c memory touched bytes thread registers done near became agrees phase =
+        let popped = popped-to i.called.cpu c _ _ done in
+        let same : (address : ℕ)
+            → in_frame i.called.cpu (words_of i.call) address ≡ true
+            → value i.called.cpu.registers T.sp + 4 ≤ address
+            → c.bytes address ≡ bytes address =
+          λ address framed over.
+            sym (near.bytes address (grind_qf only framed) (inr (omega (popped, over)))) in
+        let returned =
+          is-return b facts stack i.called i.call i.fit i.at_call.1 c memory bytes v phase.2 done
+            same agrees became in
+        record {
+          now = _;
+          from = i.from;
+          stands = record {
+            same_thread = phase.0;
+            same_local = ap (λ since. picture c memory since bytes) phase.1;
+            alike = near.registers;
+          };
+          reaches = i.at_call.2 (result_of i.call v) _ returned;
+        }
+
+    -- Wherever the undisturbed core has got to.
+    goes-on :
+        {answer : Option ℕ} {c : Cpu Registers} {memory : Memory} {touched : List History.Access}
+        {bytes : ℕ → ℕ} {thread : Thread} {registers : Registers}
+        → Runs i answer c
+        → Near i c (record { registers = registers; bytes = bytes })
+        → HasBecome i memory bytes
+        → Agree (Describes b) memory bytes
+        → Phase i answer c thread touched
+        → Continues thread (picture c memory touched bytes) registers
+    goes-on {answer} {c} {memory} {touched} {bytes} {thread} {registers} run near became agrees
+          phase =
+        elim (going-or-back i run) [
+          | inl (v, is, done) ↦ inr (
+              has-returned v c memory touched bytes thread registers done near became agrees
+                (subst (λ a. Phase i a c thread touched) is phase))
+          | inr going ↦ inl (record {
+            i = i;
+            answer = answer;
+            c = c;
+            memory = memory;
+            touched = touched;
+            bytes = bytes;
+            own_is = refl;
+            going = going;
+            near = near;
+            became = became;
+            agrees = agrees;
+            phase = phase;
+          })
+        ]
+
+    -- The caller's blocks lie above sp, wherever the routine has it.
+    is-shielded : {c : Cpu Registers} {memory : Memory} {bytes : ℕ → ℕ}
+        → Stands i.called.cpu (words_of i.call) c.registers
+        → HasBecome i memory bytes
+        → IsShieldedAt (on_stack b.setting stack) memory (thumb_sp c.registers)
+    is-shielded {c} {memory} at became =
+        subst (IsShieldedAt (on_stack b.setting stack) memory) (sym (sp-is c.registers)) (
+          shielded-in b stack i.called i.call i.fit i.at_call.1 memory (value c.registers T.sp)
+            became.same_stack_blocks at.above (omega (at.within, link-below i.call)))
+
+    -- ## One step of the chip
+
+    mod _ (part : IsPart b stack) {s : XState b.rev} {core : Core} {g : Global}
+        {contexts : Contexts b} {locals : Pictures b}
+        (scene : Scene b s core g contexts locals) where
+      abbrev me : ThreadId
+      me = length core.active
+
+      unchanged : contexts ≡ assigned contexts me (contexts me)
+      unchanged = fun_ext (assigned_again contexts me)
+
+      -- After the act, MIR's core is at `after`, and the context has a new picture of memory.
+      -- Before it, nothing of the two has changed.
+      moved :
+          {accesses : List DeviceEvent} {t : XState b.rev} {after : Core} {g' : Global}
+          {trace : List Event} {thread : Thread} {answer : Option ℕ} {c d : Cpu Registers}
+          {memory : Memory} {touched : List History.Access} {bytes : ℕ → ℕ} (was : Local)
+          → was.stack ≡ stack
+          → Reached b after
+          → after.active ≡ core.active
+          → g'.ram ≡ s.core.cpu.bytes
+          → g'.memory ≡ g.memory
+          → AllKnow
+              (program b)
+              b.chip
+              (vectors b)
+              b.setting
+              (Describes b)
+              after g'
+              (assigned contexts me thread)
+              (assigned locals me (some (picture c memory touched bytes)))
+              trace
+          → Matches t.core.cpu.registers.primask t.exc after
+          → Stands i.called.cpu (words_of i.call) c.registers
+          → HasBecome i memory bytes
+          → Agree (Describes b) memory bytes
+          → Own i.called.cpu
+              (words_of i.call)
+              (low b)
+              (kept b i.called.cpu (words_of i.call))
+              accesses d s t
+          → Runs i answer d
+          → Phase i answer d thread touched
+          → Goes b core contexts locals was Continues t
+      moved {t = t} {after = after} {g' = g'} {trace = trace} {thread = thread} {c = c} {d = d}
+            {memory = memory} {touched = touched} {bytes = bytes} was has_stack reached same_active
+            same_ram same_memory all matches at became agrees went run phase =
+          let own = picture c memory touched bytes in
+          let words = words_of i.call in
+          let one : 1 ≤ words = omega in
+          let shared : Shared (program b).declarations.target b.setting (Describes b) g' me
+              (assigned locals me (some own)) =
+            subst
+              (λ (frames : List _).
+                Shared (program b).declarations.target b.setting (Describes b) g' (length frames)
+                  (assigned locals me (some own)))
+              same_active all.shared in
+          let is_own_local = assigned_at locals (some own) refl in
+          let present = shared.present me own is_own_local in
+          let has_frame : HasFrame b i.called.cpu words own = λ address framed.
+            frame-private b stack i.called i.call i.fit i.at_call.1 present.formed
+              became.same_stack_blocks g' address framed in
+          let new =
+            S.stepped b i.called.cpu words shared is_own_local has_frame one same_ram went in
+          let new_is =
+            S.stepped-is b i.called.cpu words shared is_own_local has_frame one same_ram went in
+          let shielded = is-shielded {c = c} at became in
+          let new_agrees =
+            S.stepped-agrees b i.called.cpu words shared is_own_local has_frame one same_ram went
+              shielded agrees in
+          let new_became =
+            became-stepped b stack i.called i.call i.fit i.at_call.1 became λ address outside over.
+              S.stepped-elsewhere b i.called.cpu words shared is_own_local has_frame one same_ram
+                went address outside
+                let place = place-is b stack i.called.cpu i.call i.fit in
+                  omega (sp-is c.registers, at.within, link-below i.call, place.0, over) in
+          let new_shared =
+            subst
+              (Shared (program b).declarations.target b.setting (Describes b)
+                (record g' { ram = t.core.cpu.bytes }) me)
+              (assigned_twice locals me (some own) (some new))
+              (S.shared-stepped b i.called.cpu words shared is_own_local has_frame one same_ram
+                went) in
+          record {
+            core' = after;
+            g' = record g' { ram = t.core.cpu.bytes };
+            thread = thread;
+            own' = picture d memory touched new.bytes;
+            same_active = same_active;
+            same_stack = sym has_stack;
+            scene = record {
+              trace = trace;
+              reached = reached;
+              all =
+                  moves_alone (program b) b.chip (vectors b) b.setting (Describes b) all
+                    t.core.cpu.bytes
+                    (subst
+                      (λ (frames : List _).
+                        Shared (program b).declarations.target b.setting (Describes b)
+                          (record g' { ram = t.core.cpu.bytes }) (length frames)
+                          (assigned locals me (some (picture d memory touched new.bytes))))
+                      (sym same_active)
+                      (subst
+                        (λ it.
+                          Shared (program b).declarations.target b.setting (Describes b)
+                            (record g' { ram = t.core.cpu.bytes }) me
+                            (assigned locals me (some it)))
+                        new_is new_shared));
+              same_bytes = refl;
+              matches = matches;
+              placed = subst IsPlaced (sym same_memory) scene.placed;
+            };
+            doing =
+                goes-on run
+                  (S.beside-stepped b i.called.cpu words shared is_own_local has_frame one same_ram
+                    went)
+                  new_became new_agrees phase;
+          }
+
+      stepping :
+          {answer : Option ℕ} {c : Cpu Registers} {memory : Memory} {touched : List History.Access}
+          {bytes : ℕ → ℕ} {accesses : List DeviceEvent} {t : XState b.rev}
+          → locals me ≡ some (picture c memory touched bytes)
+          → Near i c (record { registers = s.core.cpu.registers; bytes = bytes })
+          → Stands i.called.cpu (words_of i.call) c.registers
+          → HasBecome i memory bytes
+          → Agree (Describes b) memory bytes
+          → Phase i answer c (contexts me) touched
+          → IsAllowed b t
+          → NextRun i answer c s accesses t
+          → After b s core contexts locals
+              (picture c memory touched bytes)
+              Continues
+              (λ _. ⊥)
+              accesses t
+      stepping _ _ _ _ _ _ _ (intervenes none_made other) = intervened none_made other
+      stepping {c = c} {memory = memory} {touched = touched} {bytes = bytes} {t = t} is_own_local
+            near at became agrees phase _ (works d none_made went same_mask run) =
+          let own = picture c memory touched bytes in
+          let same_locals : locals ≡ assigned locals me (some own) =
+            fun_ext (assigned_again locals me) ∙ ap (assigned locals me) is_own_local in
+          goes (
+            moved {c = c} own refl scene.reached refl scene.same_bytes refl
+              (subst
+                (λ (threads : Contexts b).
+                  AllKnow (program b) b.chip (vectors b) b.setting (Describes b) core g threads
+                    (assigned locals me (some own)) scene.trace)
+                unchanged
+                (subst
+                  (λ (known : Pictures b).
+                    AllKnow (program b) b.chip (vectors b) b.setting (Describes b) core g contexts
+                      known scene.trace)
+                  same_locals scene.all))
+              (works-match _ _ s.exc t.exc core _ scene.matches none_made went.exc
+                (sym went.beside.registers.same_primask ∙ same_mask ∙ near.registers.same_primask))
+              at became agrees went run (phase-kept i _ same_mask phase))
+      stepping {c = c} {memory = memory} {touched = touched} {bytes = bytes} {accesses = accesses}
+            {t = t} is_own_local near at became agrees phase any (acts v d went may run) =
+          let own = picture c memory touched bytes in
+          let shielded = is-shielded {c = c} at became in
+          let present = scene.all.shared.present me own is_own_local in
+          let mask_is = sym phase.1 ∙ near.registers.same_primask in
+          let got : Acted b facts scene.all is_own_local agrees shielded
+              (resumed (i.next (result_of i.call v)) i.callers) d.registers.primask t.exc =
+            acted b facts scene.all is_own_local agrees shielded i.called.cpu
+              s.core.cpu.registers.primask d.registers.primask s.exc t.exc accesses v i.call i.next
+              i.callers (phase.0 ∙ i.at_call.0) scene.matches mask_is i.fit
+              (passed b facts stack spare origin part i) may went.exc any in
+          let now = got.now in
+          let now_is : now.own ≡ picture c now.own.memory [] now.own.bytes = λ j. record {
+            stack = (now.has_stack ∙ refl) j;
+            sp = now.has_sp j;
+            memory = now.own.memory;
+            touched = now.is_untouched j;
+            bytes = now.own.bytes;
+          } in
+          let new_became =
+            became-afresh b stack i.called i.call i.fit i.at_call.1 present.formed g became
+              now.becomes in
+          goes (
+            moved {c = c} own refl (joined_awake scene.reached got.steps) got.same_active
+              scene.same_bytes refl
+              (subst
+                (λ it.
+                  AllKnow (program b) b.chip (vectors b) b.setting (Describes b) got.after
+                    (record (released g me) { known = got.known })
+                    (assigned contexts me (resumed (i.next (result_of i.call v)) i.callers))
+                    (assigned locals me (some it)) got.trace')
+                now_is got.all')
+              (subst (λ m. Matches m t.exc got.after) went.beside.registers.same_primask
+                got.matches)
+              at new_became now.agrees went run
+              (refl, refl, answers i.called.cpu i.call v accesses d.registers.primask may))
+
+  -- ## The part
+
+  mod _ (part : IsPart b stack) where
+    begin-at :
+        (i : Invoked b facts stack spare origin) {thread : Thread} {own : Local}
+        {registers : Registers}
+        → StandsAt stack i.called thread own registers
+        → (own ≡ local_of stack i.called → HasImage b.setting i.called.cpu.bytes)
+        → InRoutine thread own registers
+    begin-at i stands has_image =
+        let run =
+          begins-following b facts stack spare origin part i (has_image stands.same_local) in
+        let near : Near i i.called.cpu _ = record {
+          registers = stands.alike;
+          bytes = λ _ _ _. refl;
+        } in
+        elim (going-or-back i run) [
+          | inl (v, never, _) ↦ absurd (none-ne-some v never)
+          | inr going ↦ record {
+            i = i;
+            answer = none;
+            c = i.called.cpu;
+            memory = i.called.memory;
+            touched = i.called.touched;
+            bytes = i.called.cpu.bytes;
+            own_is = stands.same_local;
+            going = going;
+            near = near;
+            became = became-nothing b stack i.called i.call i.fit i.at_call.1;
+            agrees = i.at_call.1.in_sync;
+            phase = (stands.same_thread, refl);
+          }
+        ]
+
+    begins :
+        {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+        {own : Local}
+        → Scene b s core g contexts locals
+        → locals (length core.active) ≡ some own
+        → Calling b facts stack spare origin
+            (contexts (length core.active))
+            own s.core.cpu.registers
+        → InRoutine (contexts (length core.active)) own s.core.cpu.registers
+    begins {s} {core} {g} {contexts} {locals} {own} scene is_own_local calling =
+        let me = length core.active in
+        let on = scene.all.on in
+        let it = invoked b facts stack spare origin calling.calls λ name operands next is_at. (core,
+          on.threads, on.world, next, calling.calls.callers, scene.reached, on.state,
+          on.finds me omega ∙ ap some (calling.stands.same_thread ∙ is_at), rw on.awake refl) in
+        begin-at it.0
+          (subst (λ now. StandsAt stack now (contexts me) own s.core.cpu.registers) (sym it.1)
+            calling.stands)
+          λ same.
+            subst (λ (known : Local). HasImage b.setting known.bytes) same
+              (scene.all.shared.present me own is_own_local).has_image
+
+    carries : Carries b stack spare InRoutine Continues λ _. ⊥
+    carries = record {
+      rests = λ {thread} {own} {registers} it.
+          let at = it.going.stands in
+          subst (λ own. Rests b stack spare own registers) (sym it.own_is)
+            (record {
+              same_stack = refl;
+              has_sp = sp-is it.c.registers ∙ alike-sp it.near.registers ∙ sym (sp-is registers);
+              has_spare = omega (it.i.shielded.above, part.same_start,
+                  sp-is it.i.called.cpu.registers, sp-is it.c.registers, at.above);
+              shielded = is-shielded it.i {c = it.c} at it.became;
+            });
+      stays = λ like it. record {
+        i = it.i;
+        answer = it.answer;
+        c = it.c;
+        memory = it.memory;
+        touched = it.touched;
+        bytes = it.bytes;
+        own_is = it.own_is;
+        going = it.going;
+        near = record {
+          registers = alike-trans it.near.registers (alike-sym like);
+          bytes = it.near.bytes;
+        };
+        became = it.became;
+        agrees = it.agrees;
+        phase = it.phase;
+      };
+      in_code = λ {s} _ _ it.
+          subst (λ pc. in_range b.setting.image.code pc ≡ true) it.near.registers.same_pc
+            (code-in-image b facts stack spare origin part it.i it.c.registers.pc it.going.start
+              it.going.end);
+      steps =
+          λ {s} {core} {g} {contexts} {locals} {own} scene is_own_local it accesses t allowed st.
+            let own' = picture it.c it.memory it.touched it.bytes in
+            let is_local = is_own_local ∙ ap some it.own_is in
+            let shared = scene.all.shared in
+            let present = shared.present (length core.active) own' is_local in
+            let has_frame : HasFrame b it.i.called.cpu (words_of it.i.call) own' = λ address framed.
+              frame-private b stack it.i.called it.i.call it.i.fit it.i.at_call.1 present.formed
+                it.became.same_stack_blocks g address framed in
+            let beside =
+              chip-beside b it.i.called.cpu (words_of it.i.call) shared is_local has_frame it.c s
+                part.same_start refl scene.same_bytes it.near in
+            subst (λ own. After b s core contexts locals own Continues (λ _. ⊥) accesses t)
+              (sym it.own_is)
+              (stepping it.i part scene is_local it.near it.going.stands it.became it.agrees
+                it.phase allowed (it.going.step s accesses t beside st));
+    }
+
+pub routines : (b : Build) (facts : Facts b) → RoutinePart b facts
+routines b facts = record {
+  InRoutine = InRoutine b facts;
+  begins = λ part origin. begins b facts _ _ origin part;
+  carries = λ part origin. carries b facts _ _ origin part;
+}

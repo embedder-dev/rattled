@@ -1,0 +1,96 @@
+-- Interrupt masking as two rows of the platform's table of system calls. `mask_interrupts` sets
+-- PRIMASK and replies with its old value, and `restore_interrupts` puts back a value that it
+-- gave. PRIMASK is a function of the trace, so `World` doesn't change, and a backend that keeps
+-- the trace in order can't move a device access into or out of a critical section. Until
+-- interrupts are modeled (D10) nothing preempts, so the mask is only state that proofs carry.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBaremetal.Platform use empty_footprint, in_one_register, same_name
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Event, Exchange, Footprint, SystemCall, replied
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use Value, fits, int
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub restored : Bool → List ℕ → Bool
+restored _ [ value ] = not (eqb value 0)
+restored masked _ = masked
+
+-- Whether interrupts are masked after an exchange, given whether they were before it.
+abbrev pub masked_after : Bool → Exchange → Bool
+masked_after masked it =
+    cond (same_name it.request.name "mask_interrupts") true
+      (cond (same_name it.request.name "restore_interrupts")
+        (restored masked it.request.arguments) masked)
+
+abbrev pub masked_from : Bool → List Event → Bool
+masked_from masked [] = masked
+masked_from masked (replied _ it ∷ rest) = masked_from (masked_after masked it) rest
+masked_from masked (_ ∷ rest) = masked_from masked rest
+
+-- PRIMASK is 0 out of reset (PM0264 §2.1.3), so interrupts start unmasked.
+abbrev pub is_masked : List Event → Bool
+is_masked trace = masked_from false trace
+
+abbrev pub primask : Bool → ℤ
+primask masked = cond masked (pos 1) (pos 0)
+
+abbrev pub agrees : Bool → ℤ → Bool
+agrees masked result = cond masked (eqb_ℤ result (pos 1)) (eqb_ℤ result (pos 0))
+
+pub primask_fits : (masked : Bool) → fits i32 (primask masked) ≡ true
+primask_fits true = refl
+primask_fits false = refl
+
+pub primask_agrees : (masked : Bool) → agrees masked (primask masked) ≡ true
+primask_agrees true = refl
+primask_agrees false = refl
+
+abbrev pub mask_footprint : List Value → Option Footprint
+mask_footprint [] = empty_footprint []
+mask_footprint _ = none
+
+-- PRIMASK holds one bit, so a value that `mask_interrupts` can't have given is undefined.
+abbrev pub restore_footprint : List Value → Option Footprint
+restore_footprint [ int ty (pos value) ] =
+    cond (in_one_register ty && leb value 1) (empty_footprint [ value ]) none
+restore_footprint _ = none
+
+abbrev pub mask_row : SystemCall
+mask_row = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _. mask_footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ trace it. agrees (is_masked trace) it.result;
+  can_answer = λ trace _.
+      (primask (is_masked trace), primask_fits (is_masked trace), primask_agrees (is_masked trace));
+}
+
+abbrev pub restore_row : SystemCall
+restore_row = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _. restore_footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub interrupt_calls : (name : String) → Option SystemCall
+interrupt_calls name =
+    cond (same_name name "mask_interrupts") (some mask_row)
+      (cond (same_name name "restore_interrupts") (some restore_row) none)
+
+-- A platform's table with the two masking rows added.
+abbrev pub with_interrupts : (String → Option SystemCall) → (name : String) → Option SystemCall
+with_interrupts others name =
+    elim (interrupt_calls name) [ some row ↦ some row | none ↦ others name ]

@@ -15,25 +15,27 @@ from RattleAssertions.Shares use Share, half
 from RattleChecker.Goals.Constants {𝓁} use
     ConstantReader, Targets, accept_fields, array_reader, at_target, char_reader, constant_count,
     copies_of, data_reader, element_count, hash_of, is_among, is_listed, no_reader, one_target,
-    put_first, read_fields, readers_at, reference_reader, same_model, scalar_reader, slice_reader,
-    static_model, targets_from, tested_reader
+    is_narrow_or_plain, narrow_scalar_reader, narrow_scalar_value, put_first, read_fields,
+    readers_at, reference_reader, same_model, scalar_reader, slice_reader, static_model,
+    targets_from, tested_reader
 from RattleChecker.Operators {𝓁} use is_a_char
 from RattleChecker.Proofs.Operators {𝓁} use tested_char
+from RattleChecker.Proofs.Tests {𝓁} use by_truth
 from RattleContracts.Proofs.Program {𝓁} use both_true
 from RattleContracts.Threads.Start {𝓁} use HasStatic, the_static
 from RattleDescriptions.Crate {𝓁} use Every
 from RattleDescriptions.Linking.Constant {𝓁} use
-    IsOfVariant, Witnesses, aggregate_type, is_plain_scalar, scalar_with, type_of_static,
-    witnesses_of
+    IsOfVariant, IsWordAt, Witnesses, aggregate_type, is_narrow_scalar, is_plain_scalar,
+    scalar_with, type_of_static, witnesses_of
 from RattleDescriptions.Linking.ReadOnly {𝓁} use ReadOnly, read_only_use
 from RattleDescriptions.Use {𝓁} use Use, a_static
 from RattleGuarantees.Index use find
 from RattleIntegers.Integer use pos
 from RattleLanguage.Options use repeat
 from RattleLanguage.Syntax use
-    Constant, Constants, Static, StaticId, Ty, aggregate_constant, i64, next_constant, no_constants,
-    repeat_constant, scalar_constant, static_constant
-from RattleLanguage.Target use Target, signed_word, x86_64
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, i32, i64, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant
+from RattleLanguage.Target use Target, bits32, bits64, signed_word, x86_64
 from RattleLanguage.Types use Concrete, array_of
 from RattleLanguage.Value use Pointer, Value, Values, aggregate, from_bits, next_value, to_values
 from RattleOwnership.Atom {𝓁} use has_remainder, has_variant
@@ -169,6 +171,38 @@ on_any_target target Ty.isize bits _ e =
     ]
 on_any_target _ _ _ _ e = ap scalar_model (sym e)
 
+-- Where words have 32 bits, an `isize` that is negative only there is an `i32`.
+pub narrow_value : (target : Target) (ty : Ty) (bits : ℕ) (v : Value)
+    → target.pointer_size ≡ bits32
+    → is_narrow_scalar ty bits ≡ true
+    → IsWordAt target ty bits v
+    → Value.int i32 (from_bits i32 bits) ≡ v
+narrow_value target Ty.isize bits v is_narrow _ is_word =
+    subst
+      (λ size.
+        Value.int (elim size [ bits32 ↦ i32 | bits64 ↦ i64 ])
+          (from_bits (elim size [ bits32 ↦ i32 | bits64 ↦ i64 ]) bits)
+        ≡ v)
+      is_narrow is_word
+narrow_value _ _ _ _ _ e _ = absurd (cc only e)
+
+-- So on such a target, what a narrow reader accepts has the model it reads.
+pub narrow_scalar_model : (target : Target) (ty : Ty) (bits : ℕ) (v : Value)
+    → target.pointer_size ≡ bits32
+    → is_narrow_or_plain ty bits ≡ true
+    → (is_plain_scalar ty bits ≡ true → scalar_with target ty bits ≡ v) × IsWordAt target ty bits v
+    → scalar_model v ≡ scalar_model (narrow_scalar_value ty bits)
+narrow_scalar_model target ty bits v is_narrow =
+    by_truth (is_narrow_scalar ty bits)
+      (λ b.
+        cond b true (is_plain_scalar ty bits) ≡ true
+        → (is_plain_scalar ty bits ≡ true → scalar_with target ty bits ≡ v)
+          × IsWordAt target ty bits v
+        → scalar_model v
+          ≡ scalar_model (cond b (Value.int i32 (from_bits i32 bits)) (scalar_with x86_64 ty bits)))
+      (λ n _ d. ap scalar_model (sym (narrow_value target ty bits v is_narrow n d.1)))
+      λ _ p d. on_any_target target ty bits v (d.0 p)
+
 as_many : (r : ConstantReader) (count : ℕ) (ks : Constants)
     → accept_fields (repeat count r) ks ≡ true
     → (constant_count ks ≡ count) × (length (read_fields (repeat count r) ks) ≡ count)
@@ -261,7 +295,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {E : Witnesses
         finish [ "thread", "place" ] (
             mono itself (
               along (λ m. shared (Scalar ty) [] m p)
-                (on_any_target S.declarations.target its bits v (is_value e))))
+                (on_any_target S.declarations.target its bits v (is_value.0 e))))
       shares _ _ _ _ _ e _ = absurd (cc only e)
 
       owns : CanOwn (Scalar ty) scalar_reader
@@ -270,7 +304,35 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {E : Witnesses
           ⨾ mono itself (
               scalar_in ty v
               ⨾ along (λ m. own (Scalar ty) m v)
-                  (on_any_target S.declarations.target its bits v (is_value e))))
+                  (on_any_target S.declarations.target its bits v (is_value.0 e))))
+      owns _ _ _ e _ _ = absurd (cc only e)
+
+  -- An `isize` that is negative only where words have 32 bits, on such a target.
+  pub reads_narrow_scalar : {ty : Ty}
+      → S.declarations.target.pointer_size ≡ bits32
+      → ReadsAs (Scalar ty) narrow_scalar_reader
+  reads_narrow_scalar {ty} is_narrow = record { shares = shares; owns = owns }
+    where
+      is_it : (its : Ty) (bits : ℕ) (v : Value)
+          → narrow_scalar_reader.accepts (scalar_constant its bits) ≡ true
+          → IsValueIn E (scalar_constant its bits) v
+          → scalar_model v ≡ narrow_scalar_reader.read (scalar_constant its bits)
+      is_it its bits v e is_value =
+          narrow_scalar_model S.declarations.target its bits v is_narrow e is_value
+
+      shares : CanShare (Scalar ty) narrow_scalar_reader
+      shares (scalar_constant its bits) v _ q p e is_value = by do
+        begin [ "thread", "place" ]
+        update [ "place" ] [ "place" ] ((scalar_freezes ty v).shares q p)
+        finish [ "thread", "place" ]
+            (mono itself (along (λ m. shared (Scalar ty) [] m p) (is_it its bits v e is_value)))
+      shares _ _ _ _ _ e _ = absurd (cc only e)
+
+      owns : CanOwn (Scalar ty) narrow_scalar_reader
+      owns (scalar_constant its bits) v _ e is_value _ = entailed (
+          alone
+          ⨾ mono itself
+              (scalar_in ty v ⨾ along (λ m. own (Scalar ty) m v) (is_it its bits v e is_value)))
       owns _ _ _ e _ _ = absurd (cc only e)
 
   pub reads_char : ReadsAs Character char_reader
@@ -290,7 +352,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {E : Witnesses
       is_one (scalar_constant its bits) v e is_value =
           let m = scalar_reader.read (scalar_constant its bits) in
           let both = both_true (is_plain_scalar its bits) (is_a_char m) e in
-          (on_any_target S.declarations.target its bits v (is_value both.0), tested_char m both.1)
+          (on_any_target S.declarations.target its bits v (is_value.0 both.0), tested_char m both.1)
       is_one _ _ e _ = absurd (cc only e)
 
   fields_agree : (fields : Name) (rs : List ConstantReader) (ks : Constants) (values : Values)
@@ -708,7 +770,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
                     (look_array ⦃A = slices⦄ T count forever m p ⊑_static)
                 _ ← obtain "elements" itself
                 have [ "elements" ] [ "owned" ] (
-                    along (λ w. mean (fshared_slice T [] p (number_in w) m)) (is_value.1.2.1 refl)
+                    along (λ w. mean (fshared_slice T [] p (number_in w) m)) (is_value.1.2.1.0 refl)
                     ⨾ ref_slice_in ⦃A = slices⦄ c [] T m v)
                 finish [ "thread", "owned" ] itself
           owns _ _ _ e _ _ = absurd (cc only e)

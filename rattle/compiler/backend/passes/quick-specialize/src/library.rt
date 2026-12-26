@@ -12,7 +12,7 @@ ghost { from RattleLemmas.Options use IsNone };
 ghost { from native.Bool use eqb as nat_eq };
 
 use base::{ItemId, Name};
-use layout::{Item, Items};
+use layout::{Arch, Item, Items};
 use limits::CompilationConfig;
 use mir::{Declaration, PackedDeclaration, PackedFunction};
 use resume::Coroutine;
@@ -295,12 +295,14 @@ pub struct Library<'s, 'a> {
     own: &'s Shelf<'a>,
     below: Vec<&'s Shelf<'a>>,
     limits: CompilationConfig,
+    arch: Arch,
 }
 
 /// The declarations that a specializer has been lent so far.
 #[derive(Drop)]
 pub struct Lent<'s> {
     limits: CompilationConfig,
+    arch: Arch,
     items: HashMap<ItemId, &'s Item>,
 }
 
@@ -308,32 +310,35 @@ impl<'s> Lent<'s> {
     ghost { from Rattle.layout.specs.Internal.Memos use Has };
     ghost { from Rattle.specializer.specs.Library use Lends };
     ghost { from RattleLemmas.Options use IfSome };
-    ghost { from RattleLanguage.Target use x86_64 };
+    ghost { from Rattle.layout.specs.Arch use target_of };
     ghost { from RattleLanguage.Types use Declarations };
 
     #[never_panics]
-    pub(crate) fn new(limits: CompilationConfig) -> Self
-        ensures {
+    pub(crate) fn new(limits: CompilationConfig, arch: Arch) -> Self
+        ensures lends {
             (declarations : Declarations)
-            → declarations.target ≡ x86_64
+            → declarations.target ≡ target_of arch
             → declarations.limits ≡ limits
             → Lends result declarations
         }
+        ensures arch { result.arch ≡ arch }
     {
         Lent {
             limits,
+            arch,
             items: HashMap::with_capacity(64),
         }
     }
 
     #[never_panics]
     pub(crate) fn add(&mut self, id: ItemId, item: &'s Item)
-        ensures {
+        ensures lends {
             (declarations : Declarations)
             → (item.now.id ≡ id) × Has declarations item.now
             → Lends self.old declarations
             → Lends self.new declarations
         }
+        ensures arch { self.new.arch ≡ self.old.arch }
     {
         self.items.insert(id, item);
     }
@@ -357,10 +362,20 @@ impl<'s> Lent<'s> {
     {
         self.limits
     }
+
+    #[inline]
+    #[total]
+    pub fn arch(&self) -> Arch
+        ensures { result ≡ self.now.arch }
+    {
+        self.arch
+    }
 }
 
 impl<'s, 'a> Library<'s, 'a> {
+    ghost { from Rattle.layout.specs.Arch use target_of };
     ghost { from Rattle.specializer.specs.Library use IsItemFor, IsLibrary, IsShelf };
+    ghost { from RattleLanguage.Target use x86_64 };
     ghost {
       from Rattle.specializer.specs.Shelves use
         AllAre, DeclaresOwn, DefinesOwn, IsFoundAs, IsOwn, item_in
@@ -368,14 +383,36 @@ impl<'s, 'a> Library<'s, 'a> {
     ghost { from RattleLemmas.Options use IfSome, IsSome };
     ghost { from RattleUsable.Conditions use Each };
 
-    /// Of the shelves below, only the generic and the inline bodies are looked into.
+    /// For x86-64. Of the shelves below, only the generic and the inline bodies are looked into.
     #[never_panics]
     pub fn new(own: &'s Shelf<'a>, below: Vec<&'s Shelf<'a>>, limits: CompilationConfig) -> Self
-        ensures {
+        ensures library {
             IsShelf own.now → Each (λ it. IsShelf it.now) below → IsLibrary result
         }
+        ensures arch { target_of result.arch ≡ x86_64 }
     {
-        Library { own, below, limits }
+        Library::new_on(own, below, limits, Arch::X86_64)
+    }
+
+    /// Of the shelves below, only the generic and the inline bodies are looked into.
+    #[never_panics]
+    pub fn new_on(
+        own: &'s Shelf<'a>,
+        below: Vec<&'s Shelf<'a>>,
+        limits: CompilationConfig,
+        arch: Arch,
+    ) -> Self
+        ensures library {
+            IsShelf own.now → Each (λ it. IsShelf it.now) below → IsLibrary result
+        }
+        ensures arch { result.arch ≡ arch }
+    {
+        Library {
+            own,
+            below,
+            limits,
+            arch,
+        }
     }
 
     #[total]
@@ -383,6 +420,14 @@ impl<'s, 'a> Library<'s, 'a> {
         ensures { result ≡ self.now.limits }
     {
         self.limits
+    }
+
+    /// The target that the library is specialized for.
+    #[total]
+    pub fn arch(&self) -> Arch
+        ensures { result ≡ self.now.arch }
+    {
+        self.arch
     }
 
     /// Adds the statics and the thread locals.

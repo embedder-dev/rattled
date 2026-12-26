@@ -1,0 +1,46 @@
+-- A poll's loop: each read that saw the bit the other way joins the busy ones.
+from RattleGenerated.Prelude use ThisTarget
+mod Poll {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb
+use Rattle.stm32h5_drivers.crate.needs {𝓁} as needs
+from Rattle.device.specs use then
+from Rattle.stm32h5_drivers.specs use AllBit, AllOther, device_read
+from RattleGenerated.Prelude use cond
+from std.Bool use Bool, false, true
+from std.List use List, [], map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ◌≡◌
+
+allbit-snoc : (bit digit : ℕ) (busy : List ℕ) (word : ℕ)
+    → AllBit bit digit busy → word / 2 ^ bit % 2 ≡ digit → AllBit bit digit (busy ++ [ word ])
+allbit-snoc bit digit [] word _ is = (is, tt)
+allbit-snoc bit digit (value ∷ rest) word all is = (all.0, allbit-snoc bit digit rest word all.1 is)
+
+pub poll-until-wait-preserved : needs.poll-until-wait-preserved-goal
+poll-until-wait-preserved it =
+  let (busy, did, all) = it.wait.invariant in
+  (busy ++ [ it.wait.word ],
+    rw (map-append (λ value. device_read it.args.address 4 value) busy [ it.wait.word ])
+      (then did it.read-word-2.ensures.io),
+    -- The test refused the word's bit, so it is the other way.
+    allbit-snoc it.args.bit (cond it.args.set 0 1) busy it.wait.word all (elim it.if-set.branch [
+      inl way ↦ rw way.if-set.is (grind (it.field.ensures.value, it.wait-test.is, way.value-is))
+      | inr way ↦ rw way.if-set.is (grind (it.field.ensures.value, it.wait-test.is, way.value-is))
+    ]))
+
+allother-snoc : (lsb width value : ℕ) (busy : List ℕ) (word : ℕ)
+    → AllOther lsb width value busy → eqb (word / 2 ^ lsb % 2 ^ width) value ≡ false
+    → AllOther lsb width value (busy ++ [ word ])
+allother-snoc lsb width value [] word _ is = (is, tt)
+allother-snoc lsb width value (other ∷ rest) word all is = (all.0, allother-snoc lsb width value rest word all.1 is)
+
+pub poll-until_field-wait-preserved : needs.poll-until_field-wait-preserved-goal
+poll-until_field-wait-preserved it =
+  let (busy, did, all) = it.wait.invariant in
+  (busy ++ [ it.wait.word ],
+    rw (map-append (λ value. device_read it.args.address 4 value) busy [ it.wait.word ])
+      (then did it.read-word-2.ensures.io),
+    -- The test found another value in the field.
+    allother-snoc it.args.lsb it.args.width it.args.value busy it.wait.word all
+      (grind (it.field.ensures.value, it.wait-test.is)))

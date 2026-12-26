@@ -1,0 +1,107 @@
+//! The image and the HEX file of a program whose code is in flash, from its crates, with the proof that each step of the build gets the results of the steps before it.
+//! `specs/Theorem.antt` says what the chip does once the file is flashed.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.link_baremetal_verified.specs.Built use IsBuilt };
+ghost { from RattleLemmas.Results use IfOk };
+
+use base::ItemId;
+use cm_backend::Word;
+use codegen::Unit;
+use limits::CompilationConfig;
+use link_baremetal::{Chip, write_hex};
+use link_baremetal_items::{Failure as Unloaded, Misfit, declared_items, items_of, load};
+use link_baremetal_made::{Assembled, Statics, assemble};
+use link_baremetal_specialized::{Failure as Unspecialized, specialize};
+use link_baremetal_start::Settings;
+use link_baremetal_statics::{Starts, check};
+
+/// What the build worked out for the program. None of it is trusted: `image` checks what it needs.
+#[derive(Clone, Copy)]
+pub struct Plan<'a> {
+    /// The functions to compile, in the order that the image has them.
+    pub functions: &'a [ItemId],
+    /// The chip, with the room above the stack for `main`'s result left out of its RAM.
+    pub chip: Chip,
+    pub settings: &'a Settings,
+    pub statics: &'a Statics,
+    /// The most stack that `main` and the handlers may use.
+    pub stack: u32,
+}
+
+/// An image, and its Intel HEX file.
+#[derive(Drop)]
+pub struct Shipped {
+    pub assembled: Assembled,
+    pub hex: Vec<u8>,
+}
+
+/// Why there is no image.
+#[derive(Clone, Copy, Debug)]
+pub enum Failure {
+    /// Two declarations have this id.
+    SameId(ItemId),
+    Unspecialized(Unspecialized),
+    Unloaded(Unloaded),
+    /// `assemble` refused the plan.
+    Unassembled,
+    /// A static isn't in the image with its first value.
+    Statics,
+}
+
+/// The image of the crates' program with its HEX file, as `plan` lays it out. `handlers` has each
+/// interrupt line that has a handler, with the handler. `fuel` is the specializer's.
+#[partial]
+pub fn image<level l>(
+    crates: &[Unit],
+    main: ItemId,
+    handlers: &[(u32, ItemId)],
+    limits: CompilationConfig,
+    fuel: u32,
+    plan: &Plan<'_>,
+) -> Result<Shipped, Failure>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result λ it.
+          IsBuilt limits crates.now main handlers.now plan.now.chip plan.now.settings.now
+            plan.now.statics.now plan.now.stack it.assembled it.hex
+    }
+{
+    let declared = match declared_items(crates, limits) {
+        Ok(declared) => declared,
+        Err(Misfit(id)) => return Err(Failure::SameId(id)),
+    };
+    let mut roots = Vec::new();
+    roots.push(main);
+    for &(_, handler) in handlers {
+        roots.push(handler);
+    }
+    let versions = match specialize(crates, &roots, limits, fuel) {
+        Ok(versions) => versions,
+        Err(failure) => return Err(Failure::Unspecialized(failure)),
+    };
+    let loaded = match load(crates, &versions, &declared, plan.functions) {
+        Ok(loaded) => loaded,
+        Err(failure) => return Err(Failure::Unloaded(failure)),
+    };
+    let items = items_of(&loaded);
+    let Some(assembled) =
+        assemble(Word::W32, &items, main, handlers, plan.chip, plan.settings, plan.statics, plan.stack)
+    else {
+        return Err(Failure::Unassembled);
+    };
+    let starts = Starts {
+        rodata: assembled.image.rodata as u64,
+        data: assembled.image.data as u64,
+        bss: assembled.image.bss as u64,
+    };
+    if !check(crates, &declared, plan.statics, &starts) {
+        return Err(Failure::Statics);
+    }
+    let hex = write_hex(&assembled.image);
+    Ok(Shipped { assembled, hex })
+}

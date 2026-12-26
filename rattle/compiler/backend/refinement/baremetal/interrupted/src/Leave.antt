@@ -1,0 +1,152 @@
+-- The processor returns from the exception, and MIR's core leaves the handler. The context that the
+-- handler preempted is the innermost again, and knows just what it did before.
+
+use ChipThumb.Exceptions.{XState, frame_base}
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Awake use on_awake, then_core_step
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Laws use AllKnow, left_behind, on_return
+from RattleBaremetalHandlers.Sharing.OnCore use exited_core
+from RattleBaremetalHandlers.Sharing.Restored use shared_restored
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, Shared, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, program, vectors
+from RattleBaremetalInterrupted.InVeneer use Returned
+from RattleBaremetalInterrupted.Scene use Contexts, Pictures, Scene
+from RattleBaremetalInterrupted.Tower use Handling, Suspended, Veneered
+from RattleBaremetalInterrupted.Veneer use veneer_rests
+from RattleBaremetalPreempted.Matches use Matches, returns-match
+from RattleFunction.Agreement use own_part
+from RattleInterrupts.Core use Core, CoreStep, Frame
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_off
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Only the contexts from the handler's on have changed.
+pub record Leaves (b : Build) (t : XState b.rev) (outer : ThreadId) (rest : List Frame)
+    (contexts : Contexts b) (locals : Pictures b) (own : Local) : Type 0 where
+  pub core' : Core
+  pub g' : Global
+  pub is_active : core'.active ≡ rest
+  pub scene :
+      Scene b t core' g' contexts (assigned (assigned locals outer none) (length rest) (some own))
+
+mod _ (b : Build) (facts : Facts b) {frame : Frame} {rest : List Frame} (it : Handling b frame rest)
+    {s t : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+    {own below : Local} (scene : Scene b s core g contexts locals)
+    (is_active : core.active ≡ frame ∷ rest) (is_own : locals (length core.active) ≡ some own)
+    (is_lower : locals (length rest) ≡ some it.lower)
+    (suspended : Suspended b below it.lower (frame_base it.before))
+    (here : Veneered b it (contexts (length core.active)) own s.core.cpu.registers)
+    (back : Returned b facts it s (contexts (length core.active)) t) where
+  abbrev me : ThreadId
+  me = length core.active
+
+  shielded : IsShieldedAt (on_stack b.setting own.stack) own.memory own.sp
+  shielded =
+      subst (λ stack. IsShieldedAt (on_stack b.setting stack) own.memory own.sp)
+        (sym here.same_stack) (veneer_rests b facts it here).shielded
+
+  is_bare : (block : BlockId) → own_part (on_stack b.setting own.stack) own.memory block ≡ none
+  is_bare block =
+      subst (λ stack. own_part (on_stack b.setting stack) own.memory block ≡ none)
+        (sym here.same_stack) (here.is_bare block)
+
+  abbrev core' : Core
+  core' = exited_core (program b) b.chip (vectors b) scene.all.on is_active back.is_returning
+
+  abbrev g' : Global
+  g' =
+      left_behind (program b) b.chip (vectors b) b.setting (Describes b) scene.all is_own
+        here.agrees shielded is_active back.is_returning is_bare
+
+  exit :
+      CoreStep (program b) b.chip (vectors b) core core'
+      × AllKnow
+          (program b)
+          b.chip
+          (vectors b)
+          b.setting
+          (Describes b)
+          core' g' contexts
+          (assigned locals me none)
+          scene.trace
+  exit =
+      on_return (program b) b.chip (vectors b) b.setting (Describes b) scene.all is_own here.agrees
+        shielded is_active back.is_returning is_bare
+
+  is_below : assigned locals me none (length rest) ≡ some it.lower
+  is_below =
+      assigned_off locals none (λ same. absurd (omega only (same, ap length is_active))) ∙ is_lower
+
+  abbrev after : Local
+  after = record it.lower { sp = below.sp; bytes = below.bytes }
+
+  is_after : after ≡ below
+  is_after = λ i. record (suspended.is_it i) { sp = below.sp; bytes = below.bytes }
+
+  base_is : it.lower.sp ≡ frame_base it.before
+  base_is = ap (λ (it' : Local). it'.sp) suspended.is_it
+
+  known :
+      Shared
+        (program b).declarations.target
+        b.setting
+        (Describes b)
+        g'
+        (length rest)
+        (assigned (assigned locals me none) (length rest) (some after))
+  known =
+      shared_restored (program b).declarations.target b.setting (Describes b) exit.1.shared is_below
+        below.sp below.bytes (omega only (base_is, suspended.above)) suspended.has_bytes
+        suspended.has_image
+        λ address. elim (suspended.same address) [
+          | inl (above, under) ↦ inr (inl (dead address above under))
+          | inr same ↦ inl (sym same)
+        ]
+    where
+      same_start : it.lower.stack ≡ below.stack
+      same_start = ap (λ (it' : Local). it'.stack) suspended.is_it
+
+      dead : (address : ℕ)
+          → below.stack.start ≤ address
+          → address < below.sp
+          → is_dead_for (program b).declarations.target b.setting (Describes b) g' after address
+            ≡ true
+      dead address above under =
+          let above : it.lower.stack.start ≤ address = rw same_start above in
+          grind only (above, under)
+
+  pub left : Leaves b t me rest contexts locals below
+  left = record {
+    core' = core';
+    g' = g';
+    is_active = refl;
+    scene = record {
+      trace = scene.trace;
+      reached = then_core_step scene.reached (on_awake scene.all.on) exit.0;
+      all = record {
+        on = exit.1.on;
+        shared =
+            subst
+              (λ own'.
+                Shared (program b).declarations.target b.setting (Describes b) g' (length rest)
+                  (assigned (assigned locals me none) (length rest) (some own')))
+              is_after known;
+      };
+      same_bytes = scene.same_bytes ∙ sym back.same_bytes;
+      matches =
+          subst (λ masked. Matches masked t.exc core')
+            (here.unmasked ∙ sym it.unmasked ∙ sym back.alike.same_primask)
+            (subst (λ exc. Matches s.core.cpu.registers.primask exc core') (sym back.exc)
+              (returns-match s.core.cpu.registers.primask s.exc core scene.all.on.world rest
+                scene.matches));
+      placed = scene.placed;
+    };
+  }

@@ -1,0 +1,518 @@
+-- A handler starts. The context that it preempts may do anything where a handler may start
+-- (`Rests`). The interrupt's frame becomes a part of what that context knows, so that no handler can
+-- change it, and MIR's core starts the handler too.
+
+use ChipThumb.Exceptions.{Entry, XState, frame_base, ipsr_of, is_thread}
+use ChipThumb.Nvic.{h5_nvic}
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalException.Alike use alike-refl
+from RattleBaremetalException.Frame use
+    Stacked, base-below, entry-keeps, entry-small, entry-stacks, stacked-kept
+from RattleBaremetalException.Handler use starts
+from RattleBaremetalException.Veneer use Fits, Stage, entered, stage-kept
+from RattleBaremetalHandlers.Awake use on_awake, then_core_step
+from RattleBaremetalHandlers.Reaching use IsShieldedAt
+from RattleBaremetalHandlers.Sharing.Contexts use first_agrees, first_bytes, first_is_bare, started
+from RattleBaremetalHandlers.Sharing.Instructions use Moves, shared_moved
+from RattleBaremetalHandlers.Sharing.Laws use
+    AllKnow, handler_core, handler_picture, moves_alone, on_entering
+from RattleBaremetalHandlers.Sharing.OnCore use unhandled
+from RattleBaremetalHandlers.Sharing.Renewal use clear_below
+from RattleBaremetalHandlers.Sharing.Scene use
+    Global, HasBytes, HasImage, Local, Present, RestsAbove, is_dead_for, on_stack
+from RattleBaremetalInterrupted.Build use
+    Build, Describes, Facts, LineCode, Reached, entry_bytes, low, program, spare_of, takes, vectors
+from RattleBaremetalInterrupted.Parts use IsPart
+from RattleBaremetalInterrupted.Placed use vector_there, veneer_there
+from RattleBaremetalInterrupted.Scene use Contexts, Pictures, Rests, Scene
+from RattleBaremetalInterrupted.Tower use Handling, Suspended, Veneered
+from RattleBaremetalPreempted.Matches use Matches, enters-allowed, enters-match
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use has_byte, is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInterrupts.Core use Core, CoreStep, Frame, may_take_in
+from RattleInterrupts.Nvic use level_of
+from RattleInterrupts.Preemptive use handler_call
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Thread use Thread, new_thread
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at, is_false, never_both
+from RattleThreads.Proofs.Sharing.Blocks use which_has
+use RattleThumb.Inst as T
+from RattleThumbMachine.State use Registers, value
+from native.Bool use eqb-eq-true_iff, leb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `s` leads to at `t`, where a handler has started over the context that knew `own`.
+pub record Enters (b : Build) (s t : XState b.rev) (core : Core) (contexts : Contexts b)
+    (locals : Pictures b) (own : Local) : Type 0 where
+  pub core' : Core
+  pub g' : Global
+  pub thread : Thread
+  pub own' : Local
+  pub frame : Frame
+  pub is_active : core'.active ≡ frame ∷ core.active
+  pub handling : Handling b frame core.active
+  pub is_before : handling.before ≡ s.core.cpu.registers
+  pub suspended : Suspended b own handling.lower (frame_base handling.before)
+  pub scene : Scene b t core' g' (assigned contexts (suc (length core.active)) thread) (
+      assigned
+        (assigned locals (length core.active) (some handling.lower))
+        (suc (length core.active))
+        (some own'))
+  pub veneered : Veneered b handling thread own' t.core.cpu.registers
+
+mod _ (b : Build) (facts : Facts b) {s t : XState b.rev} {core : Core} {g : Global}
+    {contexts : Contexts b} {locals : Pictures b} {own : Local} {stack : Range}
+    (scene : Scene b s core g contexts locals) (is_own : locals (length core.active) ≡ some own)
+    (rests : Rests b stack (spare_of b core.active) own s.core.cpu.registers)
+    (is_part : IsPart b stack) (pc_small : s.core.cpu.registers.pc < 4294967296) (line : ℕ)
+    (en : Entry b.rev s line t) where
+  abbrev before : Registers
+  before = s.core.cpu.registers
+
+  abbrev base : ℕ
+  base = frame_base before
+
+  abbrev me : ℕ
+  me = length core.active
+
+  -- ## What starts it
+
+  allowed : may_take_in b.chip scene.all.on.world core line ≡ true
+  allowed =
+      enters-allowed b.chip facts.on_nvic before.primask s.exc core scene.all.on.threads
+        scene.all.on.world line scene.all.on.state scene.matches en.may
+
+  -- It isn't the NMI, so interrupts are unmasked.
+  masked_off : before.primask ≡ false
+  masked_off =
+      by_test before.primask
+        (λ masked.
+          let line_is : line ≡ h5_nvic.nmi =
+            (eqb-eq-true_iff _ _).0 (grind_qf only (rw masked at en.may)) in
+          let pending : s.exc.pending line ≡ true = grind_qf only en.may in
+          absurd (false≢true (
+            sym (facts.no_nmi core scene.reached)
+            ∙ ap core.pending (sym line_is)
+            ∙ ap (λ (it : ℕ → Bool). it line) (sym scene.matches.same_pending)
+            ∙ pending)))
+        λ it. it
+
+  found : (handler : FunctionId) × (b.handlers line ≡ some handler)
+  found = by_handler (b.handlers line) refl
+    where
+      by_handler : (it : Option FunctionId)
+          → b.handlers line ≡ it
+          → (handler : FunctionId) × (b.handlers line ≡ some handler)
+      by_handler (some handler) is = (handler, is)
+      by_handler none is = absurd (
+          facts.never_faults core scene.reached
+            (unhandled (program b) b.chip (vectors b) scene.all.on line allowed (rw is refl)))
+
+  abbrev handler : FunctionId
+  handler = found.0
+
+  code : LineCode b line handler
+  code = facts.has_lines line handler found.1
+
+  -- ## Where it runs
+
+  abbrev left : ℕ  -- what the handler leaves for others
+  left = spare_of b core.active - takes b line
+
+  given : 8 + entry_bytes + b.need handler ≤ spare_of b core.active
+  given =
+      facts.has_room core scene.all.on.threads scene.all.on.world line handler scene.reached
+        scene.all.on.state allowed found.1
+
+  takes_is : takes b line ≡ entry_bytes + b.need handler
+  takes_is = rw found.1 refl
+
+  room : entry_bytes + left + b.need handler ≤ spare_of b core.active
+  room = omega only (given, takes_is)
+
+  enough : 8 ≤ left
+  enough = omega only (given, takes_is)
+
+  sp_is : own.sp ≡ value before T.sp
+  unfolding value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+  sp_is = rests.has_sp
+
+  high : low b + 60 + left + b.need handler ≤ value before T.sp
+  high = omega only (room, rests.has_spare, sp_is)
+
+  near : (value before T.sp ≤ base + 36) × (base + 32 ≤ value before T.sp)
+  near = let it = base-below before (omega only high) in (it.0, it.1)
+
+  shielded : IsShieldedAt (on_stack b.setting own.stack) own.memory own.sp
+  shielded =
+      subst (λ stack. IsShieldedAt (on_stack b.setting stack) own.memory own.sp)
+        (sym rests.same_stack) rests.shielded
+
+  part : IsPart b own.stack
+  part = subst (IsPart b) (sym rests.same_stack) is_part
+
+  fits : Fits before (b.veneers line).at (b.veneers line).offset (b.veneers line).entry
+  fits = record {
+    room = omega only high;
+    in_sram = λ a above below. facts.layout.stack_in_sram a (
+        grind only
+          (above, below, near, high, part.same_start, part.ends_inside, shielded.below, sp_is));
+    apart = elim code.off_stack [
+      | inl under ↦ inl (omega only (under, near, high))
+      | inr over ↦ inr (omega only (over, near, part.ends_inside, shielded.below, sp_is))
+    ];
+    even = code.even;
+    below = code.below;
+    near = code.near;
+    reaches = code.reaches;
+  }
+
+  -- ## What the preempted context knows
+
+  abbrev t_bytes : ℕ → ℕ
+  t_bytes = t.core.cpu.bytes
+
+  s_is_ram : (address : ℕ) → s.core.cpu.bytes address ≡ g.ram address
+  s_is_ram address = ap (λ (it : ℕ → ℕ). it address) (sym scene.same_bytes)
+
+  small : HasBytes t_bytes
+  small =
+      entry-small en
+        λ a. subst (λ n. n < 256) (sym (s_is_ram a)) (scene.all.shared.core.has_bytes a)
+
+  room36 : 36 ≤ value before T.sp
+  room36 = omega only high
+
+  is_dead : (address : ℕ) → Bool
+  is_dead = is_dead_for (program b).declarations.target b.setting (Describes b) g own
+
+  -- What it finds in memory from now on, once below its `sp`.
+  lower_bytes : ℕ → ℕ
+  lower_bytes address = cond (is_dead address) (t_bytes address) (own.bytes address)
+
+  abbrev lower : Local
+  lower = record own { sp = base; bytes = lower_bytes }
+
+  dead_or_not : (address : ℕ)
+      → ((is_dead address ≡ true) × (lower_bytes address ≡ t_bytes address))
+        ⊎ ((is_dead address ≡ false) × (lower_bytes address ≡ own.bytes address))
+  unfolding lower_bytes
+  dead_or_not address =
+      by_test (is_dead address) (λ dead. inl (dead, rw dead refl))
+        λ alive. inr (alive, rw alive refl)
+
+  -- Only the frame changed.
+  outside_kept :
+      (address : ℕ) → (address < base) ⊎ (base + 32 ≤ address) → t_bytes address ≡ g.ram address
+  outside_kept address out = entry-keeps en room36 address out ∙ s_is_ram address
+
+  frame_or_not : (address : ℕ)
+      → ((base ≤ address) × (address < base + 32)) ⊎ ((address < base) ⊎ (base + 32 ≤ address))
+  frame_or_not address =
+      by_test (leb base address)
+        (λ over.
+          by_test (leb (base + 32) address) (λ beyond. inr (inr (grind only beyond)))
+            λ inside. inl (grind only over, grind only inside))
+        λ under. inr (inl (grind only under))
+
+  present : Present (program b).declarations.target b.setting (Describes b) g me own
+  present = scene.all.shared.present me own is_own
+
+  frame_is_dead : (address : ℕ) → base ≤ address → address < base + 32 → is_dead address ≡ true
+  unfolding is_dead
+  frame_is_dead address above below =
+      let start : own.stack.start ≤ address = omega only (above, high, part.same_start, near) in
+      let under : address < own.sp = omega only (below, near, sp_is) in grind only (start, under)
+
+  -- The frame's bytes are of the context's own stack, and it has no block there.
+  frame_free : (address : ℕ)
+      → base ≤ address
+      → address < base + 32
+      → is_private (on_stack b.setting own.stack) own.memory address ≡ true
+  unfolding is_dead
+  frame_free address above below =
+      let start : own.stack.start ≤ address = omega only (above, high, part.same_start, near) in
+      let on_it : in_range own.stack address ≡ true =
+        grind only (start, below, near, sp_is, shielded.below) in
+      let empty : any (has_byte address) own.memory ≡ false = is_false _ λ has.
+        let found = which_has own.memory address has in
+        clear_below (program b).declarations.target b.setting (Describes b) {own = own}
+          present.formed (λ _. refl) shielded g found.0 address (frame_is_dead address above below)
+          found.1 in
+      grind_qf only (on_it, empty)
+
+  now_known : (address : ℕ) → is_dead address ≡ true → lower_bytes address ≡ t_bytes address
+  now_known address dead = elim (dead_or_not address) [
+    | inl (_, is) ↦ is
+    | inr (alive, _) ↦ absurd (never_both dead alive)
+  ]
+
+  moves :
+      Moves
+        (program b).declarations.target
+        b.setting
+        (Describes b)
+        scene.all.shared is_own lower_bytes t_bytes
+  unfolding is_dead
+  moves address = elim (frame_or_not address) [
+    | inl (above, below) ↦ inr (grind_qf only (frame_free address above below),
+        now_known address (frame_is_dead address above below))
+    | inr out ↦
+        let same = outside_kept address out in
+        inl
+          (elim (dead_or_not address) [
+            | inl (dead, is) ↦ is ∙ same ∙ (rw dead refl)
+            | inr (alive, is) ↦ is ∙ (rw alive refl)
+          ],
+            same)
+  ]
+
+  lower_small : HasBytes lower_bytes
+  lower_small address = elim (dead_or_not address) [
+    | inl (_, is) ↦ rw is (small address)
+    | inr (_, is) ↦ rw is (present.has_bytes address)
+  ]
+
+  abbrev g1 : Global
+  g1 = record g { ram = t_bytes }
+
+  all1 :
+      AllKnow
+        (program b)
+        b.chip
+        (vectors b)
+        b.setting
+        (Describes b)
+        core g1 contexts
+        (assigned locals me (some lower))
+        scene.trace
+  all1 = moves_alone (program b) b.chip (vectors b) b.setting (Describes b) scene.all t_bytes (
+      shared_moved (program b).declarations.target b.setting (Describes b) scene.all.shared is_own
+        base moves lower_small small)
+
+  allowed1 : may_take_in b.chip all1.on.world core line ≡ true
+  allowed1 =
+      enters-allowed b.chip facts.on_nvic before.primask s.exc core all1.on.threads all1.on.world
+        line all1.on.state scene.matches en.may
+
+  -- ## The handler's stack
+
+  abbrev inner_stack : Range
+  inner_stack = record { start = low b; size = base - low b }
+
+  ends_at : end_of inner_stack ≡ base
+  ends_at = omega only (near, high)
+
+  is_own1 : assigned locals me (some lower) me ≡ some lower
+  is_own1 = assigned_at locals (some lower) refl
+
+  rests_above :
+      RestsAbove (program b).declarations.target b.setting (Describes b) g1 lower inner_stack
+  rests_above = record {
+    same_start = sym part.same_start;
+    ends_below = omega only ends_at;
+    top = own.sp;
+    has_gap = omega only (ends_at, near, sp_is);
+    is_shielded = shielded;
+  }
+
+  is_vector : vectors b line ≡ some (handler_call handler)
+  is_vector = rw found.1 refl
+
+  abbrev core2 : Core
+  core2 =
+      handler_core (program b) b.chip (vectors b) b.setting (Describes b) all1 is_own1 line allowed1
+        (handler_call handler) is_vector inner_stack rests_above base
+
+  abbrev own2 : Local
+  own2 =
+      handler_picture (program b) b.chip (vectors b) b.setting (Describes b) all1 is_own1 line
+        allowed1 (handler_call handler) is_vector inner_stack rests_above base
+
+  abbrev g2 : Global
+  g2 =
+      started (program b).declarations.target b.setting (Describes b) all1.shared is_own1
+        inner_stack rests_above
+
+  abbrev contexts2 : Contexts b
+  contexts2 = assigned contexts (suc me) (new_thread (handler_call handler))
+
+  abbrev locals1 : Pictures b
+  locals1 = assigned locals me (some lower)
+
+  abbrev locals2 : Pictures b
+  locals2 = assigned locals1 (suc me) (some own2)
+
+  entering :
+      CoreStep (program b) b.chip (vectors b) core core2
+      × AllKnow
+          (program b)
+          b.chip
+          (vectors b)
+          b.setting
+          (Describes b)
+          core2 g2 contexts2 locals2 scene.trace
+  entering =
+      on_entering (program b) b.chip (vectors b) b.setting (Describes b) all1 is_own1 line allowed1
+        (handler_call handler) is_vector inner_stack rests_above base
+
+  abbrev frame : Frame
+  frame = record {
+    line = line;
+    level = level_of b.chip.nvic (device_view all1.on.world.trace) line;
+  }
+
+  active_is : core2.active ≡ frame ∷ core.active
+  active_is = refl
+
+  matches2 : Matches t.core.cpu.registers.primask t.exc core2
+  matches2 =
+      subst (λ masked. Matches masked t.exc core2) (sym en.primask)
+        (subst (λ exc. Matches before.primask exc core2) (sym en.exc)
+          (enters-match b.chip facts.on_nvic before.primask s.exc core all1.on.threads all1.on.world
+            line (handler_call handler) all1.on.state scene.matches))
+
+  reached2 : Reached b core2
+  reached2 = then_core_step scene.reached (on_awake all1.on) entering.0
+
+  scene2 : Scene b t core2 g2 contexts2 locals2
+  scene2 = record {
+    trace = scene.trace;
+    reached = reached2;
+    all = entering.1;
+    same_bytes = refl;
+    matches = matches2;
+    placed = scene.placed;
+  }
+
+  facts2 :
+      (own2.stack ≡ inner_stack)
+      × (own2.sp ≡ base)
+      × (own2.touched ≡ [])
+      × ((address : ℕ) → own2.bytes address ≡ t_bytes address)
+  facts2 =
+      first_bytes (program b).declarations.target b.setting (Describes b) all1.shared is_own1
+        inner_stack rests_above base
+
+  -- ## Its veneer
+
+  s_image : HasImage b.setting s.core.cpu.bytes
+  s_image address n is_byte = s_is_ram address ∙ scene.all.shared.core.has_image address n is_byte
+
+  same_active : s.exc.active ≡ core.active
+  same_active = scene.matches.same_active
+
+  stage :
+      Stage before
+        (ipsr_of core.active)
+        (is_thread core.active)
+        (b.veneers line).at
+        (b.veneers line).offset
+        (b.veneers line).entry
+        entered
+        (record { registers = t.core.cpu.registers; bytes = own2.bytes })
+  stage =
+      stage-kept before (ipsr_of core.active) (is_thread core.active) (b.veneers line).at
+        (b.veneers line).offset (b.veneers line).entry fits entered t.core.cpu
+        (record { registers = t.core.cpu.registers; bytes = own2.bytes })
+        (record {
+          alike = alike-refl _;
+          same = λ a _ _. facts2.3 a;
+          same_code = λ a _ _. facts2.3 a;
+        })
+        (subst
+          (λ active.
+            Stage before (ipsr_of active) (is_thread active) (b.veneers line).at
+              (b.veneers line).offset (b.veneers line).entry entered t.core.cpu)
+          same_active
+          (starts s t line (b.veneers line).at (b.veneers line).offset (b.veneers line).entry en
+            fits (veneer_there b facts s_image code before fits)
+            (vector_there b facts s_image code)))
+
+  -- ## The two contexts
+
+  abbrev handling : Handling b frame core.active
+  handling = record {
+    handler = handler;
+    is_handler = found.1;
+    before = before;
+    lower = lower;
+    fits = fits;
+    pc_small = pc_small;
+    unmasked = masked_off;
+    is_part = part;
+    lower_sp = refl;
+    inside = omega only (near, sp_is, shielded.below);
+    has_room = omega only (near, high);
+    enough = enough;
+    stacked =
+        stacked-kept before (ipsr_of core.active) t_bytes lower_bytes room36
+          (λ address above below. now_known address (frame_is_dead address above below))
+          (subst (λ active. Stacked before (ipsr_of active) t_bytes) same_active
+            (entry-stacks en room36));
+    is_free = frame_free;
+  }
+
+  below_sp : (address : ℕ) → is_dead address ≡ true → own.stack.start ≤ address × address < own.sp
+  unfolding is_dead
+  below_sp address dead = (grind only dead, grind only dead)
+
+  suspended : Suspended b own lower base
+  suspended = record {
+    is_it = refl;
+    above = omega only (near, sp_is);
+    same = λ address. elim (dead_or_not address) [
+      | inl (dead, _) ↦ inl (below_sp address dead)
+      | inr (_, is) ↦ inr is
+    ];
+    has_bytes = present.has_bytes;
+    has_image = present.has_image;
+  }
+
+  sp_at : base ≡ thumb_sp t.core.cpu.registers
+  unfolding value RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg
+  sp_at = sym stage.0.sp_is
+
+  veneered : Veneered b handling (new_thread (handler_call handler)) own2 t.core.cpu.registers
+  veneered = record {
+    place = entered;
+    thread_at = refl;
+    stage = stage;
+    unmasked = en.primask ∙ masked_off;
+    same_stack = facts2.0;
+    has_sp = facts2.1 ∙ sp_at;
+    nothing_touched = facts2.2;
+    is_bare =
+        first_is_bare (program b).declarations.target b.setting (Describes b) all1.shared is_own1
+          inner_stack rests_above base;
+    agrees =
+        first_agrees (program b).declarations.target b.setting (Describes b) all1.shared is_own1
+          inner_stack rests_above base (omega only ends_at);
+    knows_frame = λ address above below.
+        facts2.3 address ∙ sym (now_known address (frame_is_dead address above below));
+  }
+
+  pub enter : Enters b s t core contexts locals own
+  enter = record {
+    core' = core2;
+    g' = g2;
+    thread = new_thread (handler_call handler);
+    own' = own2;
+    frame = frame;
+    is_active = refl;
+    handling = handling;
+    is_before = refl;
+    suspended = suspended;
+    scene = scene2;
+    veneered = veneered;
+  }

@@ -4,6 +4,7 @@
 -- What `Terms` keeps true.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Arch use target_of
 from Rattle.layout.specs.Internal.Forming use IsFrom
 from Rattle.layout.specs.Internal.Functions use Denotes, Finds, IsRightIn
 from Rattle.layout.specs.Types.Layouts use Layouts
@@ -29,6 +30,7 @@ from Rattle.specializer.types use
 from Rattle.std_lemmas.specs.Maps use get
 from RattleLanguage.Options use all, is_some, traverse, ◌>>=◌
 use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use Target, x86_64
 from RattleLanguage.Types use Concrete, Declarations, Environment, concrete_type, lookup
 from RattleLanguage.Value use Callee
 from RattleLemmas.Options use IfSome
@@ -54,6 +56,10 @@ head_in arguments items node = record {
   is_open = node.is_open;
 }
 
+-- The target that the table's terms are read on.
+abbrev pub target_in : Terms → Target
+target_in terms = target_of terms.noted.library.arch
+
 mod _ (terms : Terms) where
   abbrev pub head_of : Node → Head
   head_of = head_in terms.arguments terms.items
@@ -62,10 +68,10 @@ mod _ (terms : Terms) where
   graph_of = map head_of terms.nodes
 
   abbrev pub value_of : (term : ℕ) → Option Concrete
-  value_of = value_in closed graph_of
+  value_of = value_in (closed (target_in terms)) graph_of
 
   abbrev pub function_of : (term : ℕ) → Option Callee
-  function_of term = meant closed graph_of term >>= as_callee
+  function_of term = meant (closed (target_in terms)) graph_of term >>= as_callee
 
   -- A copy, or shared code, stands for the function that is its first argument.
   abbrev pub callee_of : (term : ℕ) → Option Callee
@@ -85,16 +91,16 @@ mod _ (terms : Terms) where
 
 -- ## The graph
 
-pub record IsFormed (graph : Graph) (term : ℕ) (head : Head) : Type 0 where
+pub record IsFormed (target : Target) (graph : Graph) (term : ℕ) (head : Head) : Type 0 where
   pub follows : (argument : ℕ) → IsIn argument head.arguments → argument < term
   pub is_plain :
       head.is_open ≡ false → (is_reduced head.kind ≡ false) × ¬ (head.kind ≡ Kind.Parameter)
   pub means :
-      head.is_open ≡ false → has_meaning head.kind ≡ true → is_some (meant closed graph term) ≡ true
-  pub is_unbound : head.is_open ≡ true → meant closed graph term ≡ none
+      head.is_open ≡ false → has_meaning head.kind ≡ true → is_some (meant (closed target) graph term) ≡ true
+  pub is_unbound : head.is_open ≡ true → meant (closed target) graph term ≡ none
 
-pub record IsGraph (graph : Graph) : Type 0 where
-  pub each : (term : ℕ) (head : Head) → get_elem? graph term ≡ some head → IsFormed graph term head
+pub record IsGraph (target : Target) (graph : Graph) : Type 0 where
+  pub each : (term : ℕ) (head : Head) → get_elem? graph term ≡ some head → IsFormed target graph term head
   pub has_scalars : (term : ℕ)
       → term < length scalars
       → get_elem? graph term
@@ -135,14 +141,14 @@ AreFiled terms values =
     → HasKind (graph_of terms) value (λ kind. kind ≡ Kind.Function)
     → HasRecord terms value
 
-abbrev pub HasBound : Graph → (term : ℕ) → Type 0
-HasBound graph term = is_some (bound_by graph term) ≡ true
+abbrev pub HasBound : Target → Graph → (term : ℕ) → Type 0
+HasBound target graph term = is_some (bound_by target graph term) ≡ true
 
 -- A function that evaluating gives has its arguments.
-abbrev pub IsGiven : Graph → (value : ℕ) → Type 0
-IsGiven graph value =
+abbrev pub IsGiven : Target → Graph → (value : ℕ) → Type 0
+IsGiven target graph value =
     (value < length graph)
-    × (HasKind graph value (λ kind. kind ≡ Kind.Function) → HasBound graph value)
+    × (HasKind graph value (λ kind. kind ≡ Kind.Function) → HasBound target graph value)
 
 -- ## Shapes
 
@@ -166,9 +172,10 @@ AreNumbered shapes =
 
 abbrev pub FitsIf : Declarations → Graph → (term : ℕ) → Bound → Type 0
 FitsIf declarations graph term bound =
-    ¬ (bound.height ≡ no_index)
+    declarations.target ≡ x86_64
+    → ¬ (bound.height ≡ no_index)
     → ¬ (bound.room ≡ no_index)
-    → (ty : Concrete) → value_in closed graph term ≡ some ty
+    → (ty : Concrete) → value_in (closed declarations.target) graph term ≡ some ty
     → Fits declarations bound.height bound.room ty
 
 abbrev pub holds_first : Kind → Bool
@@ -193,15 +200,15 @@ mod _ (declarations : Declarations) (graph : Graph) where
       (depth : ℕ) (arguments : List Concrete)
       → IsEnough depth
       → Suits declarations graph stamp depth
-      → bound_by graph stamp ≡ some arguments
+      → bound_by declarations.target graph stamp ≡ some arguments
       → Gives (scope_at declarations depth arguments) graph term value
 
   pub record ReducesAt (IsEnough : ℕ → Type 0) (head : Head) (value : ℕ) : Type 0 where
     pub at : (depth : ℕ) (values : List Concrete)
         → IsEnough depth
-        → traverse (value_in closed graph) head.arguments ≡ some values
+        → traverse (value_in (closed declarations.target) graph) head.arguments ≡ some values
         → (value < length graph)
-          × (reduced declarations depth head values ≡ meant closed graph value)
+          × (reduced declarations depth head values ≡ meant (closed declarations.target) graph value)
 
   pub record Remembers (term : ℕ) (node : Node) (head : Head) : Type 0 where
     pub value :
@@ -209,13 +216,13 @@ mod _ (declarations : Declarations) (graph : Graph) where
         → (node.stamp < length graph)
           × (node.value_effort.height < MAX_EVALUATION_DEPTH)
           × GivesAt (λ depth. node.value_effort.height < depth) node.stamp term node.value
-          × (KeepsSort graph term node.value × IsGiven graph node.value)
+          × (KeepsSort graph term node.value × IsGiven declarations.target graph node.value)
     pub reduces :
         is_reduced node.kind ≡ true
         → ¬ (node.memo ≡ no_index)
         → (node.memo_effort.height < MAX_EVALUATION_DEPTH)
           × ReducesAt (λ depth. node.memo_effort.height < depth) head node.memo
-          × (KeepsSort graph term node.memo × (HasBound graph term → IsGiven graph node.memo))
+          × (KeepsSort graph term node.memo × (HasBound declarations.target graph term → IsGiven declarations.target graph node.memo))
 
   mod _ (arguments : List ℕ) where
     pub record IsImplRecipe (id : ℕ) (recipe : Recipe) : Type 0 where
@@ -289,12 +296,12 @@ mod _ (declarations : Declarations) (graph : Graph) where
         pub are_found :
             (field : ℕ) → IsIn field (within arguments shape.fields) → ¬ (field ≡ no_index)
         pub evaluated : (values : List Concrete)
-            → bound_by graph shape.owner ≡ some values
+            → bound_by declarations.target graph shape.owner ≡ some values
             → (types : List Concrete) × (traverse
                   (value_in (scope_at declarations declarations.limits.max_type_depth values) graph)
                   (within arguments shape.declared)
                 ≡ some types)
-              × (traverse (value_in closed graph) (within arguments shape.fields) ≡ some types)
+              × (traverse (value_in (closed declarations.target) graph) (within arguments shape.fields) ≡ some types)
 
       pub record IsComplete (shapes : Shapes) (shape : Shape) (head : Head) : Type 0 where
         pub fields :
@@ -314,7 +321,7 @@ mod _ (declarations : Declarations) (graph : Graph) where
         pub fields : (shape.variants.len ≡ 0) ⊎ HasFields shape
         pub is_complete : ¬ (shape.bound.height ≡ no_index) → IsComplete shapes shape head
         pub handle : IfSome shape.handle λ it.
-            (ty : Concrete) × (value_in closed graph shape.owner ≡ some ty)
+            (ty : Concrete) × (value_in (closed declarations.target) graph shape.owner ≡ some ty)
             × Denotes layouts declarations it ty
         pub fits : FitsIf declarations graph shape.owner shape.bound
 
@@ -323,7 +330,7 @@ mod _ (declarations : Declarations) (graph : Graph) where
 pub record IsHandle (declarations : Declarations) (graph : Graph) (layouts : Layouts) (term : ℕ)
     (handle : Handles-Concrete) : Type 0 where
   pub value : Concrete
-  pub has_value : value_in closed graph term ≡ some value
+  pub has_value : value_in (closed declarations.target) graph term ≡ some value
   pub denotes : Denotes layouts declarations handle value
   pub is_from : IsFrom layouts handle
 
@@ -337,14 +344,14 @@ AreHandles declarations graph layouts handles =
 pub record IsLaid (declarations : Declarations) (graph : Graph) (layouts : Layouts) (it : Laid)
     : Type 0 where
   pub value : Concrete
-  pub has_value : value_in closed graph it.ty ≡ some value
+  pub has_value : value_in (closed declarations.target) graph it.ty ≡ some value
   pub handle : Handles-Concrete
   pub denotes : Denotes layouts declarations handle value
   pub finds : Finds layouts handle it.id
 
 pub record IsOffset (declarations : Declarations) (graph : Graph) (it : Placed) : Type 0 where
   pub value : Concrete
-  pub has_value : value_in closed graph it.ty ≡ some value
+  pub has_value : value_in (closed declarations.target) graph it.ty ≡ some value
   pub has_offset : HasOffset declarations value it.variant it.index it.offset
 
 abbrev pub EachFound : {A : Type 0} → (A → Type 0) → List (Written-Option A) → Type 0
@@ -365,7 +372,7 @@ output_values declarations output =
 pub record IsWritten (declarations : Declarations) (graph : Graph) (output : Output)
     (term index : ℕ) : Type 0 where
   pub value : Concrete
-  pub has_value : value_in closed graph term ≡ some value
+  pub has_value : value_in (closed declarations.target) graph term ≡ some value
   pub is_there : lookup (output_values declarations output) index ≡ some value
 
 pub record IsOutput (declarations : Declarations) (graph : Graph) (output : Output) : Type 0 where
@@ -394,7 +401,7 @@ FindsItems terms =
 pub record IsTable (declarations : Declarations) (terms : Terms) : Type 0 where
   pub lists : Lends terms.noted.library declarations
   pub are_placed : (node : Node) → IsIn node terms.nodes → IsPlaced terms.arguments terms.items node
-  pub is_graph : IsGraph (graph_of terms)
+  pub is_graph : IsGraph (target_in terms) (graph_of terms)
   pub remembers : (term : ℕ) (node : Node)
       → get_elem? terms.nodes term ≡ some node
       → Remembers declarations (graph_of terms) term node (head_of terms node)

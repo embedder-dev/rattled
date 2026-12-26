@@ -1,0 +1,282 @@
+-- The chip as the processor of `RattleThumbMachine` sees it (`view`), both ways. Where the
+-- processor may run an instruction with plain rights that cover only memory, every step of the
+-- chip makes no access and is that step (`as_processor`). And where flash and SRAM are plain
+-- memory, each step of the processor is a step of the chip that makes no access (`progress`).
+-- Both ask that the processor's image decodes as the core's bytes at the program counter.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from native.Bool use all_below, all_below_of_forall, of_all_below, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use both_true, false≢true
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use decode
+from RattleThumb.Inst use Inst
+from RattleThumbMachine.Execute use Effect, addresses, execute, wrap
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use MayRun, all, any_inst, applied, code_bytes, fetch, permits, run_fetched, step, step_of
+use ChipBridge.Bridge.{known_size}
+use ChipBridge.H5.{h5}
+use ChipThumb.Memory.{readable-native, readable-of-writable, readable_mem, ready, ready-of-mem_ok,
+    writable_mem}
+use ChipBridge.Drift.{or-left, or-right}
+use ChipThumb.Chip.{Core, Fetch, MemoryStep, State, Step, done, load, memory, store}
+use Stm32h5.Platform
+from Stm32h5Lean.Init.Prelude use BitVec-of_nat-nat, BitVec-of_nat-nat_eq
+from Stm32h5Lean.Stm32h5.Platform.Platform use platform, platform-nat_eq
+from Stm32h5Lean.Stm32h5.Config use Revision
+from Stm32h5Lean.Stm32h5.Proofs.Plain use State-device_of_readable_mem, State-mem_ok
+
+-- Plain rights that cover only memory.
+pub record InMemory (readable writable : ℕ → Bool) : Type 0 where
+  pub reads : (a : ℕ) → readable a ≡ true → readable_mem a ≡ true
+  pub writes : (a : ℕ) → writable a ≡ true → writable_mem a ≡ true
+
+pub all-mono : (p q : ℕ → Bool) → ((a : ℕ) → p a ≡ true → q a ≡ true) → (xs : List ℕ)
+    → all p xs ≡ true → all q xs ≡ true
+unfolding all
+all-mono p q w [] h = refl
+all-mono p q w (x ∷ xs) h =
+  let both = both_true (p x) (all p xs) h in
+  rw (w x both.0, all-mono p q w xs both.1) refl
+
+-- What the processor's step was: the instruction it fetched from the image, and what that did.
+pub record Ran (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers) : Type 0 where
+  pub found : Inst × ℕ
+  pub decodes : decode (code_bytes image) c.registers.pc ≡ some found
+  pub in_code : all_below found.1 (λ i. in_range image.code (c.registers.pc + i)) ≡ true
+  pub effect : Effect
+  pub runs : execute found.0 found.1 c.registers c.bytes ≡ some effect
+  pub reads : all readable effect.reads ≡ true
+  pub writes : all writable effect.writes ≡ true
+  pub then : c' ≡ record { registers = effect.registers; bytes = effect.bytes }
+
+abbrev fetched : Image → (at : ℕ) → Option (Inst × ℕ) → Option (Inst × ℕ)
+fetched image at none = none
+fetched image at (some found) =
+  cond (all_below found.1 (λ i. in_range image.code (at + i))) (some found) none
+
+fetch-is : (image : Image) (at : ℕ) → fetch image at ≡ fetched image at (decode (code_bytes image) at)
+unfolding fetch
+fetch-is image at = refl
+
+ran-permits : (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers)
+    (found : Inst × ℕ) (decodes : decode (code_bytes image) c.registers.pc ≡ some found)
+    (in_code : all_below found.1 (λ i. in_range image.code (c.registers.pc + i)) ≡ true)
+    (e : Effect) (runs : execute found.0 found.1 c.registers c.bytes ≡ some e)
+    (b : Bool) → permits (plain readable writable) e ≡ b
+    → cond b (some (record { registers = e.registers; bytes = e.bytes })) none ≡ some c'
+    → Ran image readable writable c c'
+unfolding permits
+ran-permits image readable writable c c' found decodes in_code e runs false hb h =
+  absurd (none-ne-some c' h)
+ran-permits image readable writable c c' found decodes in_code e runs true hb h =
+  let both = both_true (all readable e.reads) (all writable e.writes) hb in
+  record {
+    found = found; decodes = decodes; in_code = in_code; effect = e; runs = runs;
+    reads = both.0; writes = both.1;
+    then = sym (some-injective _ _ h);
+  }
+
+ran-runs : (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers)
+    (found : Inst × ℕ) (decodes : decode (code_bytes image) c.registers.pc ≡ some found)
+    (in_code : all_below found.1 (λ i. in_range image.code (c.registers.pc + i)) ≡ true)
+    (y : Option Effect) → execute found.0 found.1 c.registers c.bytes ≡ y
+    → applied (plain readable writable) y ≡ some c' → Ran image readable writable c c'
+unfolding applied
+ran-runs image readable writable c c' found decodes in_code none hy h = absurd (none-ne-some c' h)
+ran-runs image readable writable c c' found decodes in_code (some e) hy h =
+  ran-permits image readable writable c c' found decodes in_code e hy
+    (permits (plain readable writable) e) refl h
+
+ran-in_code : (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers)
+    (found : Inst × ℕ) (decodes : decode (code_bytes image) c.registers.pc ≡ some found)
+    (b : Bool) → all_below found.1 (λ i. in_range image.code (c.registers.pc + i)) ≡ b
+    → run_fetched any_inst (plain readable writable) c (cond b (some found) none) ≡ some c'
+    → Ran image readable writable c c'
+unfolding run_fetched
+ran-in_code image readable writable c c' found decodes false hb h = absurd (none-ne-some c' h)
+ran-in_code image readable writable c c' found decodes true hb h =
+  ran-runs image readable writable c c' found decodes hb
+    (execute found.0 found.1 c.registers c.bytes) refl h
+
+ran-decodes : (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers)
+    (x : Option (Inst × ℕ)) → decode (code_bytes image) c.registers.pc ≡ x
+    → run_fetched any_inst (plain readable writable) c (fetched image c.registers.pc x) ≡ some c'
+    → Ran image readable writable c c'
+unfolding run_fetched
+ran-decodes image readable writable c c' none hx h = absurd (none-ne-some c' h)
+ran-decodes image readable writable c c' (some found) hx h =
+  ran-in_code image readable writable c c' found hx
+    (all_below found.1 (λ i. in_range image.code (c.registers.pc + i))) refl h
+
+pub ran : (image : Image) (readable writable : ℕ → Bool) (c c' : Cpu Registers)
+    → step image (plain readable writable) c ≡ some c' → Ran image readable writable c c'
+unfolding step_of
+ran image readable writable c c' h =
+  ran-decodes image readable writable c c' (decode (code_bytes image) c.registers.pc) refl
+    (rw (fetch-is image c.registers.pc) at h)
+
+-- No byte of memory is a device's.
+pub device-false : (a : ℕ) → readable_mem a ≡ true → Stm32h5.Platform.platform.device a ≡ false
+device-false a native =
+  let mem = readable-native a ∙ native in
+  subst (λ P. P.device (BitVec-of_nat-nat 32 a) ≡ false) platform-nat_eq
+    (subst (λ f. platform.device (f 32 a) ≡ false) BitVec-of_nat-nat_eq
+      (State-device_of_readable_mem a mem))
+
+pub known-of : (rev : Revision) (a z : ℕ) → (h5 rev).owns a z ≡ true → known_size z ≡ true
+known-of rev a z owned =
+  (both_true (known_size z) _ (both_true (Stm32h5.Platform.platform.device a) _ owned).1).0
+
+-- A device's address has 32 bits.
+pub below-of : (rev : Revision) (a z : ℕ) → (h5 rev).owns a z ≡ true → a < 4294967296
+below-of rev a z owned =
+  (ltb-eq-true_iff a 4294967296).0
+    (both_true (known_size z) _ (both_true (Stm32h5.Platform.platform.device a) _ owned).1).1
+
+pub memory-not-device : (rev : Revision) (a z : ℕ) → readable_mem a ≡ true
+    → (h5 rev).owns a z ≡ true → ⊥
+memory-not-device rev a z mem owned =
+  let both = both_true (Stm32h5.Platform.platform.device a) _ owned in
+  false≢true (sym (device-false a mem) ∙ both.0)
+
+head-of : (p : ℕ → Bool) (a z : ℕ) → known_size z ≡ true → all p (addresses a z) ≡ true
+    → p (wrap a) ≡ true
+unfolding all addresses
+head-of p a zero k h = absurd (false≢true k)
+head-of p a (suc z) k h = (both_true (p (wrap a)) (all p (addresses (a + 1) z)) h).0
+
+wrap-below : (a : ℕ) → a < 4294967296 → wrap a ≡ a
+unfolding wrap
+wrap-below a h = grind
+
+abbrev pub cpu_of : Effect → Cpu Registers
+cpu_of e = record { registers = e.registers; bytes = e.bytes }
+
+-- One instruction does one thing.
+pub same-effect : (regs : Registers) (bytes : ℕ → ℕ) (f g : Inst × ℕ) (e e' : Effect) → f ≡ g
+    → execute f.0 f.1 regs bytes ≡ some e → execute g.0 g.1 regs bytes ≡ some e' → e ≡ e'
+same-effect regs bytes f g e e' fg he he' =
+  some-injective _ _ (sym he ∙ ap (λ x. execute x.0 x.1 regs bytes) fg ∙ he')
+
+-- What the processor ran is what the core fetched, if the image decodes as the core's bytes.
+same-found : (image : Image) (c : Cpu Registers) (f g : Inst × ℕ)
+    → decode (code_bytes image) c.registers.pc ≡ decode c.bytes c.registers.pc
+    → decode (code_bytes image) c.registers.pc ≡ some f → decode c.bytes c.registers.pc ≡ some g
+    → f ≡ g
+same-found image c f g same hf hg = some-injective _ _ (sym hf ∙ same ∙ hg)
+
+core-as : (rev : Revision) (image : Image) (readable writable : ℕ → Bool)
+    (rights : InMemory readable writable) (s : State rev)
+    (same : decode (code_bytes image) s.cpu.registers.pc ≡ decode s.cpu.bytes s.cpu.registers.pc)
+    (after : Cpu Registers) (r : Ran image readable writable s.cpu after)
+    (accesses : List DeviceEvent) (t : State rev) (d : (h5 rev).State)
+    → Core rev (record { cpu = s.cpu; dev = d }) accesses t
+    → (accesses ≡ []) × (after ≡ t.cpu)
+core-as rev image readable writable rights s same after r accesses t d (memory m dev acc) =
+  let found = same-found image s.cpu r.found m.fetch.found same r.decodes m.fetch.decodes in
+  let effect = same-effect s.cpu.registers s.cpu.bytes r.found m.fetch.found r.effect m.effect
+      found r.runs m.runs in
+  (acc, r.then ∙ ap cpu_of effect ∙ sym m.then)
+core-as rev image readable writable rights s same after r accesses t d (load a z v l acc) =
+  let found = same-found image s.cpu r.found l.fetch.found same r.decodes l.fetch.decodes in
+  let effect = same-effect s.cpu.registers s.cpu.bytes r.found l.fetch.found r.effect l.probe
+      found r.runs l.probes in
+  let reads : all readable (addresses a z) ≡ true =
+      subst (λ xs. all readable xs ≡ true) l.reads
+        (subst (λ e. all readable e.reads ≡ true) effect r.reads) in
+  let known = known-of rev a z l.owned in
+  let first : readable a ≡ true =
+      subst (λ x. readable x ≡ true) (wrap-below a l.below) (head-of readable a z known reads) in
+  absurd (memory-not-device rev a z (rights.reads a first) l.owned)
+core-as rev image readable writable rights s same after r accesses t d (store a z v l acc) =
+  let found = same-found image s.cpu r.found l.fetch.found same r.decodes l.fetch.decodes in
+  let effect = same-effect s.cpu.registers s.cpu.bytes r.found l.fetch.found r.effect l.effect
+      found r.runs l.runs in
+  let writes : all writable (addresses a z) ≡ true =
+      subst (λ xs. all writable xs ≡ true) l.writes
+        (subst (λ e. all writable e.writes ≡ true) effect r.writes) in
+  let known = known-of rev a z l.owned in
+  let first : writable a ≡ true =
+      subst (λ x. writable x ≡ true) (wrap-below a l.below) (head-of writable a z known writes) in
+  absurd (memory-not-device rev a z
+    (readable-of-writable a (rights.writes a first)) l.owned)
+
+-- Where the processor may run an instruction with plain rights that cover only memory, every step
+-- of the chip makes no access and is the processor's step.
+pub as_processor : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable → (s : State rev)
+    → decode (code_bytes image) s.cpu.registers.pc ≡ decode s.cpu.bytes s.cpu.registers.pc
+    → MayRun image (plain readable writable) s.cpu
+    → (accesses : List DeviceEvent) (t : State rev) → Step rev s accesses t
+    → (accesses ≡ []) × (step image (plain readable writable) s.cpu ≡ some t.cpu)
+as_processor {rev} image readable writable rights s same may accesses t st =
+  let r = ran image readable writable s.cpu may.0 may.1 in
+  let c = core-as rev image readable writable rights s same may.0 r accesses t st.settled st.core in
+  (c.0, may.1 ∙ ap some c.1)
+
+-- Where the bytes that the image's code and the rights cover are ready, a step of the processor
+-- with plain rights that cover only memory, from an image whose code is memory, is a step of the
+-- chip that makes no access and leaves the devices as they were. Code and data in SRAM need only
+-- SRAM ready, so this holds while a VOS change is pending.
+pub progress-ready : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → ((a : ℕ) → in_range image.code a ≡ true → readable_mem a ≡ true)
+    → (s : State rev)
+    → ((a : ℕ) → (in_range image.code a || readable a || writable a) ≡ true → ready s.dev.0 a ≡ true)
+    → decode (code_bytes image) s.cpu.registers.pc ≡ decode s.cpu.bytes s.cpu.registers.pc
+    → (c' : Cpu Registers) → step image (plain readable writable) s.cpu ≡ some c'
+    → Step rev s [] (record { cpu = c'; dev = s.dev })
+progress-ready {rev} image readable writable rights code s on same c' h =
+  let r = ran image readable writable s.cpu c' h in
+  let pc = s.cpu.registers.pc in
+  let d = s.dev.0 in
+  let in_code = λ (i : ℕ) (lt : i < r.found.1).
+    of_all_below r.found.1 (λ k. in_range image.code (pc + k)) r.in_code i lt in
+  let fetch : Fetch s.cpu = record {
+    found = r.found;
+    decodes = sym same ∙ r.decodes;
+    in_memory = all_below_of_forall r.found.1 (λ i. readable_mem (pc + i))
+      (λ i lt. code (pc + i) (in_code i lt));
+  } in
+  let m : MemoryStep s.cpu c' = record {
+    fetch = fetch;
+    effect = r.effect;
+    runs = r.runs;
+    reads = all-mono readable readable_mem rights.reads r.effect.reads r.reads;
+    writes = all-mono writable writable_mem rights.writes r.effect.writes r.writes;
+    then = r.then;
+  } in
+  let fetched = all_below_of_forall r.found.1 (λ i. ready d (pc + i))
+    (λ i lt. on (pc + i)
+      (or-left (in_range image.code (pc + i) || readable (pc + i)) (writable (pc + i))
+        (or-left (in_range image.code (pc + i)) (readable (pc + i)) (in_code i lt)))) in
+  let read = all-mono readable (ready d)
+    (λ a k. on a
+      (or-left (in_range image.code a || readable a) (writable a) (or-right (in_range image.code a) (readable a) k)))
+    r.effect.reads r.reads in
+  let written = all-mono writable (ready d)
+    (λ a k. on a (or-right (in_range image.code a || readable a) (writable a) k))
+    r.effect.writes r.writes in
+  record {
+    settled = s.dev;
+    idles = done;
+    core = memory m refl refl;
+    ready = rw (fetched, read, written) refl;
+  }
+
+-- In particular where flash and SRAM are plain memory.
+pub progress : {rev : Revision} (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → ((a : ℕ) → in_range image.code a ≡ true → readable_mem a ≡ true)
+    → (s : State rev) → State-mem_ok s.dev.0 ≡ true
+    → decode (code_bytes image) s.cpu.registers.pc ≡ decode s.cpu.bytes s.cpu.registers.pc
+    → (c' : Cpu Registers) → step image (plain readable writable) s.cpu ≡ some c'
+    → Step rev s [] (record { cpu = c'; dev = s.dev })
+progress image readable writable rights code s mem same c' h =
+  progress-ready image readable writable rights code s (λ a _. ready-of-mem_ok s.dev.0 a mem)
+    same c' h

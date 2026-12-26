@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk keeps true of the versions that it has written.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Internal.Index use Every
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.link_baremetal_specialized.types use
+    walk-Version as Version, walk-Walker as Walker, walk-Worker as Worker
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Written-Function
+from Rattle.specializer.specs.Handles use specializer_in
+from Rattle.specializer.specs.Internal.Ready use IsReady
+from Rattle.specializer.specs.Internal.View use
+    HasRead, code_of, is_owed, reading_of, store_of, waiting
+from Rattle.specializer.specs.Lending use HasLent, IsLender, LendsMore
+from Rattle.specializer.specs.Session use StandsFor, handed_by, lender_of, specializer_of
+from Rattle.specializer.specs.Types.Session use Session
+from Rattle.specializer.specs.Types.SessionWritten use Written as Handle-Written
+from Rattle.specializer.specs.Types.Specializer use Specializer
+from Rattle.specializer.types use code-Code as Code, instances-Instance as Instance
+from RattleDenotation.Program use Program
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use Instances
+from RattleMirOptimizer.Inlined use plain_callee
+from RattleSpecializer.Code use by_instance
+from RattleSpecializer.Meaning use IsVersionCode, described
+from RattleSpecializer.Specialized use AreInstances, IsVersion
+from RattleTables.Table use IsIn
+from std.Bool use true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Maybe, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Entry : Type 0
+Entry = ℕ × Written-Function
+
+abbrev pub shown_of : Version → Named Written-Function
+shown_of it = it.shown
+
+-- An instance's description names the callee that it stands for.
+abbrev pub origin_for : Declarations → (id : ℕ) → Maybe Written-Function → Option Callee
+origin_for declarations _ (Some description) = described declarations (function_of description)
+origin_for _ id None = some (plain_callee id)
+
+pub record HasOrigin (declarations : Declarations) (id : ℕ) (description : Maybe Written-Function)
+    (generic : ℕ) : Type 0 where
+  pub callee : Callee
+  pub is_origin : origin_for declarations id description ≡ some callee
+  pub has_id : callee.id ≡ generic
+
+-- The function stands for the callee, once the instances are as `AreCalled` asks.
+pub record Becomes (program : Program) (AreCalled : Instances → Type 0) (callee : Callee)
+    (shown : Written-Function) : Type 1 where
+  pub is_version : (instances : Instances)
+      → AreInstances program instances
+      → AreCalled instances
+      → IsVersion program instances callee (function_of shown)
+
+abbrev pub IsFrom : Program → Version → Type 0
+IsFrom program it = HasOrigin program.declarations it.shown.id it.description it.origin
+
+mod _ (it : Specializer) where
+  -- Each instance that has been named so far is one of these.
+  abbrev pub AreOwedAmong : Instances → Type 0
+  AreOwedAmong instances =
+      (term id : ℕ) (callee : Callee)
+      → is_owed it term ≡ true
+      → (reading_of it).name term ≡ some (by_instance id)
+      → (reading_of it).callee term ≡ some callee
+      → instances id ≡ some callee
+
+  mod _ (program : Program) where
+    pub record IsListed (called : List Entry) (term : ℕ) : Type 0 where
+      pub entry : Entry
+      pub is_listed : IsIn entry called
+      pub has_name : (reading_of it).name term ≡ some (by_instance entry.0)
+      pub callee : Callee
+      pub has_callee : (reading_of it).callee term ≡ some callee
+      pub is_described : described program.declarations (function_of entry.1) ≡ some callee
+
+    pub record IsMade (version : Version) : Type 1 where
+      pub from : IsFrom program version
+      pub becomes : HasRead it program → Becomes program AreOwedAmong from.callee version.shown.item
+
+-- The worker's lists, with the specializer that it works for.
+pub record Bench : Type 0 where
+  pub specializer : Specializer
+  pub out : Worker
+
+abbrev pub bench : Handle-Written → Worker → Bench
+bench written out = record { specializer = specializer_in written; out = out }
+
+abbrev pub bench_at : Session → Worker → Bench
+bench_at session out = record { specializer = specializer_of session; out = out }
+
+abbrev pub bench_of : Walker → Bench
+bench_of it = bench_at it.session it.worker
+
+pub record IsWorking (it : Bench) (program : Program) : Type 1 where
+  pub is_ready : IsReady it.specializer program
+  pub owed : (term : ℕ)
+      → is_owed it.specializer term ≡ true
+      → IsIn term (waiting it.specializer) ⊎ IsListed it.specializer program it.out.called term
+  pub made : Every (IsMade it.specializer program) it.out.versions
+
+abbrev pub IsCodeFrom : Specializer → Code → Program → Callee → Type 1
+IsCodeFrom it code = IsVersionCode (store_of it) (reading_of it) (code_of code)
+
+abbrev pub Adds :
+    (old new : Bench) (id : ℕ) → Maybe Written-Function → (generic : ℕ) → Code → Type 1
+Adds old new id description generic code =
+    (program : Program)
+    → IsWorking old program
+    → (from : HasOrigin program.declarations id description generic)
+    → (HasRead old.specializer program → IsCodeFrom old.specializer code program from.callee)
+    → IsWorking new program
+
+pub record WorksOn (old new : Session × Worker) (Given : Program → Type 0) : Type 1 where
+  pub lends : LendsMore (lender_of old.0) (lender_of new.0)
+  pub at : (program : Program)
+      → IsWorking (bench_at old.0 old.1) program
+      → HasLent (lender_of new.0) program.declarations
+      → Given program
+      → IsWorking (bench_at new.0 new.1) program
+
+-- The instance has been handed out, and is left to write.
+pub record IsNext (session : Session) (instance : Instance) (description : Written-Function)
+    (program : Program) : Type 0 where
+  pub is_handed : handed_by session ≡ Some instance
+  pub from : HasOrigin program.declarations instance.id (Some description) instance.generic
+  pub stands : StandsFor session instance from.callee
+
+abbrev pub Stands : Walker → Program → Type 0
+Stands it program = HasLent (lender_of it.session) program.declarations
+
+pub record IsWalking (it : Walker) (program : Program) : Type 1 where
+  pub is_lender : IsLender (lender_of it.session)
+  pub has_limits : program.declarations.limits ≡ (lender_of it.session).library.now.limits
+  pub is_working : Stands it program → IsWorking (bench_of it) program
+
+pub record KeepsWalking (old new : Walker) : Type 1 where
+  pub at : (program : Program) → IsWalking old program → IsWalking new program
+
+pub record IsDone (it : Walker) (program : Program) : Type 0 where
+  pub has_none : Stands it program → waiting (specializer_of it.session) ≡ []
+
+abbrev pub Finishes : (old new : Walker) → Type 1
+Finishes old new = (program : Program) → IsWalking old program → IsDone new program
+
+pub record Ends (old new : Walker) : Type 1 where
+  pub keeps : KeepsWalking old new
+  pub finishes : Finishes old new
+
+abbrev pub Gives : (old new : Walker) → Instance × Written-Function → Type 1
+Gives old new next =
+    (program : Program)
+    → IsWalking old program
+    → Stands new program
+    → IsNext new.session next.0 next.1 program
+
+-- Once no instance waits.
+pub record IsFinished (program : Program) (instances : Instances) (it : Version) : Type 1 where
+  pub from : IsFrom program it
+  pub is_version : AreInstances program instances
+      → IsVersion program instances from.callee (function_of it.shown.item)

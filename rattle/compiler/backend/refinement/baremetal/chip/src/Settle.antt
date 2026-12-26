@@ -1,0 +1,320 @@
+-- From a point of the simulation, MIR moves by itself until the code has to: an instruction, a
+-- routine's call, the goal, a panic or an abort. With one thread on bare metal, each of MIR's moves
+-- is a step of its machine, and memory stays well formed. Or MIR faults.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetalChip.Atomics use atomic-possible
+from RattleBaremetalChip.InChip use InChip, Layout, inchip-local
+from RattleBaremetalChip.Keeps use Keeps, keeps-local
+from RattleBaremetalChip.Mirror use Mirrors, local-alone, mirror-atomic, mirror-memory, mirror-step
+from RattleBaremetalChip.Valid use kept, valid-of
+from RattleCoreMachine.Plugin use Plugin, machine_of
+from RattleCoreRefinement.Convention use core_abi
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleFunction.Cache use no_updates
+from RattleFunction.Agreement use IsPublic, IsWellFormedOn, lies_on
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
+    perform_atomic, perform_local_on, resumed, routine_result_on, touched_after
+from RattleFunction.Processor use
+    Access, Cpu, Image, Processor, Routine, Setting, atomic, in_cache, overflow, panic, program_in,
+    reads, updates, writes
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Simulation use
+    InSync, IsAt, IsCall, IsReturn, Reaches, State, Synchronizes, after_instruction, after_step,
+    aborts, arrives, assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory,
+    by_routine, by_step, faults, is_cache_word, panics, plain_rights, synchronizes, the_cache
+from RattleInstances.Machine use Step, Steps, first_step, halts, no_steps, schedules
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Syntax use stack_overflow, table_overflow
+from RattleLanguage.Value use Pointer, Provenance, Value
+from RattleMachine.Machine use ending, faulted, halted, running, runs_out
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use World, plain_access, refusals
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Node use choose, fault, op, ret
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub steps-then :
+    {program : _} {a b c : _} → Steps program a b → Steps program b c → Steps program a c
+steps-then (no_steps _) rest = rest
+steps-then (first_step step more) rest = first_step step (steps-then more rest)
+
+pub fault-ends : (thread : Thread) → HasFaulted thread → ending 0 thread ≡ some faulted
+fault-ends (at_node fault _) _ = refl
+fault-ends (at_node (ret _) _) never = absurd never
+fault-ends (at_node (choose _ _) _) never = absurd never
+fault-ends (at_node (op _ _) _) never = absurd never
+
+-- Without a cache, no access is to a word of it.
+pub cache-absent :
+    (image : Image) → ((address : ℕ) → in_cache image address ≡ false)
+    → (access : Access) → is_cache_word image access ≡ true → ⊥
+cache-absent image no_cache (writes _) is = absurd (grind_qf is)
+cache-absent image no_cache (reads word) is = grind (is, no_cache word.start)
+cache-absent image no_cache (updates word) is = grind (is, no_cache word.start)
+
+-- A local access maps nothing, so it adds no refusal to the trace.
+pub local-refusals :
+    (setting : Setting) (memory : Memory) (o : MemoryOp) (choice : MemoryChoice o)
+    (answer : MemoryAnswer o) (trace : _)
+    → IsLocal setting memory o choice → refusals o answer trace ≡ trace
+local-refusals _ _ (load _ _ _) _ _ _ _ = refl
+local-refusals _ _ (store _ _ _ _) _ _ _ _ = refl
+local-refusals _ _ (allocate_stack _ _) _ _ _ _ = refl
+local-refusals _ _ (free_stack _ _) _ _ _ _ = refl
+local-refusals _ _ (free_thread_local _ _) _ _ _ never = absurd never
+local-refusals _ _ (map_pages _) _ _ _ never = absurd never
+local-refusals _ _ (unmap_pages _ _) _ _ _ never = absurd never
+local-refusals _ _ (expose _) _ _ _ _ = refl
+local-refusals _ _ (find_exposed _) _ _ _ never = absurd never
+local-refusals _ _ (find_static _) _ _ _ _ = refl
+
+-- What the bare-metal setting gives: no cache, and MIR's target is the plug-in's, which is
+-- little-endian.
+pub record Bare (p : Plugin) (setting : Setting) : Type 0 where
+  pub no_cache : (address : ℕ) → in_cache setting.image address ≡ false
+  pub on_target : (program_in setting).declarations.target ≡ p.target
+  pub is_little : p.target.endianness ≡ little_endian
+
+mod _ (p : Plugin) (setting : Setting) (bare : Bare p setting) (layout : Layout setting) where
+  abbrev pub P : Processor
+  P = machine_of p (core_abi p)
+
+  -- MIR's machine beside a state of the simulation.
+  pub record Beside (now : State P) (world : World) : Type 0 where
+    pub mirrors : Mirrors setting now world
+    pub well_formed : IsWellFormedOn p.target setting now.memory now.cpu.bytes
+    pub inside : InChip setting layout now.memory now.touched
+    pub tables : now.tables ≡ tt
+
+  -- MIR and the code have both made an atomic access, and nothing else came between: no other
+  -- thread runs, so the thread finds its memory as it left it whenever it synchronizes.
+  abbrev pub after_atomic : State P → Thread → Memory → Cpu (P).Registers → State P
+  after_atomic here thread memory cpu =
+      record (after_instruction P setting (after_step P setting here thread memory) cpu) {
+        touched = [];
+      }
+
+  finds-itself : (now : State P)
+      → now.tables ≡ tt
+      → InSync P setting now
+      → IsWellFormedOn p.target setting now.memory now.cpu.bytes
+      → Synchronizes P setting now (record now { touched = [] })
+  finds-itself now tables in_sync well_formed =
+      synchronizes {memory = now.memory} {bytes = now.cpu.bytes} {tables = now.tables}
+        (record {
+          same_addresses = λ id block found _. (block, found, refl, refl);
+          same_stack_blocks = λ _. refl;
+          same_private_bytes = λ _ _ _. refl;
+        })
+        no_updates in_sync
+        (valid-of p setting bare.no_cache now tables well_formed)
+
+  -- Where MIR stopped moving by itself.
+  pub data Stop (Goal : State P → Type 0) (here : State P) : Type 0 where
+    at_goal : Goal here → Stop Goal here
+    at_instruction : (P).MayRun setting.image (plain_rights P setting here) here.cpu
+        → ((cpu : _) → (P).Step setting.image (plain_rights P setting here) here.cpu cpu
+            → Reaches P setting Goal (after_instruction P setting here cpu))
+        → Stop Goal here
+    at_routine : {o : Builtin} {next : BuiltinAnswer o → Computation} {callers : List Caller}
+        {routine : Routine} {arguments : List Value}
+        → here.thread ≡ at_builtin o next callers
+        → IsRoutine o routine arguments
+        → IsCall P setting routine arguments here
+        → ((answer : BuiltinAnswer o) (later : State P)
+            → IsReturn P setting routine arguments here (routine_result_on (P).target o answer) later
+            → Reaches P setting Goal (record (after_step P setting here (resumed (next answer) callers) later.memory) {
+                cpu = later.cpu; tables = later.tables; touched = [] }))
+        → Stop Goal here
+    at_panic : IsAt P setting panic here → IsPanicking here.thread → Stop Goal here
+    at_abort : IsAt P setting overflow here
+        → IsOverflowing here.thread
+          ⊎ (runs_out here.thread ≡ some stack_overflow)
+          ⊎ (runs_out here.thread ≡ some table_overflow)
+        → Stop Goal here
+    -- MIR finds a pointer from an address, which synchronizes.
+    at_finding : {address : ℕ} {next : Pointer → Thread}
+        → Finds setting here.thread address next
+        → InSync P setting here
+        → ((later : State P) (provenance : Provenance)
+            → Synchronizes P setting here later
+            → IsPublic ((the_cache P setting).Describes later.tables) later.memory provenance
+            → Reaches P setting Goal (
+                after_step P setting later
+                  (next (record { address = address; provenance = provenance }))
+                  later.memory))
+        → Stop Goal here
+    at_atomic : {access : Access}
+        → IsAtomic setting here.memory here.thread access
+        → {thread : Thread} {memory : Memory}
+        → perform_atomic here.thread here.memory ≡ done (thread, memory)
+        → (P).MayRun setting.image (atomic access) here.cpu
+        → ((cpu : _) → (P).Step setting.image (atomic access) here.cpu cpu
+            → IsWellFormedOn p.target setting memory cpu.bytes
+            → Reaches P setting Goal (after_atomic here thread memory cpu))
+        → Stop Goal here
+
+  -- MIR has moved by itself, one step of the machine at a time, to where it stops. Only memory
+  -- and the thread changed.
+  pub record Settled (Goal : State P → Type 0) (now : State P) (world : World) : Type 0 where
+    pub here : State P
+    pub there : World
+    pub runs : Steps (program_in setting) (running [ now.thread ] world) (running [ here.thread ] there)
+    pub beside : Beside here there
+    pub same_cpu : here.cpu ≡ now.cpu
+    pub same_instructions : here.instructions ≡ now.instructions
+    pub same_trace : there.trace ≡ world.trace
+    pub stop : Stop Goal here
+
+  pub data Outcome (Goal : State P → Type 0) (now : State P) (world : World) : Type 0 where
+    settles : Settled Goal now world → Outcome Goal now world
+    mir_faults : Steps (program_in setting) (running [ now.thread ] world) (halted faulted world.trace)
+        → Outcome Goal now world
+
+  stays : {Goal : State P → Type 0} (now : State P) (world : World)
+      → Beside now world → Stop Goal now → Outcome Goal now world
+  stays now world beside stop = settles (record {
+    here = now; there = world; runs = no_steps _; beside = beside; same_cpu = refl;
+    same_instructions = refl; same_trace = refl; stop = stop })
+
+  -- One step of the machine first.
+  then-outcome : {Goal : State P → Type 0} (now later : State P) (world after : World)
+      → Step (program_in setting) (running [ now.thread ] world) (running [ later.thread ] after)
+      → later.cpu ≡ now.cpu → later.instructions ≡ now.instructions → after.trace ≡ world.trace
+      → Outcome Goal later after → Outcome Goal now world
+  then-outcome now later world after step cpu instructions trace (settles s) = settles (record {
+    here = s.here; there = s.there; runs = first_step step s.runs; beside = s.beside;
+    same_cpu = s.same_cpu ∙ cpu; same_instructions = s.same_instructions ∙ instructions;
+    same_trace = s.same_trace ∙ trace; stop = s.stop })
+  then-outcome now later world after step cpu instructions trace (mir_faults steps) =
+      mir_faults (first_step step
+        (subst (λ t. Steps (program_in setting) (running [ later.thread ] after) (halted faulted t))
+          trace steps))
+
+  abbrev pub after_memory :
+      (now : State P) (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+      (answer : MemoryAnswer o) (memory : Memory) → State P
+  after_memory now o next callers answer memory =
+      record (after_step P setting now (resumed (next answer) callers) memory) {
+        touched = touched_after (plain_access o answer) now.touched;
+      }
+
+  -- MIR makes a plain access, beside the machine.
+  settle-memory :
+      {Goal : State P → Type 0} (now : State P) (world : World) (o : MemoryOp)
+      (next : MemoryAnswer o → Computation) (callers : List Caller) (choice : MemoryChoice o)
+      → Beside now world
+      → now.thread ≡ at_builtin (on_memory o) next callers
+      → IsLocal setting now.memory o choice
+      → (result : Result (MemoryAnswer o × Memory))
+      → perform_local_on (P).target now.memory o choice 0 ≡ result
+      → ((result ≡ impossible) → ⊥)
+      → ((answer : MemoryAnswer o) (memory : Memory)
+          → perform_local_on (P).target now.memory o choice 0 ≡ done (answer, memory)
+          → (after : World) → Beside (after_memory now o next callers answer memory) after
+          → Outcome Goal (after_memory now o next callers answer memory) after)
+      → Outcome Goal now world
+  settle-memory now world o next callers choice beside is_at local (done answer_memory) performed _ rest =
+      let answer = answer_memory.0 in
+      let memory = answer_memory.1 in
+      let mirrored = (mirror-memory setting now world o next callers choice beside.mirrors bare.on_target
+        is_at (done (answer, memory)) performed).0 answer memory refl in
+      let keeps : Keeps (λ part. lies_on setting.stack part ≡ true) now.memory memory =
+          subst (λ r. IfDone r λ x. Keeps (λ part. lies_on setting.stack part ≡ true) now.memory x.1)
+            (sym (local-alone (P).target now.memory o choice) ∙ performed)
+            (keeps-local setting (P).target now.memory o choice local) in
+      let later = after_memory now o next callers answer memory in
+      then-outcome now later world mirrored.0 mirrored.1 refl refl
+        (mirrored.3 ∙ local-refusals setting now.memory o choice answer world.trace local)
+        (rest answer memory performed mirrored.0 (record {
+          mirrors = mirrored.2 later refl;
+          well_formed = kept p.target setting bare.no_cache now.cpu.bytes now.memory memory keeps
+            beside.well_formed;
+          inside = inchip-local setting layout (P).target now.memory memory now.touched o choice answer
+            local (sym (local-alone (P).target now.memory o choice) ∙ performed) beside.inside;
+          tables = beside.tables;
+        }))
+  settle-memory now world o next callers choice beside is_at local undefined performed _ _ =
+      mir_faults (first_step
+        ((mirror-memory setting now world o next callers choice beside.mirrors bare.on_target is_at
+          undefined performed).1 refl)
+        (no_steps _))
+  settle-memory now world o next callers choice beside is_at local impossible _ never _ =
+      absurd (never refl)
+
+  -- An atomic access is defined, or MIR faults.
+  settle-atomic :
+      {Goal : State P → Type 0} (now : State P) (world : World) {access : Access}
+      → Beside now world
+      → IsAtomic setting now.memory now.thread access
+      → (result : Result (Thread × Memory)) → perform_atomic now.thread now.memory ≡ result
+      → ((thread : Thread) (memory : Memory)
+          → perform_atomic now.thread now.memory ≡ done (thread, memory)
+          → (P).MayRun setting.image (atomic access) now.cpu
+            × ((cpu : _) → (P).Step setting.image (atomic access) now.cpu cpu
+                → IsWellFormedOn p.target setting memory cpu.bytes
+                → Reaches P setting Goal (after_atomic now thread memory cpu)))
+      → Outcome Goal now world
+  settle-atomic now world beside atomic_at (done (thread, memory)) performed runs =
+      let went = runs thread memory performed in
+      stays now world beside (at_atomic atomic_at performed went.0 went.1)
+  settle-atomic now world beside atomic_at undefined performed _ =
+      mir_faults (first_step
+        ((mirror-atomic setting now world beside.mirrors (ap (λ (t : Target). t.endianness) bare.on_target ∙ bare.is_little) atomic_at).1 performed)
+        (no_steps _))
+  settle-atomic now world beside atomic_at impossible performed _ =
+      absurd (atomic-possible setting now.memory now.thread atomic_at performed)
+
+  -- From any point of the simulation, MIR settles beside the machine, or faults.
+  pub settle : {Goal : State P → Type 0} {now : State P} (world : World)
+      → Reaches P setting Goal now → Beside now world → Outcome Goal now world
+  settle {now} world (arrives goal) beside = stays now world beside (at_goal goal)
+  settle {now} world (faults has) beside =
+      mir_faults (first_step
+        (schedules [ now.thread ] world 0 now.thread refl (rw (beside.mirrors.no_sleepers) refl)
+          (halts now.thread faulted (fault-ends now.thread has)))
+        (no_steps _))
+  settle {now} world (panics at why) beside = stays now world beside (at_panic at why)
+  settle {now} world (aborts at why) beside = stays now world beside (at_abort at why)
+  settle {now} world (assumes next) beside =
+      settle world (next (valid-of p setting bare.no_cache now beside.tables beside.well_formed)) beside
+  settle {now} world (by_instruction may next) beside =
+      stays now world beside (at_instruction may next)
+  settle {now} world (by_cache {access} _ is_word _ _ _ _) beside =
+      absurd (cache-absent setting.image bare.no_cache access is_word)
+  settle {now} world (by_step {thread} move next) beside =
+      let s = mirror-step setting now world thread beside.mirrors move in
+      then-outcome now (after_step P setting now thread now.memory) world world s.0 refl refl refl
+        (settle world next (record {
+          mirrors = s.1; well_formed = beside.well_formed; inside = beside.inside;
+          tables = beside.tables }))
+  settle {now} world (by_memory {o} {next = onward} {callers} is_at choice local possible next) beside =
+      settle-memory now world o onward callers choice beside is_at local _ refl (possible 0)
+        λ answer memory performed after beside'. settle after (next 0 answer memory performed) beside'
+  settle {now} world (by_finding finds in_sync next) beside =
+      stays now world beside (at_finding finds in_sync next)
+  settle {now} world (by_atomic atomic_at in_sync runs next) beside =
+      let sync = finds-itself now beside.tables in_sync beside.well_formed in
+      settle-atomic now world beside atomic_at (perform_atomic now.thread now.memory) refl
+        λ thread memory performed.
+          let went = runs (record now { touched = [] }) thread memory sync performed in
+          (went.0, λ cpu step well_formed.
+            next (record now { touched = [] }) (after_atomic now thread memory cpu) thread memory cpu
+              sync performed step
+              (finds-itself
+                (after_instruction P setting
+                  (after_step P setting (record now { touched = [] }) thread memory) cpu)
+                beside.tables (went.1 cpu step) well_formed))
+  settle {now} world (by_routine is_at is_routine is_call next) beside =
+      stays now world beside (at_routine is_at is_routine is_call next)

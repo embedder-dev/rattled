@@ -1,0 +1,62 @@
+-- How a flasher reads an ELF32 file: each `PT_LOAD` segment's file bytes go to its physical address.
+-- Only the header and the program headers matter. Section headers, symbols and debug data don't.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb, leb
+from RattleBaremetalLoading.Runs use Run, count, drop, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub u8 : List ℕ → ℕ → ℕ
+u8 file at = elim (drop at file) [ [] ↦ 0 | b ∷ _ ↦ b ]
+
+unfoldable pub u16 : List ℕ → ℕ → ℕ
+u16 file at = u8 file at + 256 * u8 file (at + 1)
+
+unfoldable pub u32 : List ℕ → ℕ → ℕ
+u32 file at = u16 file at + 65536 * u16 file (at + 2)
+
+-- `\x7fELF`, 32-bit, little-endian, version 1, an executable for Arm, with 32-byte program headers.
+unfoldable pub is_arm_executable : List ℕ → Bool
+is_arm_executable file =
+    leb 52 (count file) && eqb (u8 file 0) 127 && eqb (u8 file 1) 69 && eqb (u8 file 2) 76
+      && eqb (u8 file 3) 70 && eqb (u8 file 4) 1 && eqb (u8 file 5) 1 && eqb (u8 file 6) 1
+      && eqb (u16 file 16) 2 && eqb (u16 file 18) 40 && eqb (u16 file 42) 32
+
+unfoldable pub entry : List ℕ → ℕ
+entry file = u32 file 24
+
+-- The program header at `at`: its type, file offset, physical address and file size.
+pub record Header : Type 0 where
+  pub kind : ℕ
+  pub offset : ℕ
+  pub physical : ℕ
+  pub size : ℕ
+
+unfoldable pub header_at : List ℕ → ℕ → Header
+header_at file at = record {
+  kind = u32 file at;
+  offset = u32 file (at + 4);
+  physical = u32 file (at + 12);
+  size = u32 file (at + 16) }
+
+-- `n` program headers from `at` on, as runs. A load segment's bytes must lie in the file.
+unfoldable pub loads : List ℕ → (at n : ℕ) → Option (List Run)
+loads file at zero = some []
+loads file at (suc n) =
+    elim (loads file (at + 32) n) [
+      none ↦ none
+    | some rest ↦
+        cond (eqb (header_at file at).kind 1)
+          (cond (leb ((header_at file at).offset + (header_at file at).size) (count file))
+             (some (record {
+                address = (header_at file at).physical;
+                bytes = take (header_at file at).size (drop (header_at file at).offset file) } ∷ rest))
+             none)
+          (some rest) ]
+
+-- What flashing the file writes, or `none` if it is not an Arm executable that a flasher can read.
+unfoldable pub runs_of_elf : List ℕ → Option (List Run)
+runs_of_elf file =
+    cond (is_arm_executable file) (loads file (u32 file 28) (u16 file 44)) none

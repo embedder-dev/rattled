@@ -1,0 +1,173 @@
+//! The ELF32 file. The flasher and the claim read only its two `PT_LOAD` segments: the read-only
+//! part of flash, and the initial values of `.data`, which go to flash at `load` and which the start
+//! routine copies to RAM. The section headers are for tools and debuggers.
+//!
+//! | Offset    | Holds                                             |
+//! |-----------|---------------------------------------------------|
+//! | 0         | The file header                                   |
+//! | 52        | The two program headers                           |
+//! | 128       | The read-only part of flash, then `.data`         |
+//! | After it  | The section names, then the section headers       |
+
+ghost { from RattleBaremetalLoading.Elf use runs_of_elf };
+ghost { from RattleBaremetalLoadingLemmas.Elf use elf_front, segment };
+ghost { from RattleBaremetalLoadingLemmas.Reads use le16, le32 };
+
+use crate::layout::Image;
+
+const HEADER_BYTES: u16 = 52;
+
+const SEGMENT_BYTES: u16 = 32;
+
+const SECTION_BYTES: u16 = 40;
+
+/// Where the segments' bytes start in the file.
+const CONTENTS: u32 = 128;
+
+/// The magic number, then: 32-bit, little-endian, version 1, System V.
+const IDENTIFICATION: [u8; 16] = [0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const ET_EXEC: u16 = 2;
+
+const EM_ARM: u16 = 40;
+
+const EV_CURRENT: u32 = 1;
+
+/// EABI version 5, with floats passed in integer registers.
+const EF_ARM: u32 = 0x0500_0200;
+
+const PT_LOAD: u32 = 1;
+
+const PF_X: u32 = 1;
+
+const PF_W: u32 = 2;
+
+const PF_R: u32 = 4;
+
+const SHT_PROGBITS: u32 = 1;
+
+const SHT_STRTAB: u32 = 3;
+
+const SHT_NOBITS: u32 = 8;
+
+const SHF_WRITE: u32 = 1;
+
+const SHF_ALLOC: u32 = 2;
+
+const SHF_EXECINSTR: u32 = 4;
+
+const SECTION_COUNT: u16 = 7;
+
+/// The last section holds the names of all of them, at these offsets.
+const NAMES: &str = "\0.vector_table\0.text\0.rodata\0.data\0.bss\0.shstrtab\0";
+
+const VECTOR_TABLE_NAME: u32 = 1;
+
+const TEXT_NAME: u32 = 15;
+
+const RODATA_NAME: u32 = 21;
+
+const DATA_NAME: u32 = 29;
+
+const BSS_NAME: u32 = 35;
+
+const SHSTRTAB_NAME: u32 = 40;
+
+pub fn write_elf(image: &Image) -> Vec<u8>
+    ensures {
+        runs_of_elf result
+          ≡ Some [
+              record { address = image.now.flash; bytes = specs.read_only image.now },
+              record { address = image.now.load; bytes = image.now.parts.«data» }
+            ]
+    }
+{
+    let read_only = image.read_only();
+    let data = &image.parts.data;
+    let size = image.load - image.flash;
+    let data_offset = CONTENTS + size;
+    let names_offset = data_offset + data.len() as u32;
+    let names_size = NAMES.len() as u32;
+    let sections_offset = (names_offset + names_size + 3) / 4 * 4;
+
+    let mut file = front(image, sections_offset);
+    file.extend_from_slice(&read_only);
+    file.extend_from_slice(data);
+    file.extend_from_slice(NAMES.as_bytes());
+    let mut sections = vec![0; (sections_offset - names_offset - names_size) as usize];
+
+    let vectors = (image.text - image.flash, CONTENTS);
+    let text = (image.parts.text.len() as u32, CONTENTS + (image.text - image.flash));
+    let rodata = (image.parts.rodata.len() as u32, CONTENTS + (image.rodata - image.flash));
+    let data_size = data.len() as u32;
+    put_u32s(&mut sections, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    put_u32s(&mut sections, &[VECTOR_TABLE_NAME, SHT_PROGBITS, SHF_ALLOC, image.flash, vectors.1, vectors.0, 0, 0, 4, 0]);
+    put_u32s(&mut sections, &[TEXT_NAME, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, image.text, text.1, text.0, 0, 0, 4, 0]);
+    put_u32s(&mut sections, &[RODATA_NAME, SHT_PROGBITS, SHF_ALLOC, image.rodata, rodata.1, rodata.0, 0, 0, 8, 0]);
+    put_u32s(&mut sections, &[DATA_NAME, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, image.data, data_offset, data_size, 0, 0, 8, 0]);
+    put_u32s(&mut sections, &[BSS_NAME, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, image.bss, names_offset, image.parts.bss, 0, 0, 8, 0]);
+    put_u32s(&mut sections, &[SHSTRTAB_NAME, SHT_STRTAB, 0, 0, names_offset, names_size, 0, 0, 1, 0]);
+    file.extend_from_slice(&sections);
+    file
+}
+
+/// The file header and the two program headers, padded to `CONTENTS`.
+fn front(image: &Image, sections: u32) -> Vec<u8>
+    ensures {
+        result ≡ elf_front image.now.parts.entry sections image.now.flash image.now.«data» image.now.load
+            (image.now.load - image.now.flash) (length image.now.parts.«data»)
+    }
+{
+    let size = image.load - image.flash;
+    let data_size = image.parts.data.len() as u32;
+    let mut file = Vec::new();
+    file.extend_from_slice(&IDENTIFICATION);
+    put_u16(&mut file, ET_EXEC);
+    put_u16(&mut file, EM_ARM);
+    put_u32(&mut file, EV_CURRENT);
+    put_u32(&mut file, image.parts.entry);
+    put_u32(&mut file, HEADER_BYTES as u32);
+    put_u32(&mut file, sections);
+    put_u32(&mut file, EF_ARM);
+    put_u16(&mut file, HEADER_BYTES);
+    put_u16(&mut file, SEGMENT_BYTES);
+    put_u16(&mut file, 2);
+    put_u16(&mut file, SECTION_BYTES);
+    put_u16(&mut file, SECTION_COUNT);
+    put_u16(&mut file, SECTION_COUNT - 1);
+    put_segment(&mut file, CONTENTS, image.flash, image.flash, size, PF_R | PF_X);
+    put_segment(&mut file, CONTENTS + size, image.data, image.load, data_size, PF_R | PF_W);
+    file.extend_from_slice(&[0; 12]);
+    file
+}
+
+fn put_segment(out: &mut Vec<u8>, offset: u32, virtual_address: u32, physical: u32, size: u32, flags: u32)
+    ensures { out.new ≡ out.old ++ segment offset virtual_address physical size flags }
+{
+    put_u32(out, PT_LOAD);
+    put_u32(out, offset);
+    put_u32(out, virtual_address);
+    put_u32(out, physical);
+    put_u32(out, size);
+    put_u32(out, size);
+    put_u32(out, flags);
+    put_u32(out, 8);
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16)
+    ensures { out.new ≡ out.old ++ le16 value }
+{
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32)
+    ensures { out.new ≡ out.old ++ le32 value }
+{
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32s(out: &mut Vec<u8>, values: &[u32]) {
+    for &value in values {
+        put_u32(out, value);
+    }
+}

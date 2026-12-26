@@ -1,0 +1,208 @@
+-- An instruction's bits as a list of segments, from the lowest bit up. A segment is a field, which
+-- holds a value, or fixed bits. Packing and unpacking work on any such list, and are proved
+-- inverse once for all of them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌^◌
+from native.Bits use test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, two-pow-pos
+from native.Nat use add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, mod-eq_of_lt, mul-le-mul_left, pow-add, zero-add
+from std.Bool use false≢true, true≢false
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Segment : Type 0 where
+  field : (width : ℕ) → Segment
+  fixed : (width bits : ℕ) → Segment
+
+abbrev pub Format : Type 0
+Format = List Segment
+
+abbrev pub width_of : Segment → ℕ
+width_of (field w) = w
+width_of (fixed w _) = w
+
+-- The values go to the fields in order. A field with no value left gets 0.
+unfoldable pub pack : Format → List ℕ → ℕ
+pack [] _ = 0
+pack (field w ∷ rest) [] = 2 ^ w * pack rest []
+pack (field w ∷ rest) (v ∷ vs) = v + 2 ^ w * pack rest vs
+pack (fixed w c ∷ rest) vs = c + 2 ^ w * pack rest vs
+
+-- The fields' values, if the fixed bits are there and nothing is set above the last segment.
+unfoldable pub unpack : Format → ℕ → Option (List ℕ)
+unpack [] n = cond (eqb n 0) (some []) none
+unpack (field w ∷ rest) n =
+    elim (unpack rest (n / 2 ^ w)) [ none ↦ none | some vs ↦ some (n % 2 ^ w ∷ vs) ]
+unpack (fixed w c ∷ rest) n = cond (eqb (n % 2 ^ w) c) (unpack rest (n / 2 ^ w)) none
+
+-- Each value fits its field, there is one value for each field, and the fixed bits fit too.
+unfoldable pub fits : Format → List ℕ → Bool
+fits [] [] = true
+fits [] (_ ∷ _) = false
+fits (field w ∷ rest) [] = false
+fits (field w ∷ rest) (v ∷ vs) = ltb v (2 ^ w) && fits rest vs
+fits (fixed w c ∷ rest) vs = ltb c (2 ^ w) && fits rest vs
+
+low-of : (v w p : ℕ) → v < 2 ^ w → (v + 2 ^ w * p) % 2 ^ w ≡ v
+low-of v w p h = rw (add-mul-mod_self_left v (2 ^ w) p) (mod-eq_of_lt h)
+
+high-of : (v w p : ℕ) → v < 2 ^ w → (v + 2 ^ w * p) / 2 ^ w ≡ p
+high-of v w p h = rw (add-mul-div_left v p {y = 2 ^ w} (two-pow-pos w), div-eq_of_lt h) (zero-add p)
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both a b h = grind_qf
+
+pub unpack-pack : (f : Format) (vs : List ℕ) → fits f vs ≡ true → unpack f (pack f vs) ≡ some vs
+unfolding unpack pack fits
+unpack-pack [] [] h = refl
+unpack-pack [] (_ ∷ _) h = absurd (false≢true h)
+unpack-pack (field w ∷ rest) [] h = absurd (false≢true h)
+unpack-pack (field w ∷ rest) (v ∷ vs) h =
+    let parts = both (ltb v (2 ^ w)) (fits rest vs) h in
+    let small : v < 2 ^ w = grind in
+    rw (high-of v w (pack rest vs) small, unpack-pack rest vs parts.1, low-of v w (pack rest vs) small) refl
+unpack-pack (fixed w c ∷ rest) vs h =
+    let parts = both (ltb c (2 ^ w)) (fits rest vs) h in
+    let small : c < 2 ^ w = grind in
+    rw (low-of c w (pack rest vs) small, high-of c w (pack rest vs) small, unpack-pack rest vs parts.1, (eqb-eq-true_iff c c).1 refl) refl
+
+-- ## Telling formats apart
+
+-- The bit at place `p` of every number that the format unpacks, if the format fixes it.
+unfoldable pub fixed_bit : Format → ℕ → Option Bool
+fixed_bit [] p = none
+fixed_bit (field w ∷ rest) p = cond (ltb p w) none (fixed_bit rest (p - w))
+fixed_bit (fixed w c ∷ rest) p = cond (ltb p w) (some (test_bit c p)) (fixed_bit rest (p - w))
+
+-- What a bit above the first `w` says of the rest.
+above : (w n p : ℕ) (b : Bool) → ltb p w ≡ false → test_bit (n / 2 ^ w) (p - w) ≡ b → test_bit n p ≡ b
+above w n p b e h =
+    let q : w + (p - w) ≡ p = grind in
+    subst (λ x. test_bit n x ≡ b) q (rw (← test_bit-div-two-pow w n (p - w)) h)
+
+pub fixed_bit-holds :
+    (f : Format) (n : ℕ) (vs : List ℕ) (p : ℕ) (b : Bool)
+    → unpack f n ≡ some vs → fixed_bit f p ≡ some b → test_bit n p ≡ b
+unfolding unpack fixed_bit
+fixed_bit-holds [] n vs p b h k = absurd (none-ne-some _ k)
+fixed_bit-holds (field w ∷ rest) n vs p b h k =
+    later (ltb p w) refl (unpack rest (n / 2 ^ w)) refl (fixed_bit-holds rest (n / 2 ^ w))
+  where
+    later : (t : Bool) → ltb p w ≡ t → (u : Option (List ℕ)) → unpack rest (n / 2 ^ w) ≡ u
+        → ((us : List ℕ) (q : ℕ) (c : Bool) → unpack rest (n / 2 ^ w) ≡ some us → fixed_bit rest q ≡ some c → test_bit (n / 2 ^ w) q ≡ c)
+        → test_bit n p ≡ b
+    later true e _ _ _ = absurd (none-ne-some _ (rw e at k))
+    later false e none e2 _ = absurd (none-ne-some _ (rw e2 at h))
+    later false e (some us) e2 ih = above w n p b e (ih us (p - w) b e2 (rw e at k))
+fixed_bit-holds (fixed w c ∷ rest) n vs p b h k =
+    split (eqb (n % 2 ^ w) c) refl (ltb p w) refl (fixed_bit-holds rest (n / 2 ^ w) vs (p - w) b)
+  where
+    split : (t : Bool) → eqb (n % 2 ^ w) c ≡ t → (u : Bool) → ltb p w ≡ u
+        → (unpack rest (n / 2 ^ w) ≡ some vs → fixed_bit rest (p - w) ≡ some b → test_bit (n / 2 ^ w) (p - w) ≡ b)
+        → test_bit n p ≡ b
+    split false e _ _ _ = absurd (none-ne-some _ (rw e at h))
+    split true e true e2 _ =
+        let low : n % 2 ^ w ≡ c = (eqb-eq-true_iff _ _).0 e in
+        let bit : test_bit c p ≡ b = some-injective _ _ (rw e2 at k) in
+        rw (← bit, ← low, test_bit-mod-two-pow w n p, e2) refl
+    split true e false e2 ih = above w n p b e2 (ih (rw e at h) (rw e2 at k))
+
+abbrev pub differs : Option Bool → Option Bool → Bool
+differs (some true) (some false) = true
+differs (some false) (some true) = true
+differs _ _ = false
+
+-- Whether some place below `k` is fixed by both formats, to different bits.
+unfoldable pub apart : Format → Format → ℕ → Bool
+apart f g zero = false
+apart f g (suc k) = cond (differs (fixed_bit f k) (fixed_bit g k)) true (apart f g k)
+
+clash : (n : ℕ) (x y : Option Bool) (p : ℕ)
+    → differs x y ≡ true → ((b : Bool) → x ≡ some b → test_bit n p ≡ b)
+    → ((b : Bool) → y ≡ some b → test_bit n p ≡ b) → ⊥
+clash n (some true) (some false) p _ hx hy = true≢false (sym (hx true refl) ∙ hy false refl)
+clash n (some false) (some true) p _ hx hy = true≢false (sym (hy true refl) ∙ hx false refl)
+clash n (some true) (some true) p d _ _ = false≢true d
+clash n (some false) (some false) p d _ _ = false≢true d
+clash n none _ p d _ _ = false≢true d
+clash n (some true) none p d _ _ = false≢true d
+clash n (some false) none p d _ _ = false≢true d
+
+-- What one format unpacks, a format apart from it doesn't.
+pub unpack-apart :
+    (f g : Format) (k n : ℕ) (vs : List ℕ)
+    → apart f g k ≡ true → unpack g n ≡ some vs → unpack f n ≡ none
+unfolding apart
+unpack-apart f g zero n vs a _ = absurd (false≢true a)
+unpack-apart f g (suc k) n vs a h =
+    go (differs (fixed_bit f k) (fixed_bit g k)) refl (unpack f n) refl (unpack-apart f g k n vs)
+  where
+    go : (t : Bool) → differs (fixed_bit f k) (fixed_bit g k) ≡ t
+        → (u : Option (List ℕ)) → unpack f n ≡ u
+        → (apart f g k ≡ true → unpack g n ≡ some vs → unpack f n ≡ none)
+        → unpack f n ≡ none
+    go _ _ none e _ = e
+    go true d (some us) e _ =
+        absurd (clash n (fixed_bit f k) (fixed_bit g k) k d
+          (λ b. fixed_bit-holds f n us k b e) (λ b. fixed_bit-holds g n vs k b h))
+    go false d (some us) e ih = ih (rw d at a) h
+
+-- ## Decoding by a table
+
+-- A format, the size in bytes of what it encodes, and how to read its fields' values.
+pub record Entry (A : Type 0) : Type 0 where
+  pub format : Format
+  pub size : ℕ
+  pub build : List ℕ → Option A
+
+-- The first entry whose format unpacks the number.
+unfoldable pub decode_with : {A : Type 0} → List (Entry A) → ℕ → Option (A × ℕ)
+decode_with [] n = none
+decode_with (e ∷ rest) n =
+    elim (unpack e.format n) [
+      none ↦ decode_with rest n
+    | some vs ↦ elim (e.build vs) [ none ↦ none | some a ↦ some (a, e.size) ]
+    ]
+
+-- Each entry before `e` is apart from it, within 32 bits.
+unfoldable pub apart_before : {A : Type 0} → List (Entry A) → Format → Bool
+apart_before [] g = true
+apart_before (e ∷ rest) g = apart e.format g 32 && apart_before rest g
+
+abbrev pub built : {A : Type 0} → Entry A → List ℕ → Option (A × ℕ)
+built e vs = elim (e.build vs) [ none ↦ none | some a ↦ some (a, e.size) ]
+
+-- An entry's packed values decode by that entry, if every entry before it is apart from it.
+pub decode_with-pack :
+    {A : Type 0} (before : List (Entry A)) (e : Entry A) (after : List (Entry A)) (vs : List ℕ)
+    → apart_before before e.format ≡ true → fits e.format vs ≡ true
+    → decode_with (before ++ e ∷ after) (pack e.format vs) ≡ built e vs
+unfolding decode_with apart_before
+decode_with-pack [] e after vs _ h = rw (unpack-pack e.format vs h) refl
+decode_with-pack (d ∷ before) e after vs a h =
+    let parts = both (apart d.format e.format 32) (apart_before before e.format) a in
+    rw (unpack-apart d.format e.format 32 (pack e.format vs) vs parts.0 (unpack-pack e.format vs h),
+        decode_with-pack before e after vs parts.1 h) refl
+
+-- ## How large a packed number is
+
+joined : (v w p t : ℕ) → v < 2 ^ w → p < 2 ^ t → v + 2 ^ w * p < 2 ^ (w + t)
+joined v w p t hv hp = rw (pow-add 2 w t) (omega (mul-le-mul_left (2 ^ w) hp))
+
+unfoldable pub total : Format → ℕ
+total [] = 0
+total (s ∷ rest) = width_of s + total rest
+
+pub pack-lt : (f : Format) (vs : List ℕ) → fits f vs ≡ true → pack f vs < 2 ^ total f
+unfolding pack fits total
+pack-lt [] [] h = omega
+pack-lt [] (_ ∷ _) h = absurd (false≢true h)
+pack-lt (field w ∷ rest) [] h = absurd (false≢true h)
+pack-lt (field w ∷ rest) (v ∷ vs) h =
+    let parts = both (ltb v (2 ^ w)) (fits rest vs) h in
+    joined v w (pack rest vs) (total rest) (grind) (pack-lt rest vs parts.1)
+pack-lt (fixed w c ∷ rest) vs h =
+    let parts = both (ltb c (2 ^ w)) (fits rest vs) h in
+    joined c w (pack rest vs) (total rest) (grind) (pack-lt rest vs parts.1)

@@ -4,9 +4,10 @@
 -- How a `Layouts` finds its answers.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.layout.specs.Arch use target_of
 from Rattle.layout.specs.Handles use Meaning, value_of
 from Rattle.layout.specs.Internal.Lookups use
-    elements_within, entry_for, handle_for, kind_in, layout_with, scalar_at, scalar_extent,
+    elements_within, entry_for, handle_for_on, kind_in, layout_with, scalar_at, scalar_extent_on,
     shape_in, value_at
 from Rattle.layout.specs.Internal.Memos use HasAll, IsValid, Records, behind
 from Rattle.layout.specs.Internal.Nodes use Explains
@@ -22,7 +23,7 @@ from Rattle.layout.specs.Types.MemoEntry use Entry
 from Rattle.layout.specs.Types.Shape use Shape
 from Rattle.layout.specs.Types.ShapeElements use Elements
 from Rattle.layout.types use
-    concrete-Concrete as Concrete, error-Error as Error, layouts-Home as Home, layouts-Kind as Kind,
+    arch-Arch as Arch, concrete-Concrete as Concrete, error-Error as Error, layouts-Home as Home, layouts-Kind as Kind,
     memo-Contents as Contents-variants
 from Rattle.mir.specs.Meaning use term_of
 from Rattle.mir.specs.Types.TyTerm use Term
@@ -35,6 +36,7 @@ from RattleLanguage.Types use Declarations, instantiate, lookup
 from RattleLemmas.Options use IfSome, and_then, or_else
 from RattleLemmas.Results use result_ok
 from RattleOwnership.References use RefValue as Bor
+from RattleUsable.Conditions use Each
 from native.Bool use eqb
 from native.List use get_elem?, length
 from std.Bool use cond
@@ -51,6 +53,10 @@ extent_of_id id = as_extent id.layout
 
 unfoldable pub kind_of_id : ShapeId → Kind
 kind_of_id id = id.kind
+
+-- The target that the layouts are for.
+abbrev pub arch_of : Layouts → Arch
+arch_of layouts = layouts.table.kept.memo.arch
 
 mod _ (layouts : Layouts) where
   unfoldable pub memo_at : (owner : Option ℕ) → Option Memo
@@ -76,7 +82,11 @@ mod _ (layouts : Layouts) where
   id_at home = elim (scalar_at home.ty) [
     | Some ty ↦
         Some
-          (record { home = home; kind = Kind.Scalar ty; layout = layout_with (scalar_extent ty) })
+          (record {
+            home = home;
+            kind = Kind.Scalar ty;
+            layout = layout_with (scalar_extent_on (target_of (arch_of layouts)) ty);
+          })
     | None ↦ and_then (id_of_entry home) (entry_at home)
   ]
 
@@ -125,7 +135,7 @@ mod _ (layouts : Layouts) where
   id_of_handle (Err _) = None
 
   unfoldable pub id_of_type : Ty → Option ShapeId
-  id_of_type ty = id_of_handle (handle_for layouts.environment ty)
+  id_of_type ty = id_of_handle (handle_for_on (arch_of layouts) layouts.environment ty)
 
   unfoldable pub id_of_field : ShapeId → (variant index : ℕ) → Option ShapeId
   id_of_field id variant index = elim (shape_at id.home) [
@@ -158,6 +168,9 @@ pub record Reaches (layouts : Layouts) (program : Declarations) (home : Home) (t
   pub memo : Memo
   pub has_memo : memo_at layouts home.owner ≡ Some memo
   pub records : Records program memo.entries home.ty ty
+  pub on : program.target ≡ target_of (arch_of layouts)
+  pub arches :
+      Each (λ (item : Bor Item). item.now.memo.arch ≡ arch_of layouts) layouts.table.kept.shared
 
 -- The id is what these layouts give for its type.
 abbrev pub IsCurrent : Layouts → ShapeId → Type 0
@@ -166,12 +179,14 @@ IsCurrent layouts id = id_at layouts id.home ≡ Some id
 abbrev pub StandsFor : Layouts → Declarations → ShapeId → Types.Concrete → Type 0
 StandsFor layouts program id ty = Reaches layouts program id.home ty × IsCurrent layouts id
 
+-- The program is for the layouts' target, and they hold for each of its meanings.
 abbrev pub IsRightIn : Layouts → Declarations → Type 0
 IsRightIn layouts program =
-    (m : Meaning)
-    → m.program ≡ program
-    → Explains m layouts.table.nodes
-    → IsValid behind m layouts.table.kept.memo.entries layouts.table.kept.shared
+    (program.target ≡ target_of (arch_of layouts))
+    × ((m : Meaning)
+      → m.program ≡ program
+      → Explains m layouts.table.nodes
+      → IsValid behind m layouts.table.kept.memo.entries layouts.table.kept.shared)
 
 -- The handle stands for this type, however the table grows.
 abbrev pub Denotes : Layouts → Declarations → Concrete → Types.Concrete → Type 0

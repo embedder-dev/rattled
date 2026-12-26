@@ -1,0 +1,1100 @@
+-- From a function's entry to the start of its body: the core's counterpart of baseline's
+-- `Lemmas/Prologue`.
+--
+-- On bare metal it is short. The code saves the caller's `fp` below the link, points `fp` at it and
+-- takes the fixed part. Nothing is copied: each parameter's home is where its caller put the
+-- argument, a scalar as its whole word (`Convention.AsWord`). MIR may pick one of the callee's
+-- instances, and picks the callee itself; it reserves its frame, finds its context, checks the
+-- result's type and the arguments', and starts the body. No statement has taken anything yet, so
+-- the frame invariant holds with no blocks and no pins.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Reaching use IsShieldedOver, is_dead_below
+from RattleCoreMachine.Machine use
+    View, counter_after, is_plain, memory_after, permits, put, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    WordSize, alu_imm, fp, mov, sp, store, sub, width_bytes, word32, word64, word_bytes
+from RattleCoreMachine.Plugin use Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, PublicIn, Shared, entry_core, frame_base,
+    the_context, the_declarations, the_runner, unless_fault, word
+from RattleCoreRefinement.Call use PrologueCode
+from RattleCoreRefinement.Changes use arguments_in_stack, of_in_part, read_same
+from RattleCoreRefinement.Codegen use IsScalar, as_scalar, scalar_width, word_width
+from RattleCoreRefinement.Constants use fit_of
+from RattleCoreRefinement.Continuations use aiming, at, body_tree
+from RattleCoreRefinement.Convention use
+    HasArguments, Holds, arguments_size, arguments_start, link_word, padded, stack_top, type_of,
+    type_size
+from RattleCoreRefinement.Copies use width_positive
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use
+    Kind, Repr, ShapeId, array_kind, homes_depth, fixed_repr, home_size, is_parameter,
+    largest_fixed, local_repr, local_ty, long_repr, no_repr, other_kind, parameter_offset,
+    repr_of, repr_of_scalar, scalar_kind, scalar_repr, unit_repr
+from RattleCoreRefinement.Function use BodyReaches, after_body
+from RattleCoreRefinement.Holding use holds_moves, size_of_layout
+from RattleCoreRefinement.Homes use parameter_home, parameter_offset-suc
+from RattleCoreRefinement.Invariant use
+    HasValue, IsScope, Prepared, Ready, Scope, arguments_top, home_address, stack_limit, the_start
+from RattleCoreRefinement.Operands use put-other, put-same, wrap-small
+from RattleCoreRefinement.Preempting use freed_shields
+from RattleCoreRefinement.Representing use
+    Typed, int_bytes, int_scalar, int_size, read-written, represents_of_holds, scalar_size,
+    word_modulus, written-outside
+from RattleCoreRefinement.Top use aligned_of, fits_of_le, frame_base_whole, whole_minus
+from RattleCoreRefinement.Running use
+    AfterReserves, Core, From, Gets, Goal, after_op, already, forget_instruction, from_state,
+    pass_reserves, past_choice, run_is, run_moving, same_core, world_of
+from RattleCoreRefinement.Stores use word_is_positive, word_width_bytes
+from RattleCoreRefinement.Typing use eq_of_same_type, type_of_encoded
+from RattleCoreRefinement.Values use AsWord, Represents
+from RattleDenotation.Context use Context, concrete, has_type, have_types
+from RattleDenotation.Denotation use
+    aborting, check_result, context_of, goes_on, or_fault, run_function
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Program use tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Agreement use Encodes, has_byte, is_private
+from RattleFunction.Operations use is_writable, resumed
+from RattleFunction.Processor use Cpu, Encoding, Setting, program_in
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use
+    InFrame, byte_is_in_range, frame_at_start, no_slots, private_unless_owned, whose_block
+use RattleInstances.Program as Instances
+from RattleLanguage.Bytes use Bytes, in_range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    FunctionId, Local, Ty, i128, i64, isize, local_types, non_null, raw_pointer, type_overflow,
+    u128, u64, usize
+from RattleLanguage.Types use Concrete, Declarations, same_type, scalar
+from RattleLanguage.Value use Provenance, Value, bool, int, ptr
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use all_below_of_forall, eqb, leb, ltb
+from native.List use get_elem?, length, length-append
+from native.Nat use max-le, mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists and booleans
+
+both_parts : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_parts true true _ = (refl, refl)
+both_parts true false never = absurd (cc only never)
+both_parts false _ never = absurd (cc only never)
+
+mod _ {A : Type 0} where
+  get_some : (list : List A) (index : ℕ) → index < length list
+      → (a : A) × (get_elem? list index ≡ some a)
+  get_some [] _ never = absurd (omega only never)
+  get_some (first ∷ _) zero _ = (first, refl)
+  get_some (_ ∷ rest) (suc index) inside = get_some rest index (omega only inside)
+
+  get_front : (front back : List A) (index : ℕ)
+      → index < length front
+      → get_elem? (front ++ back) index ≡ get_elem? front index
+  get_front [] _ _ never = absurd (omega only never)
+  get_front (_ ∷ _) _ zero _ = refl
+  get_front (_ ∷ front) back (suc index) inside = get_front front back index (omega only inside)
+
+  is_inside : (list : List A) (index : ℕ) (a : A)
+      → get_elem? list index ≡ some a
+      → index < length list
+  is_inside [] _ a found = absurd (none-ne-some a found)
+  is_inside (_ ∷ _) zero _ _ = omega
+  is_inside (_ ∷ rest) (suc index) a found = omega only (is_inside rest index a found)
+
+-- ## The arguments' types
+
+mod _ (context : Context) where
+  -- Each argument has its parameter's type.
+  typed_at : (values : List Value) (types : List Ty)
+      → have_types context values types ≡ true
+      → (index : ℕ) (value : Value)
+      → get_elem? values index ≡ some value
+      → (ty : Ty) × (get_elem? types index ≡ some ty) × (has_type context value ty ≡ true)
+  typed_at [] _ _ _ value found = absurd (none-ne-some value found)
+  typed_at (_ ∷ _) [] typed _ _ _ = absurd (cc only typed)
+  typed_at (first ∷ _) (ty ∷ _) typed zero value found =
+      ( ty
+      , refl
+      , subst (λ v. has_type context v ty ≡ true) (some-injective first value found)
+          (both_parts _ _ typed).0 )
+  typed_at (_ ∷ values) (_ ∷ types) typed (suc index) value found =
+      typed_at values types (both_parts _ _ typed).1 index value found
+
+  same_count : (values : List Value) (types : List Ty)
+      → have_types context values types ≡ true
+      → length values ≡ length types
+  same_count [] [] _ = refl
+  same_count [] (_ ∷ _) typed = absurd (cc only typed)
+  same_count (_ ∷ _) [] typed = absurd (cc only typed)
+  same_count (_ ∷ values) (_ ∷ types) typed =
+      ap suc (same_count values types (both_parts _ _ typed).1)
+
+-- ## Where the caller put each argument
+
+-- The bytes of the arguments before this one.
+unfoldable pub size_before : WordSize → Declarations → List Value → ℕ → ℕ
+size_before _ _ _ zero = 0
+size_before _ _ [] (suc _) = 0
+size_before w declarations (value ∷ rest) (suc index) =
+    padded w (type_size declarations (type_of value)) + size_before w declarations rest index
+
+mod _ (w : WordSize) (declarations : Declarations) where
+  pub size_before-suc : (values : List Value) (index : ℕ) (value : Value)
+      → get_elem? values index ≡ some value
+      → size_before w declarations values (suc index)
+        ≡ size_before w declarations values index + padded w (type_size declarations (type_of value))
+  unfolding size_before
+  size_before-suc [] _ value found = absurd (none-ne-some value found)
+  size_before-suc (first ∷ _) zero value found = rw (some-injective first value found) omega
+  size_before-suc (_ ∷ rest) (suc index) value found =
+      omega only (size_before-suc rest index value found)
+
+  pub size_before-all : (values : List Value)
+      → size_before w declarations values (length values) ≡ arguments_size w declarations values
+  unfolding size_before
+  size_before-all [] = refl
+  size_before-all (_ ∷ rest) = omega only (size_before-all rest)
+
+mod _ (p : Plugin) (setting : Setting) (start : Cpu p.chip.Registers) (Stands : Encoding)
+    (is_private : ℕ → Bool) where
+  abbrev pub ArgumentAt : (at : ℕ) → Value → Type 0
+  ArgumentAt at value =
+      Holds setting.program.declarations Stands value (λ i. start.bytes (at + i))
+      × AsWord p.word (W.read start.bytes at (word_bytes p.word)) value
+
+  pub argument_at : (offset : ℕ) (values : List Value) (index : ℕ) (value : Value)
+      → HasArguments p setting start Stands is_private offset values
+      → get_elem? values index ≡ some value
+      → ArgumentAt (offset + size_before p.word setting.program.declarations values index) value
+  unfolding size_before
+  argument_at _ [] _ value _ found = absurd (none-ne-some value found)
+  argument_at offset (first ∷ _) zero value has found =
+      subst (λ at. ArgumentAt at value) (omega only)
+        (subst (ArgumentAt offset) (some-injective first value found) (has.0, has.1))
+  argument_at offset (first ∷ rest) (suc index) value has found =
+      subst (λ at. ArgumentAt at value) (omega only)
+        (argument_at
+          (offset + padded p.word (type_size setting.program.declarations (type_of first)))
+          rest index value has.2 found)
+
+-- ## A parameter's home takes what its argument does
+
+pub padded_word : (w : WordSize) (size : ℕ) → 0 < size → size ≤ word_bytes w
+    → padded w size ≡ word_bytes w
+padded_word word32 _ positive small = omega only (positive, small)
+padded_word word64 _ positive small = omega only (positive, small)
+
+pub within_padded : (w : WordSize) (size : ℕ) → size ≤ padded w size
+within_padded word32 _ = omega
+within_padded word64 _ = omega
+
+pub padded_zero : (w : WordSize) → padded w 0 ≡ 0
+padded_zero word32 = refl
+padded_zero word64 = refl
+
+pub padded_twice : (w : WordSize) → padded w (2 * word_bytes w) ≡ 2 * word_bytes w
+padded_twice word32 = refl
+padded_twice word64 = refl
+
+-- A scalar's bytes fit a word.
+scalar_fits : (w : WordSize) (s : Ty)
+    → IsScalar (repr_of_scalar w s)
+    → width_bytes (scalar_width (as_scalar (repr_of_scalar w s))) ≤ word_bytes w
+scalar_fits word32 Ty.bool _ = omega
+scalar_fits word64 Ty.bool _ = omega
+scalar_fits word32 usize _ = omega
+scalar_fits word64 usize _ = omega
+scalar_fits word32 isize _ = omega
+scalar_fits word64 isize _ = omega
+scalar_fits word32 raw_pointer _ = omega
+scalar_fits word64 raw_pointer _ = omega
+scalar_fits word32 non_null _ = omega
+scalar_fits word64 non_null _ = omega
+scalar_fits w (Ty.int ty) is_scalar =
+    let (same, sized) = int_scalar w ty is_scalar in
+    rw same (omega only (int_bytes w ty sized, int_size w ty sized))
+scalar_fits _ _ never = absurd (cc only never)
+
+-- Two words: `u64` and `i64` on 32-bit words, `u128` and `i128` on 64-bit ones.
+long_size : (declarations : Declarations) (w : WordSize) (s : Ty) (signed : Bool)
+    → repr_of_scalar w s ≡ long_repr signed
+    → type_size declarations (scalar s) ≡ 2 * word_bytes w
+long_size _ word32 (Ty.int u64) _ _ = refl
+long_size _ word32 (Ty.int i64) _ _ = refl
+long_size _ word64 (Ty.int u128) _ _ = refl
+long_size _ word64 (Ty.int i128) _ _ = refl
+long_size _ w s _ never = absurd (grind_qf only never)
+
+unit_only : (w : WordSize) (s : Ty) → repr_of_scalar w s ≡ unit_repr → s ≡ Ty.unit
+unit_only _ Ty.unit _ = refl
+unit_only w s never = absurd (grind_qf only never)
+
+never_fixed : (w : WordSize) (s : Ty) (size : ℕ) (id : ShapeId)
+    → ¬ (repr_of_scalar w s ≡ fixed_repr size id)
+never_fixed w s _ _ never = grind_qf only never
+
+-- A value's own type, or a raw pointer's where the type is `non_null`.
+abbrev pub IsOwnType : Value → Concrete → Type 0
+IsOwnType value ty =
+    (type_of value ≡ ty) ⊎ ((type_of value ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+
+-- A pointer that isn't null is stored as any other is.
+own_size : (declarations : Declarations) (value : Value) (own : Concrete)
+    → IsOwnType value own
+    → type_size declarations (type_of value) ≡ type_size declarations own
+own_size declarations _ _ (inl same) = ap (type_size declarations) same
+own_size declarations _ _ (inr (is_raw, is_non_null)) = rw (is_raw, is_non_null) refl
+
+-- A word that a caller passed represents its scalar, if its bytes do.
+as_word_represents : {w : WordSize} {Public : Provenance → Type 0} (word other : ℕ) (value : Value)
+    → AsWord w word value
+    → Represents w Public other value
+    → Represents w Public word value
+as_word_represents _ _ (bool _) as_word _ = as_word
+as_word_represents _ _ (int _ _) as_word (fits, _, sized) = (fits, as_word sized, sized)
+as_word_represents _ _ (ptr _) as_word (is_word, same, is_public) =
+    (subst (λ it. it < _) (same ∙ sym as_word) is_word, as_word, is_public)
+as_word_represents _ _ _ _ never = absurd never
+
+mod _ (this : Activation) where
+  abbrev RoomOf : Ty → Value → Type 0
+  RoomOf ty value =
+      home_size this.plan.word (repr_of this.plan.word this.plan.shapes ty)
+      ≡ padded this.plan.word (type_size (the_declarations this) (type_of value))
+
+  -- A scalar local holds a value of a scalar type.
+  abbrev ScalarOf : Ty → Value → Type 0
+  ScalarOf ty value =
+      (s : Ty) × (repr_of this.plan.word this.plan.shapes ty ≡ repr_of_scalar this.plan.word s)
+      × Typed (the_declarations this) s value
+
+  -- What `has_type` says when the type has a layout.
+  encoded_by : (ty : Ty) (own : Concrete) (layout : Layout) (value : Value)
+      → concrete (the_context this) ty ≡ some own
+      → layout_of (the_declarations this) own ≡ some layout
+      → has_type (the_context this) value ty ≡ true
+      → (bytes : Bytes) × (layout.encode 0 value ≡ some bytes)
+  encoded_by ty own layout value is_own has_layout typed =
+      let first : is_some (bind (layout_of (the_declarations this) own)
+          λ (it : Layout). it.encode 0 value) ≡ true =
+        subst
+          (λ found. is_some (bind (bind found (layout_of (the_declarations this)))
+            λ (it : Layout). it.encode 0 value) ≡ true)
+          is_own typed in
+      let second : is_some (layout.encode 0 value) ≡ true =
+        subst (λ found. is_some (bind found λ (it : Layout). it.encode 0 value) ≡ true)
+          has_layout first in
+      found (layout.encode 0 value) second
+    where
+      found : (option : Option Bytes) → is_some option ≡ true
+          → (bytes : Bytes) × (option ≡ some bytes)
+      found (some bytes) _ = (bytes, refl)
+      found none never = absurd (cc only never)
+
+  -- The facts of a typed value whose type has a shape.
+  pub record Shaped (ty : Ty) (value : Value) (id : ShapeId) : Type 0 where
+    pub own : Concrete
+    pub is_own : concrete (the_context this) ty ≡ some own
+    pub layout : Layout
+    pub has_layout : layout_of (the_declarations this) own ≡ some layout
+    pub own_size_is : type_size (the_declarations this) (type_of value)
+        ≡ type_size (the_declarations this) own
+    pub size_is : type_size (the_declarations this) (type_of value) ≡ this.plan.shapes.size id
+    pub scalar_is : (s : Ty) → this.plan.shapes.kind id ≡ scalar_kind s → own ≡ scalar s
+
+  shaped : (ty : Ty) (value : Value) (id : ShapeId)
+      → has_type (the_context this) value ty ≡ true
+      → this.plan.shapes.shape ty ≡ some id
+      → Shaped ty value id
+  shaped ty value id typed has_shape =
+      let (own, is_own, describes) = this.has_shapes.shape ty id has_shape in
+      let (layout, has_layout, layout_size, _) = this.has_shapes.layout id own describes in
+      let (bytes, encodes) = encoded_by ty own layout value is_own has_layout typed in
+      let owned =
+        type_of_encoded (the_declarations this) layout 0 value bytes encodes own has_layout in
+      record {
+        own = own;
+        is_own = is_own;
+        layout = layout;
+        has_layout = has_layout;
+        own_size_is = own_size (the_declarations this) value own owned;
+        size_is =
+            own_size (the_declarations this) value own owned
+            ∙ size_of_layout (the_declarations this) own layout has_layout
+            ∙ layout_size;
+        scalar_is = λ s is_kind. (this.has_shapes.scalar_kind id own s describes).0 is_kind;
+      }
+
+  typed_scalar : (ty : Ty) (value : Value) (id : ShapeId) (s : Ty)
+      → has_type (the_context this) value ty ≡ true
+      → (facts : Shaped ty value id)
+      → facts.own ≡ scalar s
+      → Typed (the_declarations this) s value
+  typed_scalar ty value id s typed facts is_scalar =
+      let (bytes, encodes) =
+        encoded_by ty facts.own facts.layout value facts.is_own facts.has_layout typed in
+      let of_own : is_some (bind (layout_of (the_declarations this) facts.own)
+          λ (it : Layout). it.encode 0 value) ≡ true =
+        subst⁻¹ (λ found. is_some (bind found λ (it : Layout). it.encode 0 value) ≡ true)
+          facts.has_layout
+          (subst⁻¹ (λ found. is_some found ≡ true) encodes refl) in
+      subst
+        (λ own. is_some (bind (layout_of (the_declarations this) own)
+          λ (it : Layout). it.encode 0 value) ≡ true)
+        is_scalar of_own
+
+  -- The home that a shape's kind gives.
+  abbrev repr_by_kind : ShapeId → Repr
+  repr_by_kind id = elim (this.plan.shapes.kind id) [
+    | scalar_kind s ↦ repr_of_scalar this.plan.word s
+    | _ ↦
+        cond (leb (this.plan.shapes.size id) largest_fixed)
+          (fixed_repr (this.plan.shapes.size id) id) no_repr
+  ]
+
+  repr_by_shape : (ty : Ty) (id : ShapeId)
+      → this.plan.shapes.shape ty ≡ some id
+      → repr_of this.plan.word this.plan.shapes ty ≡ repr_by_kind id
+  repr_by_shape _ _ has_shape = rw has_shape refl
+
+  -- Not a scalar kind: the home is the size, padded, if it isn't too large.
+  repr_by_size : (id : ShapeId)
+      → ((s : Ty) → ¬ (this.plan.shapes.kind id ≡ scalar_kind s))
+      → repr_by_kind id
+        ≡ cond (leb (this.plan.shapes.size id) largest_fixed)
+            (fixed_repr (this.plan.shapes.size id) id) no_repr
+  repr_by_size id not_scalar = by_kind (this.plan.shapes.kind id) refl
+    where
+      by_kind : (kind : Kind) → this.plan.shapes.kind id ≡ kind
+          → repr_by_kind id
+            ≡ cond (leb (this.plan.shapes.size id) largest_fixed)
+                (fixed_repr (this.plan.shapes.size id) id) no_repr
+      by_kind (scalar_kind s) is_kind = absurd (not_scalar s is_kind)
+      by_kind (array_kind _) is_kind = rw is_kind refl
+      by_kind other_kind is_kind = rw is_kind refl
+
+  pub room_of : (ty : Ty) (value : Value)
+      → has_type (the_context this) value ty ≡ true
+      → ¬ (repr_of this.plan.word this.plan.shapes ty ≡ no_repr)
+      → RoomOf ty value
+  room_of ty value typed housed = by_shape (this.plan.shapes.shape ty) refl
+    where
+      w : WordSize
+      w = this.plan.word
+
+      by_kind : (id : ShapeId) → Shaped ty value id → ¬ (repr_by_kind id ≡ no_repr)
+          → (kind : Kind) → this.plan.shapes.kind id ≡ kind
+          → home_size w (repr_by_kind id)
+            ≡ padded w (type_size (the_declarations this) (type_of value))
+      by_kind id facts housed_kind (scalar_kind s) is_kind =
+          let is_scalar_kind : repr_by_kind id ≡ repr_of_scalar w s = rw is_kind refl in
+          let own_is = facts.scalar_is s is_kind in
+          ap (home_size w) is_kind_scalar
+            ∙ by_scalar s own_is (λ never. housed_kind (is_scalar_kind ∙ never))
+                (repr_of_scalar w s) refl
+        where
+          is_kind_scalar : repr_by_kind id ≡ repr_of_scalar w s
+          is_kind_scalar = rw is_kind refl
+
+          by_scalar : (s : Ty) → facts.own ≡ scalar s → ¬ (repr_of_scalar w s ≡ no_repr)
+              → (repr : Repr) → repr_of_scalar w s ≡ repr
+              → home_size w (repr_of_scalar w s)
+                ≡ padded w (type_size (the_declarations this) (type_of value))
+          by_scalar s own_is _ (scalar_repr k) is_repr =
+              let is_scalar : IsScalar (repr_of_scalar w s) = rw is_repr refl in
+              let size_is =
+                scalar_size (the_declarations this) w (fit_of this) (DescribedIn this)
+                  this.start.memory this.start.cpu.bytes 0 s value is_scalar
+                  (typed_scalar ty value id s typed facts own_is) in
+              ap (home_size w) is_repr
+                ∙ sym (padded_word w _ (width_positive _) (scalar_fits w s is_scalar))
+                ∙ ap (padded w) (sym size_is)
+          by_scalar s own_is _ unit_repr is_repr =
+              let size_is : type_size (the_declarations this) (type_of value) ≡ 0 =
+                facts.own_size_is ∙ ap (type_size (the_declarations this))
+                  (own_is ∙ ap scalar (unit_only w s is_repr)) in
+              ap (home_size w) is_repr ∙ sym (padded_zero w) ∙ ap (padded w) (sym size_is)
+          by_scalar s own_is _ (long_repr signed) is_repr =
+              let size_is : type_size (the_declarations this) (type_of value) ≡ 2 * word_bytes w =
+                facts.own_size_is ∙ ap (type_size (the_declarations this)) own_is
+                ∙ long_size (the_declarations this) w s signed is_repr in
+              ap (home_size w) is_repr ∙ sym (padded_twice w) ∙ ap (padded w) (sym size_is)
+          by_scalar s _ _ (fixed_repr size shape) is_repr = absurd (never_fixed w s size shape is_repr)
+          by_scalar _ _ housed_scalar no_repr is_repr = absurd (housed_scalar is_repr)
+      by_kind id facts housed_kind _ is_kind =
+          let size = this.plan.shapes.size id in
+          let is_sized = repr_by_size id (λ s never. cc only (is_kind, never)) in
+          by_test (leb size largest_fixed)
+            (λ small.
+              ap (home_size w) (is_sized ∙ ap (λ b. cond b (fixed_repr size id) no_repr) small)
+              ∙ ap (padded w) (sym facts.size_is))
+            λ large.
+              absurd (housed_kind (is_sized ∙ ap (λ b. cond b (fixed_repr size id) no_repr) large))
+
+      by_shape : (found : Option ShapeId) → this.plan.shapes.shape ty ≡ found → RoomOf ty value
+      by_shape none is_none = absurd (housed (rw is_none refl))
+      by_shape (some id) has_shape =
+          let facts = shaped ty value id typed has_shape in
+          let is_kind_repr = repr_by_shape ty id has_shape in
+          let housed_kind : ¬ (repr_by_kind id ≡ no_repr) = λ never. housed (is_kind_repr ∙ never) in
+          ap (home_size w) is_kind_repr ∙ by_kind id facts housed_kind (this.plan.shapes.kind id) refl
+
+
+  -- A scalar local's home is a scalar type's, and its value has that type.
+  pub scalar_of : (ty : Ty) (value : Value)
+      → has_type (the_context this) value ty ≡ true
+      → IsScalar (repr_of this.plan.word this.plan.shapes ty)
+      → ScalarOf ty value
+  scalar_of ty value typed is_scalar = by_shape (this.plan.shapes.shape ty) refl
+    where
+      by_kind : (id : ShapeId) → Shaped ty value id → IsScalar (repr_by_kind id)
+          → (kind : Kind) → this.plan.shapes.kind id ≡ kind
+          → (s : Ty) × (repr_by_kind id ≡ repr_of_scalar this.plan.word s)
+            × Typed (the_declarations this) s value
+      by_kind id facts _ (scalar_kind s) is_kind =
+          (s, rw is_kind refl, typed_scalar ty value id s typed facts (facts.scalar_is s is_kind))
+      by_kind id facts kind_scalar _ is_kind =
+          let size = this.plan.shapes.size id in
+          let is_sized = repr_by_size id (λ s never. cc only (is_kind, never)) in
+          by_test (leb size largest_fixed)
+            (λ small.
+              let is_fixed = is_sized ∙ ap (λ b. cond b (fixed_repr size id) no_repr) small in
+              absurd (cc only (is_fixed, kind_scalar)))
+            λ large.
+              let is_none = is_sized ∙ ap (λ b. cond b (fixed_repr size id) no_repr) large in
+              absurd (cc only (is_none, kind_scalar))
+
+      by_shape : (found : Option ShapeId) → this.plan.shapes.shape ty ≡ found → ScalarOf ty value
+      by_shape none is_none =
+          let no_home : repr_of this.plan.word this.plan.shapes ty ≡ no_repr = rw is_none refl in
+          absurd (cc only (no_home, is_scalar))
+      by_shape (some id) has_shape =
+          let is_kind_repr = repr_by_shape ty id has_shape in
+          let found =
+            by_kind id (shaped ty value id typed has_shape)
+              (subst IsScalar is_kind_repr is_scalar) (this.plan.shapes.kind id) refl in
+          (found.0, is_kind_repr ∙ found.1, found.2)
+
+-- ## What MIR checked at the call
+
+pub record Checked (this : Activation) : Type 0 where
+  pub has_result : concrete (the_context this) this.plan.f.result ≡ some this.site.result_type
+  pub are_typed :
+      have_types (the_context this) this.site.arguments this.plan.f.parameters ≡ true
+
+mod _ {this : Activation} (checked : Checked this) where
+  -- A parameter, with its argument's value.
+  pub record Parameter (local : Local) (value : Value) : Type 0 where
+    pub ty : Ty
+    pub is_parameter : local < length this.plan.f.parameters
+    pub exists : local < length (local_types this.plan.f)
+    pub has_ty : local_ty this.plan local ≡ ty
+    pub is_typed : has_type (the_context this) value ty ≡ true
+    pub housed : ¬ (repr_of this.plan.word this.plan.shapes ty ≡ no_repr)
+
+  pub parameter_of : (local : Local) (value : Value)
+      → get_elem? this.site.arguments local ≡ some value
+      → Parameter local value
+  parameter_of local value found =
+      let (ty, has_ty, is_typed) =
+        typed_at (the_context this) this.site.arguments this.plan.f.parameters checked.are_typed
+          local value found in
+      let is_parameter = is_inside this.plan.f.parameters local ty has_ty in
+      let exists : local < length (local_types this.plan.f) =
+        omega only (is_parameter, length-append this.plan.f.parameters this.plan.f.variables) in
+      let local_is : local_ty this.plan local ≡ ty =
+        rw (get_front this.plan.f.parameters this.plan.f.variables local is_parameter, has_ty)
+          refl in
+      record {
+        ty = ty;
+        is_parameter = is_parameter;
+        exists = exists;
+        has_ty = local_is;
+        is_typed = is_typed;
+        housed = λ never.
+            this.has_reprs local exists (ap (repr_of this.plan.word this.plan.shapes) local_is ∙ never);
+      }
+
+  pub room : (local : Local) (value : Value)
+      → get_elem? this.site.arguments local ≡ some value
+      → home_size this.plan.word (local_repr this.plan local)
+        ≡ padded this.plan.word (type_size (the_declarations this) (type_of value))
+  room local value found =
+      let parameter = parameter_of local value found in
+      ap (λ ty. home_size this.plan.word (repr_of this.plan.word this.plan.shapes ty))
+        parameter.has_ty
+      ∙ room_of this parameter.ty value parameter.is_typed parameter.housed
+
+  -- The parameters' homes are laid out as the caller laid out the arguments.
+  pub offset_is : (count : ℕ)
+      → count ≤ length this.site.arguments
+      → parameter_offset this.plan count
+        ≡ size_before this.plan.word (the_declarations this) this.site.arguments count
+  unfolding parameter_offset size_before
+  offset_is zero _ = refl
+  offset_is (suc count) within =
+      let (value, found) = get_some this.site.arguments count (omega only within) in
+      omega only (parameter_offset-suc this.plan count, offset_is count (omega only within),
+        size_before-suc this.plan.word (the_declarations this) this.site.arguments count value found,
+        room count value found)
+
+  pub has_arguments :
+      parameter_offset this.plan (length this.plan.f.parameters)
+      ≡ arguments_size this.plan.word (the_declarations this) this.site.arguments
+  has_arguments =
+      let same =
+        same_count (the_context this) this.site.arguments this.plan.f.parameters checked.are_typed in
+      ap (parameter_offset this.plan) (sym same)
+      ∙ offset_is (length this.site.arguments) (omega only)
+      ∙ size_before-all this.plan.word (the_declarations this) this.site.arguments
+
+-- ## Words
+
+pub sub_word : (w : WordSize) (a b : ℕ) → b ≤ a → a < W.modulus w → W.alu w sub a b ≡ a - b
+unfolding W.alu W.wrap W.modulus
+sub_word word32 _ _ is_less is_word = omega only (is_less, is_word)
+sub_word word64 _ _ is_less is_word = omega only (is_less, is_word)
+
+pub aligned_sub : (w : WordSize) (a b : ℕ)
+    → a % word_bytes w ≡ 0 → b % word_bytes w ≡ 0 → (a - b) % word_bytes w ≡ 0
+aligned_sub word32 _ _ a_whole b_whole = omega only (a_whole, b_whole)
+aligned_sub word64 _ _ a_whole b_whole = omega only (a_whole, b_whole)
+
+pub word_whole : (w : WordSize) → word_bytes w % word_bytes w ≡ 0
+word_whole word32 = refl
+word_whole word64 = refl
+
+-- ## The frame, once the prologue has run
+
+-- What MIR's state shares when the call starts.
+abbrev pub first_heap : Activation → Heap
+first_heap this = record {
+  shared = record { memory = this.start.memory };
+  touched = this.start.touched;
+  reserves = record { frame = true; table = builds_tables this.plan.f };
+}
+
+-- The core once the prologue has run: `fp` points at the caller's, saved below the link, and `sp`
+-- is below the fixed part. Below the link, a handler may have written.
+pub record Saved {this : Activation} (s : Core) : Type 0 where
+  pub has_sp : s.view sp ≡ frame_base this - this.plan.greatest_depth
+  pub has_fp : s.view fp ≡ frame_base this
+  pub changes : (address : ℕ)
+      → (s.bytes address ≡ this.start.cpu.bytes address)
+        ⊎ ((this.host.setting.stack.start ≤ address) × (address < frame_base this + word this))
+  pub saves_fp : W.read s.bytes (frame_base this) (word this) ≡ (entry_core this).view fp
+
+mod _ {this : Activation} (checked : Checked this) where
+  -- The parts of the stack at entry, from the lowest up.
+  pub entry_order :
+      (this.host.setting.stack.start + this.spare ≤ stack_limit this)
+      × (stack_limit this + this.plan.greatest_depth + word this ≤ (entry_core this).view sp)
+      × (arguments_top this
+          ≡ (entry_core this).view sp + word this
+            + parameter_offset this.plan (length this.plan.f.parameters))
+      × (arguments_top this ≤ W.modulus this.host.plugin.word)
+      × (0 < word this)
+  entry_order =
+      let p = this.host.plugin in
+      let at_top : (entry_core this).view sp ≡ stack_top p this.host.setting this.start.cpu = refl in
+      let laid =
+        has_arguments checked
+        ∙ ap (λ w. arguments_size w (the_declarations this) this.site.arguments) this.has_word in
+      let positive = word_is_positive p.word in
+      let last = arguments_top this - 1 in
+      let on_stack : in_range this.host.setting.stack last ≡ true =
+        of_in_part this.host.setting.stack last
+          (omega only (this.has_room, this.frame_fits, laid, arguments_in_stack this, positive,
+            at_top)) in
+      let mapped = this.is_valid.is_mapped last (grind_qf only on_stack) in
+      omega only (this.has_room, this.frame_fits, laid, positive, mapped, this.host.fits_word,
+        at_top)
+
+  pub prepared : Prepared this
+  prepared = record {
+    has_started = this.has_started;
+    has_result = checked.has_result;
+    has_reprs = this.has_reprs;
+    has_locals = this.has_locals;
+    has_arguments = has_arguments checked;
+    fits = omega only entry_order;
+  }
+
+  -- Nothing is taken yet: no blocks and no pins.
+  abbrev pub first_scope : Scope this
+  first_scope = record {
+    prepared = prepared;
+    depth = homes_depth this.plan;
+    bottom = frame_base this - this.plan.greatest_depth;
+    blocks = no_slots;
+    pinned = λ _. none;
+  }
+
+  is_scope : IsScope first_scope
+  is_scope =
+      let passes = this.is_entry.is_call.passes in
+      let w = this.host.plugin.word in
+      record {
+        has_depth = (omega, max-le this.has_locals this.has_temporaries);
+        has_bottom =
+            ( omega only entry_order
+            , omega only entry_order
+            , aligned_sub w (frame_base this) this.plan.greatest_depth
+                (aligned_sub w ((entry_core this).view sp) (word this) passes.is_aligned
+                  (word_whole w))
+                this.is_whole );
+        has_blocks = λ _ part never. absurd (none-ne-some part never);
+        has_pinned = λ _ n never. absurd (none-ne-some n never);
+      }
+
+  first_frame :
+      InFrame (the_start this) (DescribedIn this) no_slots this.start.memory this.start.cpu.bytes
+  first_frame = frame_at_start this.is_entry.is_call.in_sync
+
+  -- MIR can't reach the stack below the arguments: no block of its is there yet.
+  private_below : (address : ℕ)
+      → (this.host.setting.stack.start ≤ address) × (address < arguments_top this)
+      → is_private this.host.setting this.start.memory address ≡ true
+  private_below address inside =
+      private_unless_owned this.host.setting this.start.memory _ address this.is_valid
+        (of_in_part this.host.setting.stack address
+          (omega only (inside, arguments_in_stack this)))
+        λ id part found has.
+          let in_part = byte_is_in_range part address has in
+          elim (whose_block first_frame id part found) [
+            | inl is_slot ↦ none-ne-some part is_slot
+            | inr is_old ↦
+                grind_qf only ((the_start this).stack_is_free id part is_old, in_part, inside)
+          ]
+
+  in_frame : (s : Core)
+      → Saved {this = this} s
+      → InFrame (the_start this) (DescribedIn this) no_slots this.start.memory s.bytes
+  in_frame s saved = record {
+    agree = λ id it address is_at has_it. elim (saved.changes address) [
+      | inl same ↦
+          subst⁻¹ (Encodes (DescribedIn this) this.start.memory (it.contents address)) same
+            (first_frame.agree id it address is_at has_it)
+      | inr inside ↦ absurd (
+          grind_qf only (private_below address (omega only (inside, entry_order)),
+            any_at (has_byte address) this.start.memory id it is_at has_it))
+    ];
+    grows = first_frame.grows;
+    blocks = first_frame.blocks;
+    are_new = first_frame.are_new;
+    keeps_callers = λ address is_above _. elim (saved.changes address) [
+      | inl same ↦ same
+      | inr inside ↦ absurd (omega only (is_above, inside, entry_order))
+    ];
+  }
+
+  abbrev pub first_shared : Shared
+  first_shared = (first_heap this).shared
+
+  -- A parameter's home is where the caller put its argument.
+  pub home_is : (local : Local) (value : Value)
+      → get_elem? this.site.arguments local ≡ some value
+      → home_address this local
+        ≡ arguments_start this.host.plugin this.host.setting this.start.cpu
+          + size_before this.host.plugin.word (the_declarations this) this.site.arguments local
+  home_is local value found =
+      let parameter = parameter_of checked local value found in
+      let is_param : is_parameter this.plan local ≡ true = grind_qf only parameter.is_parameter in
+      let offset =
+        offset_is checked local
+          (omega only (is_inside this.site.arguments local value found))
+        ∙ ap (λ w. size_before w (the_declarations this) this.site.arguments local) this.has_word in
+      parameter_home prepared local is_param
+      ∙ omega only (offset, entry_order, ap word_bytes this.has_word)
+
+  pub has_value : (s : Core) → Saved {this = this} s
+      → (local : Local) (value : Value)
+      → get_elem? this.site.arguments local ≡ some value
+      → HasValue first_scope first_shared s.bytes local value
+  has_value s saved local value found =
+      let p = this.host.plugin in
+      let parameter = parameter_of checked local value found in
+      let passes = this.is_entry.is_call.passes in
+      let start_of = arguments_start p this.host.setting this.start.cpu in
+      let at = home_address this local in
+      let (holds_there, as_word_there) =
+        argument_at p this.host.setting this.start.cpu _ (is_private this.host.setting this.start.memory)
+          start_of this.site.arguments local value
+          passes.has_arguments found in
+      let is_home = home_is local value found in
+      let holds : HoldsIn this first_shared value (λ i. this.start.cpu.bytes (at + i)) =
+        subst⁻¹ (λ a. HoldsIn this first_shared value (λ i. this.start.cpu.bytes (a + i)))
+          is_home holds_there in
+      let as_word : AsWord this.plan.word (W.read this.start.cpu.bytes at (word this)) value =
+        subst⁻¹ (λ w. AsWord w (W.read this.start.cpu.bytes at (word this)) value) this.has_word
+          (subst⁻¹ (λ a. AsWord p.word (W.read this.start.cpu.bytes a (word this)) value)
+            is_home as_word_there) in
+      let sizes = room checked local value found in
+      let fits : type_size (the_declarations this) (type_of value)
+          ≤ home_size this.plan.word (local_repr this.plan local) =
+        subst⁻¹ (λ n. type_size (the_declarations this) (type_of value) ≤ n) sizes
+          (within_padded this.plan.word _) in
+      let above : frame_base this + word this ≤ at = omega only (is_home, entry_order) in
+      let untouched : (a : ℕ) → at ≤ a → s.bytes a ≡ this.start.cpu.bytes a =
+        λ a is_above. elim (saved.changes a) [
+          | inl same ↦ same
+          | inr inside ↦ absurd (omega only (inside, is_above, above))
+        ] in
+      record {
+        can_hold = record {
+          exists = parameter.exists;
+          is_typed =
+              subst⁻¹ (λ ty. has_type (the_context this) value ty ≡ true) parameter.has_ty
+                parameter.is_typed;
+        };
+        fits = fits;
+        holds = holds_moves (λ i. s.bytes (at + i)) holds λ i _. untouched (at + i) (omega only);
+        is_extended = λ is_scalar.
+            let is_scalar_ty : IsScalar (repr_of this.plan.word this.plan.shapes parameter.ty) =
+              subst (λ ty. IsScalar (repr_of this.plan.word this.plan.shapes ty)) parameter.has_ty
+                is_scalar in
+            let (own, repr_is, typed) = scalar_of this parameter.ty value parameter.is_typed is_scalar_ty in
+            let represents =
+              represents_of_holds (the_declarations this) this.plan.word (fit_of this)
+                (DescribedIn this) this.start.memory this.start.cpu.bytes at own value
+                (subst IsScalar repr_is is_scalar_ty) typed holds in
+            subst⁻¹ (λ word. Represents this.plan.word (PublicIn this first_shared) word value)
+              (read_same this.start.cpu.bytes s.bytes at (word this) λ a inside.
+                untouched a inside.0)
+              (as_word_represents _ _ value as_word represents);
+      }
+
+  has_link :
+      (s : Core) → Saved {this = this} s
+      → W.read s.bytes (frame_base this + word this) (word this)
+        ≡ link_word this.host.plugin this.host.setting this.start.cpu
+  has_link s saved =
+      read_same this.start.cpu.bytes s.bytes (frame_base this + word this) (word this)
+        (λ a inside. elim (saved.changes a) [
+          | inl same ↦ same
+          | inr hit ↦ absurd (omega only (inside, hit))
+        ])
+      ∙ ap (λ a. W.read this.start.cpu.bytes a (word this)) (omega only entry_order)
+
+  -- The frame invariant, once the prologue has run, with the arguments as the locals.
+  pub ready_after : (s : Core) → Saved {this = this} s
+      → Ready first_scope first_scope.bottom (get_elem? this.site.arguments) first_shared s
+  ready_after s saved = record {
+    frame = record {
+      is_scope = is_scope;
+      in_frame = in_frame s saved;
+      has_link = has_link s saved;
+      saves_fp = saved.saves_fp;
+      has_pinned = λ _ n never. absurd (none-ne-some n never);
+      has_values = has_value s saved;
+    };
+    has_sp = (saved.has_sp, omega only entry_order, omega);
+    has_fp = saved.has_fp;
+  }
+
+-- ## The four instructions
+
+pub fp_not_sp : ¬ (fp ≡ sp)
+fp_not_sp same = cc only same
+
+abbrev pub core_with : View → (ℕ → ℕ) → Core
+core_with view bytes = record { view = view; bytes = bytes }
+
+mod _ (this : Activation) where
+  -- After `sp -= word`. Whenever `sp` moves down, a handler may have written the bytes that are
+  -- above it then.
+  abbrev pub lowered : (bytes : ℕ → ℕ) → Core
+  lowered bytes = core_with (put (entry_core this).view sp (frame_base this)) bytes
+
+  -- After the caller's `fp` is stored at the new `sp`.
+  abbrev pub fp_stored : (bytes : ℕ → ℕ) → Core
+  fp_stored bytes =
+      core_with (lowered bytes).view
+        (W.write bytes (frame_base this) (word this) ((entry_core this).view fp))
+
+  -- After `fp = sp`.
+  abbrev pub fp_moved : (bytes : ℕ → ℕ) → Core
+  fp_moved bytes = core_with (put (lowered bytes).view fp (frame_base this)) (fp_stored bytes).bytes
+
+  -- After `sp -= greatest_depth`.
+  abbrev pub prologue_core : (bytes : ℕ → ℕ) → Core
+  prologue_core bytes =
+      core_with (put (fp_moved bytes).view sp (frame_base this - this.plan.greatest_depth)) bytes
+
+  -- Memory agrees with this from `at_sp` up, and off the stack.
+  abbrev Follows : (at_sp : ℕ) (before bytes : ℕ → ℕ) → Type 0
+  Follows at_sp before bytes =
+      (address : ℕ)
+      → is_dead_below this.host.setting at_sp address ≡ false
+      → bytes address ≡ before address
+
+mod _ {this : Activation} (checked : Checked this) where
+  saved_after : (one two : ℕ → ℕ)
+      → Follows this ((entry_core this).view sp) this.start.cpu.bytes one
+      → Follows this (frame_base this) (fp_stored this one).bytes two
+      → Saved {this = this} (prologue_core this two)
+  saved_after one two first second =
+      let w = this.host.plugin.word in
+      let v0 = (entry_core this).view in
+      let fb = frame_base this in
+      let order = entry_order checked in
+      let passes = this.is_entry.is_call.passes in
+      record {
+        has_sp = put-same (fp_moved this two).view sp _;
+        has_fp =
+            put-other (fp_moved this two).view sp _ fp fp_not_sp
+            ∙ put-same (lowered this two).view fp fb;
+        changes = λ a.
+            by_test (leb this.host.setting.stack.start a && ltb a (fb + word this))
+              (λ inside. inr (grind_qf only inside, grind_qf only inside))
+              λ outside. inl (
+                second a (grind_qf only outside)
+                ∙ written-outside one fb (word this) (v0 fp) a (
+                    by_test (ltb a fb) (λ below. inl (grind_qf only below))
+                      λ above. inr (grind_qf only (above, outside, order)))
+                ∙ first a (grind_qf only (outside, order)));
+        saves_fp =
+            read_same (fp_stored this one).bytes two fb (word this)
+              (λ a inside. second a (grind_qf only inside))
+            ∙ read-written one fb (word this) (v0 fp)
+            ∙ ap (λ m. v0 fp % m) (word_modulus w)
+            ∙ mod-eq_of_lt passes.fp_is_word;
+      }
+
+mod _ (labels : Label → ℕ) {this : Activation} (checked : Checked this) where
+  -- The prologue's four instructions run, and leave the frame saved.
+  pub runs : {aim : Aim this} {tree : Computation} {pc middle : ℕ}
+      → PrologueCode {p = this.host.plugin} this.plan (at labels this) pc middle
+      → ((bytes : ℕ → ℕ)
+          → Saved {this = this} (prologue_core this bytes)
+          → At aim tree (first_heap this) middle (prologue_core this bytes))
+      → At aim tree (first_heap this) pc (entry_core this)
+  unfolding permits readable_all registers_after memory_after counter_after is_plain
+  runs {middle = middle} code rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let order = entry_order checked in
+      let v0 = (entry_core this).view in
+      let fb = frame_base this in
+      let gd = this.plan.greatest_depth in
+      let setting = this.host.setting in
+      let memory = this.start.memory in
+      let shields = freed_shields {this = this} (first_frame checked) λ _. refl in
+      let fb_word : fb < W.modulus w = omega only order in
+      let first_is : (one : ℕ → ℕ)
+          → lowered this one
+            ≡ after_op p (alu_imm sub sp (word_bytes w)) code.middle (core_with v0 one) =
+        λ one.
+          ap (λ x. core_with (put v0 sp x) one)
+            (sym (sub_word w (v0 sp) (word_bytes w) (omega only order) (omega only order))) in
+      let plus_zero : fb + 0 ≡ fb = omega in
+      let lowered_view = put v0 sp fb in
+      let at_is : W.wrap w (lowered_view sp + 0) ≡ fb =
+        ap (λ x. W.wrap w (x + 0)) (put-same v0 sp fb)
+        ∙ ap (W.wrap w) plus_zero
+        ∙ wrap-small w fb fb_word in
+      let fp_is : lowered_view fp ≡ v0 fp = put-other v0 sp fb fp fp_not_sp in
+      let size_is : width_bytes (word_width w) ≡ word this = word_width_bytes w in
+      let second_is : (one : ℕ → ℕ)
+          → fp_stored this one
+            ≡ after_op p (store (word_width w) sp 0 fp) code.rest.middle (lowered this one) =
+        λ one. ap (core_with lowered_view) (
+          fun_ext λ a.
+            ap (λ x. W.write one fb (word this) x a) (sym fp_is)
+            ∙ ap (λ n. W.write one fb n (lowered_view fp) a) (sym size_is)
+            ∙ ap (λ at. W.write one at (width_bytes (word_width w)) (lowered_view fp) a)
+                (sym at_is)) in
+      let writable : (i : ℕ)
+          → i < word this
+          → is_writable setting memory this.start.touched (fb + i) ≡ true =
+        λ i inside. grind_qf only (private_below checked (fb + i) (omega only (inside, order))) in
+      let third_is : (one : ℕ → ℕ)
+          → fp_moved this one ≡ after_op p (mov fp sp) code.rest.rest.middle (fp_stored this one) =
+        λ one.
+          ap (λ x. core_with (put lowered_view fp x) (fp_stored this one).bytes)
+            (sym (put-same v0 sp fb)) in
+      let moved_view = put lowered_view fp fb in
+      let sp_moved : moved_view sp ≡ fb =
+        put-other lowered_view fp fb sp (λ same. fp_not_sp (sym same)) ∙ put-same v0 sp fb in
+      let fourth_is : (two : ℕ → ℕ)
+          → prologue_core this two
+            ≡ after_op p (alu_imm sub sp gd) middle (core_with moved_view two) =
+        λ two.
+          ap (λ x. core_with (put moved_view sp x) two)
+            (sym (sub_word w fb gd (omega only order) fb_word)
+              ∙ ap (λ y. W.alu w sub y gd) (sym sp_moved)) in
+      let fb_whole = frame_base_whole this (omega only order) in
+      let lowered_whole : eqb (W.alu w sub (v0 sp) (word_bytes w) % word_bytes w) 0 ≡ true =
+        rw (sub_word w (v0 sp) (word_bytes w) (omega only order) (omega only order))
+          (aligned_of w fb fb_whole) in
+      let fits = fits_of_le {this = this} fb (word this) (omega only order) in
+      let bottom_whole : eqb (W.alu w sub (moved_view sp) gd % word_bytes w) 0 ≡ true =
+        rw (sp_moved, sub_word w fb gd (omega only order) fb_word)
+          (aligned_of w (fb - gd) (whole_minus w fb gd fb_whole this.is_whole)) in
+      record {
+        from = run_moving code.first lowered_whole λ one first.
+            (subst (λ (c : Core). IsShieldedOver setting this.spare memory (c.view sp)) (first_is one)
+                (subst⁻¹ (IsShieldedOver setting this.spare memory) (put-same v0 sp fb)
+                  (shields fb (omega only order))),
+              forget_instruction (
+                same_core (first_is one) (
+                  run_is code.rest.first refl
+                    (rw (at_is, size_is, fits)
+                      (all_below_of_forall (word this)
+                        (λ i. is_writable setting memory this.start.touched (fb + i)) writable))
+                    (forget_instruction (
+                      same_core (second_is one) (
+                        run_is code.rest.rest.first refl refl (
+                          forget_instruction (
+                            same_core (third_is one) (
+                              run_moving code.rest.rest.rest bottom_whole λ two second.
+                                (subst (λ (c : Core). IsShieldedOver setting this.spare memory (c.view sp))
+                                    (fourth_is two)
+                                    (subst⁻¹ (IsShieldedOver setting this.spare memory)
+                                      (put-same moved_view sp (fb - gd))
+                                      (shields (fb - gd) (omega only order))),
+                                  forget_instruction (
+                                    same_core (fourth_is two)
+                                      (rest two (
+                                        saved_after checked one two first.agrees λ a alive.
+                                          second.agrees a (
+                                            subst⁻¹ (λ at. is_dead_below setting at a ≡ false)
+                                              sp_moved alive))).from)))))))))));
+      }
+
+-- ## MIR's entry
+
+or_left : {a : Bool} (b : Bool) → a ≡ true → a || b ≡ true
+or_left b is_true = subst⁻¹ (λ x. x || b ≡ true) is_true refl
+
+mod _ {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core} where
+  on_true : {test : Bool} {yes no : Computation}
+      → test ≡ true → At aim yes h pc s → At aim (cond test yes no) h pc s
+  on_true {yes = first} {no = second} is_true rest =
+      subst⁻¹ (λ b. At aim (cond b first second) h pc s) is_true rest
+
+-- MIR may run one of the callee's instances, and runs the callee itself.
+mod _ (program : Instances.Program) (callers : List Caller) where
+  instance_choice : (instances : List FunctionId) (invocation : Invocation)
+      → AfterReserves (λ thread. thread ≡ resumed (Instances.own_tree program invocation) callers)
+          (resumed (Instances.or_instance program instances invocation) callers)
+  instance_choice [] _ = already refl
+  instance_choice (first ∷ rest) (call callee arguments result) =
+      let next : ℕ → Computation = λ choice.
+        Instances.own_tree program
+          (call (Instances.picked callee (first ∷ rest) choice) arguments result) in
+      subst⁻¹
+        (λ n. AfterReserves
+          (λ thread.
+            thread ≡ resumed (Instances.own_tree program (call callee arguments result)) callers)
+          (at_node n callers))
+        (root-node (choose ω next))
+        (past_choice next callers (already refl))
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  -- What MIR runs once it has reserved the frame and the tables.
+  abbrev pub entry_tree : Computation
+  entry_tree =
+      or_fault (context_of (the_declarations this) this.plan.f this.site.callee.generic_args)
+      >>= λ context.
+        cond (goes_on context this.plan.f this.site.arguments this.site.result_type)
+          (or_fault (check_result context this.plan.f this.site.result_type)
+            >>= λ _. run_function context this.plan.f this.site.arguments)
+          (aborting type_overflow)
+
+  -- MIR finds the callee's context, checks the result's type and the arguments', and starts the
+  -- body with the arguments as its locals, while the code runs the prologue.
+  pub starts : (goal : Goal (the_runner this)) {middle : ℕ}
+      → PrologueCode {p = this.host.plugin} this.plan (at labels this)
+          (this.host.plugin.chip.program_counter this.start.cpu.registers) middle
+      → BodyReaches labels this goal middle
+      → At (aiming this goal this.start.frames) entry_tree (first_heap this)
+          (this.host.plugin.chip.program_counter this.start.cpu.registers) (entry_core this)
+  starts goal code body =
+      let aim = aiming this goal this.start.frames in
+      let pc = this.host.plugin.chip.program_counter this.start.cpu.registers in
+      let f = this.plan.f in
+      let arguments = this.site.arguments in
+      let result = this.site.result_type in
+      unless_fault (context_of (the_declarations this) f this.site.callee.generic_args)
+        λ context found.
+          let same : context ≡ the_context this =
+            some-injective _ _ (sym found ∙ this.has_context) in
+          subst⁻¹
+            (λ c. At aim
+              (cond (goes_on c f arguments result)
+                (or_fault (check_result c f result) >>= λ _. run_function c f arguments)
+                (aborting type_overflow))
+              (first_heap this) pc (entry_core this))
+            same
+            (on_true (or_left _ this.has_started)
+              (unless_fault (check_result (the_context this) f result) λ _ checks.
+                let (own, has_own, own_checks) =
+                  bind_found (concrete (the_context this) f.result) _ checks in
+                let (is_same, _) = only_if_found (same_type own result) tt own_checks in
+                let has_result : concrete (the_context this) f.result ≡ some result =
+                  has_own ∙ ap some (eq_of_same_type own result is_same) in
+                unless_fault
+                  (only_if (have_types (the_context this) arguments f.parameters)
+                    (get_elem? arguments))
+                  λ locals typed.
+                    let (are_typed, are_locals) = only_if_found _ _ typed in
+                    let checked : Checked this = record {
+                      has_result = has_result;
+                      are_typed = are_typed;
+                    } in
+                    subst
+                      (λ l. At aim (body_tree labels this f.body l >>= after_body labels this)
+                        (first_heap this) pc (entry_core this))
+                      are_locals
+                      (runs labels checked code λ bytes saved.
+                        body (first_scope checked) (first_heap this) (prologue_core this bytes) refl
+                          (λ _. refl) (ready_after checked (prologue_core this bytes) saved))))
+
+  -- `FunctionLeaves.prologue`.
+  pub prologue_correct : (goal : Goal (the_runner this)) (middle : ℕ)
+      → goal.steps ≤ this.start.steps
+      → goal.instructions ≤ this.start.instructions
+      → PrologueCode {p = this.host.plugin} this.plan (at labels this)
+          (this.host.plugin.chip.program_counter this.start.cpu.registers) middle
+      → BodyReaches labels this goal middle
+      → Gets (the_runner this) goal.Holds this.start
+  prologue_correct goal middle steps instructions code body =
+      let w = world_of (the_runner this) this.start in
+      let base = this.start.cpu.registers in
+      let pc = this.host.plugin.chip.program_counter base in
+      let s = entry_core this in
+      let program = program_in this.host.setting in
+      let invocation = call this.site.callee this.site.arguments this.site.result_type in
+      let callers = this.site.callers in
+      let Own : Thread → Type 0 =
+        λ thread. thread ≡ resumed (Instances.own_tree program invocation) callers in
+      let own_from :
+          From goal (record w { thread = resumed (Instances.own_tree program invocation) callers })
+            base pc s =
+        subst⁻¹
+          (λ o. From goal
+            (record w { thread = resumed (tree_for (Instances.bare program) o invocation) callers })
+            base pc s)
+          this.has_function
+          (starts goal code body).from in
+      from_state goal this.start (steps, instructions)
+        (subst⁻¹ (λ t. From goal (record w { thread = t }) base pc s) this.is_entry.has_entered
+          (pass_reserves goal w base pc s Own
+            (λ thread is_own.
+              subst⁻¹ (λ t. From goal (record w { thread = t }) base pc s) is_own own_from)
+            (instance_choice program callers (program.instance this.site.callee) invocation)))
+        (freed_shields {this = this} (frame_at_start this.is_entry.is_call.in_sync) (λ _. refl) _
+          (omega only (this.has_spare, arguments_in_stack this)))

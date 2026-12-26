@@ -1,0 +1,105 @@
+-- Flash and SRAM, natively, and that they are the Lean model's memory ranges. And where the H5
+-- answers them as plain memory: flash's bytes once flash is ready (chip-model's `State.flashOk`),
+-- and SRAM's once SRAM is clocked (`State.sramOk`), whatever flash's state, so code may run from
+-- SRAM while a VOS change is pending (ES0565 2.2.18's workaround).
+from Prim.Native.Nat use Ordering, ℕ, ◌+◌, ◌≤◌
+from native.Bool use all_below, all_below_of_forall, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff
+from RattleBaremetal.Machine use both_true
+from RattleThumbMachine.Step use all
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from Stm32h5Lean.Base.NatLaws use Nat-add_native, Nat-ble_native
+from Stm32h5Lean.Base.Nat use Nat-add, Nat-ble
+from Stm32h5Lean.Init.Data.Nat.Basic use Nat-blt
+from Stm32h5Lean.Init.Prelude use Bool-and, Bool-or
+from Stm32h5Lean.Stm32h5.Platform.State use Stm32h5-State, flash_base, flash_size
+from Stm32h5Lean.Stm32h5.Proofs.Plain use
+    State-flash_ok, State-flash_ok_of_mem_ok, State-mem_ok, State-readable_mem, State-sram_ok,
+    State-sram_ok_of_mem_ok, State-writable_mem
+
+-- SRAM1 to SRAM3, 0x2000_0000 to 0x200A_0000.
+abbrev pub in_sram : ℕ → Bool
+in_sram a = leb 536870912 a && ltb a 537526272
+
+-- Flash, 0x0800_0000 to 0x0820_0000.
+abbrev pub in_flash : ℕ → Bool
+in_flash a = leb 134217728 a && ltb a 136314880
+
+-- The bytes that the core may read as memory.
+abbrev pub readable_mem : ℕ → Bool
+readable_mem a = in_flash a || in_sram a
+
+-- And write.
+abbrev pub writable_mem : ℕ → Bool
+writable_mem a = in_sram a
+
+and-same : (x y : Bool) → Bool-and x y ≡ (x && y)
+and-same true y = refl
+and-same false y = refl
+
+or-same : (x y : Bool) → Bool-or x y ≡ (x || y)
+or-same true y = refl
+or-same false y = refl
+
+le-same : (o : Ordering) → Stm32h5Lean.Base.NatLaws.is_le o ≡ native.Compare.is_le o
+le-same Ordering.lt = refl
+le-same Ordering.eq = refl
+le-same Ordering.gt = refl
+
+pub writable-native : (a : ℕ) → State-writable_mem a ≡ writable_mem a
+writable-native a = simp (Nat-ble_native, le-same, and-same) refl
+
+range-native : (base size a : ℕ)
+    → Bool-and (Nat-ble base a) (Nat-blt a (Nat-add base size)) ≡ (leb base a && ltb a (size + base))
+range-native base size a = simp (Nat-ble_native, Nat-add_native, le-same, and-same) refl
+
+pub readable-native : (a : ℕ) → State-readable_mem a ≡ readable_mem a
+readable-native a =
+  ap (λ x. Bool-or x (State-writable_mem a)) (range-native flash_base flash_size a)
+    ∙ ap (λ y. Bool-or (leb flash_base a && ltb a (flash_size + flash_base)) y) (writable-native a)
+    ∙ or-same (leb flash_base a && ltb a (flash_size + flash_base)) (writable_mem a)
+
+pub readable-of-writable : (a : ℕ) → writable_mem a ≡ true → readable_mem a ≡ true
+readable-of-writable a h = or-true (in_flash a) (in_sram a) h
+  where
+    or-true : (x y : Bool) → y ≡ true → (x || y) ≡ true
+    or-true true y h = refl
+    or-true false y h = h
+
+-- ## Ready
+
+-- Whether the H5 answers byte `a` of memory as plain memory in its state `d`.
+abbrev pub ready : Stm32h5-State → ℕ → Bool
+ready d a = cond (in_flash a) (State-flash_ok d) (State-sram_ok d)
+
+ready-cond : (d : Stm32h5-State) (b : Bool) → State-flash_ok d ≡ true → State-sram_ok d ≡ true
+    → cond b (State-flash_ok d) (State-sram_ok d) ≡ true
+ready-cond d true f r = f
+ready-cond d false f r = r
+
+-- Where both are ready, every byte is.
+pub ready-of-mem_ok : (d : Stm32h5-State) (a : ℕ) → State-mem_ok d ≡ true → ready d a ≡ true
+ready-of-mem_ok d a h =
+  ready-cond d (in_flash a) (State-flash_ok_of_mem_ok d h) (State-sram_ok_of_mem_ok d h)
+
+sram-not-flash : (a : ℕ) → in_sram a ≡ true → in_flash a ≡ false
+sram-not-flash a h =
+  let both = both_true (leb 536870912 a) (ltb a 537526272) h in
+  let low : 536870912 ≤ a = (leb-eq-true_iff 536870912 a).0 both.0 in
+  rw ((leb-eq-true_iff 134217728 a).1 omega, (ltb-eq-false_iff a 136314880).1 omega) refl
+
+-- SRAM's bytes need only SRAM.
+pub ready-of-sram : (d : Stm32h5-State) (a : ℕ) → in_sram a ≡ true → State-sram_ok d ≡ true
+    → ready d a ≡ true
+ready-of-sram d a h r = rw (sram-not-flash a h) r
+
+pub all-ready : (d : Stm32h5-State) → ((a : ℕ) → ready d a ≡ true) → (xs : List ℕ)
+    → all (ready d) xs ≡ true
+unfolding all
+all-ready d h [] = refl
+all-ready d h (x ∷ xs) = rw (h x, all-ready d h xs) refl
+
+pub all_below-ready : (d : Stm32h5-State) → ((a : ℕ) → ready d a ≡ true) → (base n : ℕ)
+    → all_below n (λ i. ready d (base + i)) ≡ true
+all_below-ready d h base n = all_below_of_forall n (λ i. ready d (base + i)) (λ i lt. h (base + i))

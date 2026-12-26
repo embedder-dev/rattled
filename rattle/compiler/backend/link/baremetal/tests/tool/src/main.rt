@@ -1,0 +1,91 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `baremetal_image CHIP PARTS OUT` lays out a program and writes `OUT.elf` and `OUT.hex`. Then it
+//! prints each part's address, one `name=0x...` a line.
+//!
+//! `CHIP` is `flash,flash_size,ram,ram_size,vectors`. `PARTS` is a folder with `vectors`, `text`,
+//! `rodata` and `data` (raw bytes) and `numbers` (`bss,stack,entry`). Numbers may be hexadecimal with
+//! `0x`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use link_baremetal::{Chip, Misfit, Parts, Region, lay_out, write_elf, write_hex};
+use std::fs;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = match &arguments[..] {
+        [chip, parts, out] => run(chip, parts, out),
+        _ => Err(String::from("usage: baremetal_image CHIP PARTS OUT")),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(chip: &str, parts: &str, out: &str) -> Result<(), String> {
+    let [flash, flash_size, ram, ram_size, vectors] = numbers::<5>(chip)?;
+    let chip = Chip {
+        flash: Region { start: flash, size: flash_size },
+        ram: Region { start: ram, size: ram_size },
+        vectors,
+    };
+    let [bss, stack, entry] = numbers::<3>(&String::from_utf8_lossy(&read(&format!("{parts}/numbers"))?))?;
+    let parts = Parts {
+        vectors: read(&format!("{parts}/vectors"))?,
+        text: read(&format!("{parts}/text"))?,
+        rodata: read(&format!("{parts}/rodata"))?,
+        data: read(&format!("{parts}/data"))?,
+        bss,
+        stack,
+        entry,
+    };
+    let image = lay_out(chip, parts).map_err(|misfit| match misfit {
+        Misfit::Vectors => String::from("the vector table doesn't have the chip's size"),
+        Misfit::Flash => String::from("the program doesn't fit in flash"),
+        Misfit::Ram => String::from("the program doesn't fit in RAM"),
+    })?;
+    write(&format!("{out}.elf"), &write_elf(&image))?;
+    write(&format!("{out}.hex"), &write_hex(&image))?;
+    for (name, address) in [
+        ("flash", image.flash),
+        ("text", image.text),
+        ("rodata", image.rodata),
+        ("load", image.load),
+        ("data", image.data),
+        ("bss", image.bss),
+        ("stack_top", image.stack_top),
+    ] {
+        println!("{name}={address:#x}");
+    }
+    Ok(())
+}
+
+fn numbers<const N: usize>(text: &str) -> Result<[u32; N], String> {
+    let parsed: Result<Vec<u32>, String> = text.trim().split(',').map(number).collect();
+    parsed?.try_into().map_err(|_| format!("expected {N} numbers in {text:?}"))
+}
+
+fn number(text: &str) -> Result<u32, String> {
+    let text = text.trim();
+    let parsed = match text.strip_prefix("0x") {
+        Some(digits) => u32::from_str_radix(digits, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|_| format!("{text:?} isn't a number"))
+}
+
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|error| format!("can't read {path}: {error}"))
+}
+
+fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|error| format!("can't write {path}: {error}"))
+}

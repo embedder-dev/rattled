@@ -1,0 +1,65 @@
+-- The two halves of a driver's contract, for any device machine. A register write that the machine
+-- takes in one way from each state `Acts` as a function on states, so the states a trace can reach
+-- after it are those before, mapped. A register that a read `Shows` gives the value that a view of
+-- the state has. A driver promises a function, and a client reads its result back through a view,
+-- without either naming the events in between.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetal.Device use DeviceEvent, device_read
+from RattleBaremetal.Machine use DeviceMachine, false≢true, has_any, possible, run_from-snoc, step
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- Each value of a list has a property.
+abbrev pub All {ℓ} : {A : Type 0} → (A → Type ℓ) → List A → Type ℓ
+All P [] = Unit {ℓ}
+All P (x ∷ rest) = P x × All P rest
+
+pub all-map {ℓ} : {A : Type 0} (P : A → Type ℓ) (f : A → A) → ((x : A) → P (f x))
+    → (xs : List A) → All P (map f xs)
+all-map P f each [] = tt
+all-map P f each (x ∷ rest) = (each x, all-map P f each rest)
+
+pub all-map-of {ℓ κ} : {A : Type 0} (Q : A → Type κ) (P : A → Type ℓ) (f : A → A)
+    → ((x : A) → Q x → P (f x)) → (xs : List A) → All Q xs → All P (map f xs)
+all-map-of Q P f each [] all = tt
+all-map-of Q P f each (x ∷ rest) all = (each x all.0, all-map-of Q P f each rest all.1)
+
+pub either {ℓ} : {A : Type 0} {R : Type ℓ} (xs ys : List A) → has_any (xs ++ ys) ≡ true
+    → (has_any xs ≡ true → R) → (has_any ys ≡ true → R) → R
+either [] ys some left right = right some
+either (x ∷ xs) ys some left right = left refl
+
+mod _ (machine : DeviceMachine) where
+  -- The machine takes `event` from each state in exactly one way, to the state `f` gives.
+  abbrev pub Acts : DeviceEvent → (machine.State → machine.State) → Type 0
+  Acts event f = (now : machine.State) → machine.after now event ≡ [ f now ]
+
+  -- A read of `size` bytes at `address` gives the value of `view` in the state that it reads.
+  abbrev pub Shows : (address size : ℕ) → (machine.State → ℕ) → Type 0
+  Shows address size view = (now : machine.State) (value : ℕ)
+      → has_any (machine.after now (device_read address size value)) ≡ true → value ≡ view now
+
+  pub step-acts : (event : DeviceEvent) (f : machine.State → machine.State) → Acts event f
+      → (states : List machine.State) → step machine states event ≡ map f states
+  step-acts event f acts [] = refl
+  step-acts event f acts (now ∷ rest) = rw (acts now, step-acts event f acts rest) refl
+
+  -- The abstract half: after the event, the states are those before, through `f`.
+  pub possible-acts : (event : DeviceEvent) (f : machine.State → machine.State) → Acts event f
+      → (seen : List DeviceEvent) → possible machine (seen ++ [ event ]) ≡ map f (possible machine seen)
+  possible-acts event f acts seen =
+      run_from-snoc machine machine.reset seen event ∙ step-acts event f acts (possible machine seen)
+
+  -- The client's half: if every state has a property through the view, so has any value read.
+  pub reads-all : (address size : ℕ) (view : machine.State → ℕ) → Shows address size view
+      → (P : ℕ → Type 0) (states : List machine.State) → All (λ now. P (view now)) states
+      → (value : ℕ) → has_any (step machine states (device_read address size value)) ≡ true
+      → P value
+  reads-all address size view shows P [] all value some = absurd (false≢true some)
+  reads-all address size view shows P (now ∷ rest) all value some =
+      either (machine.after now (device_read address size value))
+        (step machine rest (device_read address size value)) some
+        (λ here. subst P (sym (shows now value here)) all.0)
+        (λ later. reads-all address size view shows P rest all.1 value later)

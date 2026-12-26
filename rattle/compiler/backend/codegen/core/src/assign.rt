@@ -1,0 +1,70 @@
+//! A statement that assigns an rvalue to a local.
+
+ghost { from Rattle.cm_backend.specs.Emits use Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Statements use is_call_free };
+ghost { from Rattle.mir.specs.Meaning use rvalue_of };
+ghost { from RattleCoreRefinement.Statement use AssignCode };
+ghost { from RattleLemmas.Results use OnOk };
+
+use crate::codegen::Codegen;
+use crate::frame::Repr;
+use crate::listing::{Op, Register};
+use crate::refusal::Refusal;
+use mir::{FunctionRef, Intrinsic, Local, Rvalue};
+
+impl<'a> Codegen<'a> {
+    /// The rvalue's value, in the local's home. Each kind of rvalue has a method of its own. A
+    /// system call is a statement's own (`system_call`), so this refuses it.
+    pub fn assign<level l>(&mut self, local: Local, rvalue: Rvalue<'_>) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. AssignCode {p = p} plan local (rvalue_of rvalue)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+        ensures call_free { OnOk result (is_call_free (rvalue_of rvalue) ≡ true) }
+    {
+        match rvalue {
+            Rvalue::Operand(source) => {
+                let (home, repr) = self.home(local)?;
+                match repr {
+                    Repr::Scalar(_) => {
+                        self.load_scalar(Register::R0, source)?;
+                        self.store_scalar(local, Register::R0)
+                    }
+                    _ => self.write(home, source),
+                }
+            }
+            Rvalue::Unary(operator, ty, source) => self.unary(local, operator, ty, source),
+            Rvalue::Binary(operator, ty, left, right) => self.binary(local, operator, ty, left, right),
+            Rvalue::Cast(from, to, source) => self.cast(local, from, to, source),
+            Rvalue::TruncatingCast(from, to, source) => self.truncating_cast(local, from, to, source),
+            Rvalue::Load(place) => self.load(local, &place),
+            Rvalue::AddressOf(place) => self.address_of(local, &place),
+            Rvalue::VariantAt(place) => self.variant_at(local, &place),
+            Rvalue::VariantOf(source) => self.variant_of(local, source),
+            Rvalue::Extract(source, variant, index) => self.extract(local, source, variant, index),
+            Rvalue::Construct(ty, variant, fields) => self.construct(local, ty, variant, fields),
+            Rvalue::Intrinsic(Intrinsic::AtomicLoad(_, ty), sources) => {
+                self.atomic_load(local, ty, sources)
+            }
+            Rvalue::Intrinsic(Intrinsic::AtomicStore(_, ty), sources) => {
+                self.atomic_store(local, ty, sources)
+            }
+            Rvalue::StaticPointer(id) => {
+                self.op(Op::StaticAddress(Register::R0, id));
+                self.store_scalar(local, Register::R0)
+            }
+            Rvalue::FunctionPointer(FunctionRef::Function(id, generics)) => {
+                if generics.len() != 0 {
+                    return Err(Refusal::Unsupported);
+                }
+                self.op(Op::FunctionAddress(Register::R0, id));
+                self.store_scalar(local, Register::R0)
+            }
+            _ => Err(Refusal::Unsupported),
+        }
+    }
+}

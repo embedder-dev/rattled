@@ -1,0 +1,51 @@
+-- `main`'s claim holds of the program on one core, handlers and all, if every run of the core
+-- keeps the guarantee. This leaves out a claim that the program ends.
+mod Claims {𝓁} where
+from RattleDenotation.Platform use calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleInterrupts.Core use Chip, Core, CoreSteps, StartsOnCore, Vectors, on_core
+from RattleInterrupts.Preemptive use IsCorrectOnCore
+from RattleInterrupts.Proofs.Registers use WaitsForLine, in_order, waits_calls
+from RattleInterrupts.Registers use once_enabled
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Machine use Starts, State, halted, running, trace_of
+from RattlePreemption.Linked {𝓁} use KeepsAt
+from RattleSep.Conclusion use Guarantee, IsAllowed
+from RattleSep.Proofs.Claim use Implies, always_whole, ends_well
+from std.List use []
+from std.Logic use ∥∥₁_map
+from std.Option use none, none-ne-some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {μ ν} (g : Guarantee {𝓁}) (claim : Claim {μ, ν}) (program : Program) (chip : Chip)
+    (vectors : Vectors) (main : FunctionId) where
+  trace_kept : (state : State) → KeepsAt g state → IsAllowed g (trace_of state)
+  trace_kept (running _ _) it = it
+  trace_kept (halted _ _) it = it.1
+
+  pub claim_on_core :
+      Implies g claim
+      → claim.total ≡ none
+      → (first : State) × Starts program (main_call main) first
+      → ((first last : Core)
+          → StartsOnCore program chip vectors (main_call main) first
+          → CoreSteps program chip vectors first last
+          → ∥ (KeepsAt g last.state × WaitsForLine [] (trace_of last.state)) ∥₁)
+      → IsCorrectOnCore program chip vectors main (once_enabled g.outside.registers claim)
+  claim_on_core implies endless (state, starts) keeps = record {
+    starts = (on_core state, (state, starts, refl));
+    always = λ trace (first, last, begins, steps, is_trace).
+        ∥∥₁_map (keeps first last begins steps) λ (kept, waits).
+          let (some_events, is_kept, holds) =
+            always_whole g claim program implies trace
+              (subst (IsAllowed g) is_trace (trace_kept last.state kept)) in
+          (some_events,
+            in_order g.outside.registers [] (calls_in trace) some_events
+              (waits_calls [] trace (subst (WaitsForLine []) is_trace waits)) is_kept,
+            holds);
+    ends_well = λ outcome trace (first, last, begins, steps, ended).
+        ∥∥₁_map (keeps first last begins steps) λ (kept, _).
+          ends_well g claim program implies outcome trace (subst (KeepsAt g) ended kept).0;
+    terminates = λ _ claimed. absurd (none-ne-some _ (sym endless ∙ claimed));
+  }

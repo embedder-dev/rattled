@@ -1,0 +1,98 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! From the files of a chip's verdict to the program's Intel HEX file. It has no foreign code, so it can have
+//! a verdict.
+//!
+//!     baremetal_image < MIR 3< MIR.handlers 4< PLAN > HEX
+//!
+//! `rattle_baremetal --plan` writes `PLAN`: the chip, the functions to compile, and where everything goes.
+//! None of that is trusted. It may panic on a bad one, and then its exit status isn't 0.
+
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.baremetal_image.specs use IsImageOf };
+ghost { from Rattle.baremetal_image.specs.Streams use OnlyStreams };
+ghost { from Rattle.link_baremetal_made.specs.Linked use ChipFits };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+ghost { from RattleLemmas.Results use IfOk };
+
+mod streams;
+
+use link_baremetal::Chip;
+use link_baremetal_verified::{Shipped, image};
+use streams::{HANDLERS, MIR, PLAN, read_all, report, write_all};
+
+/// The specializer's fuel, as `rattle_baremetal` has it.
+const FUEL: u32 = 1 << 12;
+
+fn main<level l>() -> u8
+where
+    l >= 1,
+    logic l
+    always io { Own OnlyStreams io.log }
+    ensures io { specs.Exits {l} result (all_calls io.log) }
+{
+    let Some(mir) = read_all(MIR) else { return 1 };
+    let Some(handlers) = read_all(HANDLERS) else {
+        return 1
+    };
+    let Some(plan) = read_all(PLAN) else { return 1 };
+    match run(mir.as_slice(), handlers.as_slice(), plan.as_slice()) {
+        Ok(hex) => {
+            if write_all(hex.as_slice()) {
+                return 0;
+            }
+            return 1;
+        }
+        Err(message) => {
+            report(message);
+            return 1;
+        }
+    }
+}
+
+fn run<level l>(mir: &[u8], handlers: &[u8], plan: &[u8]) -> Result<Vec<u8>, &'static str>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result ((IsImageOf {l}) mir.now handlers.now) }
+{
+    let Some(((limits, main), (crates, _hints))) = mir_file::from_bytes(mir) else {
+        return Err("error: the input isn't a file of MIR\n");
+    };
+    let Some(handlers) = mir_file::handlers_from_bytes(handlers) else {
+        return Err("error: descriptor 3 isn't a file of interrupt handlers\n");
+    };
+    let Some(plan) = link_baremetal_plan::from_bytes(plan) else {
+        return Err("error: descriptor 4 isn't a plan\n");
+    };
+    let plan = plan.plan();
+    if !fits(plan.chip) {
+        return Err("error: the chip's memory isn't in the STM32H563's\n");
+    }
+    match image(
+        crates.as_slice(),
+        main,
+        handlers.as_slice(),
+        limits,
+        FUEL,
+        &plan,
+    ) {
+        Ok(Shipped { hex, .. }) => Ok(hex),
+        Err(_) => Err("error: the plan isn't one for this program\n"),
+    }
+}
+
+/// Whether the regions are in the flash and the SRAM of the STM32H563, whose model the theorem has.
+fn fits(chip: Chip) -> bool
+    ensures { result ≡ true → ChipFits chip }
+{
+    let (flash, ram) = (chip.flash, chip.ram);
+    flash.start == 0x0800_0000
+        && flash.start as u64 + flash.size as u64 <= 0x0820_0000
+        && ram.start >= 0x2000_0000
+        && ram.start as u64 + ram.size as u64 + 4 <= 0x200A_0000
+        && chip.vectors > 0
+        && chip.vectors <= 146
+}

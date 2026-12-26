@@ -1,0 +1,136 @@
+-- The functions that a program makes pointers to (`pointed_in`): a function is among them exactly when
+-- some listing has an op that makes a pointer to it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.cm_backend.specs.Compiled use Compiled, pointed_by, pointed_in, pointees
+from Rattle.cm_backend.types use listing-Op as Op, listing-Register as Register
+from Rattle.cm_program.specs.Lemmas.Stack use drop-cons-next, drop-end
+from RattleBaremetalStack.Frames use contains
+from RattleLemmas.Lists use flat_map
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub contains-front : (front back : List ℕ) (id : ℕ)
+    → contains front id ≡ true → contains (front ++ back) id ≡ true
+unfolding contains
+contains-front [] back id has = absurd (cc only has)
+contains-front (first ∷ rest) back id has = go (contains-front rest back id) (eqb first id) refl
+  where
+    go : (contains rest id ≡ true → contains (rest ++ back) id ≡ true)
+        → (hit : Bool) → eqb first id ≡ hit
+        → contains (first ∷ rest ++ back) id ≡ true
+    go _ true hit = rw hit refl
+    go later false miss = rw miss (later (rw miss at has))
+
+pub contains-back : (front back : List ℕ) (id : ℕ)
+    → contains back id ≡ true → contains (front ++ back) id ≡ true
+unfolding contains
+contains-back [] back id has = has
+contains-back (first ∷ rest) back id has = go (contains-back rest back id has) (eqb first id) refl
+  where
+    go : contains (rest ++ back) id ≡ true → (hit : Bool) → eqb first id ≡ hit
+        → contains (first ∷ rest ++ back) id ≡ true
+    go _ true hit = rw hit refl
+    go later false miss = rw miss later
+
+contains-append : (front back : List ℕ) (id : ℕ)
+    → contains (front ++ back) id ≡ true
+    → (contains front id ≡ true) ⊎ (contains back id ≡ true)
+unfolding contains
+contains-append [] back id has = inr has
+contains-append (first ∷ rest) back id has =
+    go (contains-append rest back id) (eqb first id) refl
+  where
+    go : (contains (rest ++ back) id ≡ true
+            → (contains rest id ≡ true) ⊎ (contains back id ≡ true))
+        → (hit : Bool) → eqb first id ≡ hit
+        → (contains (first ∷ rest) id ≡ true) ⊎ (contains back id ≡ true)
+    go _ true hit = inl (rw hit refl)
+    go later false miss = elim (later (rw miss at has)) [
+      | inl front ↦ inl (rw miss front)
+      | inr back ↦ inr back
+    ]
+
+mod _ {A : Type 0} (f : A → List ℕ) where
+  contains-flat_map : (xs : List A) (i : ℕ) (x : A) (id : ℕ)
+      → get_elem? xs i ≡ some x → contains (f x) id ≡ true → contains (flat_map f xs) id ≡ true
+  unfolding get_elem?
+  contains-flat_map [] i x id found has = absurd (cc only found)
+  contains-flat_map (y ∷ ys) zero x id found has =
+      contains-front (f y) (flat_map f ys) id
+        (let same : y ≡ x = cc only found in rw same has)
+  contains-flat_map (y ∷ ys) (suc i) x id found has =
+      contains-back (f y) (flat_map f ys) id (contains-flat_map ys i x id found has)
+
+  flat_map-contains : (xs : List A) (id : ℕ)
+      → contains (flat_map f xs) id ≡ true
+      → (i : ℕ) × (x : A) × (get_elem? xs i ≡ some x) × (contains (f x) id ≡ true)
+  unfolding contains get_elem?
+  flat_map-contains [] id has = absurd (cc only has)
+  flat_map-contains (y ∷ ys) id has =
+      elim (contains-append (f y) (flat_map f ys) id has) [
+        | inl here ↦ (0, y, refl, here)
+        | inr later ↦
+            let (i, x, found, there) = flat_map-contains ys id later in (suc i, x, found, there)
+      ]
+
+-- One more element of a list that a loop flattens.
+pub flat_map-next : {A : Type 0} (f : A → List ℕ) (xs : List A) (k : ℕ) (x : A) (done : List ℕ)
+    → get_elem? xs k ≡ some x
+    → (done ++ f x) ++ flat_map f (drop (k + 1) xs) ≡ done ++ flat_map f (drop k xs)
+flat_map-next f xs k x done found =
+    append_assoc done (f x) _
+    ∙ ap (λ ys. done ++ flat_map f ys) (sym (drop-cons-next xs k x found))
+
+-- The same, with what comes after the list.
+pub flat_map-step : {A : Type 0} (f : A → List ℕ) (xs : List A) (k : ℕ) (x : A)
+    (done after : List ℕ)
+    → get_elem? xs k ≡ some x
+    → (done ++ f x) ++ (flat_map f (drop (k + 1) xs) ++ after)
+      ≡ done ++ (flat_map f (drop k xs) ++ after)
+flat_map-step f xs k x done after found =
+    sym (append_assoc (done ++ f x) _ after)
+    ∙ ap (λ ys. ys ++ after) (flat_map-next f xs k x done found)
+    ∙ append_assoc done _ after
+
+pub flat_map-end : {A : Type 0} (f : A → List ℕ) (xs : List A) (k : ℕ) (done after : List ℕ)
+    → length xs ≤ k
+    → done ++ (flat_map f (drop k xs) ++ after) ≡ done ++ after
+flat_map-end f xs k done after ends = rw (drop-end xs k ends) refl
+
+pointee-of : (op : Op) (id : ℕ) → contains (pointees op) id ≡ true
+    → (d : Register) × (op ≡ Op.FunctionAddress d id)
+unfolding contains
+pointee-of (Op.FunctionAddress d callee) id has = go (eqb callee id) refl
+  where
+    go : (hit : Bool) → eqb callee id ≡ hit
+        → (to : Register) × (Op.FunctionAddress d callee ≡ Op.FunctionAddress to id)
+    go true hit = (d, ap (Op.FunctionAddress d) ((eqb-eq-true_iff _ _).0 hit))
+    go false miss = absurd (cc only (rw miss at has))
+pointee-of _ id has = absurd (cc only has)
+
+pub pointed-at : (functions : List Compiled) (i k : ℕ) (code : Compiled) (d : Register) (id : ℕ)
+    → get_elem? functions i ≡ some code
+    → get_elem? code.listing.items k ≡ some (Op.FunctionAddress d id)
+    → contains (pointed_in functions) id ≡ true
+unfolding contains
+pointed-at functions i k code d id found_code found =
+    let same : eqb id id ≡ true = grind in
+    contains-flat_map pointed_by functions i code id found_code
+      (contains-flat_map pointees code.listing.items k (Op.FunctionAddress d id) id found
+        (rw same refl))
+
+pub pointed-from : (functions : List Compiled) (id : ℕ)
+    → contains (pointed_in functions) id ≡ true
+    → (i k : ℕ) × (code : Compiled) × (d : Register) × (get_elem? functions i ≡ some code)
+      × (get_elem? code.listing.items k ≡ some (Op.FunctionAddress d id))
+pointed-from functions id has =
+    let (i, code, found_code, by) = flat_map-contains pointed_by functions id has in
+    let (k, op, found, points) = flat_map-contains pointees code.listing.items id by in
+    let (d, is) = pointee-of op id points in
+    (i, k, code, d, found_code, found ∙ ap some is)

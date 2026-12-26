@@ -1,4 +1,5 @@
 -- Modified by Anthropic, 2026-12-14
+-- Modified by Embedder, 2026: added the freestanding target thumbv8m_main, device accesses and interrupt masking.
 
 -- What the semantics needs to know about a processor. A proof has to hold on every target that its
 -- crate supports.
@@ -16,6 +17,26 @@ from std.Path use refl, ◌≡◌
 -- The system call that shows a panic's text. Every target has it, and a platform's row may do nothing.
 abbrev pub is_report : (name : String) → Bool
 is_report name = elim (compare "report" name) [ Ordering.eq ↦ true | _ ↦ false ]
+
+-- The two system calls that a volatile access becomes: `device_read` and `device_write`. Every
+-- target has them, and the platform's devices answer them (`logic/baremetal/src/Platform.antt`).
+-- A platform with no such row makes them fault.
+abbrev pub is_device_access : (name : String) → Bool
+is_device_access name =
+    elim (compare "device_read" name) [ Ordering.eq ↦ true | _ ↦
+      elim (compare "device_write" name) [ Ordering.eq ↦ true | _ ↦ false ] ]
+
+-- The two system calls that mask and unmask interrupts: `mask_interrupts` sets PRIMASK and
+-- replies with its old value, and `restore_interrupts` puts back a value that it gave. Every
+-- target has them, and a platform with no such row makes them fault.
+abbrev pub is_interrupt_mask : (name : String) → Bool
+is_interrupt_mask name =
+    elim (compare "mask_interrupts" name) [ Ordering.eq ↦ true | _ ↦
+      elim (compare "restore_interrupts" name) [ Ordering.eq ↦ true | _ ↦ false ] ]
+
+-- The system calls that a freestanding program makes of its chip, which every target has.
+abbrev pub is_bare_metal_call : (name : String) → Bool
+is_bare_metal_call name = is_device_access name || is_interrupt_mask name
 
 pub data PointerSize : Type 0 where
   bits32 bits64 : PointerSize
@@ -58,6 +79,24 @@ x86_64 = record {
   has_thread_locals = true;
 }
 
+-- Armv8-M Mainline with no operating system, such as a Cortex-M33. LDREX and STREX handle words,
+-- and nothing maps pages, so its page size is never used.
+abbrev pub thumbv8m_main : Target
+thumbv8m_main = record {
+  pointer_size = bits32;
+  pointer_align = 4;
+  int_max_align = 8;
+  are_powers = (2, 3, refl, refl);
+  endianness = little_endian;
+  max_atomic_size = 4;
+  has_fetch = λ _ _. false;
+  page_size = 4096;
+  has_system_calls = false;
+  has_mapping = false;
+  has_threads = false;
+  has_thread_locals = false;
+}
+
 mod _ (target : Target) where
   abbrev pub word_bytes : ℕ
   word_bytes = elim target.pointer_size [ bits32 ↦ 4 | bits64 ↦ 8 ]
@@ -83,7 +122,8 @@ mod _ (target : Target) where
   int_align size = min size target.int_max_align
 
   abbrev pub has_intrinsic : Intrinsic → Bool
-  has_intrinsic (system_call name) = target.has_system_calls || is_report name
+  has_intrinsic (system_call name) =
+      target.has_system_calls || is_report name || is_bare_metal_call name
   has_intrinsic map_pages = target.has_mapping
   has_intrinsic unmap_pages = target.has_mapping
   has_intrinsic remap_pages = target.has_mapping

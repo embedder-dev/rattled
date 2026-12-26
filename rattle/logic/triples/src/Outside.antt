@@ -3,12 +3,12 @@
 
 -- What a claim assumes of the world outside the program.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌<◌
 from RattleDenotation.Operations use Request, await_reply
 from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
-from RattleGuarantees.Calls use calls_of
 from RattleGuarantees.Guarantee use IsExit
-from RattleLanguage.Target use is_report
+from RattleGuarantees.Handlers use Registers
+from RattleLanguage.Target use is_device_access, is_report
 from RattleLanguage.Value use Value
 from RattleMachine.World use RequestChoice
 from std.Bool use Bool, cond, false, true
@@ -20,6 +20,15 @@ pub record Outside : Type 0 where
   pub may_hang : SystemRequest → Bool
   -- The answers that come only finitely often, such as an interruption, or input that ends.
   pub sets_back : Exchange → Bool
+  -- The registers that an interrupt handler may access, each by its address and size. The claim
+  -- holds each such access to this list, and `main`'s own clauses don't see it.
+  pub registers : Registers
+
+-- What the machine says of a thread that carries these registers (`ownership/src/Stage.antt`): it
+-- runs a handler, and `main` is thread 0.
+abbrev pub HandlesAt : Outside → (thread : ℕ) → Registers → Type 0
+HandlesAt _ _ [] = Unit {0}
+HandlesAt outside thread (first ∷ rest) = 0 < thread × (outside.registers ≡ first ∷ rest)
 
 -- Reports need no permission, and return.
 abbrev pub FreesReports : Outside → (is_free : SystemRequest → Bool) → Type 0
@@ -28,17 +37,22 @@ FreesReports outside is_free =
     → is_report it.name ≡ true
     → (is_free it ≡ true) × (outside.may_hang it ≡ false)
 
+-- A chip answers each access of a device, so even total code may wait for one.
+abbrev pub AccessesReturn : Outside → Type 0
+AccessesReturn outside =
+    (it : SystemRequest) → is_device_access it.name ≡ true → outside.may_hang it ≡ false
+
 -- How a program may end without aborting.
 pub data Ending : Type 0 where
   with_result : Value → Ending
   exited : (status : ℕ) → Ending
 
 -- The trace ends with an exit that the claim allows.
-abbrev pub ExitsAs {κ} : (Final : Ending → List Exchange → Type κ) (trace : List Event) → Type κ
-ExitsAs Final trace =
+abbrev pub ExitsAs {κ} : (Ends : Ending → List Event → Type κ) (trace : List Event) → Type κ
+ExitsAs Ends trace =
     (earlier : List Event) × (last : Event) × (status : ℕ) × (earlier ++ [ last ] ≡ trace)
     × IsExit last status
-    × Final (exited status) (calls_of earlier)
+    × Ends (exited status) earlier
 
 mod _ (test : SystemRequest → Bool) where
   abbrev pub is_of : Event → Bool

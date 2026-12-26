@@ -1,0 +1,235 @@
+-- The invariant of the handlers' proof on MIR's side: what holds of memory as a whole (`Core`), and
+-- what each context knows of it (`Present`). `main` is context 0 and the k-th nested handler is
+-- context k, as in MIR's core.
+--
+-- A context's simulation has a memory and bytes of its own (`Local`): memory as it was when the
+-- context last synchronized, with what it has changed since. MIR's memory and the chip's (`Global`)
+-- have moved on, since a handler that preempted it wrote its own stack, and the statics and blocks
+-- that they share.
+--
+-- The context's own stack from `sp` up, where MIR has nothing, is as it left it, and a byte below
+-- its `sp` may be anything. A byte of a block that MIR can reach is as it last knew it, or another
+-- context has written it since in a way that it hasn't seen (`Misses`). A plain access of its own
+-- would then race, so MIR has faulted by the time that its code touches the byte. It may also find
+-- blocks that a nested context has on its stack (`IsNested`).
+--
+-- MIR goes first, so a preempted context may have made a write in MIR that its code hasn't made
+-- yet. Until it has, the chip's memory lags MIR's there (`Core.encodes`), and no other context can
+-- touch it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBaremetalHandlers.Picture use Misses, touches, writes_to
+from RattleBaremetalHandlers.Reaching use IsShieldedAt, is_dead_below
+from RattleBaremetalHandlers.Sharing.Secrets use Keeps, Known
+from RattleFunction.Agreement use
+    Encodes, address_limit, has_byte, is_outside_mir, is_own, is_private, is_real, is_visible,
+    shadow
+from RattleFunction.Processor use Setting, in_cache
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Provenance, uninit
+from RattleMachine.History use Access, History, Location, Message
+from RattleMemory.Memory use Block, Memory, ThreadId, has_address, holds_static, is_stack
+from RattleThreads.Proofs.Sharing.Blocks use block_at, in_holes, own_view
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub on_stack : Setting → Range → Setting
+on_stack setting stack = record setting { stack = stack }
+
+-- The part of a context's simulation that concerns memory.
+pub record Local : Type 0 where
+  pub stack : Range
+  pub sp : ℕ
+  pub memory : Memory
+  pub touched : List Access
+  pub bytes : (address : ℕ) → ℕ
+
+pub record Global : Type 0 where
+  pub memory : Memory
+  pub known : Known
+  pub ram : (address : ℕ) → ℕ
+  pub held : ThreadId → List Access  -- what each context has touched since it last synchronized
+  pub stacks : ThreadId → Option Range
+
+-- ## Well-formed memory, a block at a time
+
+mod _ (target : Target) (setting : Setting) where
+  abbrev pub IsLow : (address : ℕ) → Type 0
+  IsLow address = target.page_size ≤ address × address + target.page_size < address_limit target
+
+  -- What doesn't depend on memory.
+  pub record Layout : Type 0 where
+    pub has_page : 0 < target.page_size
+    pub stack_is_low : (address : ℕ) → in_range setting.stack address ≡ true → IsLow address
+    pub outside_is_low : (address : ℕ) → is_outside_mir setting address ≡ true → IsLow address
+    pub stack_is_apart : (address : ℕ)
+        → is_outside_mir setting address ≡ true
+        → in_range setting.stack address ≡ false
+    pub cache_is_apart : (address : ℕ)
+        → in_cache setting.image address ≡ true
+        → is_some (setting.image.bytes address) ≡ false
+
+  pub record IsFine (block : Block) : Type 0 where
+    pub is_low : (address : ℕ) → has_byte address block ≡ true → IsLow address
+    pub is_apart : (address : ℕ)
+        → is_outside_mir setting address ≡ true
+        → ¬ (has_byte address block && block.writable ≡ true)
+    pub is_uncached :
+        (address : ℕ) → in_cache setting.image address ≡ true → ¬ (has_byte address block ≡ true)
+    pub as_static : (item : StaticId)
+        → holds_static item block ≡ true
+        → (is_real block ≡ true) × (block.addresses.start ≡ setting.image.static_address item)
+    pub is_owned : (address : ℕ)
+        → has_address block address ≡ true
+        → in_range setting.stack address || in_range (shadow setting.stack) address ≡ true
+        → is_own setting block ≡ true
+    pub on_stack_is_writable : is_stack block.kind ≡ true → block.writable ≡ true
+
+  pub record Formed (memory : Memory) : Type 0 where
+    pub fine : (id : BlockId) → IsFine (block_at memory id)
+    pub disjoint : (a b : BlockId) (address : ℕ)
+        → has_byte address (block_at memory a) ≡ true
+        → has_byte address (block_at memory b) ≡ true
+        → a ≡ b
+
+abbrev pub HasBytes : (bytes : ℕ → ℕ) → Type 0
+HasBytes bytes = (address : ℕ) → bytes address < 256
+
+abbrev pub HasImage : Setting → (bytes : ℕ → ℕ) → Type 0
+HasImage setting bytes = (address n : ℕ) → setting.image.bytes address ≡ some n → bytes address ≡ n
+
+-- Memory holds the latest message of each location.
+pub record IsLatest (memory : Memory) (location : Location) (first : Message) : Type 0 where
+  pub is_block : location.block < length memory
+  pub inside : (offset : ℕ)
+      → offset < location.addresses.size
+      → first.bytes offset
+        ≡ (block_at memory location.block).contents (location.addresses.start + offset)
+  pub outside : (offset : ℕ) → location.addresses.size ≤ offset → first.bytes offset ≡ uninit
+
+abbrev pub Latest : History → Memory → Type 0
+Latest history memory =
+    (location : Location) (first : Message)
+    → get_elem? (history.messages location) 0 ≡ some first
+    → IsLatest memory location first
+
+-- The two blocks are one, and differ at most in their contents and in whether they are exposed.
+-- The real one may have been freed.
+pub record SamePlace (seen actual : Block) : Type 0 where
+  pub kind : actual.kind ≡ seen.kind
+  pub addresses : actual.addresses ≡ seen.addresses
+  pub writable : actual.writable ≡ seen.writable
+  pub live : actual.live ≡ true → seen.live ≡ true
+  pub holes :
+      (address : ℕ) → in_holes actual.holes address ≡ false → in_holes seen.holes address ≡ false
+
+mod _ (target : Target) (setting : Setting) (Describes : Provenance → Type 0) (g : Global) where
+  pub record Core : Type 0 where
+    pub layout : Layout target setting
+    -- Where a context has written since it last synchronized, its code may not have yet.
+    pub encodes : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((id : ThreadId) × (writes_to (g.held id) block address ≡ true))
+          ⊎ Encodes Describes g.memory ((block_at g.memory block).contents address) (g.ram address)
+    pub has_bytes : HasBytes g.ram
+    pub has_image : HasImage setting g.ram
+    pub keeps : Keeps g.known g.held
+    pub latest : Latest g.known.history g.memory
+    pub held_writable : (id : ThreadId) (block : BlockId) (address : ℕ)
+        → writes_to (g.held id) block address ≡ true
+        → (block_at g.memory block).writable ≡ true
+    pub apart : (id other : ThreadId) (block : BlockId) (address : ℕ)
+        → ¬ (other ≡ id)
+        → writes_to (g.held id) block address ≡ true
+        → touches (g.held other) block address ≡ false
+    pub unborn : (id : ThreadId) → g.stacks id ≡ none → g.held id ≡ []
+
+  -- The block is on the stack of a context that is nested in this one.
+  abbrev pub IsNested : ThreadId → Block → Type 0
+  IsNested id block =
+      (inner : ThreadId) × (stack : Range) × id < inner
+      × (g.stacks inner ≡ some stack)
+      × (block.live && is_own (on_stack setting stack) block ≡ true)
+
+  -- A nested context's stack ends at or below this context's `sp`, above which is what it has. Its
+  -- blocks lie higher, from `top` up: the interrupt's frame is between.
+  pub record RestsAbove (own : Local) (stack : Range) : Type 0 where
+    pub same_start : stack.start ≡ own.stack.start
+    pub ends_below : end_of stack ≤ own.sp
+    pub top : ℕ
+    pub has_gap : end_of stack < top
+    pub is_shielded : IsShieldedAt (on_stack setting own.stack) own.memory top
+
+  abbrev pub is_dead_for : Local → (address : ℕ) → Bool
+  is_dead_for own = is_dead_below (on_stack setting own.stack) own.sp
+
+  -- The picture has this byte as it really is.
+  abbrev pub IsCurrent : Local → BlockId → (address : ℕ) → Type 0
+  IsCurrent own block address =
+      ((block_at own.memory block).contents address ≡ (block_at g.memory block).contents address)
+      × ((is_dead_for own address ≡ true) ⊎ (own.bytes address ≡ g.ram address))
+
+  pub record Present (id : ThreadId) (own : Local) : Type 0 where
+    pub has_stack : g.stacks id ≡ some own.stack
+    pub has_held : g.held id ≡ own.touched
+    pub formed : Formed target (on_stack setting own.stack) own.memory
+    pub really_formed : Formed target (on_stack setting own.stack) g.memory
+    pub laid_out : Layout target (on_stack setting own.stack)
+    pub has_bytes : HasBytes own.bytes
+    pub has_image : HasImage setting own.bytes
+    pub shorter : length own.memory ≤ length g.memory
+    pub places : (block : BlockId)
+        → is_visible (on_stack setting own.stack) (block_at own.memory block) ≡ true
+        → SamePlace (block_at own.memory block) (block_at g.memory block)
+    pub views : (block : BlockId)
+        → (own_view (on_stack setting own.stack) (block_at g.memory block)
+            ≡ own_view (on_stack setting own.stack) (block_at own.memory block))
+          ⊎ ((own_view (on_stack setting own.stack) (block_at own.memory block) ≡ none)
+              × IsNested id (block_at g.memory block))
+    pub same_private : (address : ℕ)
+        → is_private (on_stack setting own.stack) own.memory address ≡ true
+        → is_dead_for own address ≡ false
+        → g.ram address ≡ own.bytes address
+    pub statics : (block : BlockId) (item : StaticId)
+        → holds_static item (block_at own.memory block)
+          ≡ holds_static item (block_at g.memory block)
+    -- The byte is as it was last known, or another context has written it since.
+    pub contents : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → is_real (block_at own.memory block) ≡ true
+        → (Misses g.known.history id block address
+            × ((block_at g.memory block).writable ≡ true)
+            × (touches own.touched block address ≡ false))
+          ⊎ IsCurrent own block address
+    pub constants : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at own.memory block) ≡ true
+        → (block_at own.memory block).writable ≡ false
+        → has_byte address (block_at g.memory block) ≡ true
+    -- An access that reached an address of a live block was to that block, which really is live.
+    pub claimed : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at own.memory block) ≡ true
+        → any (λ (it : Access). in_range it.location.addresses address) own.touched ≡ true
+        → (has_byte address (block_at g.memory block) ≡ true)
+          × (touches own.touched block address ≡ true)
+          × (any (λ (it : Access). it.writes && in_range it.location.addresses address) own.touched
+                ≡ true
+              → writes_to own.touched block address ≡ true)
+    pub touched_visible : (block : BlockId) (address : ℕ)
+        → touches own.touched block address ≡ true
+        → is_visible (on_stack setting own.stack) (block_at own.memory block) ≡ true
+    pub rests : (inner : ThreadId) (stack : Range)
+        → id < inner
+        → g.stacks inner ≡ some stack
+        → RestsAbove own stack
+
+  pub record Shared (innermost : ThreadId) (locals : ThreadId → Option Local) : Type 0 where
+    pub core : Core
+    pub present : (id : ThreadId) (own : Local) → locals id ≡ some own → Present id own
+    pub is_innermost : (id : ThreadId) (stack : Range) → g.stacks id ≡ some stack → id ≤ innermost

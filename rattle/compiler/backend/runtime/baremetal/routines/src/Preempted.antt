@@ -1,0 +1,346 @@
+-- `mask_interrupts` as Thumb code that a handler may preempt before any of its instructions
+-- (`RattleCoreMachine.Preempted`). The start code calls it before it calls the hook, with interrupts
+-- still allowed.
+--
+-- A handler gives the registers back and may overwrite the stack below sp, so what is known before
+-- each instruction is the registers, and memory outside of that part (`Holding`). The return pops
+-- the link, whose word may then be overwritten, and doesn't read it again.
+
+from Prim.Native.Nat use bit_or, suc, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Expand use reg
+from RattleArmv8m.Memory use addresses-all, write-agrees
+from RattleArmv8m.Plugin use keeps_trans, thumb
+from RattleArmv8m.Stack use
+    exec-add-sp, exec-load-sp, read-small, return-ip, return-keeps, return-view
+from RattleArmv8m.Straight use
+    code-head, code-rest, exec-bx-ip, exec-orr-ip, general-ip, holds-append, holds-lies, odd-ip,
+    size-bytes, value-small
+from RattleBaremetalRoutines.Interrupts use
+    Masked, bit-small, exec-cpsid, exec-mrs-ip, exec-store-ip, ip-sp, ip-value, keeps-ip-pc,
+    mask_insts, pc-sp, read-below, sp-ip-pc, view-ip-pc, wrap-small
+from RattleBaremetalRoutines.Return use return-sp, return_insts
+from RattleCoreMachine.Machine use Holds, bytes_of, count_bytes, view
+from RattleCoreMachine.Ops use sp, word32
+from RattleCoreMachine.Preempted use Anyway, Clobbers, anyway-map, arrives, is_dead_from, steps
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumb.Encode use encode, entry_of
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Execute use Effect, execute
+from RattleThumbMachine.Run use fetch-inst, step-inst, usable, usable-parts
+from RattleThumbMachine.State use Registers, assign, value, with_pc, with_primask
+from RattleThumbMachine.Step use all, chip_of, never_unmasks, permits
+from native.Bool use all_below
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub sp_of : Registers → ℕ
+sp_of r = view thumb r sp
+
+sp-value : (r : Registers) → sp_of r ≡ value r T.sp
+unfolding view reg
+sp-value r = refl
+
+-- ## Between two instructions
+
+-- The registers are `r`, and memory is `M` but for the stack below sp.
+pub record Holding (start : ℕ) (r : Registers) (M : ℕ → ℕ) (c : Cpu Registers) : Type 0 where
+  pub same_registers : c.registers ≡ r
+  pub same_bytes : (a : ℕ) → is_dead_from start (value r T.sp) a ≡ false → c.bytes a ≡ M a
+
+-- A handler can't change it.
+still : (start : ℕ) (r : Registers) (M : ℕ → ℕ) (c d : Cpu Registers)
+    → Clobbers (chip_of never_unmasks) start sp_of c d
+    → Holding start r M c
+    → Holding start r M d
+still start r M c d cl h = record {
+  same_registers = cl.same_registers ∙ h.same_registers;
+  same_bytes = λ a live.
+      cl.same_bytes a (
+        ap (λ q. is_dead_from start q a)
+          (sp-value c.registers ∙ ap (λ q. value q T.sp) h.same_registers)
+        ∙ live)
+      ∙ h.same_bytes a live;
+}
+
+mod _ (image : Image) (start : ℕ) (readable writable : ℕ → Bool)
+    (Shielded : (top : ℕ) → Type 0) {Goal : Cpu Registers → Type 0} where
+  -- What instruction `i` does from the registers `r` and any memory that a handler may leave of `M`.
+  abbrev Does : (i : Inst) (r : Registers) (M : ℕ → ℕ) (r' : Registers) (M' : ℕ → ℕ) → Type 0
+  Does i r M r' M' =
+      (B : ℕ → ℕ)
+      → ((a : ℕ) → is_dead_from start (value r T.sp) a ≡ false → B a ≡ M a)
+      → (e : Effect) × (execute i (entry_of i).size r B ≡ some e)
+        × (permits (plain readable writable) e ≡ true)
+        × (e.registers ≡ r')
+        × ((a : ℕ) → is_dead_from start (value r' T.sp) a ≡ false → e.bytes a ≡ M' a)
+
+  -- One instruction of a routine, the first of `i ∷ is`.
+  by-one : (i : Inst) (is : List Inst) (r : Registers) (M : ℕ → ℕ) (r' : Registers) (M' : ℕ → ℕ)
+      → usable never_unmasks i ≡ true
+      → Holds image.bytes r.pc (bytes_of thumb (i ∷ is))
+      → all_below (count_bytes (bytes_of thumb (i ∷ is))) (λ k. in_range image.code (r.pc + k))
+        ≡ true
+      → Shielded (value r T.sp)
+      → Does i r M r' M'
+      → (Holds image.bytes (r.pc + count_bytes (encode i)) (bytes_of thumb is)
+          → all_below
+              (count_bytes (bytes_of thumb is))
+              (λ k. in_range image.code (r.pc + count_bytes (encode i) + k))
+            ≡ true
+          → (c : Cpu Registers) → Holding start r' M' c
+          → Anyway (chip_of never_unmasks) start sp_of image (plain readable writable) Shielded Goal c)
+      → (c : Cpu Registers) → Holding start r M c
+      → Anyway (chip_of never_unmasks) start sp_of image (plain readable writable) Shielded Goal c
+  unfolding bytes_of
+  by-one i is r M r' M' ok here code shield does go c h =
+      let rights = plain readable writable in
+      let n = (entry_of i).size in
+      let okay = usable-parts never_unmasks i ok in
+      let parts = holds-append image.bytes r.pc (encode i) (bytes_of thumb is) here in
+      let fetched = fetch-inst image r.pc i okay.1 (holds-lies image r.pc (encode i) parts.0) (
+        subst (λ m. all_below m (λ k. in_range image.code (r.pc + k)) ≡ true) (size-bytes i)
+          (code-head image r.pc (encode i) (bytes_of thumb is) code)) in
+      let stepped = λ (d : Cpu Registers) (cl : Clobbers (chip_of never_unmasks) start sp_of c d).
+        let hd = still start r M c d cl h in
+        let x = does d.bytes hd.same_bytes in
+        step-inst image rights d i n x.0 okay.0
+          (ap (λ q. RattleThumbMachine.Step.fetch image q.pc) hd.same_registers ∙ fetched)
+          (ap (λ q. execute i n q d.bytes) hd.same_registers ∙ x.1) x.2 in
+      steps
+        (subst Shielded (sym (sp-value c.registers ∙ ap (λ q. value q T.sp) h.same_registers)) shield)
+        (λ d cl. (_, stepped d cl))
+        λ d next cl s.
+          let x = does d.bytes (still start r M c d cl h).same_bytes in
+          let is_next = some-injective _ _ (sym (stepped d cl) ∙ s) in
+          go parts.1 (code-rest image r.pc (encode i) (bytes_of thumb is) code) next (
+            subst (Holding start r' M') is_next (record { same_registers = x.3; same_bytes = x.4 }))
+
+-- ## Memory
+
+read-near :
+    (f g : ℕ → ℕ) (a : ℕ) → ((i : ℕ) → i < 4 → f (a + i) ≡ g (a + i)) → W.read f a 4 ≡ W.read g a 4
+unfolding W.read
+read-near f g a h =
+    let h0 : f a ≡ g a = subst (λ x. f x ≡ g x) {x = a + 0} omega (h 0 omega) in
+    let h1 : f (suc a) ≡ g (suc a) = subst (λ x. f x ≡ g x) {x = a + 1} omega (h 1 omega) in
+    let h2 : f (suc (suc a)) ≡ g (suc (suc a)) =
+      subst (λ x. f x ≡ g x) {x = a + 2} omega (h 2 omega) in
+    let h3 : f (suc (suc (suc a))) ≡ g (suc (suc (suc a))) =
+      subst (λ x. f x ≡ g x) {x = a + 3} omega (h 3 omega) in
+    rw (h0, h1, h2, h3) refl
+
+write-near : (f g : ℕ → ℕ) (a v x : ℕ) → f x ≡ g x → W.write f a 4 v x ≡ W.write g a 4 v x
+unfolding W.write
+write-near f g a v x h = rw h refl
+
+from-sp-live : (start a x : ℕ) → a ≤ x → is_dead_from start a x ≡ false
+from-sp-live start a x h = grind h
+
+live-up :
+    (start a b x : ℕ) → a ≤ b → is_dead_from start b x ≡ false → is_dead_from start a x ≡ false
+live-up start a b x h live = grind (h, live)
+
+-- ## `mask_interrupts`
+
+-- The routine's return with a handler allowed on the way: as with none (`Masked`), but for memory
+-- below sp.
+pub record MaskedAnyway (start : ℕ) (before after : Cpu Registers) : Type 0 where
+  pub alone : Cpu Registers
+  pub masked : Masked before alone
+  pub same_registers : after.registers ≡ alone.registers
+  pub same_bytes : (a : ℕ)
+      → is_dead_from start (value after.registers T.sp) a ≡ false
+      → after.bytes a ≡ alone.bytes a
+
+-- As `mask-runs`.
+pub mask-anyway :
+    (image : Image) (start : ℕ) (readable writable : ℕ → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers)
+    → Holds image.bytes before.registers.pc (bytes_of thumb mask_insts)
+    → all_below
+        (count_bytes (bytes_of thumb mask_insts))
+        (λ k. in_range image.code (before.registers.pc + k))
+      ≡ true
+    → value before.registers T.sp + 8 ≤ 4294967296
+    → all_below 4 (λ i. readable (value before.registers T.sp + i)) ≡ true
+    → all_below 4 (λ i. writable (value before.registers T.sp + 4 + i)) ≡ true
+    → Shielded (value before.registers T.sp)
+    → Shielded (value before.registers T.sp + 4)
+    → Anyway (chip_of never_unmasks) start sp_of image (plain readable writable) Shielded (MaskedAnyway start before) before
+unfolding mask_insts return_insts X.append RattleThumb.Encode.entry_of
+    RattleThumb.Encode.memory_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.cps_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.bx_entry encodable permits all count_bytes
+    usable never_unmasks
+    RattleThumb.Encode.encode RattleThumb.Encode.bytes_of bytes_of RattleCoreMachine.Machine.append
+    RattleThumb.Encode.dp_code RattleThumb.Encode.reg_number E.only assign with_pc with_primask
+mask-anyway image start readable writable Shielded before here code room reads writes shield above =
+    let R = before.registers in
+    let B = before.bytes in
+    let at = R.pc in
+    let a = value R T.sp in
+    let v = E.bit R.primask in
+    let M = W.write B (a + 4) 4 v in
+    let w = W.read B a 4 in
+    let i1 = T.mrs_primask T.r12 in
+    let i2 = T.store T.word T.r12 T.sp 4 in
+    let i4 = T.load T.word T.r12 T.sp 0 in
+    let i5 = T.dp_imm T.add_op false T.sp T.sp 4 in
+    let i6 = T.dp_imm T.orr_op false T.r12 T.r12 1 in
+    let i7 = T.bx T.r12 in
+    -- What is left of the routine after each.
+    let l6 : List Inst = [ i7 ] in
+    let l5 : List Inst = i6 ∷ l6 in
+    let l4 : List Inst = i5 ∷ l5 in
+    let l3 : List Inst = i4 ∷ l4 in
+    let l2 : List Inst = T.cpsid ∷ l3 in
+    let l1 : List Inst = i2 ∷ l2 in
+    let r1 = assign (with_pc R (at + 4)) T.r12 v in
+    let sp1 : value r1 T.sp ≡ a = ip-sp R (at + 4) v in
+    let ip1 : value r1 T.r12 ≡ v = ip-value R (at + 4) v (bit-small R.primask) in
+    let place : E.wrap (value r1 T.sp + 4) ≡ a + 4 = rw sp1 (wrap-small (a + 4) (omega room)) in
+    let r2 = with_pc r1 (r1.pc + 4) in
+    let sp2 : value r2 T.sp ≡ a = pc-sp r1 (r1.pc + 4) ∙ sp1 in
+    let r3 = with_primask (with_pc r2 (r2.pc + 2)) true in
+    let sp3 : value r3 T.sp ≡ a = sp-ip-pc R (at + 4) v (r1.pc + 4) (r2.pc + 2) true in
+    let r4 = assign (with_pc r3 (r3.pc + 4)) T.r12 w in
+    let sp4 : value r4 T.sp ≡ a = ip-sp r3 (r3.pc + 4) w ∙ sp3 in
+    let r5 = assign (with_pc r4 (r4.pc + 4)) T.sp (E.wrap (value r4 T.sp + 4)) in
+    let y = bit_or (E.wrap (value r5 T.r12)) 1 in
+    let r6 = assign (with_pc r5 (r5.pc + 4)) T.r12 y in
+    let back = value r5 T.r12 / 2 * 2 in
+    let r7 = with_pc r6 back in
+    let small : w < 4294967296 = read-small B a in
+    let ip5 : value r5 T.r12 ≡ w =
+      return-ip r3 w (r3.pc + 4) (r4.pc + 4) (E.wrap (value r4 T.sp + 4)) small in
+    let facts = odd-ip (value r5 T.r12) (value-small r5 T.r12) in
+    let ip6 : value r6 T.r12 ≡ y = ip-value r5 (r5.pc + 4) y facts.0 in
+    let view7 = return-view r3 w (r3.pc + 4) (r4.pc + 4) (r5.pc + 4) y back in
+    let sp5 : value r5 T.sp ≡ a + 4 =
+      return-sp r3 w (r3.pc + 4) (r4.pc + 4) ∙ rw sp3 (wrap-small (a + 4) (omega room)) in
+    let sp6 : value r6 T.sp ≡ a + 4 = ip-sp r5 (r5.pc + 4) y ∙ sp5 in
+    let sp7 : value r7 T.sp ≡ a + 4 = pc-sp r6 back ∙ sp6 in
+    let alone : Cpu Registers = record { registers = r7; bytes = M } in
+    let goal : Masked before alone = record {
+      is_back = ap (λ q. q / 2 * 2) ip5;
+      pops = λ r. view7 r ∙ rw (sp3, view-ip-pc R (at + 4) v (r1.pc + 4) (r2.pc + 2) true r) refl;
+      keeps =
+          keeps_trans {a = R} {b = r3} {c = r7}
+            (keeps-ip-pc R (at + 4) v (r1.pc + 4) (r2.pc + 2) true)
+            (return-keeps r3 w (r3.pc + 4) (r4.pc + 4) (E.wrap (value r4 T.sp + 4)) (r5.pc + 4) y
+              back);
+      sets_mask = refl;
+      writes = λ _. refl;
+    } in
+    let level =
+      λ (r r' : Registers) (s : value r T.sp ≡ a) (s' : value r' T.sp ≡ a) (x : ℕ)
+          (live : is_dead_from start (value r' T.sp) x ≡ false).
+        ap (λ q. is_dead_from start q x) (s ∙ sym s') ∙ live in
+    by-one image start readable writable Shielded i1 l1 R B r1 B refl here code shield
+      (λ N near. (record { registers = r1; bytes = N; reads = []; writes = [] }, exec-mrs-ip R N,
+        refl, refl, λ x live. near x (level R r1 refl sp1 x live)))
+      (λ h1 c1.
+        by-one image start readable writable Shielded i2 l2 r1 B r2 M refl h1 c1 (subst Shielded (sym sp1) shield)
+          (λ N near.
+            (record {
+              registers = r2;
+              bytes = E.write N (E.wrap (value r1 T.sp + 4)) 4 (value r1 T.r12);
+              reads = [];
+              writes = E.addresses (E.wrap (value r1 T.sp + 4)) 4;
+            },
+              exec-store-ip r1 N 4,
+              rw place (rw (addresses-all writable (a + 4) 4 (omega room) writes) refl), refl,
+              λ x live.
+                rw (place, ip1) (write-agrees N (a + 4) 4 v x (omega room))
+                ∙ write-near N B (a + 4) v x (near x (level r1 r2 sp1 sp2 x live))))
+          λ h2 c2.
+            by-one image start readable writable Shielded T.cpsid l3 r2 M r3 M refl h2 c2 (subst Shielded (sym sp2) shield)
+              (λ N near. (record { registers = r3; bytes = N; reads = []; writes = [] },
+                exec-cpsid r2 N, refl, refl, λ x live. near x (level r2 r3 sp2 sp3 x live)))
+              λ h3 c3.
+                by-one image start readable writable Shielded i4 l4 r3 M r4 M refl h3 c3 (subst Shielded (sym sp3) shield)
+                  (λ N near.
+                    let link : W.read N (value r3 T.sp) 4 ≡ w =
+                      ap (λ q. W.read N q 4) sp3
+                      ∙ read-near N M a (λ i lt.
+                        near (a + i) (from-sp-live start (value r3 T.sp) (a + i) (omega sp3)))
+                      ∙ read-below B a (a + 4) v omega in
+                    (record {
+                      registers =
+                          assign (with_pc r3 (r3.pc + 4)) T.r12 (W.read N (value r3 T.sp) 4);
+                      bytes = N;
+                      reads = E.addresses (value r3 T.sp) 4;
+                      writes = [];
+                    },
+                      exec-load-sp r3 N T.r12 general-ip,
+                      rw sp3 (rw (addresses-all readable a 4 (omega room) reads) refl),
+                      ap (assign (with_pc r3 (r3.pc + 4)) T.r12) link,
+                      λ x live. near x (level r3 r4 sp3 sp4 x live)))
+                  λ h4 c4.
+                    by-one image start readable writable Shielded i5 l5 r4 M r5 M refl h4 c4 (subst Shielded (sym sp4) shield)
+                      (λ N near. (record { registers = r5; bytes = N; reads = []; writes = [] },
+                        exec-add-sp r4 N, refl, refl,
+                        λ x live. near x (
+                          live-up start (value r4 T.sp) (value r5 T.sp) x (omega (sp4, sp5)) live)))
+                      λ h5 c5.
+                        by-one image start readable writable Shielded i6 l6 r5 M r6 M refl h5 c5 (subst Shielded (sym sp5) above)
+                          (λ N near. (record { registers = r6; bytes = N; reads = []; writes = [] },
+                            exec-orr-ip r5 N T.r12 general-ip, refl, refl,
+                            λ x live. near x (
+                              live-up start (value r5 T.sp) (value r6 T.sp) x (omega (sp5, sp6))
+                                live)))
+                          λ h6 c6.
+                            by-one image start readable writable Shielded i7 [] r6 M r7 M refl h6 c6 (subst Shielded (sym sp6) above)
+                              (λ N near.
+                                (record { registers = r7; bytes = N; reads = []; writes = [] },
+                                  exec-bx-ip r6 N (rw ip6 facts.1) ∙ rw (ip6, facts.2) refl, refl,
+                                  refl,
+                                  λ x live. near x (
+                                    live-up start (value r6 T.sp) (value r7 T.sp) x
+                                      (omega (sp6, sp7)) live)))
+                              λ _ _ c h. arrives (record {
+                                alone = alone;
+                                masked = goal;
+                                same_registers = h.same_registers;
+                                same_bytes = λ x live. h.same_bytes x (
+                                    ap (λ q. is_dead_from start (value q T.sp) x)
+                                      (sym h.same_registers)
+                                    ∙ live);
+                              }))
+      before (record { same_registers = refl; same_bytes = λ _ _. refl })
+
+-- As much of it as the start code asks: at the link, `sp` a word up, and interrupts masked.
+pub mask-returns :
+    (image : Image) (start : ℕ) (readable writable : ℕ → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu Registers)
+    → Holds image.bytes before.registers.pc (bytes_of thumb mask_insts)
+    → all_below
+        (count_bytes (bytes_of thumb mask_insts))
+        (λ k. in_range image.code (before.registers.pc + k))
+      ≡ true
+    → value before.registers T.sp + 8 ≤ 4294967296
+    → all_below 4 (λ i. readable (value before.registers T.sp + i)) ≡ true
+    → all_below 4 (λ i. writable (value before.registers T.sp + 4 + i)) ≡ true
+    → Shielded (value before.registers T.sp)
+    → Shielded (value before.registers T.sp + 4)
+    → Anyway (chip_of never_unmasks) start sp_of image
+        (plain readable writable) Shielded
+        (λ after.
+          (after.registers.pc ≡ W.read before.bytes (value before.registers T.sp) 4 / 2 * 2)
+          × (value after.registers T.sp ≡ W.wrap word32 (value before.registers T.sp + 4))
+          × (after.registers.primask ≡ true))
+        before
+unfolding reg
+mask-returns image start readable writable Shielded before here code room reads writes shield above =
+    anyway-map (chip_of never_unmasks) start sp_of image (plain readable writable) Shielded
+      (λ after m. (ap (λ r. r.pc) m.same_registers ∙ m.masked.is_back,
+        ap (λ r. value r T.sp) m.same_registers ∙ m.masked.pops sp,
+        ap (λ r. r.primask) m.same_registers ∙ m.masked.sets_mask))
+      (mask-anyway image start readable writable Shielded before here code room reads writes shield above)

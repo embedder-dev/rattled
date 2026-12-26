@@ -1,0 +1,182 @@
+//! The crates' statics: each one's initial bytes, and its place in `.rodata`, `.data` or `.bss`.
+//!
+//! MIR's first memory has every static that the crates declare, so the image has them all, even those
+//! that no code reaches. `link_baremetal_statics` checks the places.
+
+use crate::Error;
+use base::ItemId;
+use cm_backend::{Compiled, Op};
+use cm_program_thumb::ops::StaticPlace;
+use codegen::Unit;
+use layout::{Arch, ItemMap, Layouts};
+use mir::{Declaration, Generics};
+use object::{Contents, Data, Symbol};
+use std::collections::{HashMap, HashSet};
+
+/// The part of the image that a static goes in. The start code copies `.data` and zeroes `.bss`, both
+/// in RAM. `.rodata` stays in flash, so only a static that the program never writes goes there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Rodata,
+    Data,
+    Bss,
+}
+
+/// An address that a static holds: of `target`, `addend` bytes in.
+struct Pointer {
+    offset: usize,
+    target: ItemId,
+    addend: u64,
+}
+
+struct Static {
+    id: ItemId,
+    part: Part,
+    size: u64,
+    align: u64,
+    /// The initial bytes, with zeros where `pointers` go, or none in `.bss`.
+    bytes: Vec<u8>,
+    pointers: Vec<Pointer>,
+}
+
+/// The program's statics, in the order they go in.
+pub struct Statics {
+    all: Vec<Static>,
+}
+
+/// Where each static is, and what the parts hold for them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub places: Vec<StaticPlace>,
+    pub rodata: Vec<u8>,
+    /// What `.data` holds from the address that `place` was given.
+    pub data: Vec<u8>,
+    pub bss: u64,
+}
+
+impl Statics {
+    /// The statics that `functions` name, then those that these point to, and then all others.
+    pub fn new(functions: &[Compiled], crates: &[Unit], items: &ItemMap) -> Result<Statics, Error> {
+        let mut declared = HashMap::new();
+        let mut others = Vec::new();
+        for unit in crates {
+            for named in unit.declarations() {
+                declared.insert(named.id(), named);
+                if matches!(named.item().get(), Declaration::Static(_)) {
+                    others.push(named.id());
+                }
+            }
+        }
+        let mut next = Vec::new();
+        for code in functions {
+            for op in code.listing.ops() {
+                if let Op::StaticAddress(_, id) = op {
+                    next.push(*id);
+                }
+            }
+        }
+        next.extend(others);
+        next.reverse();
+
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let named = declared.get(&id).ok_or(Error::Missing(id))?;
+            let refused = || Error::Static(String::from(named.name().as_str()));
+            let Declaration::Static(item) = named.item().get() else {
+                return Err(refused());
+            };
+            let generics = Generics { parameter_count: 0, terms: item.terms.clone() };
+            let layouts = Layouts::new_on(Arch::Thumbv8mMain, &generics, &mut &*items).map_err(|_| refused())?;
+            let (contents, slots) = x64_backend::compile_static(&item, &layouts).map_err(|_| refused())?;
+            if slots.has_steps() {
+                return Err(refused());
+            }
+            let it = static_of(id, &contents).ok_or_else(refused)?;
+            next.extend(it.pointers.iter().rev().map(|pointer| pointer.target));
+            all.push(it);
+        }
+        Ok(Statics { all })
+    }
+
+    /// Each static at the first address in its part that is free and aligned, with `.rodata` from
+    /// `rodata`, `.data` from `data` and `.bss` from the first multiple of 8 after that.
+    pub fn place(&self, rodata: u64, data: u64) -> Placed {
+        let mut at = HashMap::new();
+        let rodata_end = self.run(Part::Rodata, rodata, &mut at);
+        let data_end = self.run(Part::Data, data, &mut at);
+        let bss = crate::align8(data_end);
+        let bss_end = self.run(Part::Bss, bss, &mut at);
+        Placed {
+            places: self.all.iter().map(|it| StaticPlace { id: it.id.to_bits(), address: at[&it.id] }).collect(),
+            rodata: self.bytes(Part::Rodata, rodata, rodata_end, &at),
+            data: self.bytes(Part::Data, data, data_end, &at),
+            bss: bss_end - bss,
+        }
+    }
+
+    /// Gives each static of the part its address, from `start`, and returns where the last one ends.
+    fn run(&self, part: Part, start: u64, at: &mut HashMap<ItemId, u64>) -> u64 {
+        let mut cursor = start;
+        for it in self.all.iter().filter(|it| it.part == part) {
+            let address = cursor.next_multiple_of(it.align.max(1));
+            at.insert(it.id, address);
+            cursor = address + it.size;
+        }
+        cursor
+    }
+
+    fn bytes(&self, part: Part, start: u64, end: u64, at: &HashMap<ItemId, u64>) -> Vec<u8> {
+        let mut out = vec![0; (end - start) as usize];
+        for it in self.all.iter().filter(|it| it.part == part) {
+            let from = (at[&it.id] - start) as usize;
+            out[from..from + it.bytes.len()].copy_from_slice(&it.bytes);
+            for pointer in &it.pointers {
+                let word = (at[&pointer.target] + pointer.addend) as u32;
+                let place = from + pointer.offset;
+                out[place..place + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        out
+    }
+}
+
+/// `None` if it holds an address that isn't a static's: the image has no tables.
+fn static_of(id: ItemId, contents: &Contents) -> Option<Static> {
+    let (part, data) = match contents {
+        Contents::Constant(data) => (Part::Rodata, data),
+        Contents::Variable(data) => (Part::Data, data),
+        Contents::Zeroed(size, align) => {
+            return Some(Static {
+                id,
+                part: Part::Bss,
+                size: *size,
+                align: *align,
+                bytes: Vec::new(),
+                pointers: Vec::new(),
+            });
+        }
+        _ => return None,
+    };
+    let bytes = data.bytes().to_vec();
+    let pointers = pointers_of(data, bytes.len())?;
+    Some(Static { id, part, size: bytes.len() as u64, align: data.align(), bytes, pointers })
+}
+
+fn pointers_of(data: &Data, size: usize) -> Option<Vec<Pointer>> {
+    let mut pointers = Vec::new();
+    for pointer in data.pointers() {
+        let Symbol::Static(target) = pointer.target() else {
+            return None;
+        };
+        let offset = pointer.offset() as usize;
+        if offset + 4 > size {
+            return None;
+        }
+        pointers.push(Pointer { offset, target, addend: pointer.addend() });
+    }
+    Some(pointers)
+}

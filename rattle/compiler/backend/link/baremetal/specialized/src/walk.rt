@@ -1,0 +1,268 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The walk from the roots, which specializes each function that it reaches and writes each instance
+//! that those call.
+
+ghost {
+  from Rattle.link_baremetal_specialized.specs.Internal.Walking use
+    Adds, Ends, Finishes, Gives, IsNext, IsWalking, KeepsWalking, WorksOn, bench
+};
+ghost { from Rattle.layout.specs.Arch use target_of };
+ghost { from Rattle.specializer.specs.Handles use SameCode };
+ghost { from Rattle.specializer.specs.Library use IsLibrary };
+ghost { from Rattle.specializer.specs.Session use handed_by };
+ghost { from RattleDenotation.Program use Program };
+ghost { from RattleLemmas.Options use IfSome, MatchOption };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::Failure;
+use base::{ItemId, Name};
+use codegen::Named;
+use mir::PackedFunction;
+use specializer::{Instance, Library, Policy, Session, Written};
+use std::collections::HashSet;
+
+pub(crate) type Entry = (ItemId, PackedFunction);
+
+/// A function that the specializer wrote.
+#[derive(Drop)]
+pub(crate) struct Version {
+    pub(crate) shown: Named<PackedFunction>,
+    /// An instance has one. It names the callee that the instance stands for.
+    pub(crate) description: Option<PackedFunction>,
+    /// The function that it was made from.
+    pub(crate) origin: ItemId,
+}
+
+#[derive(Drop)]
+pub(crate) struct Worker {
+    pub(crate) versions: Vec<Version>,
+    /// The instances that the versions may call, with their descriptions.
+    pub(crate) called: Vec<Entry>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Walker<'a> {
+    pub(crate) session: Session<'a>,
+    pub(crate) worker: Worker,
+}
+
+impl Worker {
+    fn new() -> Self
+        ensures { (result.versions ≡ []) × (result.called ≡ []) }
+    {
+        Worker {
+            versions: Vec::new(),
+            called: Vec::new(),
+        }
+    }
+
+    fn add<level l>(
+        &mut self,
+        written: &mut Written<'_, '_>,
+        id: ItemId,
+        name: &Name,
+        description: Option<PackedFunction>,
+        origin: ItemId,
+    )
+    where
+        l >= 1,
+        logic l
+        ensures same { SameCode written.old written.new }
+        ensures adds {
+            Adds
+              (bench written.old self.old)
+              (bench written.new self.new)
+              id description origin written.old.code
+        }
+    {
+        let item = written.pack();
+        self.versions.push(Version {
+            shown: Named::new(id, name.clone(), item),
+            description,
+            origin,
+        });
+    }
+}
+
+impl<'a> Walker<'a> {
+    pub(crate) fn new<level l>(
+        crate_id: ItemId,
+        library: &'a Library<'a, 'a>,
+        policy: Policy,
+    ) -> Self
+    where
+        l >= 1,
+        logic l
+        ensures {
+            (program : Program)
+            → program.declarations.target ≡ target_of library.now.arch
+            → program.declarations.limits ≡ library.now.limits
+            → IsLibrary library.now
+            → IsWalking result program
+        }
+    {
+        Walker {
+            session: Session::new(crate_id, library, policy),
+            worker: Worker::new(),
+        }
+    }
+
+    /// Writes the function's new version, if it gets one, and adds what that names.
+    fn specialize<level l>(&mut self, id: ItemId, name: &Name, found: &mut Vec<ItemId>) -> bool
+    where
+        l >= 1,
+        logic l
+        ensures { KeepsWalking self.old self.new }
+    {
+        if !write_function(&mut self.session, &mut self.worker, id, name) {
+            return false;
+        }
+        add_latest(&self.worker, found);
+        true
+    }
+
+    /// Writes an instance that a version calls. `None` if none waits.
+    fn instantiate<level l>(&mut self, found: &mut Vec<ItemId>) -> Option<Result<(), Failure>>
+    where
+        l >= 1,
+        logic l
+        ensures keeps { KeepsWalking self.old self.new }
+        ensures is_done { result ≡ None → Finishes self.old self.new }
+    {
+        let Some((instance, description)) = self.next() else {
+            return None;
+        };
+        let name = self.session.origins().unwrap().generic.name;
+        let (session, worker) = (&mut self.session, &mut self.worker);
+        if !write_instance(session, worker, instance, name, description) {
+            return Some(Err(Failure::TooLarge(instance.generic)));
+        }
+        add_latest(&self.worker, found);
+        Some(Ok(()))
+    }
+
+    fn next<level l>(&mut self) -> Option<(Instance, PackedFunction)>
+    where
+        l >= 1,
+        logic l
+        ensures keeps { KeepsWalking self.old self.new }
+        ensures gives { MatchOption result (Finishes self.old self.new) (Gives self.old self.new) }
+        ensures handed { IfSome result λ it. handed_by self.new.session ≡ Some it.0 }
+    {
+        let instance = self.session.next_instance()?;
+        let description = self.session.describe().unwrap();
+        self.worker.called.push((instance.id, description.clone()));
+        Some((instance, description))
+    }
+}
+
+/// Writes all that the roots reach, until no instance waits.
+pub(crate) fn walk<level l>(
+    walker: &mut Walker<'_>,
+    library: &Library<'_, '_>,
+    roots: &[ItemId],
+) -> Result<(), Failure>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result λ _. Ends walker.old walker.new }
+{
+    let (mut seen, mut next) = (HashSet::new(), roots.to_vec());
+    loop {
+        if let Some(id) = next.pop() {
+            if seen.insert(id.to_bits()) {
+                visit(walker, library, id, &mut next);
+            }
+        } else {
+            match walker.instantiate(&mut next) {
+                Some(written) => written?,
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+/// An instance's id names nothing in the library, so there is nothing to visit.
+fn visit<level l>(
+    walker: &mut Walker<'_>,
+    library: &Library<'_, '_>,
+    id: ItemId,
+    found: &mut Vec<ItemId>,
+)
+where
+    l >= 1,
+    logic l
+    ensures { KeepsWalking walker.old walker.new }
+{
+    let Some(function) = library.function(id) else {
+        return;
+    };
+    if walker.specialize(id, function.name, found) {
+        return;
+    }
+    if let Some(body) = function.body {
+        pruning::add_function(body.get(), found);
+    }
+}
+
+fn add_latest(worker: &Worker, found: &mut Vec<ItemId>) {
+    if let Some(version) = worker.versions.last() {
+        pruning::add_function(version.shown.item().get(), found);
+    }
+}
+
+/// Says whether the function has a new version.
+fn write_function<level l>(
+    session: &mut Session<'_>,
+    worker: &mut Worker,
+    id: ItemId,
+    name: &Name,
+) -> bool
+where
+    l >= 1,
+    logic l
+    ensures { WorksOn (session.old, worker.old) (session.new, worker.new) λ _. Unit }
+{
+    match session.function(id) {
+        Ok(mut written) => {
+            worker.add(&mut written, id, name, None, id);
+            true
+        }
+        Err(_idle) => false,
+    }
+}
+
+/// Says whether the instance could be written.
+fn write_instance<level l>(
+    session: &mut Session<'_>,
+    worker: &mut Worker,
+    instance: Instance,
+    name: &Name,
+    description: PackedFunction,
+) -> bool
+where
+    l >= 1,
+    logic l
+    ensures {
+        WorksOn
+          (session.old, worker.old)
+          (session.new, worker.new)
+          (IsNext session.old instance description)
+    }
+{
+    match session.write() {
+        Ok(mut written) => {
+            worker.add(
+                &mut written,
+                instance.id,
+                name,
+                Some(description),
+                instance.generic,
+            );
+            true
+        }
+        Err(_idle) => false,
+    }
+}

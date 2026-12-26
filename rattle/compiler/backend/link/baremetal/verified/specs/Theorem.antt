@@ -1,0 +1,342 @@
+-- The chip theorem for a specialized program, from the verdict on its crates: from reset on the
+-- STM32H5, the image does only what the crates' own MIR allows, and its device accesses meet the
+-- claim.
+--
+-- There are two of each theorem, by what the verdict is about. `image_verified` and
+-- `flashed_verified` are for a program with no interrupt handlers, from its runs on MIR's machine.
+-- `image_verified_on_core` and `flashed_verified_on_core` are for any handlers, from its runs on a
+-- core that takes interrupts.
+--
+-- The `image` theorems are about each step's result: `specialize` gives `AreVersionsFor`, `load` the items
+-- (`IsItemFrom`), `assemble` the image (`Assembles`) and `check` the statics' places (`ArePlaced`).
+-- The `flashed` theorems are about the HEX file that `image` makes from them.
+
+use ChipThumb.Exceptions.{XState, xchip}
+use ChipThumb.Nvic.{h5_nvic, xmodel}
+from Prim.Native.Nat use ℕ, ◌^◌, ◌≤◌
+from Rattle.cm_backend.specs.Meaning use word_of
+from Rattle.cm_backend.types use frame-Word as Word
+from Rattle.cm_program.types use program-Item as Item
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Index use Every
+from Rattle.codegen.specs.Program use code_of
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.link_baremetal.types use layout-Chip as Chip
+from Rattle.link_baremetal_items.specs.Lemmas.Given use are_sound, has_functions
+from Rattle.link_baremetal_items.specs.Program use IsItemFrom, built, declared
+from Rattle.link_baremetal_made.specs.Assembles use Assembles
+from Rattle.link_baremetal_made.specs.Code use MirGiven
+from Rattle.link_baremetal_made.specs.Linked use ChipFits, StaticsGiven
+from Rattle.link_baremetal_made.specs.Made use flash_of, made_of
+from Rattle.link_baremetal_made.specs.Theorem use
+    assembled_explained, handled_explained, vectors_are
+from Rattle.link_baremetal_made.types use Assembled, Statics
+from Rattle.link_baremetal_specialized.specs.Program use AreVersionsFor
+from Rattle.link_baremetal_start.specs use settings_of
+from Rattle.link_baremetal_start.types use Settings
+from Rattle.link_baremetal_statics.specs.Lemmas.Given use placement, statics_are_there
+from Rattle.link_baremetal_statics.specs.Placed use ArePlaced, statics_of
+from Rattle.link_baremetal_verified.specs.Built use IsBuilt, starts_in
+from Rattle.link_baremetal_verified.specs.Lemmas.Flash use flash-is
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetal.Device use DeviceEvent, DeviceModel
+from RattleBaremetal.Machine use of_machine
+from RattleBaremetal.Platform use device_view
+from RattleBaremetal.Verified use IsVerifiedBareMetal, RulesOutFaults, without_device_faults
+from RattleBaremetalBuilt.Parts use b as made_build
+from RattleBaremetalBuilt.Start use StaticsLinked
+from RattleBaremetalBuilt.Verdict use correct_of_verified, h5_chip, of_claim, sound_of_correct
+from RattleBaremetalClaim.Chip use RunsTo
+from RattleBaremetalClaim.Claim use IsExplained, KeepsClaim
+from RattleBaremetalClaim.Handlers use IsExplainedOnCore
+from RattleBaremetalInterrupted.Build use vectors
+from RattleBaremetalLoading.Hex use runs_of_hex
+from RattleBaremetalLoading.Runs use Run, placed
+from RattleBaremetalMade.Made use Made
+from RattleBaremetalSpecialized.Calls use chip_ignores_ids
+from RattleBaremetalSpecialized.Explained use explained_by_source, keeps_claim
+from RattleBaremetalSpecialized.Handled use
+    explained_on_core_by_source, keeps_claim_on_core, sound_by_source, unmasks_by_source
+from RattleBaremetalSpecialized.Sound use Follows, always, checked, follows_the_verdict, has_trace
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use with_id
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleInterrupts.Core use Vectors
+from RattleInterrupts.EveryCore use HandlesAll, IsVerifiedOnEveryCore
+from RattleInterrupts.Nvic use is_enabled, raises_of_machine
+from RattleInterrupts.Preemptive use
+    IsCorrectOnCore, IsVerifiedOnCore, ReturnsUnmasked, handler_calls
+from RattleLanguage.Limits use CompilationConfig
+from RattleMachine.Machine use MayHaveTrace, faulted, halted, no_steps, start
+from RattleMemory.Memory use Memory
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from std.Bool use false
+from std.List use List, [], map
+from std.Logic use ∥∥₁_map
+from std.Option use none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (limits : CompilationConfig) (crates : List Crate) (rev : Revision) (main : ℕ) where
+  abbrev pub model : DeviceModel
+  model = of_machine (xmodel rev)
+
+  -- The program that the verdict is about.
+  abbrev pub source : Program
+  source = checked limits model (map code_of crates)
+
+  -- What the image does up to `now`, by the crates' MIR and the claim: on MIR's machine, for a
+  -- program with no handlers.
+  pub record IsVerified {κ μ} (settings : Settings) (claim : Claim {κ, μ}) (now : XState rev)
+      (accesses : List DeviceEvent) : Type (κ ⊔ μ) where
+    pub explained :
+        ∥ IsExplained source main accesses
+          (eqb ((xchip rev).program_counter now) (settings_of settings).hook) ∥₁
+    pub keeps :
+        KeepsClaim claim accesses
+          (eqb ((xchip rev).program_counter now) (settings_of settings).hook)
+
+  -- And on a core that takes interrupts, whose lines have `handlers`.
+  pub record IsVerifiedWith {κ μ} (handlers : List (ℕ × ℕ)) (settings : Settings)
+      (claim : Claim {κ, μ}) (now : XState rev) (accesses : List DeviceEvent) : Type (κ ⊔ μ) where
+    pub explained :
+        ∥ IsExplainedOnCore source
+          (h5_chip rev)
+          (handler_calls (with_id handlers))
+          main accesses
+          (eqb ((xchip rev).program_counter now) (settings_of settings).hook) ∥₁
+    pub keeps :
+        KeepsClaim claim accesses
+          (eqb ((xchip rev).program_counter now) (settings_of settings).hook)
+
+  mod _ (versions : List (Named Function)) where
+    -- The program that the build compiles.
+    abbrev pub compiled : Program
+    compiled = built limits source.system_calls crates versions
+
+    pub compiled_follows {κ μ} : {claim : Claim {κ, μ}}
+        → AreVersionsFor limits crates versions
+        → IsCorrect source main claim
+        → Follows compiled source main
+    compiled_follows are correct =
+        follows_the_verdict limits model (map code_of crates) refl
+          (are.are_specialized source.system_calls) correct
+
+    mod _ (word : Word) (items : List Item) (handlers : List (ℕ × ℕ)) (chip : Chip)
+        (settings : Settings) (statics : Statics) (stack : ℕ) (it : Assembled) where
+      -- The image, for a first memory of MIR's. Only the proof needs that memory.
+      abbrev pub made : Memory → Made
+      made = made_of word chip settings statics it compiled main
+
+      pub mir_given : (memory : Memory)
+          → thumb.word ≡ word_of word
+          → Every (IsItemFrom limits crates versions) items
+          → MirGiven (made memory) word items
+      mir_given _ has_word from = record {
+        has_word = has_word;
+        on_target = refl;
+        has_functions = has_functions limits crates versions source.system_calls compiled refl from;
+        are_sound = are_sound limits crates versions source.system_calls compiled refl from;
+      }
+
+      -- The statics are where the build put them, since MIR's `main` doesn't fault at its start.
+      statics_there :
+          Follows compiled source main
+          → Assembles word items main handlers chip settings statics stack it
+          → ChipFits chip
+          → ArePlaced (declared limits crates) statics (starts_in it.image) (statics_of crates)
+          → (memory : Memory) × StaticsGiven (made memory) × StaticsLinked (made memory)
+      statics_there follows assembles fit are_placed =
+          let room : ℕ = 2 ^ 32 in
+          let there =
+            statics_are_there word items main handlers chip settings statics stack it compiled
+              assembles fit refl room omega are_placed
+              λ faults. follows.never_faulted [] (halted faulted [],
+                (placement word items main handlers chip settings statics stack it compiled
+                    assembles fit refl room omega,
+                  ap (start (main_call main)) faults),
+                no_steps (halted faulted [])) in
+          (there.memory, there.given, there.linked)
+
+      pub image_verified {κ μ} : {claim : Claim {κ, μ}}
+          -- The verdict: the claim holds of the crates' program, and it asks no device for an access
+          -- that may fault. No trace of it enables a line, or leaves the chip raising the NMI.
+          → IsCorrect source main (without_device_faults model claim)
+          → ((trace : List Event)
+              → MayHaveTrace source (main_call main) trace
+              → (line : ℕ) → is_enabled h5_nvic (device_view trace) line ≡ false)
+          → ((trace : List Event)
+              → MayHaveTrace source (main_call main) trace
+              → raises_of_machine (xmodel rev) (device_view trace) h5_nvic.nmi ≡ false)
+          -- The build.
+          → AreVersionsFor limits crates versions
+          → thumb.word ≡ word_of word
+          → Every (IsItemFrom limits crates versions) items
+          → Assembles word items main handlers chip settings statics stack it
+          → handlers ≡ []
+          → ChipFits chip
+          → ArePlaced (declared limits crates) statics (starts_in it.image) (statics_of crates)
+          → (now : XState rev) (accesses : List DeviceEvent)
+          → RunsTo (xchip rev) (flash_of it) (settings_of settings).hook now accesses
+          → IsVerified settings (without_device_faults model claim) now accesses
+      image_verified {claim} correct no_enables no_raise are has_word from assembles none_listed fit
+            are_placed now accesses runs =
+          let follows = compiled_follows are correct in
+          let (memory, given, linked) = statics_there follows assembles fit are_placed in
+          let no_vectors : (line : ℕ)
+              → vectors (made_build rev (h5_chip rev) (made memory)) line ≡ none =
+            λ line.
+              ap (λ (them : Vectors). them line)
+                (vectors_are word items main handlers chip settings statics stack it assembles
+                  compiled memory fit rev)
+              ∙ ap (λ (them : List (ℕ × ℕ)). handler_calls (with_id them) line) none_listed in
+          let explained =
+            ∥∥₁_map
+              (assembled_explained word items main handlers chip settings statics stack it assembles
+                compiled memory fit rev {claim = claim} none_listed (mir_given memory has_word from)
+                given linked
+                (record { always = always follows correct; never_faulted = follows.never_faulted })
+                (λ _ _. refl) (λ trace has. no_enables trace (has_trace follows trace has))
+                (λ trace has. no_raise trace (has_trace follows trace has)) now accesses runs)
+              λ (it, _). explained_by_source follows no_vectors it in
+          record { explained = explained; keeps = keeps_claim correct explained }
+
+      pub image_verified_on_core {κ μ} : {claim : Claim {κ, μ}}
+          -- The verdict, on the machine's runs and on the core's: the claim holds of the crates'
+          -- program, it asks no device for an access that may fault, and no trace that it allows
+          -- leaves the chip raising the NMI. Each handler returns with interrupts unmasked.
+          → IsCorrect source main (without_device_faults model claim)
+          → IsCorrectOnCore source
+              (h5_chip rev)
+              (handler_calls (with_id handlers))
+              main
+              (without_device_faults model claim)
+          → ReturnsUnmasked source (h5_chip rev) (handler_calls (with_id handlers)) main
+          → ((events : List Event)
+              → claim.always events
+              → raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false)
+          -- The build.
+          → AreVersionsFor limits crates versions
+          → thumb.word ≡ word_of word
+          → Every (IsItemFrom limits crates versions) items
+          → Assembles word items main handlers chip settings statics stack it
+          → ChipFits chip
+          → ArePlaced (declared limits crates) statics (starts_in it.image) (statics_of crates)
+          → (now : XState rev) (accesses : List DeviceEvent)
+          → RunsTo (xchip rev) (flash_of it) (settings_of settings).hook now accesses
+          → IsVerifiedWith handlers settings (without_device_faults model claim) now accesses
+      image_verified_on_core {claim} correct on_core unmasked calm are has_word from assembles fit
+            are_placed now accesses runs =
+          let (memory, given, linked) =
+            statics_there (compiled_follows are correct) assembles fit are_placed in
+          let specialized = are.are_specialized source.system_calls in
+          let ignore = chip_ignores_ids model in
+          let explained =
+            ∥∥₁_map
+              (handled_explained word items main handlers chip settings statics stack it assembles
+                compiled memory fit rev {claim = claim} (mir_given memory has_word from) given
+                linked (λ _ _. refl) calm
+                (sound_by_source specialized ignore (h5_chip rev) (with_id handlers) main on_core)
+                (unmasks_by_source specialized ignore (h5_chip rev) (with_id handlers) main on_core
+                  unmasked)
+                now accesses runs)
+              λ (it, steps).
+                explained_on_core_by_source specialized ignore (h5_chip rev) (with_id handlers) main
+                  on_core it steps in
+          record { explained = explained; keeps = keeps_claim_on_core on_core explained }
+
+  -- ## The whole build
+
+  -- What `image`'s file puts in flash is the image.
+  pub is_flashed :
+      {handlers : List (ℕ × ℕ)} {chip : Chip} {settings : Settings} {statics : Statics} {stack : ℕ}
+      {it : Assembled} {hex : List ℕ}
+      → IsBuilt limits crates main handlers chip settings statics stack it hex
+      → (flashed : List Run) → runs_of_hex hex ≡ some flashed
+      → placed flashed ≡ flash_of it
+  is_flashed {it = it} built flashed reads =
+      let has = built.assembles in
+      let (found, is_found, same) = built.places in
+      let is_file : flashed ≡ found = some-injective _ _ (sym reads ∙ is_found) in
+      let above : it.image.flash ≤ it.image.load =
+        omega (has.after_vectors, has.after_text, has.after_rodata) in
+      fun_ext λ a. ap (λ runs. placed runs a) is_file ∙ same a ∙ flash-is it above a
+
+  -- From the verdict on the crates to what the chip does once their program's HEX file is flashed.
+  -- `image` gives `IsBuilt`. What is left is the chip's regions, and that the claim rules out an
+  -- enabled line and a raised NMI, since the program has no handlers.
+  pub flashed_verified {κ μ} :
+      {claim : Claim {κ, μ}} {chip : Chip} {settings : Settings} {statics : Statics} {stack : ℕ}
+      {it : Assembled} {hex : List ℕ}
+      → IsVerifiedBareMetal limits model (map code_of crates) main claim
+      → ((events : List Event)
+          → claim.always events
+          → (line : ℕ) → is_enabled h5_nvic (device_view events) line ≡ false)
+      → ((events : List Event)
+          → claim.always events
+          → raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false)
+      → IsBuilt limits crates main [] chip settings statics stack it hex
+      → ChipFits chip
+      → (flashed : List Run) → runs_of_hex hex ≡ some flashed
+      → (now : XState rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip rev) (placed flashed) (settings_of settings).hook now accesses
+      → IsVerified settings (without_device_faults model claim) now accesses
+  flashed_verified {claim} {chip} {settings} {statics} {stack} {it} verified enables calm built fit
+        flashed reads now accesses runs =
+      let correct = correct_of_verified verified in
+      let sound = sound_of_correct correct in
+      image_verified built.versions Word.W32 built.items [] chip settings statics stack it correct
+        (λ trace ran line.
+          of_claim sound (λ v. is_enabled h5_nvic v line)
+            (λ events always. enables events always.0 line) trace ran)
+        (λ trace ran.
+          of_claim sound (λ v. raises_of_machine (xmodel rev) v h5_nvic.nmi)
+            (λ events always. calm events always.0) trace ran)
+        built.are_versions refl built.are_from built.assembles refl fit built.are_placed now
+        accesses
+        (subst (λ flash. RunsTo (xchip rev) flash (settings_of settings).hook now accesses)
+          (is_flashed built flashed reads) runs)
+
+  -- The same for a program with handlers, from the verdict on its runs with them.
+  pub flashed_verified_on_core {κ μ} :
+      {claim : Claim {κ, μ}} {handlers : List (ℕ × ℕ)} {chip : Chip} {settings : Settings}
+      {statics : Statics} {stack : ℕ} {it : Assembled} {hex : List ℕ}
+      → IsVerifiedOnCore limits (h5_chip rev) (map code_of crates) main (with_id handlers) claim
+      → ReturnsUnmasked source (h5_chip rev) (handler_calls (with_id handlers)) main
+      → ((events : List Event)
+          → claim.always events
+          → raises_of_machine (xmodel rev) (device_view events) h5_nvic.nmi ≡ false)
+      → IsBuilt limits crates main handlers chip settings statics stack it hex
+      → ChipFits chip
+      → (flashed : List Run) → runs_of_hex hex ≡ some flashed
+      → (now : XState rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip rev) (placed flashed) (settings_of settings).hook now accesses
+      → IsVerifiedWith handlers settings (without_device_faults model claim) now accesses
+  flashed_verified_on_core {claim} {handlers} {chip} {settings} {statics} {stack} {it} verified
+        unmasked calm built fit flashed reads now accesses runs =
+      image_verified_on_core built.versions Word.W32 built.items handlers chip settings statics
+        stack it (correct_of_verified verified.bare) verified.correct unmasked calm
+        built.are_versions refl built.are_from built.assembles fit built.are_placed now accesses
+        (subst (λ flash. RunsTo (xchip rev) flash (settings_of settings).hook now accesses)
+          (is_flashed built flashed reads) runs)
+
+  -- The same from what the compiler states of a program with handlers before a chip is picked. What
+  -- is left is what the claim says of the STM32H5: that it has a handler for each line that the
+  -- program enables, and that no access faults.
+  pub flashed_verified_on_every_core {κ μ} :
+      {claim : Unit {0} → Claim {κ, μ}} {handlers : List (ℕ × ℕ)} {chip : Chip}
+      {settings : Settings} {statics : Statics} {stack : ℕ} {it : Assembled} {hex : List ℕ}
+      → IsVerifiedOnEveryCore limits (map code_of crates) main handlers claim
+      → HandlesAll (claim tt) (h5_chip rev) (with_id handlers)
+      → RulesOutFaults (h5_chip rev).model (claim tt)
+      → IsBuilt limits crates main handlers chip settings statics stack it hex
+      → ChipFits chip
+      → (flashed : List Run) → runs_of_hex hex ≡ some flashed
+      → (now : XState rev) (accesses : List DeviceEvent)
+      → RunsTo (xchip rev) (placed flashed) (settings_of settings).hook now accesses
+      → IsVerifiedWith handlers settings (without_device_faults model (claim tt)) now accesses
+  flashed_verified_on_every_core verified handles no_faults =
+      let (on_core, unmasked) = verified (h5_chip rev) handles no_faults in
+      flashed_verified_on_core on_core unmasked handles.no_nmi

@@ -11,7 +11,7 @@ from Rattle.mir.specs.Types.Items.ItemTypeDefinition use TypeDefinition
 from Rattle.mir.types use ty-Ty as Ty
 from Rattle.specializer.specs.Internal.Terms.Ids use AreBelowIfSome, ListVariants
 from Rattle.specializer.specs.Internal.Terms.Meaning use
-    Head, Mean, as_value, bound_by, has_meaning, is_type, known, meant, scope_at, terms_at,
+    Head, Mean, as_value, bound_by, closed, has_meaning, is_type, known, meant, scope_at, terms_at,
     value_in, valued
 from Rattle.specializer.specs.Internal.Terms.Plain use Fits
 from Rattle.specializer.specs.Internal.Terms.Shapes use
@@ -19,8 +19,8 @@ from Rattle.specializer.specs.Internal.Terms.Shapes use
 from Rattle.specializer.specs.Internal.Terms.Steps use CanUse, Grows
 from Rattle.specializer.specs.Internal.Terms.Table use
     HasFields, HasKind, HasShape, IsBounded, IsComplete, IsSpan, IsTable, graph_of, head_of,
-    holds_first, no_index, value_of, within
-from Rattle.specializer.specs.Lemmas.Terms.Growing use head_at, still_bounded
+    holds_first, no_index, target_in, value_of, within
+from Rattle.specializer.specs.Lemmas.Terms.Growing use head_at, on_declared, on_lent, still_bounded
 from Rattle.specializer.specs.Lemmas.Terms.Interning use closed_value, long_arguments
 from Rattle.specializer.specs.Lemmas.Terms.Kinds use kind_of_value, value_has_kind, value_kind
 from Rattle.specializer.specs.Lemmas.Terms.Layouts use
@@ -41,6 +41,7 @@ from RattleLanguage.Layout use layout_of
 from RattleLanguage.Options use all, bind, is_some, traverse, ◌>>=◌
 from RattleLanguage.Proofs.Options use bind_found
 use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use
     Concrete, Declarations, array_of, concrete_type, instance_of, simd_of, to_args, variants_of
 from RattleLemmas.Options use IsSome, MatchOption
@@ -181,7 +182,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
 
     record Opened : Type 0 where
       values : List Concrete
-      is_bound : bound_by (graph_of terms) shape.owner ≡ some values
+      is_bound : bound_by declarations.target (graph_of terms) shape.owner ≡ some values
       count : length values ≡ length it.head.arguments
       is_instance : whole ≡ instance_of it.head.item (to_args values)
       variants :
@@ -200,7 +201,9 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
         let long = long_traversed (value_of terms) it.head.arguments found_values in
         record {
           values = values;
-          is_bound = rw it.has_head found_values;
+          is_bound =
+              on_declared table (λ target. bound_by target (graph_of terms) shape.owner ≡ some values)
+                (rw it.has_head found_values);
           count = long;
           is_instance = same;
           variants = rw (same, it.recipe.is_declared, from_args-to_args values,
@@ -326,7 +329,9 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
             is_kept = value_term;
             has_value =
                 sym (ap (λ found. bind found (value_of terms)) value_term)
-                ∙ sym (traversed_at (value_of terms) evaluated offset of_fields)
+                ∙ sym (traversed_at (value_of terms) evaluated offset
+                    (on_lent table (λ target. traverse (value_in (closed target) (graph_of terms)) evaluated ≡ some types)
+                      of_fields))
                 ∙ has_own;
           }
 
@@ -415,11 +420,12 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
             })
 
     pub named_fits : {height room : ℕ}
+        → declarations.target ≡ x86_64
         → definition.repr ≡ Mir.default_repr
         → AllFit declarations (graph_of terms) (within terms.arguments shape.fields) height room
         → room * shape.fields.len + 1 < 2 ^ 32
         → Fits declarations (height + 1) (room * shape.fields.len + 1) whole
-    named_fits {height} {room} plain fit small =
+    named_fits {height} {room} on plain fit small =
         let spans = within terms.variants shape.variants in
         let long = span_long terms.variants shape.variants it.recipe.is_inside in
         let P = Fits declarations height room in
@@ -431,9 +437,11 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
                 omega only
                   (long, it.recipe.has_length, is_below definition.variants variant there)) in
               rw (same_found there (written variant span listed).1)
-                (typed_variant variant span listed P fit.each) in
+                (typed_variant variant span listed P λ field ty is_in has.
+                  fit.each on field ty is_in
+                    (on_declared table (λ target. value_in (closed target) (graph_of terms) field ≡ some ty) has)) in
         rw opened.is_instance (
-          instance_fits declarations table.lists.is_for_x86 it.head.item (to_args opened.values)
+          instance_fits declarations on it.head.item (to_args opened.values)
             definition types shape.fields.len it.recipe.is_declared plain
             (ap (variants_of declarations) (sym opened.is_instance) ∙ opened.variants ∙ has_types)
             (omega only (long_traversed (traverse typed) definition.variants has_types,
@@ -511,11 +519,15 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       let is_scalar = λ (it : HasKind (graph_of terms) term λ own. is_type own ≡ true).
         only_scalar (rw (same_found it.1 there) at it.2) in
       (record {
-        means = (table.is_graph.each term head there).means is_closed kind;
+        means =
+            on_declared table (λ target. is_some (meant (closed target) (graph_of terms) term) ≡ true)
+              ((table.is_graph.each term head there).means is_closed kind);
         as_type = λ it.
             let (value, values, has, _, made) =
               closed_value table.is_graph term head there is_closed (rw (is_scalar it)) in
-            let (_, form, laid_out) = scalar_form node.payload value (rw (is_scalar it) at made) in
-            (value, has, rw (form, table.lists.is_for_x86) laid_out);
+            let (_, form, laid_out) =
+              scalar_form {target = target_in terms} node.payload value (rw (is_scalar it) at made) in
+            (value, on_declared table (λ target. value_in (closed target) (graph_of terms) term ≡ some value) has,
+              rw (form, table.lists.on_arch) laid_out);
       },
         λ it. inl (head, there, is_scalar it))

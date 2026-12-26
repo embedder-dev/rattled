@@ -1,0 +1,73 @@
+-- An op whose instructions a handler may come between. The
+-- Core Machine runs an op in one step, and a handler comes only between two steps. The processor
+-- takes an instruction at a time. So each time a handler returns between two instructions of an op,
+-- the processor must be where the op could still have been performed from: from some state that a
+-- handler leaves before the op, to one that a handler changes after it.
+
+from Prim.Native.Nat use ℕ
+from RattleCoreMachine.Machine use Allowed, At, Performs, program_counter, view
+from RattleCoreMachine.Ops use Op, sp
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreMachine.Preempted use Clobbers, is_dead_from
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from std.Bool use Bool, false, not, true, ◌&&◌
+
+-- The code reads nothing that a handler may overwrite.
+abbrev pub rights_above : (start : ℕ) (readable writable : (address : ℕ) → Bool) (top : ℕ) → Rights
+rights_above start readable writable top =
+    plain (λ address. not (is_dead_from start top address) && readable address) writable
+
+mod _ (p : Plugin) (start : ℕ) where
+  -- What the processor may be when a handler returns to an op's code.
+  abbrev pub Disturbs : (before after : Cpu p.chip.Registers) → Type 0
+  Disturbs = Clobbers p.chip start λ registers. view p registers sp
+
+  mod _ (image : Image) (readable writable : (address : ℕ) → Bool)
+      (Shielded : (top : ℕ) → Type 0) where
+    abbrev pub rights_at : Cpu p.chip.Registers → Rights
+    rights_at now = rights_above start readable writable (view p now.registers sp)
+
+    -- The processor gets to the goal, whatever handlers do before and after each instruction. The
+    -- stack pointer is `Shielded` wherever a handler may come. It takes at least one instruction
+    -- unless it has `started`.
+    pub data Endures (Goal : Cpu p.chip.Registers → Type 0)
+        : (started : Bool) → Cpu p.chip.Registers → Type 0 where
+      arrives : {now : Cpu p.chip.Registers} → Goal now → Endures Goal true now
+      steps : {started : Bool} {now : Cpu p.chip.Registers}
+          → Shielded (view p now.registers sp)
+          → ((cpu : Cpu p.chip.Registers)
+              → Disturbs now cpu
+              → p.chip.MayRun image (rights_at now) cpu)
+          → ((cpu after : Cpu p.chip.Registers)
+              → Disturbs now cpu
+              → p.chip.Step image (rights_at now) cpu after
+              → Shielded (view p after.registers sp))
+          → ((cpu after left : Cpu p.chip.Registers)
+              → Disturbs now cpu
+              → p.chip.Step image (rights_at now) cpu after
+              → Disturbs after left
+              → Endures Goal true left)
+          → Endures Goal started now
+
+  -- The op has been performed, but for what handlers did before and after it.
+  pub record HasPerformed (op : Op) (next : ℕ) (before left : Cpu p.chip.Registers) : Type 0 where
+    pub cpu : Cpu p.chip.Registers
+    pub after : Cpu p.chip.Registers
+    pub first : Disturbs before cpu
+    pub performs : Performs p next op cpu after
+    pub last : Disturbs after left
+
+-- `Simulates` (`RattleCoreMachine.Isa`), with handlers before, in and after the op.
+abbrev pub SimulatesAnyway : Plugin → Type 1
+SimulatesAnyway p =
+    (start : ℕ) (image : Image) (readable writable : (address : ℕ) → Bool)
+    (Shielded : (top : ℕ) → Type 0) (before : Cpu p.chip.Registers) (op : Op) (next : ℕ)
+    → At p image (program_counter p before) op next
+    → Allowed p (rights_above start readable writable (view p before.registers sp)) op before
+    → Shielded (view p before.registers sp)
+    → ((cpu after : Cpu p.chip.Registers)
+        → Disturbs p start before cpu
+        → Performs p next op cpu after
+        → Shielded (view p after.registers sp))
+    → Endures p start image readable writable Shielded (HasPerformed p start op next before) false
+        before

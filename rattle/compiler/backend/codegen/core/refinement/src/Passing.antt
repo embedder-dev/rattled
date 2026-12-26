@@ -1,0 +1,714 @@
+-- What calls and returns need of the places leaf: an operand written to memory outside the homes
+-- (an argument, or a result into the caller's place), an argument passed as the convention says,
+-- and a value read into a local's home. These are the calls leaf's `Moves`, proved.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    counter_after, memory_after, permits, readable_all, registers_after
+from RattleCoreMachine.Ops use WordSize, fp, r0, sp, store, width_bytes, word32, word64, word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, PublicIn, Shared, the_context,
+    the_declarations, the_runner, word
+from RattleCoreRefinement.Call use PassAs
+from RattleCoreRefinement.Changes use is_unreachable, local_is_own, of_in_part, own_is_not_scratch
+from RattleCoreRefinement.Codegen use
+    Address, Read, ReadAs, Write, WriteAs, operand_repr, scalar_width, word_width
+from RattleCoreRefinement.Constants use constant_represents, fit_of
+from RattleCoreRefinement.Continuations use at
+from RattleCoreRefinement.Convention use bytes_from, padded, type_of, type_size
+from RattleCoreRefinement.Copies use copying, effective, same_effective, width_positive
+from RattleCoreRefinement.Fitting use by_kind, repr_size, typed_as, value_moves
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use
+    IsHoused, Kind, Repr, Scalar, ShapeId, Shapes, a_bool, an_int, array_kind, fixed_repr,
+    home_size, int_repr, largest_fixed, local_repr, local_ty, long_repr, no_repr, other_kind,
+    repr_of, repr_of_scalar, scalar_kind, scalar_repr, unit_repr, unsigned_word
+from RattleCoreRefinement.Holding use holds_moves, size_of_layout
+from RattleCoreRefinement.Homes use place_size
+from RattleCoreRefinement.Invariant use
+    CanHold, IsFrame, IsOwn, IsScratch, Ready, Scope, home_address
+from RattleCoreRefinement.Loads use r0_is_scratch, source_moves, wrap_below
+from RattleCoreRefinement.Operands use
+    loaded, private_of_frame, put-other, put-same, run_load_scalar_at
+from RattleCoreRefinement.Preempting use above_is_live
+from RattleCoreRefinement.Representing use
+    byte_of, holds_of_represents, read-bytes, represented_size, represented_word, word_modulus,
+    written-inside, written-outside
+from RattleCoreRefinement.Top use fits_of_each, write_below
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, placement_of, run_is, same_core
+from RattleCoreRefinement.Stores use word_width_bytes
+from RattleCoreRefinement.Transfers use moved_size, padded_covers, run_read, run_write
+from RattleCoreRefinement.Typing use by_option
+from RattleCoreRefinement.Values use AsWord, IsWordSized, Represents
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Expressions use Locals, read, update
+from RattleFunction.Agreement use is_private
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Ty, constant as const, copy, i128, i16, i32, i64, i8, isize,
+    non_null, raw_pointer, u128, u16, u32, u64, u8, usize
+use RattleLanguage.Types as Types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Provenance, Value, bool, int, ptr
+from RattleMachine.Thread use Computation
+from native.Bool use all_below_of_forall, eqb, leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Sizes
+
+-- A scalar repr's width fits a word.
+abbrev fits_home : WordSize → Repr → Bool
+fits_home w (scalar_repr kind) = leb (width_bytes (scalar_width kind)) (word_bytes w)
+fits_home _ _ = true
+
+int_fits_home : (w : WordSize) (ty : IntTy) → fits_home w (int_repr w ty) ≡ true
+int_fits_home word32 u8 = refl
+int_fits_home word32 u16 = refl
+int_fits_home word32 u32 = refl
+int_fits_home word32 u64 = refl
+int_fits_home word32 u128 = refl
+int_fits_home word32 i8 = refl
+int_fits_home word32 i16 = refl
+int_fits_home word32 i32 = refl
+int_fits_home word32 i64 = refl
+int_fits_home word32 i128 = refl
+int_fits_home word64 u8 = refl
+int_fits_home word64 u16 = refl
+int_fits_home word64 u32 = refl
+int_fits_home word64 u64 = refl
+int_fits_home word64 u128 = refl
+int_fits_home word64 i8 = refl
+int_fits_home word64 i16 = refl
+int_fits_home word64 i32 = refl
+int_fits_home word64 i64 = refl
+int_fits_home word64 i128 = refl
+
+scalar_fits_home : (w : WordSize) (ty : Ty) → fits_home w (repr_of_scalar w ty) ≡ true
+scalar_fits_home word32 Ty.bool = refl
+scalar_fits_home word64 Ty.bool = refl
+scalar_fits_home word32 usize = refl
+scalar_fits_home word64 usize = refl
+scalar_fits_home word32 isize = refl
+scalar_fits_home word64 isize = refl
+scalar_fits_home word32 raw_pointer = refl
+scalar_fits_home word64 raw_pointer = refl
+scalar_fits_home word32 non_null = refl
+scalar_fits_home word64 non_null = refl
+scalar_fits_home w (Ty.int ty) = int_fits_home w ty
+scalar_fits_home _ _ = refl
+
+-- Every repr that `repr_of` gives fits its home.
+pub repr_fits_home : (w : WordSize) (shapes : Shapes) (ty : Ty)
+    → fits_home w (repr_of w shapes ty) ≡ true
+repr_fits_home w shapes ty =
+    by_option (shapes.shape ty) (λ is_none. rw is_none refl)
+      λ id has_shape. by_kind id (shapes.kind id) has_shape refl
+  where
+    by_kind : (id : ShapeId) (kind : Kind)
+        → shapes.shape ty ≡ some id
+        → shapes.kind id ≡ kind
+        → fits_home w (repr_of w shapes ty) ≡ true
+    by_kind _ (scalar_kind scalar) has_shape has_kind =
+        rw (has_shape, has_kind) (scalar_fits_home w scalar)
+    by_kind id (array_kind _) has_shape has_kind =
+        rw (has_shape, has_kind)
+          (by_test (leb (shapes.size id) largest_fixed) (λ fits. rw fits refl) λ not. rw not refl)
+    by_kind id other_kind has_shape has_kind =
+        rw (has_shape, has_kind)
+          (by_test (leb (shapes.size id) largest_fixed) (λ fits. rw fits refl) λ not. rw not refl)
+
+-- A home is what its repr moves, padded to whole words.
+pub home_is_padded : (w : WordSize) (repr : Repr)
+    → fits_home w repr ≡ true
+    → ¬ (repr ≡ no_repr)
+    → home_size w repr ≡ padded w (moved_size w repr)
+home_is_padded word32 unit_repr _ _ = refl
+home_is_padded word64 unit_repr _ _ = refl
+home_is_padded word32 (scalar_repr kind) fits _ =
+    let wide : width_bytes (scalar_width kind) ≤ 4 = grind_qf only fits in
+    omega only (wide, width_positive (scalar_width kind))
+home_is_padded word64 (scalar_repr kind) fits _ =
+    let wide : width_bytes (scalar_width kind) ≤ 8 = grind_qf only fits in
+    omega only (wide, width_positive (scalar_width kind))
+home_is_padded word32 (long_repr _) _ _ = refl
+home_is_padded word64 (long_repr _) _ _ = refl
+home_is_padded _ (fixed_repr _ _) _ _ = refl
+home_is_padded _ no_repr _ housed = absurd (housed refl)
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared}
+    {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) (labels : Label → ℕ)
+    (to : Address) where
+  -- What the code writes for an operand fits the operand's room.
+  pub moved_in_room : (source : Operand) (value : Value) {pc next : ℕ}
+      → Write {p = this.host.plugin} this.plan to source (placement_of (the_runner this) labels) pc
+          next
+      → read (the_context this) locals source ≡ some value
+      → moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+        ≤ home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+  moved_in_room (copy local) value code found =
+      omega only (source_moves frame labels to (copy local) value code found,
+        (frame.has_values local value found).fits)
+  moved_in_room (const ty bits) value code found =
+      by_repr (repr_of this.plan.word this.plan.shapes ty) refl code
+    where
+      by_repr : (repr : Repr) {pc next : ℕ}
+          → repr_of this.plan.word this.plan.shapes ty ≡ repr
+          → WriteAs {p = this.host.plugin} this.plan repr to (const ty bits)
+              (placement_of (the_runner this) labels) pc next
+          → moved_size this.host.plugin.word repr ≤ home_size this.plan.word repr
+      by_repr no_repr _ never = absurd never
+      by_repr unit_repr _ _ = omega
+      by_repr (scalar_repr kind) {pc} {next} is_repr code =
+          let size =
+            represented_size (the_declarations this) (fit_of this) _ value
+              (constant_represents this shared ty bits value found code.first.fact) in
+          let moves =
+            source_moves frame labels to (const ty bits) value
+              (subst⁻¹
+                (λ r. WriteAs {p = this.host.plugin} this.plan r to (const ty bits)
+                  (placement_of (the_runner this) labels) pc next)
+                is_repr code)
+              found in
+          omega only (rw is_repr at moves, size)
+      by_repr (long_repr _) _ _ = rw this.has_word (omega only)
+      by_repr (fixed_repr _ _) _ never = absurd never
+
+mod _ (this : Activation) where
+  -- `Write` puts the operand's value at `address`, outside the homes, and changes nothing past its
+  -- room there.
+  pub writes_out :
+      {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+      {locals : Locals} {pc next : ℕ} {s : Core}
+      (labels : Label → ℕ) (to : Address) (source : Operand) (value : Value) (address : ℕ)
+      → Write {p = this.host.plugin} this.plan to source (at labels this) pc next
+      → Ready scope at_sp locals h.shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → W.wrap this.host.plugin.word (s.view to.base + to.offset) ≡ address
+      → ((a : ℕ)
+          → address ≤ a
+          → a < address + home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+          → (is_private this.host.setting h.shared.memory a ≡ true) × ¬ (IsOwn scope a))
+      → ((t : Core)
+          → t.view sp ≡ s.view sp
+          → t.view fp ≡ s.view fp
+          → ((a : ℕ)
+              → (t.bytes a ≡ s.bytes a)
+                ⊎ ((address ≤ a)
+                  × (a < address
+                    + home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source))))
+          → HoldsIn this h.shared value (bytes_from address t.bytes)
+          → At aim tree h next t)
+      → At aim tree h pc s
+  writes_out {h = h} {scope = scope} {s = s} labels to source value address code ready found to_base
+        is_at outside rest = record {
+    from = assume_valid λ valid.
+      let w = this.host.plugin.word in
+      let repr = operand_repr {p = this.host.plugin} this.plan source in
+      let moved = moved_size w repr in
+      let room = home_size this.plan.word repr in
+      let moves = source_moves ready.frame labels to source value code found in
+      let room_ok : moved ≤ room = moved_in_room ready.frame labels to source value code found in
+      (run_write labels to address value source code ready found to_base is_at (omega only moves)
+        (λ a low high. rw (outside a low (omega only (high, room_ok))).0 refl)
+        (by_test (eqb moved 0)
+          (λ is_empty.
+            let empty : moved ≡ 0 = grind_qf only is_empty in
+            omega only (empty, is_at, wrap_below w (s.view to.base + to.offset)))
+          λ is_not.
+            let positive : 0 < moved = grind_qf only is_not in
+            let last : ℕ = address + moved - 1 in
+            let private = (outside last (omega only positive) (omega only (positive, room_ok))).0 in
+            let in_stack : in_range this.host.setting.stack last ≡ true = grind_qf only private in
+            let mapped = valid.well_formed.is_mapped last (grind_qf only in_stack) in
+            omega only (mapped.1, this.host.fits_word, positive))
+        (λ local is_local.
+          let home = home_address this local in
+          let whole = place_size this local in
+          let has = ready.frame.has_values local value (rw is_local at found) in
+          let local_moved = moved_size w (local_repr this.plan local) in
+          let room_local : local_moved ≤ whole = rw is_local at room_ok in
+          rw is_local (
+            by_test (leb address home) (λ is_below. inl (grind_qf only is_below))
+              λ is_above.
+                let above : home < address = grind_qf only is_above in
+                by_test (leb (home + local_moved) address)
+                  (λ is_apart. inr (grind_qf only is_apart))
+                  λ is_over.
+                    let over : address < home + local_moved = grind_qf only is_over in
+                    let own =
+                      (local_is_own ready.frame local address has.can_hold.exists
+                        (of_in_part (range home whole) address
+                          (omega only above, omega only (over, room_local)))).0 in
+                    absurd (((rw is_local at outside) address (omega only)
+                      (omega only (over, above, room_local))).1 own)))
+        λ junk bytes keeps holds _.
+          rest (copying s junk bytes) (put-other s.view r0 junk sp (λ e. cc only e))
+            (put-other s.view r0 junk fp (λ e. cc only e))
+            (λ a. by_test (ltb a address)
+              (λ is_below. inl (keeps a (inl (grind_qf only is_below))))
+              λ not_below.
+                let from_start : address ≤ a = grind_qf only not_below in
+                by_test (ltb a (address + moved))
+                  (λ is_inside.
+                    let inside : a < address + moved = grind_qf only is_inside in
+                    inr (from_start, omega only (inside, room_ok)))
+                  λ is_above.
+                    let above : address + moved ≤ a = grind_qf only is_above in
+                    inl (keeps a (inr above)))
+            holds).from;
+  }
+
+  -- `Read` moves no more than the local's home holds.
+  pub local_moved_in_home : (local : Local)
+      → IsHoused this.plan local
+      → moved_size this.host.plugin.word (local_repr this.plan local)
+        ≤ home_size this.plan.word (local_repr this.plan local)
+  local_moved_in_home local housed =
+      let repr = local_repr this.plan local in
+      let is =
+        home_is_padded this.plan.word repr
+          (repr_fits_home this.plan.word this.plan.shapes (local_ty this.plan local)) housed in
+      subst (λ w. moved_size w repr ≤ home_size this.plan.word repr) this.has_word
+        (omega only (is, padded_covers this.plan.word (moved_size this.plan.word repr)))
+
+  -- `Read` takes the value at `address`, in the scope's scratch, into the local's home.
+  pub reads_in :
+      {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+      {locals : Locals} {pc next : ℕ} {s : Core}
+      (labels : Label → ℕ) (local : Local) (from : Address) (value : Value) (address : ℕ)
+      → Read {p = this.host.plugin} this.plan local from (at labels this) pc next
+      → Ready scope at_sp locals h.shared s
+      → CanHold this local value
+      → ¬ (from.base ≡ r0)
+      → W.wrap this.host.plugin.word (s.view from.base + from.offset) ≡ address
+      → HoldsIn this h.shared value (bytes_from address s.bytes)
+      → ((a : ℕ)
+          → address ≤ a
+          → a < address + home_size this.plan.word (local_repr this.plan local)
+          → IsScratch scope a)
+      → s.view sp ≤ address
+      → ((t : Core)
+          → t.view sp ≡ s.view sp
+          → t.view fp ≡ s.view fp
+          → Ready scope at_sp (update locals local value) h.shared t
+          → At aim tree h next t)
+      → At aim tree h pc s
+  reads_in {h = h} {scope = scope} {pc = pc} {next = next} {s = s} labels local from value address
+        code ready can_hold from_base is_at holds scratch is_above_sp rest =
+      record {
+        from = assume_valid λ valid.
+            let w = this.host.plugin.word in
+            let housed : IsHoused this.plan local = λ is_none. absurd (
+              subst
+                (λ repr.
+                  ReadAs {p = this.host.plugin} this.plan repr local from (at labels this) pc next)
+                is_none code) in
+            let moved = moved_size w (local_repr this.plan local) in
+            let moved_ok : moved ≤ place_size this local = local_moved_in_home local housed in
+            let private : (a : ℕ)
+                → address ≤ a
+                → a < address + moved
+                → is_private this.host.setting h.shared.memory a ≡ true =
+              λ a low high.
+                is_unreachable ready.frame valid.well_formed a
+                  (inr (scratch a low (omega only (high, moved_ok)))) in
+            (run_read labels local from address value code ready from_base is_at can_hold
+              (omega only (value_moves this local value can_hold housed)) holds
+              (λ a low high. grind_qf only (private a low high,
+                above_is_live this.host.setting (s.view sp) a (omega only (low, is_above_sp))))
+              (let home = home_address this local in
+                by_test (leb home address) (λ is_below. inl (grind_qf only is_below))
+                  λ is_above.
+                    let above : address < home = grind_qf only is_above in
+                    by_test (leb (address + moved) home) (λ is_apart. inr (grind_qf only is_apart))
+                      λ is_over.
+                        let over : home < address + moved = grind_qf only is_over in
+                        let own =
+                          (local_is_own ready.frame local home can_hold.exists (
+                            of_in_part (range home (place_size this local)) home
+                              (omega only, omega only (over, above, moved_ok)))).0 in
+                        absurd (
+                          own_is_not_scratch ready.frame home own
+                            (scratch home (omega only above) (omega only (over, moved_ok)))))
+              (by_test (eqb moved 0)
+                (λ is_empty.
+                  let empty : moved ≡ 0 = grind_qf only is_empty in
+                  omega only (empty, is_at, wrap_below w (s.view from.base + from.offset)))
+                λ is_not.
+                  let positive : 0 < moved = grind_qf only is_not in
+                  let last : ℕ = address + moved - 1 in
+                  let in_stack : in_range this.host.setting.stack last ≡ true =
+                    grind_qf only (private last (omega only positive) (omega only positive)) in
+                  let mapped = valid.well_formed.is_mapped last (grind_qf only in_stack) in
+                  omega only (mapped.1, this.host.fits_word, positive))
+              λ t ready_t.
+                rest t (ready_t.has_sp.0 ∙ sym ready.has_sp.0) (ready_t.has_fp ∙ sym ready.has_fp)
+                  ready_t).from;
+      }
+
+-- What `Represents` says of a scalar's word is what the convention asks of it.
+pub as_word_of : (w : WordSize) (Public : Provenance → Type 0) (word : ℕ) (value : Value)
+    → Represents w Public word value
+    → AsWord w word value
+as_word_of _ _ _ (bool _) same = same
+as_word_of _ _ _ (int _ _) (_, same, _) = λ _. same
+as_word_of _ _ _ (ptr _) (_, same, _) = same
+as_word_of _ _ _ _ never = absurd never
+
+mod _ (this : Activation) where
+  -- A scalar argument goes as its whole word.
+  pass_scalar :
+      {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+      {locals : Locals} {pc next : ℕ} {s : Core}
+      (labels : Label → ℕ) (to : Address) (source : Operand) (value : Value) (address : ℕ)
+      (kind : Scalar)
+      → PassAs {p = this.host.plugin} this.plan (scalar_repr kind) to source (at labels this) pc next
+      → Ready scope at_sp locals h.shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → W.wrap this.host.plugin.word (s.view to.base + to.offset) ≡ address
+      → ((a : ℕ)
+          → address ≤ a
+          → a < address + word_bytes this.plan.word
+          → (is_private this.host.setting h.shared.memory a ≡ true) × ¬ (IsOwn scope a))
+      → ((t : Core)
+          → t.view sp ≡ s.view sp
+          → t.view fp ≡ s.view fp
+          → ((a : ℕ)
+              → (t.bytes a ≡ s.bytes a) ⊎ ((address ≤ a) × (a < address + word_bytes this.plan.word)))
+          → ((bytes : ℕ → ℕ)
+              → ((a : ℕ) → address ≤ a → a < address + word_bytes this.plan.word → bytes a ≡ t.bytes a)
+              → HoldsIn this h.shared value (bytes_from address bytes)
+                × AsWord this.host.plugin.word (W.read bytes address (word this)) value)
+          → At aim tree h next t)
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after
+  pass_scalar {h = h} {next = next} {s = s} labels to source value address kind code ready found
+        to_base is_at outside rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let width = word_width w in
+      let k = width_bytes width in
+      let same_k : k ≡ word_bytes this.plan.word = word_width_bytes w ∙ ap word_bytes (sym this.has_word) in
+      run_load_scalar_at (private_of_frame ready.frame) labels r0 source value r0_is_scratch code.first
+        ready found
+        λ n _ represents _.
+          let s1 = loaded r0 n s in
+          let new = W.write s.bytes address k n in
+          let at_target : effective w to s1.view ≡ address =
+            same_effective w to s.view r0 n to_base ∙ is_at in
+          let after_store : copying s n new ≡ after_op p (store width to.base to.offset r0) next s1 =
+            rw (at_target, put-same s.view r0 n) refl in
+          let writable : (i : ℕ) → i < k
+              → is_writable this.host.setting h.shared.memory h.touched (address + i) ≡ true =
+            λ i is_inside. rw (outside (address + i) (omega only) (omega only (is_inside, same_k))).0 refl in
+          let size =
+            represented_size (the_declarations this) (fit_of this) n value represents in
+          let is_word = represented_word n value represents in
+          let stable : (bytes : ℕ → ℕ)
+              → ((a : ℕ) → address ≤ a → a < address + word_bytes this.plan.word → bytes a ≡ new a)
+              → HoldsIn this h.shared value (bytes_from address bytes)
+                × AsWord w (W.read bytes address (word this)) value =
+            λ bytes agree.
+              let each : (i : ℕ) → i < k → bytes (address + i) ≡ byte_of n i =
+                λ i is_inside.
+                  agree (address + i) (omega only) (omega only (is_inside, same_k))
+                  ∙ written-inside s.bytes address k n i is_inside in
+              let held =
+                holds_of_represents (the_declarations this) this.plan.word (fit_of this)
+                  (DescribedIn this) h.shared.memory n value represents in
+              let read_is : W.read bytes address (word this) ≡ n =
+                read-bytes (word this) address n bytes
+                  (λ i is_inside. each i (omega only (is_inside, word_width_bytes w)))
+                ∙ mod-eq_of_lt
+                    (rw (word_modulus w) (subst (λ v. n < W.modulus v) this.has_word is_word)) in
+              (holds_moves _ held (λ i is_inside. each i (omega only (is_inside, size, same_k))),
+                subst⁻¹ (λ n. AsWord w n value) read_is
+                  (subst (λ v. AsWord v n value) this.has_word
+                    (as_word_of this.plan.word (PublicIn this h.shared) n value represents))) in
+          record {
+            from = assume_valid λ valid.
+                run_is code.rest refl
+                  (rw (at_target,
+                      fits_of_each {this = this} _ address k (write_below {this = this} valid)
+                        (width_positive (word_width w)) writable)
+                    (all_below_of_forall k
+                      (λ i. is_writable this.host.setting h.shared.memory h.touched (address + i))
+                      writable))
+                  (forget_instruction (same_core after_store
+                    (rest (copying s n new) (put-other s.view r0 n sp (λ e. cc only e))
+                      (put-other s.view r0 n fp (λ e. cc only e))
+                      (λ a. by_test (ltb a address)
+                        (λ is_below.
+                          inl (written-outside s.bytes address k n a (inl (grind_qf only is_below))))
+                        λ not_below.
+                          let from_start : address ≤ a = grind_qf only not_below in
+                          by_test (ltb a (address + k))
+                            (λ is_inside.
+                              let inside : a < address + k = grind_qf only is_inside in
+                              inr (from_start, omega only (inside, same_k)))
+                            λ is_above.
+                              let above : address + k ≤ a = grind_qf only is_above in
+                              inl (written-outside s.bytes address k n a (inr above)))
+                      stable).from));
+          }
+
+-- ## Arguments that are not scalars
+
+-- An integer whose repr is not a scalar is wider than a word.
+int_not_word : (w : WordSize) (ty : IntTy)
+    → ((kind : Scalar) → ¬ (int_repr w ty ≡ scalar_repr kind))
+    → IsWordSized w ty
+    → ⊥
+int_not_word word32 u128 _ sized = cc only sized
+int_not_word word32 i128 _ sized = cc only sized
+int_not_word word32 u64 _ sized = cc only sized
+int_not_word word32 i64 _ sized = cc only sized
+int_not_word word64 u128 _ sized = cc only sized
+int_not_word word64 i128 _ sized = cc only sized
+int_not_word word32 u8 not _ = not (an_int u8) refl
+int_not_word word32 u16 not _ = not (an_int u16) refl
+int_not_word word32 u32 not _ = not (an_int u32) refl
+int_not_word word32 i8 not _ = not (an_int i8) refl
+int_not_word word32 i16 not _ = not (an_int i16) refl
+int_not_word word32 i32 not _ = not (an_int i32) refl
+int_not_word word64 u8 not _ = not (an_int u8) refl
+int_not_word word64 u16 not _ = not (an_int u16) refl
+int_not_word word64 u32 not _ = not (an_int u32) refl
+int_not_word word64 u64 not _ = not (an_int u64) refl
+int_not_word word64 i8 not _ = not (an_int i8) refl
+int_not_word word64 i16 not _ = not (an_int i16) refl
+int_not_word word64 i32 not _ = not (an_int i32) refl
+int_not_word word64 i64 not _ = not (an_int i64) refl
+
+mod _ (this : Activation) (ty : Ty) where
+  -- A scalar value's type has the scalar's repr, or a pointer's where a raw pointer has `non_null`.
+  scalar_typed : (value : Value) (scalar : Ty)
+      → has_type (the_context this) value ty ≡ true
+      → ¬ (repr_of this.plan.word this.plan.shapes ty ≡ no_repr)
+      → type_of value ≡ Types.scalar scalar
+      → (own : Ty) × (repr_of this.plan.word this.plan.shapes ty ≡ repr_of_scalar this.plan.word own)
+        × ((own ≡ scalar) ⊎ (own ≡ non_null))
+  scalar_typed value scalar is_typed housed is_scalar =
+      by_option (this.plan.shapes.shape ty) (λ has_none. absurd (housed (rw has_none refl)))
+        λ id has_shape.
+          let (whole, has_concrete, describes) = this.has_shapes.shape ty id has_shape in
+          let (_, _, _, is_type) = typed_as this ty value is_typed whole has_concrete in
+          let by_own : (own : Ty) → whole ≡ Types.scalar own
+              → repr_of this.plan.word this.plan.shapes ty ≡ repr_of_scalar this.plan.word own =
+            λ own is_own.
+              rw (has_shape, (this.has_shapes.scalar_kind id whole own describes).1 is_own) refl in
+          elim is_type [
+            | inl same ↦ (scalar, by_own scalar (sym same ∙ is_scalar), inl refl)
+            | inr (_, is_non_null) ↦ (non_null, by_own non_null is_non_null, inr refl)
+          ]
+
+  -- A value whose type is not a scalar's passes as its bytes: the convention asks nothing of the
+  -- word.
+  pub as_word_wide : (value : Value) (n : ℕ)
+      → has_type (the_context this) value ty ≡ true
+      → ¬ (repr_of this.plan.word this.plan.shapes ty ≡ no_repr)
+      → ((kind : Scalar) → ¬ (repr_of this.plan.word this.plan.shapes ty ≡ scalar_repr kind))
+      → AsWord this.plan.word n value
+  as_word_wide (bool _) _ is_typed housed not =
+      let (own, is_repr, which) = scalar_typed (bool _) Ty.bool is_typed housed refl in
+      absurd (elim which [
+        | inl same ↦ not a_bool (is_repr ∙ ap (repr_of_scalar this.plan.word) same)
+        | inr same ↦
+            not (an_int (unsigned_word this.plan.word)) (is_repr ∙ ap (repr_of_scalar this.plan.word) same)
+      ])
+  as_word_wide (ptr _) _ is_typed housed not =
+      let (own, is_repr, which) = scalar_typed (ptr _) raw_pointer is_typed housed refl in
+      absurd (elim which [
+        | inl same ↦
+            not (an_int (unsigned_word this.plan.word)) (is_repr ∙ ap (repr_of_scalar this.plan.word) same)
+        | inr same ↦
+            not (an_int (unsigned_word this.plan.word)) (is_repr ∙ ap (repr_of_scalar this.plan.word) same)
+      ])
+  as_word_wide (int int_ty _) _ is_typed housed not =
+      λ sized.
+        let (own, is_repr, which) = scalar_typed (int int_ty _) (Ty.int int_ty) is_typed housed refl in
+        absurd (elim which [
+          | inl same ↦
+              int_not_word this.plan.word int_ty
+                (λ kind is_kind. not kind (is_repr ∙ ap (repr_of_scalar this.plan.word) same ∙ is_kind))
+                sized
+          | inr same ↦
+              not (an_int (unsigned_word this.plan.word))
+                (is_repr ∙ ap (repr_of_scalar this.plan.word) same)
+        ])
+  as_word_wide _ _ _ _ _ = tt
+
+mod _ (this : Activation) where
+  -- An operand's value has the type whose repr the operand has.
+  source_typed : {scope : Scope this} {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+      (frame : IsFrame scope locals shared bytes) (source : Operand) (value : Value)
+      → read (the_context this) locals source ≡ some value
+      → (ty : Ty) × (has_type (the_context this) value ty ≡ true)
+        × (operand_repr {p = this.host.plugin} this.plan source
+          ≡ repr_of this.plan.word this.plan.shapes ty)
+  source_typed frame (copy local) value found =
+      (local_ty this.plan local, (frame.has_values local value found).can_hold.is_typed, refl)
+  source_typed _ (const ty bits) value found =
+      let (v, _, checked) =
+        bind_found (bind {B = Value} (concrete (the_context this) ty) _)
+          (λ it. only_if (has_type (the_context this) it ty) it) found in
+      let (typed, same) = only_if_found (has_type (the_context this) v ty) v checked in
+      (ty, rw same at typed, refl)
+
+  -- `PassAs` puts an argument at `address` as the convention passes it: its bytes, and a scalar
+  -- extended to its whole word. Both stay as long as its room there does.
+  pub passes_out :
+      {aim : Aim this} {tree : Computation} {h : Heap} {scope : Scope this} {at_sp : ℕ}
+      {locals : Locals} {pc next : ℕ} {s : Core}
+      (labels : Label → ℕ) (to : Address) (source : Operand) (value : Value) (address : ℕ)
+      → PassAs {p = this.host.plugin} this.plan
+          (operand_repr {p = this.host.plugin} this.plan source) to source (at labels this)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → W.wrap this.host.plugin.word (s.view to.base + to.offset) ≡ address
+      → ((a : ℕ)
+          → address ≤ a
+          → a < address + home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+          → (is_private this.host.setting h.shared.memory a ≡ true) × ¬ (IsOwn scope a))
+      → ((t : Core)
+          → t.view sp ≡ s.view sp
+          → t.view fp ≡ s.view fp
+          → ((a : ℕ)
+              → (t.bytes a ≡ s.bytes a)
+                ⊎ ((address ≤ a)
+                  × (a < address
+                    + home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source))))
+          → ((bytes : ℕ → ℕ)
+              → ((a : ℕ)
+                  → address ≤ a
+                  → a < address
+                    + home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+                  → bytes a ≡ t.bytes a)
+              → HoldsIn this h.shared value (bytes_from address bytes)
+                × AsWord this.host.plugin.word (W.read bytes address (word this)) value)
+          → At aim tree h next t)
+      → At aim tree h pc s
+  passes_out {aim = aim} {tree = tree} {h = h} {pc = pc} {next = next} {s = s} labels to source
+        value address code ready found to_base is_at outside rest =
+      by_repr (operand_repr {p = this.host.plugin} this.plan source) refl code
+    where
+      room : ℕ
+      room = home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+
+      wide : (repr : Repr)
+          → operand_repr {p = this.host.plugin} this.plan source ≡ repr
+          → ((kind : Scalar) → ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ scalar_repr kind))
+          → WriteAs {p = this.host.plugin} this.plan repr to source (at labels this) pc next
+          → At aim tree h pc s
+      wide repr is_repr not_scalar code_as =
+          let code_w : Write {p = this.host.plugin} this.plan to source (at labels this) pc next =
+            subst⁻¹ (λ r. WriteAs {p = this.host.plugin} this.plan r to source (at labels this) pc next)
+              is_repr code_as in
+          let housed_op : ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr) =
+            λ is_none.
+              absurd (subst
+                (λ r. WriteAs {p = this.host.plugin} this.plan r to source (at labels this) pc next)
+                is_none code_w) in
+          let moves = source_moves ready.frame labels to source value code_w found in
+          let room_ok = moved_in_room ready.frame labels to source value code_w found in
+          let (ty, typed, repr_is) = source_typed ready.frame source value found in
+          writes_out this labels to source value address code_w ready found to_base is_at outside
+            λ t same_sp same_fp changed holds.
+              rest t same_sp same_fp changed λ bytes agree.
+                (holds_moves (bytes_from address bytes) holds
+                  (λ i is_inside. agree (address + i) (omega only) (omega only (is_inside, moves, room_ok))),
+                  subst (λ v. AsWord v (W.read bytes address (word this)) value) this.has_word
+                    (as_word_wide this ty value _ typed (λ is_none. housed_op (repr_is ∙ is_none))
+                      λ kind is_kind. not_scalar kind (repr_is ∙ is_kind)))
+
+      by_repr : (repr : Repr)
+          → operand_repr {p = this.host.plugin} this.plan source ≡ repr
+          → PassAs {p = this.host.plugin} this.plan repr to source (at labels this) pc next
+          → At aim tree h pc s
+      by_repr (scalar_repr kind) is_repr code_as =
+          let room_is : room ≡ word_bytes this.plan.word = ap (home_size this.plan.word) is_repr in
+          pass_scalar this labels to source value address kind code_as ready found to_base is_at
+            (λ a low high. outside a low (omega only (high, room_is)))
+            λ t same_sp same_fp changed stable.
+              rest t same_sp same_fp
+                (λ a. elim (changed a) [
+                  | inl same ↦ inl same
+                  | inr (low, high) ↦ inr (low, omega only (high, room_is))
+                ])
+                λ bytes agree. stable bytes λ a low high. agree a low (omega only (high, room_is))
+      by_repr no_repr is_repr code_as =
+          wide no_repr is_repr (λ kind is_kind. cc only (sym is_repr ∙ is_kind)) code_as
+      by_repr unit_repr is_repr code_as =
+          wide unit_repr is_repr (λ kind is_kind. cc only (sym is_repr ∙ is_kind)) code_as
+      by_repr (long_repr signed) is_repr code_as =
+          wide (long_repr signed) is_repr (λ kind is_kind. cc only (sym is_repr ∙ is_kind)) code_as
+      by_repr (fixed_repr size id) is_repr code_as =
+          wide (fixed_repr size id) is_repr (λ kind is_kind. cc only (sym is_repr ∙ is_kind)) code_as
+
+  -- An operand's room is its value's size, padded: where the convention puts the next argument.
+  pub has_room :
+      {scope : Scope this} {at_sp : ℕ} {locals : Locals} {shared : Shared} {s : Core}
+      (source : Operand) (value : Value)
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr)
+      → home_size this.plan.word (operand_repr {p = this.host.plugin} this.plan source)
+        ≡ padded this.host.plugin.word (type_size (the_declarations this) (type_of value))
+  has_room source value ready found housed =
+      let (ty, typed, repr_is) = source_typed ready.frame source value found in
+      let repr = repr_of this.plan.word this.plan.shapes ty in
+      let housed_ty : ¬ (repr ≡ no_repr) = λ is_none. housed (repr_is ∙ is_none) in
+      let size = repr_size this ty value typed housed_ty in
+      let padded_is =
+        home_is_padded this.plan.word repr (repr_fits_home this.plan.word this.plan.shapes ty)
+          housed_ty in
+      rw (repr_is, size, ← this.has_word) padded_is
+
+  -- A value that has a type is no larger than that type.
+  pub fits_type :
+      (value : Value) (ty : Ty) (own : Concrete)
+      → has_type (the_context this) value ty ≡ true
+      → concrete (the_context this) ty ≡ some own
+      → type_size (the_declarations this) (type_of value) ≤ type_size (the_declarations this) own
+  fits_type value ty own typed has_concrete =
+      let (layout, has_layout, size, _) = typed_as this ty value typed own has_concrete in
+      omega only (size, size_of_layout (the_declarations this) own layout has_layout)
+
+  -- A call's target has room for the callee's result.
+  pub result_fits :
+      (local : Local) (own : Concrete)
+      → IsHoused this.plan local
+      → concrete (the_context this) (local_ty this.plan local) ≡ some own
+      → padded this.host.plugin.word (type_size (the_declarations this) own)
+        ≤ home_size this.plan.word (local_repr this.plan local)
+  result_fits local own housed has_concrete =
+      let ty = local_ty this.plan local in
+      by_option (this.plan.shapes.shape ty) (λ has_none. absurd (housed (rw has_none refl)))
+        λ id has_shape.
+          let (whole, has_whole, describes) = this.has_shapes.shape ty id has_shape in
+          let whole_is : whole ≡ own = cc only (sym has_whole ∙ has_concrete) in
+          let (layout, has_layout, has_size, _) = this.has_shapes.layout id whole describes in
+          let moves =
+            by_kind this ty housed id whole layout (this.plan.shapes.kind id) has_shape refl
+              describes has_layout has_size in
+          let size_is : type_size (the_declarations this) own ≡ layout.size =
+            subst (λ c. type_size (the_declarations this) c ≡ layout.size) whole_is
+              (size_of_layout (the_declarations this) whole layout has_layout) in
+          let padded_is =
+            home_is_padded this.plan.word (local_repr this.plan local)
+              (repr_fits_home this.plan.word this.plan.shapes ty) housed in
+          rw (padded_is, size_is, moves, ← this.has_word) (omega)

@@ -1,0 +1,862 @@
+-- The code that moves a value between a local's home and memory: the core's counterpart of
+-- baseline's `lemmas/Transfers.antt`. On bare metal no type is open, so there are no open copies.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    WordSize, constant, extend, load, r0, sp, store, width_bytes, word32, word64, word_bits,
+    word_bytes
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, CanWrite, DescribedIn, Heap, HoldsIn, PublicIn, Shared, at_address,
+    at_core, frame_base, the_context, the_declarations, the_runner, world_at
+from RattleCoreRefinement.Addresses use above_address, below_address
+from RattleCoreRefinement.Changes use
+    in_part, is_unreachable, local_is_own, of_in_part, scope_order, with_written
+from RattleCoreRefinement.Codegen use
+    Address, CopyFixed, IsScalar, Read, ReadAs, Write, WriteAs, WriteLong, has_sign, home_of,
+    operand_repr, plus, scalar_bits, scalar_width, word_width
+from RattleCoreRefinement.Constants use
+    constant_represents, fit_of, long_constant_holds, scalar_type, typed_of, unit_constant_holds
+from RattleCoreRefinement.Convention use padded, type_of, type_size
+from RattleCoreRefinement.Copies use
+    CanCopy, Copied, ReadsFirst, by_when, copying, effective, effective-plus, nothing_copied,
+    put-put, put-self, run_copy_fixed, same_effective, width_positive
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use
+    Repr, Scalar, depth_after, fixed_repr, local_repr, local_ty, long_repr, no_repr,
+    parameter_offset, repr_of_scalar, scalar_repr, unit_repr
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Homes use
+    parameter_home, place_facts, place_size, same_word, variable_home
+from RattleCoreRefinement.Invariant use CanHold, HasValue, IsFrame, Ready, Scope, home_address
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, PrivateIn, loaded, private_of_frame, put-same, ready_loaded,
+    run_load_scalar_at, source_word, stored_value
+from RattleCoreRefinement.Preempting use IsKnown, known_of, live_is_small, own_is_live
+from RattleCoreRefinement.Representing use
+    byte_of, byte_of-div, holds_of_represents, read_word, represents_of_holds, word_modulus,
+    wrap_bytes, written-inside, written-outside
+from RattleCoreRefinement.Running use
+    Core, after_op, assume_valid, forget_instruction, is_live, is_live_from, may_read, placement_of,
+    run_is, same_core
+from RattleCoreRefinement.Stores use
+    frame_is_addressable, home_base, run_store_scalar, stored, word_is_positive, word_width_bytes
+from RattleCoreRefinement.Top use fits_of_each, read_below, write_below
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Expressions use Locals, read, update
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use Local, Operand, constant as const, copy, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Locals
+
+pub update-other :
+    (locals : Locals) (target : Local) (value : Value) (local : Local) (other : Value)
+    → update locals target value local ≡ some other
+    → ¬ (local ≡ target)
+    → locals local ≡ some other
+update-other locals target value local other found differ =
+    by_test (eqb local target) (λ same. absurd (differ (grind_qf only same)))
+      λ apart. rw apart at found
+
+pub update-same : (locals : Locals) (target : Local) (value other : Value)
+    → update locals target value target ≡ some other
+    → value ≡ other
+update-same locals target value other found =
+    let is_same : eqb target target ≡ true = grind_qf only tt in
+    some-injective value other (rw is_same at found)
+
+-- The bytes may be read, with `sp` at `top`.
+abbrev pub CanRead : (this : Activation) → Heap → (top address size : ℕ) → Type 0
+CanRead this h top address size =
+    (a : ℕ)
+    → address ≤ a
+    → a < address + size
+    → (is_live_from this.host.setting top a
+        && is_readable this.host.setting h.shared.memory h.touched a)
+      ≡ true
+
+-- ## Sizes
+
+pub padded_covers : (w : WordSize) (size : ℕ) → size ≤ padded w size
+padded_covers word32 size = omega
+padded_covers word64 size = omega
+
+-- The bytes that `ReadAs` reads and `WriteAs` writes.
+abbrev pub moved_size : WordSize → Repr → ℕ
+moved_size _ unit_repr = 0
+moved_size _ (scalar_repr kind) = width_bytes (scalar_width kind)
+moved_size w (long_repr _) = 2 * word_bytes w
+moved_size _ (fixed_repr size _) = size
+moved_size _ no_repr = 0
+
+-- ## Homes
+
+mod _ {this : Activation} {scope : Scope this} where
+  -- Where the code finds a local's home, whatever its repr, as long as the home has bytes.
+  pub home_at : (local : Local) {at_sp : ℕ} {locals : Locals} {shared : Shared} {s : Core}
+      → local < length (local_types this.plan.f)
+      → 0 < place_size this local
+      → Ready scope at_sp locals shared s
+      → effective this.host.plugin.word (home_of {p = this.host.plugin} this.plan local) s.view
+        ≡ home_address this local
+  home_at local {s = s} exists positive ready =
+      let limit = frame_is_addressable ready in
+      let order = scope_order ready.frame in
+      ap
+        (λ b.
+          W.wrap this.host.plugin.word
+            (s.view b + (home_of {p = this.host.plugin} this.plan local).offset))
+        (home_base {this = this} {scope = scope} local)
+      ∙ ap
+          (λ base.
+            W.wrap this.host.plugin.word
+              (base + (home_of {p = this.host.plugin} this.plan local).offset))
+          ready.has_fp
+      ∙ elim (place_facts scope.prepared local exists) [
+        | inl variable ↦
+            let depth = depth_after this.plan (suc local) in
+            let offset_is : (home_of {p = this.host.plugin} this.plan local).offset
+                ≡ W.negate this.host.plugin.word depth =
+              rw variable.0 refl in
+            ap (λ o. W.wrap this.host.plugin.word (frame_base this + o)) offset_is
+            ∙ below_address this.host.plugin.word (frame_base this) depth (omega only variable)
+                (omega only (variable, limit, order, word_is_positive this.host.plugin.word))
+            ∙ sym (variable_home scope.prepared local variable.0)
+        | inr parameter ↦
+            let offset = 2 * word_bytes this.plan.word + parameter_offset this.plan local in
+            let offset_is : (home_of {p = this.host.plugin} this.plan local).offset
+                ≡ W.wrap this.host.plugin.word offset =
+              rw parameter.0 refl in
+            ap (λ o. W.wrap this.host.plugin.word (frame_base this + o)) offset_is
+            ∙ above_address this.host.plugin.word (frame_base this) offset (
+                omega only (parameter, positive, limit, order, same_word scope.prepared,
+                  word_is_positive this.host.plugin.word))
+            ∙ sym (parameter_home scope.prepared local parameter.0)
+      ]
+
+-- ## Reading into a home
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) (local : Local) (from : Address) (source : ℕ)
+    (value : Value) where
+  abbrev Continues : ℕ → Type 0
+  Continues next =
+      (t : Core) → Ready scope at_sp (update locals local value) h.shared t → At aim tree h next t
+
+  run_read_scalar : (kind : Scalar) {pc next : ℕ} {s : Core}
+      → local_repr this.plan local ≡ scalar_repr kind
+      → ReadAs {p = this.host.plugin} this.plan
+          (scalar_repr kind)
+          local from
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → ¬ (from.base ≡ r0)
+      → effective this.host.plugin.word from s.view ≡ source
+      → CanHold this local value
+      → HoldsIn this h.shared value (λ i. s.bytes (source + i))
+      → CanRead this h (s.view sp) source (width_bytes (scalar_width kind))
+      → Continues next
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after is_plain
+  run_read_scalar kind {next = next} {s = s} is_kind code ready from_base from_at can_hold holds
+        can_read rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let width = scalar_width kind in
+      let k = width_bytes width in
+      let x = W.read s.bytes source k in
+      let word = read_word w kind x in
+      let is_scalar : IsScalar (local_repr this.plan local) = rw is_kind refl in
+      let ty = local_ty this.plan local in
+      let found = scalar_type this.plan ty is_scalar in
+      let own_is : repr_of_scalar this.plan.word found.own ≡ scalar_repr kind =
+        sym found.same_repr ∙ is_kind in
+      let read =
+        represents_of_holds (the_declarations this) this.plan.word (fit_of this) (DescribedIn this)
+          h.shared.memory s.bytes source found.own value found.is_scalar
+          (typed_of this h.shared ty value found can_hold.is_typed) holds in
+      let read_kind : Represents this.plan.word (PublicIn this h.shared)
+          (read_word this.plan.word kind x) value =
+        rw own_is at read in
+      let represents : Represents this.plan.word (PublicIn this h.shared) word value =
+        subst (λ v. Represents this.plan.word (PublicIn this h.shared) (read_word v kind x) value)
+          this.has_word read_kind in
+      let scratch : IsScratchRegister r0 = (λ e. cc only e, λ e. cc only e) in
+      let s1 = loaded r0 x s in
+      let s2 = loaded r0 word s in
+      let ready2 = ready_loaded r0 word scratch ready in
+      let stored_at : At aim tree h code.rest.middle s2 =
+        run_store_scalar labels local r0 can_hold.exists
+          (record { fact = is_scalar; code = code.rest.rest }) ready2 (update locals local value)
+          (λ l v found_l differ. update-other locals local value l v found_l differ)
+          (λ v found_v.
+            subst (λ it. HasValue scope h.shared (stored {this = this} local r0 s2).bytes local it)
+              (update-same locals local value v found_v)
+              (stored_value local r0 value can_hold is_scalar ready2 (
+                subst⁻¹ (λ n. Represents this.plan.word (PublicIn this h.shared) n value)
+                  (put-same s.view r0 word) represents)))
+          λ new_ready. rest (stored {this = this} local r0 s2) new_ready in
+      let extended : At aim tree h code.middle s1 =
+        by_when (has_sign kind && ltb (scalar_bits kind) (word_bits w)) _
+          (placement_of (the_runner this) labels) code.middle code.rest.middle code.rest.first
+          (λ is_false is_empty.
+            at_address is_empty (at_core (ap (λ n. loaded r0 n s) (rw is_false refl)) stored_at))
+          λ is_true extends.
+            let after_extend : s2 ≡ after_op p (extend true width r0) code.rest.middle s1 =
+              rw (is_true, put-same s.view r0 x, put-put s.view r0 x (W.extend w true width x))
+                refl in
+            record {
+              from =
+                  run_is extends refl refl
+                    (forget_instruction (same_core after_extend stored_at.from));
+            } in
+      let after_load : s1 ≡ after_op p (load width r0 from.base from.offset) code.middle s =
+        rw from_at refl in
+      let readable : (i : ℕ)
+          → i < k
+          → (is_live {runner = the_runner this} s.view (source + i)
+              && may_read (world_at this aim.frames tree h) (source + i))
+            ≡ true =
+        λ i is_inside. grind_qf only (can_read (source + i) (omega only) (omega only is_inside)) in
+      record {
+        from = assume_valid λ valid.
+            run_is code.first refl
+              (rw (from_at,
+                  fits_of_each {this = this} _ source k (read_below {this = this} valid)
+                    (width_positive width) readable)
+                (all_below_of_forall k _ readable))
+              (forget_instruction (same_core after_load extended.from));
+      }
+
+  -- Bytes copied into the home give the local its value.
+  copied_ready : (size : ℕ) {s : Core} (new : ℕ → ℕ)
+      → IsKnown this h.shared s
+      → size ≤ place_size this local
+      → ¬ (IsScalar (local_repr this.plan local))
+      → Ready scope at_sp locals h.shared s
+      → CanHold this local value
+      → type_size (the_declarations this) (type_of value) ≤ size
+      → HoldsIn this h.shared value (λ i. s.bytes (source + i))
+      → CanRead this h (s.view sp) source size
+      → Copied (home_address this local) source size s.bytes new
+      → Ready scope at_sp
+          (update locals local value)
+          h.shared
+          (record { view = s.view; bytes = new })
+  copied_ready size {s = s} new known sized not_scalar ready can_hold fits holds can_read copied =
+      let home = home_address this local in
+      let has_value : HasValue scope h.shared new local value = record {
+        can_hold = can_hold;
+        fits = omega only (fits, sized);
+        holds = holds_moves _ holds λ i is_inside.
+            copied.copies i (omega only (is_inside, fits))
+            ∙ mod-eq_of_lt (
+                live_is_small {this = this} known (source + i) (
+                  grind_qf only
+                    (can_read (source + i) (omega only) (omega only (is_inside, fits)))));
+        is_extended = λ is_scalar. absurd (not_scalar is_scalar);
+      } in
+      record {
+        frame =
+            with_written ready.frame known.well_formed local can_hold.exists
+              (update locals local value) new
+              (λ address.
+                by_test (in_range (range home size) address)
+                  (λ copied_part.
+                    let inside =
+                      of_in_part (range home (place_size this local)) address
+                        (omega only (in_part (range home size) address copied_part, sized)) in
+                    inr (inr inside,
+                      (local_is_own ready.frame local address can_hold.exists inside).1))
+                  λ outside. inl (
+                    copied.keeps address (
+                      by_test (ltb address home) (λ below. inl (grind_qf only below))
+                        λ above. inr (grind_qf only (outside, above, sized)))))
+              (λ l v found_l differ. update-other locals local value l v found_l differ)
+              λ v found_v.
+                subst (λ it. HasValue scope h.shared new local it)
+                  (update-same locals local value v found_v) has_value;
+        has_sp = ready.has_sp;
+        has_fp = ready.has_fp;
+      }
+
+  -- A value that is not a scalar is copied in.
+  run_read_copy : (size : ℕ) {pc next : ℕ} {s : Core}
+      → size ≤ place_size this local
+      → ¬ (IsScalar (local_repr this.plan local))
+      → CopyFixed {p = this.host.plugin}
+          (home_of {p = this.host.plugin} this.plan local)
+          from size
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → ¬ (from.base ≡ r0)
+      → effective this.host.plugin.word from s.view ≡ source
+      → CanHold this local value
+      → type_size (the_declarations this) (type_of value) ≤ size
+      → HoldsIn this h.shared value (λ i. s.bytes (source + i))
+      → CanRead this h (s.view sp) source size
+      → ReadsFirst (home_address this local) source size
+      → source + size ≤ W.modulus this.host.plugin.word
+      → Continues next
+      → At aim tree h pc s
+  run_read_copy zero {s = s} sized not_scalar code ready _ _ can_hold fits holds _ _ _ rest =
+      record {
+        from = assume_valid λ valid.
+            (at_address code.code (
+              rest s (
+                copied_ready zero s.bytes (known_of {this = this} valid) sized not_scalar ready
+                  can_hold fits holds (λ _ low high. absurd (omega only (low, high)))
+                  (nothing_copied (home_address this local) source s.bytes)))).from;
+      }
+  run_read_copy (suc n) {s = s} sized not_scalar code ready from_base from_at can_hold fits holds
+        can_read reads_first source_fits rest =
+      record {
+        from = assume_valid λ valid.
+            let size = suc n in
+            let home = home_address this local in
+            let limit = frame_is_addressable ready in
+            let last_own =
+              local_is_own ready.frame local (home + n) can_hold.exists
+                (of_in_part (range home (place_size this local)) (home + n) (omega only sized)) in
+            let can_copy : CanCopy this h (s.view sp) home source size = record {
+              can_read = can_read;
+              can_write = λ a is_from is_below.
+                  let inside =
+                    of_in_part (range home (place_size this local)) a
+                      (omega only (is_from, is_below, sized)) in
+                  grind_qf only (
+                    is_unreachable ready.frame valid.well_formed a
+                      (inl (local_is_own ready.frame local a can_hold.exists inside).0));
+              reads_first = reads_first;
+              target_fits = omega only (last_own.1, limit);
+              source_fits = source_fits;
+            } in
+            let to_base : ¬ ((home_of {p = this.host.plugin} this.plan local).base ≡ r0) =
+              λ e. cc only (home_base {this = this} {scope = scope} local, e) in
+            let scratch : IsScratchRegister r0 = (λ e. cc only e, λ e. cc only e) in
+            (run_copy_fixed labels (home_of {p = this.host.plugin} this.plan local) from s can_copy
+              to_base from_base (home_at local can_hold.exists (omega only sized) ready) from_at
+              (λ junk bytes copied. rest (copying s junk bytes) (
+                ready_loaded r0 junk scratch (
+                  copied_ready size bytes (known_of {this = this} valid) sized not_scalar ready
+                    can_hold fits holds can_read copied)))
+              code).from;
+      }
+
+  pub run_read_as : (repr : Repr) {pc next : ℕ} {s : Core}
+      → local_repr this.plan local ≡ repr
+      → ReadAs {p = this.host.plugin} this.plan repr local from
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → ¬ (from.base ≡ r0)
+      → effective this.host.plugin.word from s.view ≡ source
+      → CanHold this local value
+      → type_size (the_declarations this) (type_of value) ≤ moved_size this.host.plugin.word repr
+      → HoldsIn this h.shared value (λ i. s.bytes (source + i))
+      → CanRead this h (s.view sp) source (moved_size this.host.plugin.word repr)
+      → ReadsFirst (home_address this local) source (moved_size this.host.plugin.word repr)
+      → source + moved_size this.host.plugin.word repr ≤ W.modulus this.host.plugin.word
+      → Continues next
+      → At aim tree h pc s
+  run_read_as unit_repr {s = s} is_repr code ready _ _ can_hold fits holds _ _ _ rest = record {
+    from = assume_valid λ valid.
+        (at_address code (
+          rest s (
+            copied_ready 0 s.bytes (known_of {this = this} valid) (omega only)
+              (λ e. cc only (is_repr, e)) ready can_hold fits holds
+              (λ _ low high. absurd (omega only (low, high)))
+              (nothing_copied (home_address this local) source s.bytes)))).from;
+  }
+  run_read_as (scalar_repr kind) is_repr code ready from_base from_at can_hold _ holds can_read _ _
+        rest =
+      run_read_scalar kind is_repr code ready from_base from_at can_hold holds can_read rest
+  run_read_as (long_repr _) is_repr code ready from_base from_at can_hold fits holds can_read
+        reads_first source_fits rest =
+      let covers : 2 * word_bytes this.host.plugin.word ≤ place_size this local =
+        rw (is_repr, this.has_word) (omega only) in
+      run_read_copy (2 * word_bytes this.host.plugin.word) covers (λ e. cc only (is_repr, e)) code
+        ready from_base from_at can_hold fits holds can_read reads_first source_fits rest
+  run_read_as (fixed_repr size _) is_repr code ready from_base from_at can_hold fits holds can_read
+        reads_first source_fits rest =
+      let covers : size ≤ place_size this local = rw is_repr (padded_covers this.plan.word size) in
+      run_read_copy size covers (λ e. cc only (is_repr, e)) code ready from_base from_at can_hold
+        fits holds can_read reads_first source_fits rest
+  run_read_as no_repr _ never _ _ _ _ _ _ _ _ _ _ = absurd never
+
+  -- `Read` puts the value that memory holds at `source` in the local's home.
+  pub run_read : {pc next : ℕ} {s : Core}
+      → Read {p = this.host.plugin} this.plan local from
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → ¬ (from.base ≡ r0)
+      → effective this.host.plugin.word from s.view ≡ source
+      → CanHold this local value
+      → type_size (the_declarations this) (type_of value)
+        ≤ moved_size this.host.plugin.word (local_repr this.plan local)
+      → HoldsIn this h.shared value (λ i. s.bytes (source + i))
+      → CanRead this h
+          (s.view sp)
+          source
+          (moved_size this.host.plugin.word (local_repr this.plan local))
+      → ReadsFirst
+          (home_address this local)
+          source
+          (moved_size this.host.plugin.word (local_repr this.plan local))
+      → source + moved_size this.host.plugin.word (local_repr this.plan local)
+        ≤ W.modulus this.host.plugin.word
+      → Continues next
+      → At aim tree h pc s
+  run_read = run_read_as (local_repr this.plan local) refl
+
+-- ## Writing to memory
+
+-- The bytes that writing an operand of this repr puts in memory.
+abbrev pub source_bytes : {this : Activation} → Repr → Operand → (bytes : ℕ → ℕ) → ℕ → ℕ
+source_bytes {this} (scalar_repr _) source bytes i =
+    byte_of (source_word {this = this} source bytes) i
+source_bytes {this} _ (copy local) bytes i = bytes (home_address this local + i)
+source_bytes _ (const _ bits) _ i = byte_of bits i
+
+-- MIR's memory may already be past what the code is writing (`h`), while the frame and the value
+-- are as they were (`shared`).
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {shared : Shared} {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) (to : Address) (target : ℕ)
+    (value : Value) where
+  -- The code goes on with memory changed only from `target` for `size` bytes, to the `expected`
+  -- ones, which hold the value; of the registers only `r0` has changed.
+  abbrev pub Written : (expected : ℕ → ℕ) (next : ℕ) (s : Core) (size : ℕ) → Type 0
+  Written expected next s size =
+      (junk : ℕ) (bytes : ℕ → ℕ)
+      → ((a : ℕ) → (a < target) ⊎ (target + size ≤ a) → bytes a ≡ s.bytes a)
+      → HoldsIn this shared value (λ i. bytes (target + i))
+      → ((i : ℕ) → i < size → bytes (target + i) ≡ expected i)
+      → At aim tree h next (copying s junk bytes)
+
+  run_write_scalar :
+      (private : PrivateIn scope h.shared.memory) (kind : Scalar) (source : Operand) {pc next : ℕ}
+      {s : Core}
+      → WriteAs {p = this.host.plugin} this.plan
+          (scalar_repr kind)
+          to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to s.view ≡ target
+      → type_size (the_declarations this) (type_of value) ≤ width_bytes (scalar_width kind)
+      → CanWrite this h target (width_bytes (scalar_width kind))
+      → Written
+          (byte_of (source_word {this = this} source s.bytes))
+          next s
+          (width_bytes (scalar_width kind))
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after
+  run_write_scalar private kind source {next = next} {s = s} code ready found to_base to_at fits
+        can_write rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let width = scalar_width kind in
+      let k = width_bytes width in
+      let scratch : IsScratchRegister r0 = (λ e. cc only e, λ e. cc only e) in
+      run_load_scalar_at private labels r0 source value scratch code.first ready found
+        λ word is_word represents _.
+          let s1 = loaded r0 word s in
+          let new = W.write s.bytes target k word in
+          let held =
+            holds_of_represents (the_declarations this) this.plan.word (fit_of this)
+              (DescribedIn this) shared.memory word value represents in
+          let holds : HoldsIn this shared value (λ i. new (target + i)) =
+            holds_moves _ held λ i is_inside.
+              written-inside s.bytes target k word i (omega only (is_inside, fits)) in
+          let at_target : effective w to s1.view ≡ target =
+            same_effective w to s.view r0 word to_base ∙ to_at in
+          let after_store : copying s word new
+              ≡ after_op p (store width to.base to.offset r0) next s1 =
+            rw (at_target, put-same s.view r0 word) refl in
+          let writable : (i : ℕ)
+              → i < k
+              → is_writable this.host.setting h.shared.memory h.touched (target + i) ≡ true =
+            λ i is_inside. can_write (target + i) (omega only) (omega only is_inside) in
+          record {
+            from = assume_valid λ valid.
+                run_is code.rest refl
+                  (rw (at_target,
+                      fits_of_each {this = this} _ target k (write_below {this = this} valid)
+                        (width_positive width) writable)
+                    (all_below_of_forall k
+                      (λ i. is_writable this.host.setting h.shared.memory h.touched (target + i))
+                      writable))
+                  (forget_instruction (
+                    same_core after_store
+                      (rest word new (λ a outside. written-outside s.bytes target k word a outside)
+                        holds
+                        λ i is_inside.
+                          written-inside s.bytes target k word i is_inside
+                          ∙ ap (λ n. byte_of n i) is_word).from));
+          }
+
+  run_write_copy :
+      (private : PrivateIn scope h.shared.memory) (local : Local) (size : ℕ) {pc next : ℕ}
+      {s : Core}
+      → size ≤ place_size this local
+      → CopyFixed {p = this.host.plugin} to
+          (home_of {p = this.host.plugin} this.plan local)
+          size
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals shared s
+      → locals local ≡ some value
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to s.view ≡ target
+      → type_size (the_declarations this) (type_of value) ≤ size
+      → CanWrite this h target size
+      → target + size ≤ W.modulus this.host.plugin.word
+      → ReadsFirst target (home_address this local) size
+      → Written (λ i. s.bytes (home_address this local + i)) next s size
+      → At aim tree h pc s
+  run_write_copy _ local zero {s = s} _ code ready found _ _ fits _ _ _ rest =
+      let has = ready.frame.has_values local value found in
+      at_address code.code (
+        at_core (ap (λ v. record { view = v; bytes = s.bytes }) (put-self s.view r0)) (
+          rest (s.view r0) s.bytes (λ _ _. refl)
+            (holds_moves _ has.holds λ i is_inside. absurd (omega only (is_inside, fits)))
+            λ _ is_inside. absurd (omega only is_inside)))
+  run_write_copy private local (suc n) {s = s} covers code ready found to_base to_at fits can_write
+        target_fits reads_first rest =
+      record {
+        from = assume_valid λ valid.
+            let size = suc n in
+            let has = ready.frame.has_values local value found in
+            let exists = has.can_hold.exists in
+            let home = home_address this local in
+            let limit = frame_is_addressable ready in
+            let last_own =
+              local_is_own ready.frame local (home + n) exists
+                (of_in_part (range home (place_size this local)) (home + n) (omega only covers)) in
+            let can_copy : CanCopy this h (s.view sp) target home size = record {
+              can_read = λ a is_from is_below.
+                  let inside =
+                    of_in_part (range home (place_size this local)) a
+                      (omega only (is_from, is_below, covers)) in
+                  let is_own = (local_is_own ready.frame local a exists inside).0 in
+                  grind_qf only
+                    (private _ valid.well_formed a (inl is_own), own_is_live ready a is_own);
+              can_write = can_write;
+              reads_first = reads_first;
+              target_fits = target_fits;
+              source_fits = omega only (last_own.1, limit);
+            } in
+            let from_base : ¬ ((home_of {p = this.host.plugin} this.plan local).base ≡ r0) =
+              λ e. cc only (home_base {this = this} {scope = scope} local, e) in
+            let home_is_small : (i : ℕ) → i < size → s.bytes (home + i) < 256 = λ i is_inside.
+              let inside =
+                of_in_part (range home (place_size this local)) (home + i)
+                  (omega only (is_inside, covers)) in
+              live_is_small {this = this} (known_of {this = this} valid) (home + i) (
+                own_is_live ready (home + i)
+                  (local_is_own ready.frame local (home + i) exists inside).0) in
+            (run_copy_fixed labels to (home_of {p = this.host.plugin} this.plan local) s can_copy
+              to_base from_base to_at (home_at local exists (omega only covers) ready)
+              (λ junk bytes copied.
+                rest junk bytes copied.keeps
+                  (holds_moves _ has.holds λ i is_inside.
+                    copied.copies i (omega only (is_inside, fits))
+                    ∙ mod-eq_of_lt (home_is_small i (omega only (is_inside, fits))))
+                  λ i is_inside.
+                    copied.copies i is_inside ∙ mod-eq_of_lt (home_is_small i is_inside))
+              code).from;
+      }
+
+  -- A two-word constant, a word at a time through `r0`.
+  run_write_long : (bits : ℕ) {pc next : ℕ} {s : Core}
+      → WriteLong {p = this.host.plugin} to bits (placement_of (the_runner this) labels) pc next
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to s.view ≡ target
+      → target + 2 * word_bytes this.host.plugin.word ≤ W.modulus this.host.plugin.word
+      → CanWrite this h target (2 * word_bytes this.host.plugin.word)
+      → HoldsIn this shared value (byte_of bits)
+      → type_size (the_declarations this) (type_of value) ≤ 2 * word_bytes this.host.plugin.word
+      → Written (byte_of bits) next s (2 * word_bytes this.host.plugin.word)
+      → At aim tree h pc s
+  unfolding permits readable_all registers_after memory_after counter_after is_plain
+  run_write_long bits {next = next} {s = s} code to_base to_at fits_word can_write held fits rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let k = word_bytes w in
+      let positive = word_is_positive w in
+      let low = W.wrap w (W.wrap w (W.wrap w bits)) in
+      let high = W.wrap w (W.wrap w (W.wrap w (bits / W.modulus w))) in
+      let s1 = loaded r0 low s in
+      let b2 = W.write s.bytes target k low in
+      let s3 = copying s high b2 in
+      let b4 = W.write b2 (target + k) k high in
+      let at1 : effective w to s1.view ≡ target =
+        same_effective w to s.view r0 low to_base ∙ to_at in
+      let at3 : effective w (plus w to k) s3.view ≡ target + k =
+        same_effective w (plus w to k) s.view r0 high to_base
+        ∙ effective-plus w to s.view k (rw to_at (omega only (fits_word, positive)))
+        ∙ ap (λ n. n + k) to_at in
+      let writable : (start : ℕ)
+          → start + k ≤ target + 2 * k
+          → target ≤ start
+          → (i : ℕ) → i < k
+          → is_writable this.host.setting h.shared.memory h.touched (start + i) ≡ true =
+        λ start is_below is_above i is_inside.
+          can_write (start + i) (omega only is_above) (omega only (is_inside, is_below)) in
+      let after_store1 : copying s low b2
+          ≡ after_op p (store (word_width w) to.base to.offset r0) code.rest.middle s1 =
+        rw (at1, put-same s.view r0 low, word_width_bytes w) refl in
+      let after_load2 : s3 ≡ after_op p (constant r0 (W.wrap w (W.wrap w (bits / W.modulus w))))
+            code.rest.rest.middle (copying s low b2) =
+        ap (λ v. record { view = v; bytes = b2 }) (sym (put-put s.view r0 low high)) in
+      let after_store2 : copying s high b4
+          ≡ after_op p (store (word_width w) (plus w to k).base (plus w to k).offset r0) next s3 =
+        rw (at3, put-same s.view r0 high, word_width_bytes w) refl in
+      let outside : (a : ℕ) → (a < target) ⊎ (target + 2 * k ≤ a) → b4 a ≡ s.bytes a =
+        λ a is_outside.
+          written-outside b2 (target + k) k high a (elim is_outside [
+            | inl below ↦ inl (omega only below)
+            | inr above ↦ inr (omega only above)
+          ])
+          ∙ written-outside s.bytes target k low a
+              (elim is_outside [ inl below ↦ inl below | inr above ↦ inr (omega only above) ]) in
+      let bytes_are : (i : ℕ) → i < 2 * k → b4 (target + i) ≡ byte_of bits i = λ i is_inside.
+        by_test (ltb i k)
+          (λ is_low.
+            let lower : i < k = grind_qf only is_low in
+            written-outside b2 (target + k) k high (target + i) (inl (omega only lower))
+            ∙ written-inside s.bytes target k low i lower
+            ∙ wrap_bytes w (W.wrap w (W.wrap w bits)) i lower
+            ∙ wrap_bytes w (W.wrap w bits) i lower
+            ∙ wrap_bytes w bits i lower)
+          λ is_high.
+            let upper : k ≤ i = grind_qf only is_high in
+            let j = i - k in
+            ap b4 {x = target + i} {y = target + k + j} (omega only upper)
+            ∙ written-inside b2 (target + k) k high j (omega only (is_inside, upper))
+            ∙ wrap_bytes w (W.wrap w (W.wrap w (bits / W.modulus w))) j
+                (omega only (is_inside, upper))
+            ∙ wrap_bytes w (W.wrap w (bits / W.modulus w)) j (omega only (is_inside, upper))
+            ∙ wrap_bytes w (bits / W.modulus w) j (omega only (is_inside, upper))
+            ∙ ap (λ m. byte_of (bits / m) j) (sym (word_modulus w))
+            ∙ byte_of-div bits k j
+            ∙ ap (byte_of bits) {x = k + j} {y = i} (omega only upper) in
+      let holds : HoldsIn this shared value (λ i. b4 (target + i)) =
+        holds_moves _ held λ i is_inside. bytes_are i (omega only (is_inside, fits)) in
+      let last : At aim tree h next (copying s high b4) = rest high b4 outside holds bytes_are in
+      let stored2 : At aim tree h code.rest.rest.middle s3 = record {
+        from = assume_valid λ valid.
+            run_is code.rest.rest.rest refl
+              (rw (at3, word_width_bytes w,
+                  fits_of_each {this = this} _ (target + k) k (write_below {this = this} valid)
+                    positive (writable (target + k) (omega only) (omega only)))
+                (all_below_of_forall k
+                  (λ i. is_writable this.host.setting h.shared.memory h.touched (target + k + i))
+                  (writable (target + k) (omega only) (omega only))))
+              (forget_instruction (same_core after_store2 last.from));
+      } in
+      let loaded2 : At aim tree h code.rest.middle (copying s low b2) = record {
+        from =
+            run_is code.rest.rest.first refl refl
+              (forget_instruction (same_core after_load2 stored2.from));
+      } in
+      let stored1 : At aim tree h code.middle s1 = record {
+        from = assume_valid λ valid.
+            run_is code.rest.first refl
+              (rw (at1, word_width_bytes w,
+                  fits_of_each {this = this} _ target k (write_below {this = this} valid) positive
+                    (writable target (omega only positive) (omega only)))
+                (all_below_of_forall k
+                  (λ i. is_writable this.host.setting h.shared.memory h.touched (target + i))
+                  (writable target (omega only positive) (omega only))))
+              (forget_instruction (same_core after_store1 loaded2.from));
+      } in
+      let after_load1 : s1 ≡ after_op p (constant r0 (W.wrap w (W.wrap w bits))) code.middle s =
+        refl in
+      record {
+        from =
+            run_is code.first refl refl (forget_instruction (same_core after_load1 stored1.from));
+      }
+
+  run_write_as :
+      (private : PrivateIn scope h.shared.memory) (repr : Repr) (source : Operand) {pc next : ℕ}
+      {s : Core}
+      → operand_repr {p = this.host.plugin} this.plan source ≡ repr
+      → WriteAs {p = this.host.plugin} this.plan repr to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to s.view ≡ target
+      → type_size (the_declarations this) (type_of value) ≤ moved_size this.host.plugin.word repr
+      → CanWrite this h target (moved_size this.host.plugin.word repr)
+      → target + moved_size this.host.plugin.word repr ≤ W.modulus this.host.plugin.word
+      → ((local : Local)
+          → source ≡ copy local
+          → ReadsFirst target (home_address this local) (moved_size this.host.plugin.word repr))
+      → Written
+          (source_bytes {this = this} repr source s.bytes)
+          next s
+          (moved_size this.host.plugin.word repr)
+      → At aim tree h pc s
+  run_write_as _ no_repr _ _ never _ _ _ _ _ _ _ _ _ = absurd never
+  run_write_as _ unit_repr (copy local) {s = s} _ code ready found _ _ fits _ _ _ rest =
+      at_address code (
+        at_core (ap (λ v. record { view = v; bytes = s.bytes }) (put-self s.view r0)) (
+          rest (s.view r0) s.bytes (λ _ _. refl)
+            (holds_moves _ (ready.frame.has_values local value found).holds
+              λ i is_inside. absurd (omega only (is_inside, fits)))
+            λ _ is_inside. absurd (omega only is_inside)))
+  run_write_as _ unit_repr (const ty bits) {s = s} is_repr code _ found _ _ _ _ _ _ rest =
+      at_address code (
+        at_core (ap (λ v. record { view = v; bytes = s.bytes }) (put-self s.view r0)) (
+          rest (s.view r0) s.bytes (λ _ _. refl)
+            (unit_constant_holds this shared ty bits value _ found is_repr)
+            λ _ is_inside. absurd (omega only is_inside)))
+  run_write_as private (scalar_repr kind) source _ code ready found to_base to_at fits can_write _ _
+        rest =
+      run_write_scalar private kind source code ready found to_base to_at fits can_write rest
+  run_write_as private (long_repr _) (copy local) is_repr code ready found to_base to_at fits
+        can_write fits_word reads_first rest =
+      let covers : 2 * word_bytes this.host.plugin.word ≤ place_size this local =
+        rw (is_repr, this.has_word) (omega only) in
+      run_write_copy private local (2 * word_bytes this.host.plugin.word) covers code ready found
+        to_base to_at fits can_write fits_word (reads_first local refl) rest
+  run_write_as _ (long_repr signed) (const ty bits) is_repr code _ found to_base to_at fits
+        can_write fits_word _ rest =
+      let (held, _) = long_constant_holds this shared ty bits value signed found is_repr in
+      run_write_long bits code to_base to_at fits_word can_write held fits rest
+  run_write_as private (fixed_repr size _) (copy local) is_repr code ready found to_base to_at fits
+        can_write fits_word reads_first rest =
+      let covers : size ≤ place_size this local = rw is_repr (padded_covers this.plan.word size) in
+      run_write_copy private local size covers code ready found to_base to_at fits can_write
+        fits_word (reads_first local refl) rest
+  run_write_as _ (fixed_repr _ _) (const _ _) _ never _ _ _ _ _ _ _ _ _ = absurd never
+
+  -- `Write` puts the operand's value in memory at `target`.
+  pub run_write_in :
+      (private : PrivateIn scope h.shared.memory) (source : Operand) {pc next : ℕ} {s : Core}
+      → Write {p = this.host.plugin} this.plan to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to s.view ≡ target
+      → type_size (the_declarations this) (type_of value)
+        ≤ moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+      → CanWrite this h target
+          (moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source))
+      → target
+          + moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+        ≤ W.modulus this.host.plugin.word
+      → ((local : Local)
+          → source ≡ copy local
+          → ReadsFirst target (home_address this local) (
+              moved_size this.host.plugin.word
+                (operand_repr {p = this.host.plugin} this.plan source)))
+      → Written
+          (source_bytes {this = this}
+            (operand_repr {p = this.host.plugin} this.plan source)
+            source s.bytes)
+          next s
+          (moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source))
+      → At aim tree h pc s
+  run_write_in private source =
+      run_write_as private (operand_repr {p = this.host.plugin} this.plan source) source refl
+
+-- The same, while MIR's memory is the frame's.
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) (to : Address) (target : ℕ)
+    (value : Value) where
+  -- `Write` puts the operand's value in memory at `target`.
+  pub run_write : (source : Operand) {pc next : ℕ} {s : Core}
+      → Write {p = this.host.plugin} this.plan to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read (the_context this) locals source ≡ some value
+      → ¬ (to.base ≡ r0)
+      → effective this.host.plugin.word to s.view ≡ target
+      → type_size (the_declarations this) (type_of value)
+        ≤ moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+      → CanWrite this h target
+          (moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source))
+      → target
+          + moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source)
+        ≤ W.modulus this.host.plugin.word
+      → ((local : Local)
+          → source ≡ copy local
+          → ReadsFirst target (home_address this local) (
+              moved_size this.host.plugin.word
+                (operand_repr {p = this.host.plugin} this.plan source)))
+      → Written {this = this} {scope = scope} {aim = aim} {tree = tree} {h = h} {shared = h.shared}
+          {at_sp = at_sp} {locals = locals} labels to target value
+          (source_bytes {this = this}
+            (operand_repr {p = this.host.plugin} this.plan source)
+            source s.bytes)
+          next s
+          (moved_size this.host.plugin.word (operand_repr {p = this.host.plugin} this.plan source))
+      → At aim tree h pc s
+  run_write source code ready =
+      run_write_in labels to target value (private_of_frame ready.frame) source code ready
+
+-- What a write is to put in memory holds the operand's value already.
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+    (frame : IsFrame scope locals shared bytes) (labels : Label → ℕ) (to : Address)
+    (value : Value) where
+  pub source_holds : (source : Operand) {pc next : ℕ}
+      → Write {p = this.host.plugin} this.plan to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → read (the_context this) locals source ≡ some value
+      → HoldsIn this shared value (
+          source_bytes {this = this}
+            (operand_repr {p = this.host.plugin} this.plan source)
+            source bytes)
+  source_holds source code found =
+      by_repr (operand_repr {p = this.host.plugin} this.plan source) source refl code found
+    where
+      by_repr : (repr : Repr) (source : Operand) {pc next : ℕ}
+          → operand_repr {p = this.host.plugin} this.plan source ≡ repr
+          → WriteAs {p = this.host.plugin} this.plan repr to source
+              (placement_of (the_runner this) labels)
+              pc next
+          → read (the_context this) locals source ≡ some value
+          → HoldsIn this shared value (source_bytes {this = this} repr source bytes)
+      by_repr no_repr _ _ never _ = absurd never
+      by_repr unit_repr (copy local) _ _ found = (frame.has_values local value found).holds
+      by_repr unit_repr (const ty bits) is_repr _ found =
+          unit_constant_holds this shared ty bits value _ found is_repr
+      by_repr (scalar_repr _) (copy local) _ code found =
+          holds_of_represents (the_declarations this) this.plan.word (fit_of this)
+            (DescribedIn this) shared.memory _ value
+            ((frame.has_values local value found).is_extended code.first.fact)
+      by_repr (scalar_repr _) (const ty bits) _ code found =
+          holds_of_represents (the_declarations this) this.plan.word (fit_of this)
+            (DescribedIn this) shared.memory _ value
+            (constant_represents this shared ty bits value found code.first.fact)
+      by_repr (long_repr _) (copy local) _ _ found = (frame.has_values local value found).holds
+      by_repr (long_repr signed) (const ty bits) is_repr _ found =
+          (long_constant_holds this shared ty bits value signed found is_repr).0
+      by_repr (fixed_repr _ _) (copy local) _ _ found = (frame.has_values local value found).holds
+      by_repr (fixed_repr _ _) (const _ _) _ never _ = absurd never

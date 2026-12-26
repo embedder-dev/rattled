@@ -1,0 +1,673 @@
+-- Atomic loads and stores over the Core Machine. The code puts the pointer in `r3`, and the load or
+-- store through it runs as MIR's atomic operation: before it and after it the thread synchronizes,
+-- so an interrupt handler may have changed what they share.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    counter_after, is_plain, memory_after, permits, put, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    Width, WordSize, bits16, bits32, bits64, bits8, extend, load, r0, r3, store, width_bytes,
+    word_bits
+from RattleCoreMachine.Rights use may_write
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Accesses use has_loaded, has_stored
+from RattleCoreRefinement.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, HoldsIn, PublicIn, Shared,
+    advances_transitive, along, at_address, at_core, at_fault, context_with, the_context,
+    the_declarations, the_runner, unless_fault
+from RattleCoreRefinement.Aggregates.Laws use holds_of_decode
+from RattleCoreRefinement.Atomic use AtomicLoad, AtomicStore, at_pointer
+from RattleCoreRefinement.Codegen use
+    IsScalar, Read, ReadAs, Write, WriteAs, as_scalar, has_sign, operand_repr, scalar_bits,
+    scalar_width
+from RattleCoreRefinement.Constants use fit_of, scalar_type, typed_of
+from RattleCoreRefinement.Continuations use Position, at, at_root
+from RattleCoreRefinement.Copies use by_when, effective, put-put, width_positive
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fitting use by_kind
+from RattleCoreRefinement.Fragments use Is, Label, When
+from RattleCoreRefinement.Frame use
+    Scalar, local_repr, local_ty, repr_of, repr_of_scalar, scalar_repr, unit_repr
+from RattleCoreRefinement.Holding use still_public, still_represents
+from RattleCoreRefinement.Invariant use CanHold, IsFrame, Ready, Scope, home_address
+from RattleCoreRefinement.Loads use finishing, finishing_by, mirs_fit, stands_for, wrap_below
+from RattleCoreRefinement.Operands use
+    IsScratchRegister, loaded, put-other, put-same, ready_loaded, run_load_scalar, wrap-small
+from RattleCoreRefinement.Representing use
+    byte_of, holds_of_represents, read_word, represents_of_holds, written-inside, written-outside
+from RattleCoreRefinement.Running use
+    Core, after_op, forget_instruction, placement_of, run_is, same_core
+from RattleCoreRefinement.Synchronizing use MatchesAtomic, afresh, go_atomic, is_hidden
+from RattleCoreRefinement.Transfers use moved_size, run_read_as
+from RattleCoreRefinement.Typing use by_option
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Context use Action, concrete, performs
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, run_action
+from RattleDenotation.Expressions use Locals, read, update
+from RattleDenotation.Intrinsics use atomic_layout, intrinsic_action
+from RattleDenotation.Operations use atomic, atomic_load, atomic_store, on_world
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Operations use IsAtomic, atomic_access
+from RattleFunction.Processor use atomic as with_atomic
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use stays_encoded
+from RattleFunction.Proofs.Moves use from_done, public_is_shared, store_keeps_private
+from RattleLanguage.Bytes use Bytes, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Local, Operand, Ordering, Ty, acquire_release, local_types, non_null, raw_pointer, seq_cst
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Pointer, Value, bool, has_nan, int, ptr, unit
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, ◌>>=◌ as ◌then◌
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use all_below_of_forall, leb, leb-eq-true_iff, ltb
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+bind_done : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first then next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+bind_done (done a) _ gives = (a, refl, gives)
+bind_done _ _ gives = absurd (cc only gives)
+
+divides_word : (width : Width) → 8 % width_bytes width ≡ 0
+divides_word bits8 = refl
+divides_word bits16 = refl
+divides_word bits32 = refl
+divides_word bits64 = refl
+
+r0_is_scratch : IsScratchRegister r0
+r0_is_scratch = (λ e. cc only e, λ e. cc only e)
+
+r3_is_scratch : IsScratchRegister r3
+r3_is_scratch = (λ e. cc only e, λ e. cc only e)
+
+-- ## The access itself
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {h : Heap} {locals : Locals}
+    (labels : Label → ℕ) {from to : ℕ} {s : Core} (order : Ordering) (pointer : Pointer)
+    (width : Width) (ready : Ready scope scope.bottom locals h.shared s)
+    (has_pointer : Represents this.plan.word
+      (PublicIn this h.shared)
+      (s.view r3)
+      (ptr pointer)) where
+  -- The code reads the pointer's own bytes, which end below the top of the address space.
+  record Reaches (later : Shared) : Type 0 where
+    is_public : PublicIn this later pointer.provenance
+    is_address : W.wrap this.host.plugin.word (s.view r3 + 0) ≡ pointer.address
+    is_unwrapped : W.wrap this.host.plugin.word pointer.address ≡ pointer.address
+
+  reaches : (later : Shared) → Advances this h.shared later → Reaches later
+  reaches later advances =
+      let w = this.host.plugin.word in
+      let small : pointer.address < W.modulus w =
+        subst (λ v. pointer.address < W.modulus v) this.has_word
+          (omega only (has_pointer.0, has_pointer.1)) in
+      let unwrapped = wrap-small w pointer.address small in
+      record {
+        is_public = still_public {this = this} advances _ has_pointer.2;
+        is_address = ap (W.wrap w) (omega only has_pointer.1) ∙ unwrapped;
+        is_unwrapped = unwrapped;
+      }
+
+  -- What the load found: `old` for MIR, and `seen` in the core's memory.
+  pub record Found (old : Bytes) (seen : ℕ → ℕ) (after : Shared) : Type 0 where
+    pub stands : (i : ℕ)
+        → i < width_bytes width
+        → Encodes (DescribedIn this) after.memory (old i) (seen (pointer.address + i))
+          × seen (pointer.address + i) < 256
+
+  pub atomic_load_runs : (next : Bytes → Computation)
+      → Is {p = this.host.plugin}
+          (load width r0 r3 0)
+          (placement_of (the_runner this) labels)
+          from to
+      → ((old : Bytes) (seen bytes : ℕ → ℕ) (after : Shared)
+          → Advances this h.shared after
+          → Found old seen after
+          → let t : Core = record { view = s.view; bytes = bytes } in
+            let word = W.read seen pointer.address (width_bytes width) in
+            Ready scope scope.bottom locals after t
+            → At aim (next old) (afresh after) to (loaded r0 word t))
+      → At aim
+          (node (op (inl (on_world (atomic order atomic_load pointer (width_bytes width)))) next))
+          h from s
+  unfolding permits readable_all registers_after memory_after counter_after
+  atomic_load_runs next code rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let k = width_bytes width in
+      let access =
+        atomic_access this.host.setting order atomic_load false (range pointer.address k) in
+      at_root _ (
+        go_atomic labels h {s = s} {scope = scope} {locals = locals} ready code _ access
+          (IsAtomic.is_atomic
+            (public_is_shared (DescribedIn this) h.shared.memory pointer has_pointer.2)
+            (divides_word width) false)
+          refl refl
+          λ before bytes thread memory advances frame known performed.
+            let well_formed = known.well_formed in
+            let t : Core = record { view = s.view; bytes = bytes } in
+            let it = reaches before advances in
+            let (old, loads, finishes) =
+              bind_done (load_bytes before.memory pointer k k) _ performed in
+            let found =
+              has_loaded (afresh before) t frame known pointer it.is_public k k old loads in
+            let fits : pointer.address + k ≤ W.modulus w =
+              subst (λ a. a + k ≤ W.modulus w) it.is_unwrapped
+                (mirs_fit {this = this} well_formed found.are_mirs
+                  (wrap_below w pointer.address)) in
+            let word = W.read bytes pointer.address k in
+            subst
+              (λ (pair : Thread × Memory).
+                MatchesAtomic aim scope locals (load width r0 r3 0) to access t pair.0
+                  (record { memory = pair.1 }))
+              (from_done _ _ finishes)
+              (record {
+                is_allowed =
+                    rw (it.is_address, (leb-eq-true_iff (pointer.address + k) (W.modulus w)).1 fits)
+                      (all_below_of_forall k _ λ i inside. grind_qf only inside);
+                is_hidden = is_hidden frame well_formed;
+                frame = frame;
+                goes_on = λ after last advances_again last_frame.
+                    let u : Core = record { view = s.view; bytes = last } in
+                    let last_ready : Ready scope scope.bottom locals after u = record {
+                      frame = last_frame;
+                      has_sp = ready.has_sp;
+                      has_fp = ready.has_fp;
+                    } in
+                    let same : loaded r0 word u
+                        ≡ record (after_op p (load width r0 r3 0) to t) { bytes = last } =
+                      rw it.is_address refl in
+                    same_core same
+                      (rest old bytes last after
+                        (advances_transitive {this = this} advances advances_again)
+                        (record {
+                          stands = λ i inside.
+                              let (stands, small) =
+                                subst
+                                  (λ a.
+                                    Encodes (DescribedIn this) before.memory (old i) (bytes (a + i))
+                                    × bytes (a + i) < 256)
+                                  it.is_unwrapped (found.stands i inside) in
+                              (stays_encoded (DescribedIn this) advances_again (old i) _ stands,
+                                small);
+                        })
+                        last_ready).from;
+              }))
+
+  -- A store may write its range, whichever way its ordering asks for it.
+  writes_range : (order : Ordering) (new : Bytes) (part a : _)
+      → may_write
+          (with_atomic (atomic_access this.host.setting order (atomic_store new) false part))
+          a
+        ≡ in_range part a
+  writes_range acquire_release _ _ _ = refl
+  writes_range seq_cst _ _ _ = refl
+
+  pub atomic_store_runs : (new : Bytes) (next : Unit {0} → Computation)
+      → Is {p = this.host.plugin}
+          (store width r3 0 r0)
+          (placement_of (the_runner this) labels)
+          from to
+      → ((later : Shared)
+          → Advances this h.shared later
+          → (i : ℕ) → i < width_bytes width
+          → Encodes (DescribedIn this) later.memory (new i) (byte_of (s.view r0) i))
+      → ((bytes : ℕ → ℕ) (after : Shared)
+          → Ready scope scope.bottom locals after (record { view = s.view; bytes = bytes })
+          → At aim (next tt) (afresh after) to (record { view = s.view; bytes = bytes }))
+      → At aim
+          (node (
+            op (inl (on_world (atomic order (atomic_store new) pointer (width_bytes width)))) next))
+          h from s
+  unfolding permits readable_all registers_after memory_after counter_after
+  atomic_store_runs new next code encodes rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let k = width_bytes width in
+      let part = range pointer.address k in
+      let access = atomic_access this.host.setting order (atomic_store new) false part in
+      at_root _ (
+        go_atomic labels h {s = s} {scope = scope} {locals = locals} ready code _ access
+          (IsAtomic.is_atomic
+            (public_is_shared (DescribedIn this) h.shared.memory pointer has_pointer.2)
+            (divides_word width) false)
+          refl refl
+          λ before bytes thread memory advances frame known performed.
+            let well_formed = known.well_formed in
+            let t : Core = record { view = s.view; bytes = bytes } in
+            let it = reaches before advances in
+            let (_, _, stores_next) =
+              bind_done (load_bytes before.memory pointer k k) _ performed in
+            let (changed, stores, finishes) =
+              bind_done (store_bytes before.memory pointer k k new) _ stores_next in
+            let stored =
+              has_stored (afresh before) t frame known pointer it.is_public k k new changed
+                (width_positive width) stores in
+            let fits : pointer.address + k ≤ W.modulus w =
+              subst (λ a. a + k ≤ W.modulus w) it.is_unwrapped
+                (mirs_fit {this = this} well_formed stored.are_mirs
+                  (wrap_below w pointer.address)) in
+            let before_hidden = is_hidden frame well_formed in
+            let written : ℕ → ℕ = λ a. W.write bytes pointer.address k (s.view r0) a in
+            let new_frame : IsFrame scope locals (record { memory = changed }) written =
+              stored.catches_up written
+                (λ i inside.
+                  subst⁻¹ (λ a. Encodes (DescribedIn this) before.memory (new i) (written (a + i)))
+                    it.is_unwrapped
+                    (subst⁻¹ (Encodes (DescribedIn this) before.memory (new i))
+                      (written-inside bytes pointer.address k (s.view r0) i inside)
+                      (encodes before advances i inside)))
+                λ a.
+                  by_test (in_range part a)
+                    (λ inside. inr (inl (grind_qf only (inside, it.is_unwrapped))))
+                    λ outside. inl (
+                      written-outside bytes pointer.address k (s.view r0) a (
+                        by_test (ltb a pointer.address) (λ below. inl (grind_qf only below))
+                          λ above. inr (grind_qf only (outside, above)))) in
+            subst
+              (λ (pair : Thread × Memory).
+                MatchesAtomic aim scope locals (store width r3 0 r0) to access t pair.0
+                  (record { memory = pair.1 }))
+              (from_done _ _ finishes)
+              (record {
+                is_allowed =
+                    rw (it.is_address, (leb-eq-true_iff (pointer.address + k) (W.modulus w)).1 fits)
+                      (all_below_of_forall k _ λ i inside.
+                        writes_range order new part (pointer.address + i) ∙ grind_qf only inside);
+                is_hidden = record {
+                  own = λ a is_own. stored.keeps_private a (inl is_own);
+                  callers = λ a is_above is_theirs.
+                      store_keeps_private this.host.setting before.memory pointer k k new changed
+                        (width_positive width) stores a
+                      ∙ before_hidden.callers a is_above is_theirs;
+                };
+                frame =
+                    subst⁻¹
+                      (λ address.
+                        IsFrame scope locals (record { memory = changed })
+                          λ a. W.write bytes address k (s.view r0) a)
+                      it.is_address new_frame;
+                goes_on = λ after last _ last_frame.
+                    (rest last after (record {
+                      frame = last_frame;
+                      has_sp = ready.has_sp;
+                      has_fp = ready.has_fp;
+                    })).from;
+              }))
+
+-- ## The type's layout
+
+mod _ (this : Activation) where
+  own_layout_of : (own : Concrete) (layout : Layout)
+      → atomic_layout (context_with this.host [ some own ]) (Ty.generic 0) ≡ some layout
+      → layout_of (the_declarations this) own ≡ some layout
+  own_layout_of (scalar Ty.bool) layout found =
+      ap some (only_if_found _ (bool_layout (the_declarations this).target) found).1
+  own_layout_of (scalar (Ty.int ty)) layout found =
+      ap some (only_if_found _ (int_layout (the_declarations this).target ty) found).1
+  own_layout_of (scalar raw_pointer) layout found =
+      ap some (only_if_found _ (pointer_layout (the_declarations this).target 0) found).1
+  own_layout_of (scalar non_null) layout found =
+      ap some (only_if_found _ (pointer_layout (the_declarations this).target 1) found).1
+  own_layout_of _ _ found = absurd (cc only found)
+
+  -- An atomic's type has a layout, of the size that its scalar moves.
+  pub record IsAtomicLayout (kind : Scalar) (layout : Layout) : Type 0 where
+    pub own : Concrete
+    pub has_layout : layout_of (the_declarations this) own ≡ some layout
+    pub has_size : layout.size ≡ width_bytes (scalar_width kind)
+
+  pub is_atomic_layout : (ty : Ty) (kind : Scalar) (layout : Layout)
+      → repr_of this.plan.word this.plan.shapes ty ≡ scalar_repr kind
+      → atomic_layout (the_context this) ty ≡ some layout
+      → IsAtomicLayout kind layout
+  is_atomic_layout ty kind layout is_scalar found =
+      let (own, has_own, is_layout) = bind_found (concrete (the_context this) ty) _ found in
+      let has_layout = own_layout_of own layout is_layout in
+      by_option (this.plan.shapes.shape ty)
+        (λ has_none. absurd (cc only (rw has_none at is_scalar)))
+        λ id has_shape.
+          let (whole, has_whole, describes) = this.has_shapes.shape ty id has_shape in
+          let same : whole ≡ own = cc only (sym has_whole ∙ has_own) in
+          let (known, has_known, known_size, _) = this.has_shapes.layout id whole describes in
+          let is_known : known ≡ layout =
+            cc only (sym has_known ∙ ap (layout_of (the_declarations this)) same ∙ has_layout) in
+          let size =
+            by_kind this ty (λ is_none. cc only (is_scalar, is_none)) id whole known
+              (this.plan.shapes.kind id) has_shape refl describes has_known known_size in
+          record {
+            own = own;
+            has_layout = has_layout;
+            has_size =
+                ap (λ (it : Layout). it.size) (sym is_known)
+                ∙ size
+                ∙ ap (moved_size this.plan.word) is_scalar;
+          }
+
+-- A value that a register holds has no NaN.
+no_nan : {w : WordSize} {Public : _} (word : ℕ) (value : Value)
+    → Represents w Public word value
+    → ¬ (has_nan value ≡ true)
+no_nan _ (bool _) _ never = cc only never
+no_nan _ (int _ _) _ never = cc only never
+no_nan _ (ptr _) _ never = cc only never
+no_nan _ _ represents _ = represents
+
+-- ## The statements
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  -- A narrow signed scalar is extended to its word.
+  run_extend :
+      {aim : Aim this} {tree : Computation} {h : Heap} {pc next : ℕ} {s : Core} (kind : Scalar)
+      (x : ℕ)
+      → When
+          (has_sign kind && ltb (scalar_bits kind) (word_bits this.host.plugin.word))
+          (Is {p = this.host.plugin} (extend true (scalar_width kind) r0))
+          (at labels this)
+          pc next
+      → At aim tree h next (loaded r0 (read_word this.host.plugin.word kind x) s)
+      → At aim tree h pc (loaded r0 x s)
+  unfolding permits registers_after memory_after counter_after is_plain
+  run_extend {next = next} {s = s} kind x code rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let width = scalar_width kind in
+      by_when (has_sign kind && ltb (scalar_bits kind) (word_bits w)) _ (at labels this) _ next code
+        (λ is_false is_empty.
+          at_address is_empty (at_core (ap (λ n. loaded r0 n s) (rw is_false refl)) rest))
+        λ is_true extends.
+          let after_extend : loaded r0 (read_word w kind x) s
+              ≡ after_op p (extend true width r0) next (loaded r0 x s) =
+            rw (is_true, put-same s.view r0 x, put-put s.view r0 x (W.extend w true width x))
+              refl in
+          record {
+            from = run_is extends refl refl (forget_instruction (same_core after_extend rest.from));
+          }
+
+  -- MIR faults unless it goes through a pointer.
+  loads_through : (order : Ordering) (ty : Ty) (value : Value) {Goal : Type 0}
+      → (intrinsic_action (the_context this) (Mir.atomic_load order ty) [ value ] ≡ none → Goal)
+      → ((pointer : Pointer) → value ≡ ptr pointer → Goal)
+      → Goal
+  loads_through _ _ (ptr pointer) _ goes = goes pointer refl
+  loads_through _ _ _ faults _ = faults refl
+
+  stores_through : (order : Ordering) (ty : Ty) (value new : Value) {Goal : Type 0}
+      → (intrinsic_action (the_context this) (Mir.atomic_store order ty) [ value, new ] ≡ none
+          → Goal)
+      → ((pointer : Pointer) → value ≡ ptr pointer → Goal)
+      → Goal
+  stores_through _ _ (ptr pointer) _ _ goes = goes pointer refl
+  stores_through _ _ _ _ faults _ = faults refl
+
+  -- A scalar's bytes in memory, read into a register and extended, are the value's word.
+  read_represents : (local : Local) (kind : Scalar)
+      → local_repr this.plan local ≡ scalar_repr kind
+      → (value : Value) → CanHold this local value
+      → (shared : Shared) (bytes : ℕ → ℕ) (address : ℕ)
+      → HoldsIn this shared value (λ i. bytes (address + i))
+      → Represents this.plan.word
+          (PublicIn this shared)
+          (read_word this.host.plugin.word kind
+            (W.read bytes address (width_bytes (scalar_width kind))))
+          value
+  read_represents local kind is_kind value can_hold shared bytes address holds =
+      let ty = local_ty this.plan local in
+      let x = W.read bytes address (width_bytes (scalar_width kind)) in
+      let found = scalar_type this.plan ty (rw is_kind refl) in
+      let own_is : repr_of_scalar this.plan.word found.own ≡ scalar_repr kind =
+        sym found.same_repr ∙ is_kind in
+      let read =
+        represents_of_holds (the_declarations this) this.plan.word (fit_of this) (DescribedIn this)
+          shared.memory bytes address found.own value found.is_scalar
+          (typed_of this shared ty value found can_hold.is_typed) holds in
+      let read_kind : Represents this.plan.word (PublicIn this shared)
+          (read_word this.plan.word kind x) value =
+        rw own_is at read in
+      subst (λ w. Represents this.plan.word (PublicIn this shared) (read_word w kind x) value)
+        this.has_word read_kind
+
+  -- `()` needs no code to go in a home that has no bytes.
+  unit_done :
+      (aim : Aim this) (here : Position labels this) (local : Local) (locals : Locals) (h : Heap)
+      (t : Core) (rest : Flow → Computation) {pc : ℕ}
+      → local_repr this.plan local ≡ unit_repr
+      → Ready here.scope here.scope.bottom locals h.shared t
+      → ((changed : Locals) (after : Heap) (u : Core)
+          → Ready here.scope here.scope.bottom changed after.shared u
+          → At aim (rest (normally changed)) after pc u)
+      → At aim
+          (finish_with (the_context this) (local_types this.plan.f) locals local unit >>= rest)
+          h pc t
+  unit_done aim here local locals h t rest is_unit ready after =
+      let start = effective this.host.plugin.word at_pointer t.view in
+      let holds : HoldsIn this h.shared unit (λ i. t.bytes (start + i)) = record {
+        layout = _;
+        nans = 0;
+        bytes = _;
+        has_layout = refl;
+        encodes = refl;
+        each = λ i inside. absurd (omega only inside);
+      } in
+      finishing_by labels this aim local unit locals h t rest λ can_hold.
+        run_read_as {h = h} labels local at_pointer start unit unit_repr is_unit refl ready
+          (λ e. cc only e) refl can_hold (omega only) holds
+          (λ a low high. absurd (omega only (low, high)))
+          (by_test (leb (home_address this local) start) (λ below. inl (grind_qf only below))
+            λ above. inr (grind_qf only above))
+          (omega only (wrap_below this.host.plugin.word (t.view r3 + 0)))
+          λ u ready_u. after (update locals local unit) h u ready_u
+
+  pub atomic_load_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (order : Ordering) (ty : Ty) (sources : List Operand)
+      → AtomicLoad {p = this.host.plugin} this.plan local ty sources (at labels this) from to
+      → Performs labels this aim here from to
+          (Mir.assign local (Mir.intrinsic (Mir.atomic_load order ty) sources))
+  atomic_load_performs aim here from to local order ty [ source ] code locals h s rest ready after =
+      let p = this.host.plugin in
+      let w = p.word in
+      let context = the_context this in
+      let next : Value → Computation =
+        λ v. finish_with context (local_types this.plan.f) locals local v >>= rest in
+      let faults : (action : Option Action)
+          → action ≡ none
+          → At aim (run_action action >>= next) h from s =
+        λ action is_none.
+          along (ap (λ it. run_action it >>= next) is_none ∙ fault-bind next) at_fault in
+      let act : Value → Option Action =
+        λ v. intrinsic_action context (Mir.atomic_load order ty) [ v ] in
+      let is_scalar = code.fact.0 in
+      let kind = as_scalar (local_repr this.plan local) in
+      let width = scalar_width kind in
+      along (bind_assoc _ _ rest) (
+        by_option (read context locals source) (λ has_none. faults _ (rw has_none refl))
+          λ value found. along (ap (λ it. run_action it >>= next) {y = act value} (rw found refl)) (
+            loads_through order ty value (faults (act value)) λ pointer is_pointer.
+              by_option (atomic_layout context ty)
+                (λ has_none. faults (act value) (rw (is_pointer, has_none) refl))
+                λ layout has_layout.
+                  let it =
+                    is_atomic_layout this ty kind layout (code.fact.1 ∙ is_scalar) has_layout in
+                  let goes : performs
+                        (on_world (atomic order atomic_load pointer (width_bytes width)))
+                        layout.decode
+                      ≡ act value =
+                    rw (is_pointer, has_layout, it.has_size) refl in
+                  run_load_scalar labels r3 source value r3_is_scratch code.code.first ready found
+                    λ address represents ready3.
+                      along (ap (λ it. run_action it >>= next) (sym goes) ∙ node-bind _ next) (
+                        atomic_load_runs labels order pointer width ready3
+                          (subst⁻¹
+                            (λ n.
+                              Represents this.plan.word (PublicIn this h.shared) n (ptr pointer))
+                            (put-same s.view r3 address)
+                            (subst (Represents this.plan.word (PublicIn this h.shared) address)
+                              is_pointer represents))
+                          (λ old. or_fault (layout.decode old) >>= next)
+                          (code_as is_scalar code.code.rest).first
+                          λ old seen bytes later advances stands ready4.
+                            unless_fault (layout.decode old) λ result decodes.
+                              let t : Core = record {
+                                view = put s.view r3 address;
+                                bytes = bytes;
+                              } in
+                              let x = W.read seen pointer.address (width_bytes width) in
+                              let stores = (code_as is_scalar code.code.rest).rest in
+                              run_extend kind x stores.first (
+                                finishing labels this aim here local result locals (afresh later)
+                                  (loaded r0 (read_word w kind x) t) rest
+                                  (record { fact = is_scalar; code = stores.rest })
+                                  (ready_loaded r0 (read_word w kind x) r0_is_scratch ready4)
+                                  (λ can_hold.
+                                    subst⁻¹
+                                      (λ n.
+                                        Represents this.plan.word (PublicIn this later) n result)
+                                      (put-same t.view r0 (read_word w kind x))
+                                      (read_represents local kind is_scalar result can_hold later
+                                        seen pointer.address
+                                        (holds_of_decode (the_declarations this)
+                                          (fit_of this).is_little (DescribedIn this) later.memory
+                                          it.own layout old result (λ i. seen (pointer.address + i))
+                                          it.has_layout decodes
+                                          λ i inside.
+                                            stands.stands i (omega only (inside, it.has_size))).0))
+                                  after))))
+    where
+      -- The local's repr decides what `Read` is.
+      code_as : {pc next : ℕ}
+          → IsScalar (local_repr this.plan local)
+          → Read {p = this.host.plugin} this.plan local at_pointer (at labels this) pc next
+          → ReadAs {p = this.host.plugin} this.plan
+              (scalar_repr (as_scalar (local_repr this.plan local)))
+              local at_pointer
+              (at labels this)
+              pc next
+      code_as {pc} {next} is_scalar it =
+          subst
+            (λ repr.
+              ReadAs {p = this.host.plugin} this.plan repr local at_pointer (at labels this) pc
+                next)
+            is_scalar it
+  atomic_load_performs _ _ _ _ _ _ _ _ never _ _ _ _ _ _ = absurd never
+
+  pub atomic_store_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (order : Ordering) (ty : Ty) (sources : List Operand)
+      → AtomicStore {p = this.host.plugin} this.plan local ty sources (at labels this) from to
+      → Performs labels this aim here from to
+          (Mir.assign local (Mir.intrinsic (Mir.atomic_store order ty) sources))
+  atomic_store_performs aim here from to local order ty [ target, source ] code locals h s rest
+        ready after =
+      let w = this.host.plugin.word in
+      let context = the_context this in
+      let next : Value → Computation =
+        λ v. finish_with context (local_types this.plan.f) locals local v >>= rest in
+      let faults : (action : Option Action)
+          → action ≡ none
+          → At aim (run_action action >>= next) h from s =
+        λ action is_none.
+          along (ap (λ it. run_action it >>= next) is_none ∙ fault-bind next) at_fault in
+      let act : Value → Value → Option Action =
+        λ v new. intrinsic_action context (Mir.atomic_store order ty) [ v, new ] in
+      let repr = operand_repr {p = this.host.plugin} this.plan source in
+      let kind = as_scalar repr in
+      let width = scalar_width kind in
+      let writes = code_as code.fact.0 code.code.rest in
+      along (bind_assoc _ _ rest) (
+        by_option (read context locals target) (λ has_none. faults _ (rw has_none refl))
+          λ value found.
+            by_option (read context locals source)
+              (λ has_none. faults _ (rw (found, has_none) refl))
+              λ new found_new.
+                along
+                  (ap (λ it. run_action it >>= next) {y = act value new}
+                    (rw (found, found_new) refl))
+                  (stores_through order ty value new (faults (act value new)) λ pointer is_pointer.
+                    by_option (atomic_layout context ty)
+                      (λ has_none. faults (act value new) (rw (is_pointer, has_none) refl))
+                      λ layout has_layout.
+                        by_option (layout.encode 0 new)
+                          (λ has_none.
+                            faults (act value new) (rw (is_pointer, has_layout, has_none) refl))
+                          λ encoded encodes.
+                            let it =
+                              is_atomic_layout this ty kind layout (code.fact.1 ∙ code.fact.0)
+                                has_layout in
+                            let goes : performs
+                                  (on_world (
+                                    atomic order (atomic_store encoded) pointer
+                                      (width_bytes width)))
+                                  (λ _. some unit)
+                                ≡ act value new =
+                              rw (is_pointer, has_layout, encodes, it.has_size) refl in
+                            run_load_scalar labels r3 target value r3_is_scratch code.code.first
+                              ready found
+                              λ address represents ready3.
+                                run_load_scalar labels r0 source new r0_is_scratch writes.first
+                                  ready3 found_new
+                                  λ word represents_new ready0.
+                                    let s3 = loaded r3 address s in
+                                    along
+                                      (ap (λ it. run_action it >>= next) (sym goes)
+                                        ∙ node-bind _ next)
+                                      (atomic_store_runs labels order pointer width ready0
+                                        (subst⁻¹
+                                          (λ n.
+                                            Represents this.plan.word (PublicIn this h.shared) n
+                                              (ptr pointer))
+                                          (put-other s3.view r0 word r3 (λ e. cc only e)
+                                            ∙ put-same s.view r3 address)
+                                          (subst
+                                            (Represents this.plan.word (PublicIn this h.shared)
+                                              address)
+                                            is_pointer represents))
+                                        encoded (λ _. or_fault (some unit) >>= next) writes.rest
+                                        (λ later advances i inside.
+                                          let holds =
+                                            holds_of_represents (the_declarations this)
+                                              this.plan.word (fit_of this) (DescribedIn this)
+                                              later.memory word new
+                                              (still_represents {this = this} advances word new
+                                                represents_new) in
+                                          subst⁻¹
+                                            (λ n.
+                                              Encodes (DescribedIn this) later.memory (encoded i)
+                                                (byte_of n i))
+                                            (put-same s3.view r0 word)
+                                            (stands_for this later it.own layout 0 new encoded
+                                              it.has_layout encodes (byte_of word) holds
+                                              (λ has_some.
+                                                absurd (no_nan word new represents_new has_some))
+                                              i (omega only (inside, it.has_size))))
+                                        λ bytes later ready4. along (pure-bind unit next) (
+                                          unit_done aim here local locals (afresh later) _ rest
+                                            code.fact.2 ready4 after))))
+    where
+      code_as : {pc next : ℕ}
+          → IsScalar (operand_repr {p = this.host.plugin} this.plan source)
+          → Write {p = this.host.plugin} this.plan at_pointer source (at labels this) pc next
+          → WriteAs {p = this.host.plugin} this.plan
+              (scalar_repr (as_scalar (operand_repr {p = this.host.plugin} this.plan source)))
+              at_pointer source
+              (at labels this)
+              pc next
+      code_as {pc} {next} is_scalar it =
+          subst
+            (λ repr.
+              WriteAs {p = this.host.plugin} this.plan repr at_pointer source (at labels this) pc
+                next)
+            is_scalar it
+  atomic_store_performs _ _ _ _ _ _ _ _ never _ _ _ _ _ _ = absurd never

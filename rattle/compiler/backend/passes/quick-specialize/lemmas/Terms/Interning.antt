@@ -3,7 +3,7 @@
 
 -- A term that passes the checks has a meaning.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.layout.specs.Internal.Functions use IsRightIn
 from Rattle.mir.specs.Types.Items.ItemImpl use Impl
 from Rattle.mir.specs.Types.Items.ItemMethod use Method
@@ -13,10 +13,11 @@ from Rattle.specializer.specs.Internal.Terms.Forms use
     IsWellFormed, MeansNothing, WaitsForValues
 from Rattle.specializer.specs.Internal.Terms.Meaning use
     AreIn, Graph, Head, Meant, Scope, as_value, built, closed, combined, counted, has_meaning,
-    is_reduced, is_value, joined, meaning_by, meant, nothing, of_value, scalars, value_in, valued
+    high_limit, is_reduced, is_value, joined, meaning_by, meant, nothing, of_value, scalars,
+    value_in, valued
 from Rattle.specializer.specs.Internal.Terms.Steps use IsNode, Steps
 from Rattle.specializer.specs.Internal.Terms.Table use
-    IsFormed, IsGraph, IsSpan, IsTable, graph_of, head_of, no_index, value_of, within
+    IsFormed, IsGraph, IsSpan, IsTable, graph_of, head_of, no_index, target_in, value_of, within
 from Rattle.specializer.specs.Lemmas.Terms.Changing use Around, added_graph, added_node
 from Rattle.specializer.specs.Lemmas.Terms.Growing use
     head_at, long_graph, same_values, still_values
@@ -34,9 +35,10 @@ from Rattle.specializer.types use table-Span as Span, terms-Kind as Kind, terms-
 from Rattle.std_lemmas.specs.Maps use get
 from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
 use RattleLanguage.Syntax as Mir
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target, bits32, bits64
 from RattleLanguage.Types use
-    Concrete, Declarations, a_const, array_of, concrete_type, maybe_uninit_of, scalar, simd_of
+    Concrete, Declarations, a_const, array_of, concrete_type, fits_usize, maybe_uninit_of, scalar,
+    simd_of
 from RattleLemmas.Proofs.Tests use both_false, lt_of_ltb, ltb_of_lt
 from RattleLists.Cases use either_true
 from RattleLists.Ends use is_empty
@@ -131,16 +133,16 @@ valued_is (some value) _ p = (value, sym (same_some p))
 valued_is none _ p = absurd (not_none p)
 
 -- A value kind never names a callee.
-pub built_value : (head : Head) (values : List Concrete) (it : Meant)
+pub built_value : {target : Target} (head : Head) (values : List Concrete) (it : Meant)
     → is_value head.kind ≡ true
-    → built head values ≡ some it
+    → built target head values ≡ some it
     → (value : Concrete) × (it ≡ of_value value)
-built_value head values it =
+built_value {target = target} head values it =
     let from_valued = λ (found : Option Concrete). valued_is found it in
     elim head.kind
       as (λ kind.
         is_value kind ≡ true
-        → built (record head { kind = kind }) values ≡ some it
+        → built target (record head { kind = kind }) values ≡ some it
         → (value : Concrete) × (it ≡ of_value value)) [
           | Kind.Scalar ↦ λ _. from_valued _
           | Kind.Const ↦ λ _. from_valued _
@@ -164,21 +166,50 @@ pub value_has_meaning : (kind : Kind) → is_value kind ≡ true → has_meaning
 value_has_meaning Kind.Function _ = refl
 value_has_meaning _ is = is
 
-pub joined_is_const : (low : ℕ) (values : List Concrete) (value : Concrete)
-    → valued (joined low values) ≡ some (of_value value)
-    → (high : ℕ) × (high < 2 ^ 32)
+-- The limit on a constant's high half.
+pub limit_positive : (target : Target) → 0 < high_limit target
+limit_positive target = elim target.pointer_size as (λ size. 0 < high_limit (record target { pointer_size = size })) [
+  | bits32 ↦ omega
+  | bits64 ↦ omega
+]
+
+pub limit_small : (target : Target) → high_limit target ≤ 2 ^ 32
+limit_small target = elim target.pointer_size as (λ size. high_limit (record target { pointer_size = size }) ≤ 2 ^ 32) [
+  | bits32 ↦ omega
+  | bits64 ↦ omega
+]
+
+-- A number that the target's `usize` holds has a high half below the limit.
+pub fits_high : (target : Target) (n : ℕ)
+    → n < 2 ^ 64
+    → fits_usize target n ≡ true
+    → n / 2 ^ 32 < high_limit target
+fits_high target n wide =
+    elim target.pointer_size
+      as (λ size.
+        fits_usize (record target { pointer_size = size }) n ≡ true
+        → n / 2 ^ 32 < high_limit (record target { pointer_size = size })) [
+          | bits32 ↦ λ fit.
+              let small : ltb n 0x100000000 ≡ true = grind_qf only fit in
+              omega only (lt_of_ltb n 0x100000000 small)
+          | bits64 ↦ λ _. omega only wide
+        ]
+
+pub joined_is_const : {target : Target} (low : ℕ) (values : List Concrete) (value : Concrete)
+    → valued (joined target low values) ≡ some (of_value value)
+    → (high : ℕ) × (high < high_limit target)
       × (value ≡ a_const (low + 2 ^ 32 * high))
       × ((values ≡ []) × (high ≡ 0) ⊎ (get_elem? values 0 ≡ some (a_const high)))
-joined_is_const low [] value p =
+joined_is_const {target} low [] value p =
     let same : a_const low ≡ value = cc only (same_some p) in
-    (0, omega, sym same ∙ ap a_const omega, inl (refl, refl))
-joined_is_const low (a_const high ∷ _) value p =
+    (0, limit_positive target, sym same ∙ ap a_const omega, inl (refl, refl))
+joined_is_const {target} low (a_const high ∷ _) value p =
     let (small, same) =
-      (elim (ltb high (2 ^ 32))
+      (elim (ltb high (high_limit target))
           as (λ test.
-            ltb high (2 ^ 32) ≡ test
+            ltb high (high_limit target) ≡ test
             → valued (only_if test (a_const (low + 2 ^ 32 * high))) ≡ some (of_value value)
-            → (high < 2 ^ 32) × (value ≡ a_const (low + 2 ^ 32 * high))) [
+            → (high < high_limit target) × (value ≡ a_const (low + 2 ^ 32 * high))) [
               | true ↦ λ small p. (lt_of_ltb _ _ small, cc only (same_some p))
               | false ↦ λ _ p. absurd (not_none p)
             ])
@@ -186,41 +217,41 @@ joined_is_const low (a_const high ∷ _) value p =
     (high, small, same, inr refl)
 joined_is_const _ (_ ∷ _) _ p = absurd (not_none p)
 
-mod _ {graph : Graph} (is_graph : IsGraph graph) (term : ℕ) (head : Head)
+mod _ {target : Target} {graph : Graph} (is_graph : IsGraph target graph) (term : ℕ) (head : Head)
     (there : get_elem? graph term ≡ some head) where
-  -- What a term that isn't reduced means, in any scope.
+  -- What a term that isn't reduced means, in any scope of the target.
   pub meant_as_built : (scope : Scope)
       → (is_reduced head.kind ≡ false) × ¬ (head.kind ≡ Kind.Parameter)
-      → meant scope graph term ≡ traverse (value_in scope graph) head.arguments >>= built head
+      → meant scope graph term ≡ traverse (value_in scope graph) head.arguments >>= built scope.target head
   meant_as_built scope (plain, other) =
       meant_by_values scope graph term head is_graph there other
       ∙ ap
           (λ test. traverse (value_in scope graph) head.arguments >>= λ values.
-            cond test (scope.reduce head values) (built head values))
+            cond test (scope.reduce head values) (built scope.target head values))
           plain
 
   pub value_as_built : (scope : Scope)
       → is_value head.kind ≡ true
-      → meant scope graph term ≡ traverse (value_in scope graph) head.arguments >>= built head
+      → meant scope graph term ≡ traverse (value_in scope graph) head.arguments >>= built scope.target head
   value_as_built scope is = meant_as_built scope (plain_kind head.kind is)
 
   -- A closed term of a value kind has a value, which is built from its arguments'.
   pub closed_value :
       head.is_open ≡ false
       → is_value head.kind ≡ true
-      → (value : Concrete) × (values : List Concrete) × (value_in closed graph term ≡ some value)
-        × (traverse (value_in closed graph) head.arguments ≡ some values)
-        × (built head values ≡ some (of_value value))
+      → (value : Concrete) × (values : List Concrete) × (value_in (closed target) graph term ≡ some value)
+        × (traverse (value_in (closed target) graph) head.arguments ≡ some values)
+        × (built target head values ≡ some (of_value value))
   closed_value is_closed is =
-      let means = value_as_built closed is in
+      let means = value_as_built (closed target) is in
       let (it, has) =
         is_there _
           ((is_graph.each term head there).means is_closed (value_has_meaning head.kind is)) in
-      elim (by_cases (traverse (value_in closed graph) head.arguments)) [
+      elim (by_cases (traverse (value_in (closed target) graph) head.arguments)) [
         | inl missing ↦ absurd (not_none (rw missing at (sym means ∙ has)))
         | inr (values, found) ↦
             let made = rw found at (sym means ∙ has) in
-            let (value, same) = built_value head values it is made in
+            let (value, same) = built_value {target = target} head values it is made in
             (value, values, ap (λ own. own >>= as_value) (has ∙ ap some same), found,
               made ∙ ap some same)
       ]
@@ -228,35 +259,35 @@ mod _ {graph : Graph} (is_graph : IsGraph graph) (term : ℕ) (head : Head)
   -- So has any term of a value kind that has a value.
   pub value_parts : {value : Concrete}
       → is_value head.kind ≡ true
-      → value_in closed graph term ≡ some value
-      → (values : List Concrete) × (traverse (value_in closed graph) head.arguments ≡ some values)
-        × (built head values ≡ some (of_value value))
+      → value_in (closed target) graph term ≡ some value
+      → (values : List Concrete) × (traverse (value_in (closed target) graph) head.arguments ≡ some values)
+        × (built target head values ≡ some (of_value value))
   value_parts is has =
-      let means = sym (value_as_built closed is) ∙ value_means _ has in
-      elim (by_cases (traverse (value_in closed graph) head.arguments)) [
+      let means = sym (value_as_built (closed target) is) ∙ value_means _ has in
+      elim (by_cases (traverse (value_in (closed target) graph) head.arguments)) [
         | inl missing ↦ absurd (not_none (rw missing at means))
         | inr (values, found) ↦ (values, found, rw found at means)
       ]
 
-have_meanings : (types : List Mir.Ty) (index : ℕ)
-    → all (λ ty. is_some (concrete_type x86_64 [] ty)) types ≡ true
+have_meanings : (target : Target) (types : List Mir.Ty) (index : ℕ)
+    → all (λ ty. is_some (concrete_type target [] ty)) types ≡ true
     → index < length types
-    → is_some (valued (get_elem? types index >>= concrete_type x86_64 [])) ≡ true
-have_meanings [] _ _ never = absurd (omega only never)
-have_meanings (ty ∷ rest) zero each _ =
-    (elim (concrete_type x86_64 [] ty)
+    → is_some (valued (get_elem? types index >>= concrete_type target [])) ≡ true
+have_meanings _ [] _ _ never = absurd (omega only never)
+have_meanings target (ty ∷ rest) zero each _ =
+    (elim (concrete_type target [] ty)
         as (λ it.
-          (is_some it && all (λ own. is_some (concrete_type x86_64 [] own)) rest) ≡ true
+          (is_some it && all (λ own. is_some (concrete_type target [] own)) rest) ≡ true
           → is_some (valued it) ≡ true) [ some _ ↦ λ _. refl | none ↦ λ never. never ])
       each
-have_meanings (ty ∷ rest) (suc index) each inside =
-    have_meanings rest index (also_true (is_some (concrete_type x86_64 [] ty)) _ each)
+have_meanings target (ty ∷ rest) (suc index) each inside =
+    have_meanings target rest index (also_true (is_some (concrete_type target [] ty)) _ each)
       (omega only inside)
 
-scalar_is_some : (index : ℕ)
+scalar_is_some : (target : Target) (index : ℕ)
     → index < length scalars
-    → is_some (valued (get_elem? scalars index >>= concrete_type x86_64 [])) ≡ true
-scalar_is_some index = have_meanings scalars index refl
+    → is_some (valued (get_elem? scalars index >>= concrete_type target [])) ≡ true
+scalar_is_some target index = have_meanings target scalars index refl
 
 one_is_some : (values : List Concrete)
     → 0 < length values
@@ -264,12 +295,12 @@ one_is_some : (values : List Concrete)
 one_is_some (_ ∷ _) _ = refl
 one_is_some [] never = absurd (omega only never)
 
-halves_join : (low high : ℕ) (values : List Concrete)
+halves_join : (target : Target) (low high : ℕ) (values : List Concrete)
     → get_elem? values 0 ≡ some (a_const high)
-    → high < 2 ^ 32
-    → is_some (valued (joined low values)) ≡ true
-halves_join _ _ [] p _ = absurd (not_none p)
-halves_join _ high (_ ∷ _) p small = rw (same_some p, ltb_of_lt high (2 ^ 32) small)
+    → high < high_limit target
+    → is_some (valued (joined target low values)) ≡ true
+halves_join _ _ _ [] p _ = absurd (not_none p)
+halves_join target _ high (_ ∷ _) p small = rw (same_some p, ltb_of_lt high (high_limit target) small)
 
 two_are_some : (make : Concrete → ℕ → Concrete) (values : List Concrete) (count : ℕ)
     → length values ≡ 2
@@ -304,7 +335,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       let (value, own, has, _, made) =
         closed_value table.is_graph count (head_of terms node) (head_at terms count there)
           (rw (same_found there at) is_closed) (rw is_const) in
-      let (_, _, number, _) = joined_is_const node.payload own value (rw is_const at made) in
+      let (_, _, number, _) = joined_is_const {target = target_in terms} node.payload own value (rw is_const at made) in
       (values, found,
         two_are_some make values _ (long_traversed _ arguments found ∙ long) (
           traversed_at _ arguments 1 found
@@ -315,7 +346,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
   are_joined : (low : ℕ)
       → AreHalves terms arguments
       → (values : List Concrete) × (traverse (value_of terms) arguments ≡ some values)
-        × (is_some (valued (joined low values)) ≡ true)
+        × (is_some (valued (joined (target_in terms) low values)) ≡ true)
   are_joined _ (inl none_at_all) = ([], rw none_at_all, refl)
   are_joined low (inr (kinds, high, node, first, there, is_const, small)) =
       let (values, found) = have_values kinds in
@@ -323,10 +354,10 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       let (value, own, has, _, made) =
         closed_value table.is_graph high (head_of terms node) (head_at terms high there)
           (rw (same_found there place) is_closed) (rw is_const) in
-      let (_, _, number, _) = joined_is_const node.payload own value (rw is_const at made) in
+      let (_, _, number, _) = joined_is_const {target = target_in terms} node.payload own value (rw is_const at made) in
       let is = has ∙ ap some number in
       (values, found,
-        halves_join low _ values
+        halves_join (target_in terms) low _ values
           (traversed_at (value_of terms) arguments 0 found
             ∙ ap (λ it. bind it (value_of terms)) first
             ∙ is)
@@ -336,7 +367,7 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       → IsWellFormed terms head.kind head.payload arguments
       → has_meaning head.kind ≡ true
       → (values : List Concrete) × (traverse (value_of terms) arguments ≡ some values)
-        × (is_some (built head values) ≡ true)
+        × (is_some (built (target_in terms) head values) ≡ true)
   is_built head =
       let plain = λ (kinds : AreValueKinds terms arguments). have_values kinds in
       elim head.kind
@@ -344,9 +375,10 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
           IsWellFormed terms kind head.payload arguments
           → has_meaning kind ≡ true
           → (values : List Concrete) × (traverse (value_of terms) arguments ≡ some values)
-            × (is_some (built (record head { kind = kind }) values) ≡ true)) [
+            × (is_some (built (target_in terms) (record head { kind = kind }) values) ≡ true)) [
               | Kind.Scalar ↦ λ (small, kinds) _.
-                  ((plain kinds).0, (plain kinds).1, scalar_is_some head.payload small)
+                  ((plain kinds).0, (plain kinds).1,
+                    scalar_is_some (target_in terms) head.payload small)
               | Kind.MaybeUninit ↦ λ (long, kinds) _.
                   let (values, found) = plain kinds in
                   (values, found,
@@ -376,28 +408,28 @@ fails_with f terms term is_in missing = elim (by_cases (traverse f terms)) [
         (sym missing ∙ (rw place at (sym (traversed_at f terms index found) ∙ there))))
 ]
 
-nothing_meant : (graph : Graph) (term : ℕ) (head : Head)
+nothing_meant : (target : Target) (graph : Graph) (term : ℕ) (head : Head)
     → get_elem? graph term ≡ some head
     → ((argument : ℕ) → IsIn argument head.arguments → argument < term)
     → WaitsForValues head.kind
-      ⊎ (traverse (value_in closed graph) head.arguments >>= built head ≡ none)
-    → meant closed graph term ≡ none
-nothing_meant graph term head there follows (inl (inr is)) =
-    meant_is closed graph term head there follows ∙ rw is
-nothing_meant graph term head there follows (inl (inl is)) =
-    meant_unless_parameter closed graph term head there follows
+      ⊎ (traverse (value_in (closed target) graph) head.arguments >>= built target head ≡ none)
+    → meant (closed target) graph term ≡ none
+nothing_meant target graph term head there follows (inl (inr is)) =
+    meant_is (closed target) graph term head there follows ∙ rw is
+nothing_meant target graph term head there follows (inl (inl is)) =
+    meant_unless_parameter (closed target) graph term head there follows
       (λ never. true≢false (sym (rw never at is)))
-    ∙ elim (by_cases (traverse (value_in closed graph) head.arguments)) [
+    ∙ elim (by_cases (traverse (value_in (closed target) graph) head.arguments)) [
       | inl missing ↦ rw missing
       | inr (_, found) ↦ rw (found, is)
     ]
-nothing_meant graph term head there follows (inr nothing) =
-    meant_is closed graph term head there follows
+nothing_meant target graph term head there follows (inr nothing) =
+    meant_is (closed target) graph term head there follows
     ∙ (elim head.kind
           as (λ kind.
             let own = record head { kind = kind } in
-            traverse (value_in closed graph) head.arguments >>= built own ≡ none
-            → meaning_by closed (value_in closed graph) own ≡ none) [
+            traverse (value_in (closed target) graph) head.arguments >>= built target own ≡ none
+            → meaning_by (closed target) (value_in (closed target) graph) own ≡ none) [
               | Kind.Parameter ↦ λ _. refl
               | Kind.Part ↦ λ p. p
               | Kind.Method ↦ λ p. p
@@ -459,24 +491,25 @@ is_added old new node arguments around added (items, shapes) (inside, listed) fr
                           (own, at, holds (formed is_closed).0))
                         head (formed is_closed).1 kind in
                     let (plain, other) = summary.own (formed is_closed).0 in
-                    let values_now : traverse (value_in closed (graph_of new)) head.arguments
+                    let values_now : traverse (value_in (closed (target_in old)) (graph_of new)) head.arguments
                         ≡ some values =
-                      ap (traverse (value_in closed (graph_of new))) listed
-                      ∙ still_values before closed arguments found in
-                    ap is_some (
-                      meant_unless_parameter closed (graph_of new) (length old.nodes) head
-                        (head_at new (length old.nodes) there) follows other
-                      ∙ ap (λ it. it >>= combined closed head) values_now
-                      ∙ ap (λ test. cond test none (built head values)) plain)
-                    ∙ made;
+                      ap (traverse (value_in (closed (target_in old)) (graph_of new))) listed
+                      ∙ still_values before (closed (target_in old)) arguments found in
+                    rw (around declarations).noted (
+                      ap is_some (
+                        meant_unless_parameter (closed (target_in old)) (graph_of new) (length old.nodes) head
+                          (head_at new (length old.nodes) there) follows other
+                        ∙ ap (λ it. it >>= combined (closed (target_in old)) head) values_now
+                        ∙ ap (λ test. cond test none (built (target_in old) head values)) plain)
+                      ∙ made);
                 is_unbound = λ is_open.
                     let are_in : AreIn (graph_of old) arguments = λ term is_in.
                       omega only
                         (is_below old.nodes term (summary.each term is_in).1, long_graph old) in
                     let values =
-                      ap (traverse (value_in closed (graph_of new))) listed
-                      ∙ same_values before closed arguments are_in in
-                    nothing_meant (graph_of new) (length old.nodes) head
+                      ap (traverse (value_in (closed (target_in old)) (graph_of new))) listed
+                      ∙ same_values before (closed (target_in old)) arguments are_in in
+                    rw (around declarations).noted (nothing_meant (target_in old) (graph_of new) (length old.nodes) head
                       (head_at new (length old.nodes) there) follows
                       (elim (unbound is_open) [
                         | inr nothing ↦ inr (rw (values, items) (nothing declarations table))
@@ -490,7 +523,7 @@ is_added old new node arguments around added (items, shapes) (inside, listed) fr
                                         (head_at old term place)).is_unbound
                                       is))))
                         ]
-                      ]);
+                      ]));
               })
               shapes in
           (last, grows,
@@ -534,23 +567,23 @@ mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declaration
       (it : IsNode terms term kind payload arguments)
       → is_value kind ≡ true
       → meant scope (graph_of terms) term
-        ≡ traverse (value_in scope (graph_of terms)) arguments >>= built (head_of terms it.node)
+        ≡ traverse (value_in scope (graph_of terms)) arguments >>= built scope.target (head_of terms it.node)
   value_by {term} scope it is =
       value_as_built table.is_graph term _ (head_at terms term it.is_there) scope
         (ap is_value it.has_kind ∙ is)
-      ∙ ap (λ all. traverse (value_in scope (graph_of terms)) all >>= built (head_of terms it.node))
+      ∙ ap (λ all. traverse (value_in scope (graph_of terms)) all >>= built scope.target (head_of terms it.node))
           it.has_arguments
 
   pub halves_are : {term high low top : ℕ}
       → IsNode terms high Kind.Const top []
       → IsNode terms term Kind.Const low [ high ]
-      → top < 2 ^ 32
+      → top < high_limit (target_in terms)
       → value_of terms term ≡ some (a_const (low + 2 ^ 32 * top))
   halves_are {term} {high} {low} {top} first second small =
       let upper : value_of terms high ≡ some (a_const top) =
-        ap (λ it. it >>= as_value) (value_by closed first refl)
+        ap (λ it. it >>= as_value) (value_by (closed (target_in terms)) first refl)
         ∙ rw (first.has_kind, first.has_payload) in
-      ap (λ it. it >>= as_value) (value_by closed second refl)
+      ap (λ it. it >>= as_value) (value_by (closed (target_in terms)) second refl)
       ∙ rw (upper, second.has_kind, second.has_payload, ltb_of_lt _ _ small)
 
 pub only_one : (items : List ℕ) (first : ℕ)
@@ -576,7 +609,7 @@ mod _ (terms : Terms) (first : AreFirst terms.nodes) where
 
   first_are_formed : (term : ℕ) (head : Head)
       → get_elem? (graph_of terms) term ≡ some head
-      → IsFormed (graph_of terms) term head
+      → IsFormed (target_in terms) (graph_of terms) term head
   first_are_formed term head there =
       let (node, at, same) = mapped_from (head_of terms) terms.nodes term there in
       elim (first.1 term node at) [
@@ -587,9 +620,9 @@ mod _ (terms : Terms) (first : AreFirst terms.nodes) where
               is_plain = λ _. (rw is, λ never. absurd (cc only (rw is at never)));
               means = λ _ _.
                   ap is_some (
-                    meant_unless_parameter closed (graph_of terms) term _ (there ∙ ap some is)
+                    meant_unless_parameter (closed (target_in terms)) (graph_of terms) term _ (there ∙ ap some is)
                       (λ _ never. absurd never) λ never. absurd (cc only never))
-                  ∙ scalar_is_some term inside;
+                  ∙ scalar_is_some (target_in terms) term inside;
               is_unbound = λ never. absurd (true≢false (sym (rw is at never)));
             }
         | inr (_, it) ↦
@@ -599,12 +632,12 @@ mod _ (terms : Terms) (first : AreFirst terms.nodes) where
               is_plain = λ never. absurd (true≢false (rw is at never));
               means = λ never. absurd (true≢false (rw is at never));
               is_unbound = λ _.
-                  meant_unless_parameter closed (graph_of terms) term _ (there ∙ ap some is)
+                  meant_unless_parameter (closed (target_in terms)) (graph_of terms) term _ (there ∙ ap some is)
                     (λ _ never. absurd never) λ never. absurd (cc only never);
             }
       ]
 
-  first_are_a_graph : IsGraph (graph_of terms)
+  first_are_a_graph : IsGraph (target_in terms) (graph_of terms)
   first_are_a_graph = record {
     each = first_are_formed;
     has_scalars = λ term inside.
@@ -661,16 +694,16 @@ abbrev is_scalar : Option Concrete → Bool
 is_scalar (some (scalar _)) = true
 is_scalar _ = false
 
-no_scalar : (types : List Mir.Ty) (index number : ℕ)
-    → all (λ ty. is_scalar (concrete_type x86_64 [] ty)) types ≡ true
+no_scalar : (target : Target) (types : List Mir.Ty) (index number : ℕ)
+    → all (λ ty. is_scalar (concrete_type target [] ty)) types ≡ true
     → ¬ (
-        valued (get_elem? types index >>= concrete_type x86_64 [])
+        valued (get_elem? types index >>= concrete_type target [])
         ≡ some (of_value (a_const number)))
-no_scalar [] _ _ _ p = not_none p
-no_scalar (ty ∷ _) zero _ each p =
+no_scalar _ [] _ _ _ p = not_none p
+no_scalar _ (ty ∷ _) zero _ each p =
     true≢false (sym (rw (sym (as_valued _) ∙ ap (λ it. it >>= as_value) p) at each))
-no_scalar (ty ∷ rest) (suc index) number each p =
-    no_scalar rest index number (also_true (is_scalar (concrete_type x86_64 [] ty)) _ each) p
+no_scalar target (ty ∷ rest) (suc index) number each p =
+    no_scalar target rest index number (also_true (is_scalar (concrete_type target [] ty)) _ each) p
 
 no_inner : (first : Option Concrete) (number : ℕ)
     → ¬ (
@@ -688,16 +721,16 @@ no_counted _ (_ ∷ _ ∷ _ ∷ _) _ _ p = not_none p
 no_counted _ [ _, _ ] _ _ p = not_none p
 
 -- Only a `Const` has a number for its value.
-built_const : (head : Head) (values : List Concrete) (number : ℕ)
-    → built head values ≡ some (of_value (a_const number))
+built_const : {target : Target} (head : Head) (values : List Concrete) (number : ℕ)
+    → built target head values ≡ some (of_value (a_const number))
     → head.kind ≡ Kind.Const
-built_const head values number =
+built_const {target} head values number =
     elim head.kind
       as (λ kind.
-        built (record head { kind = kind }) values ≡ some (of_value (a_const number))
+        built target (record head { kind = kind }) values ≡ some (of_value (a_const number))
         → kind ≡ Kind.Const) [
           | Kind.Const ↦ λ _. refl
-          | Kind.Scalar ↦ λ p. absurd (no_scalar scalars head.payload number refl p)
+          | Kind.Scalar ↦ λ p. absurd (no_scalar target scalars head.payload number refl p)
           | Kind.MaybeUninit ↦ λ p. absurd (no_inner (get_elem? values 0) number p)
           | Kind.Array ↦
               λ p. absurd (no_counted array_of values number (λ _ _ never. cc only never) p)
@@ -706,23 +739,23 @@ built_const head values number =
           | _ ↦ λ p. absurd (cc only p)
         ]
 
-mod _ {graph : Graph} (is_graph : IsGraph graph) (term : ℕ) (head : Head)
+mod _ {target : Target} {graph : Graph} (is_graph : IsGraph target graph) (term : ℕ) (head : Head)
     (there : get_elem? graph term ≡ some head) where
   -- A term that means something by itself is built from its arguments' values.
   pub meant_parts : {it : Meant}
-      → meant closed graph term ≡ some it
-      → (values : List Concrete) × (traverse (value_in closed graph) head.arguments ≡ some values)
-        × (built head values ≡ some it)
+      → meant (closed target) graph term ≡ some it
+      → (values : List Concrete) × (traverse (value_in (closed target) graph) head.arguments ≡ some values)
+        × (built target head values ≡ some it)
   meant_parts {it} means =
       let other : ¬ (head.kind ≡ Kind.Parameter) = λ is.
-        not_none (sym (meant_by_parameter closed graph term head is_graph there is) ∙ means) in
-      let made = sym (meant_by_values closed graph term head is_graph there other) ∙ means in
-      elim (by_cases (traverse (value_in closed graph) head.arguments)) [
+        not_none (sym (meant_by_parameter (closed target) graph term head is_graph there is) ∙ means) in
+      let made = sym (meant_by_values (closed target) graph term head is_graph there other) ∙ means in
+      elim (by_cases (traverse (value_in (closed target) graph) head.arguments)) [
         | inl missing ↦ absurd (not_none (rw missing at made))
         | inr (values, found) ↦ (values, found,
             (elim (is_reduced head.kind)
                 as (λ test.
-                  cond test none (built head values) ≡ some it → built head values ≡ some it) [
+                  cond test none (built target head values) ≡ some it → built target head values ≡ some it) [
                     | true ↦ λ p. absurd (not_none p)
                     | false ↦ λ p. p
                   ])
@@ -730,17 +763,17 @@ mod _ {graph : Graph} (is_graph : IsGraph graph) (term : ℕ) (head : Head)
       ]
 
   pub number_parts : {number : ℕ}
-      → value_in closed graph term ≡ some (a_const number)
-      → (high : ℕ) × (high < 2 ^ 32)
+      → value_in (closed target) graph term ≡ some (a_const number)
+      → (high : ℕ) × (high < high_limit target)
         × (number ≡ head.payload + 2 ^ 32 * high)
         × ((head.arguments ≡ []) × (high ≡ 0)
             ⊎ ((first : ℕ) × (get_elem? head.arguments 0 ≡ some first)
-                × (value_in closed graph first ≡ some (a_const high))))
+                × (value_in (closed target) graph first ≡ some (a_const high))))
   number_parts {number} has =
       let (values, found, made) = meant_parts (value_means _ has) in
       let (high, small, same, either) =
-        joined_is_const head.payload values _ (rw (built_const head values number made) at made) in
-      let long = long_traversed (value_in closed graph) head.arguments found in
+        joined_is_const {target = target} head.payload values _ (rw (built_const {target = target} head values number made) at made) in
+      let long = long_traversed (value_in (closed target) graph) head.arguments found in
       (high, small, cc only same,
         elim either [
           | inl (empty, zero_high) ↦ inl (is_empty _ (sym long ∙ ap length empty), zero_high)
@@ -749,5 +782,5 @@ mod _ {graph : Graph} (is_graph : IsGraph graph) (term : ℕ) (head : Head)
                 at_below head.arguments 0 (omega only (long, is_below values 0 first)) in
               inr (term, place,
                 rw place at
-                  (sym (traversed_at (value_in closed graph) head.arguments 0 found) ∙ first))
+                  (sym (traversed_at (value_in (closed target) graph) head.arguments 0 found) ∙ first))
         ])

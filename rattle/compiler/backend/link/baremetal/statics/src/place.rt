@@ -1,0 +1,140 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One static's place.
+
+ghost { from Rattle.layout.specs.Internal.Memos use Includes };
+ghost { from Rattle.link_baremetal_statics.specs.Bytes use address_in, final_byte };
+ghost { from Rattle.link_baremetal_statics.specs.Checked use range_of, starts_of };
+ghost { from Rattle.link_baremetal_statics.specs.Placed use Each, HasPart, IsApart, IsInPart, IsPlaced };
+ghost { from Rattle.link_baremetal_statics.specs.Bytes use AreToStatics };
+ghost { from Rattle.mir.specs.Items use static_of };
+ghost { from Rattle.object.specs.Contents use pointers_of, size_of };
+ghost { from Rattle.x64_refinement.specs.Internal.StaticDefinitions use HasBytes, with_pointers };
+ghost { from Rattle.x64_refinement.specs.Internal.Statics use Written };
+ghost { from RattleLanguage.Target use thumbv8m_main };
+ghost { from RattleLanguage.Types use Declarations };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from std.Bool use true };
+ghost { from std.List use [], map };
+ghost { from native.List use get_or, length };
+
+use crate::bytes::{fill, has_part};
+use crate::Starts;
+use cm_program_thumb::ops::static_address;
+use layout::{Arch, ItemMap, Layouts};
+use link_baremetal_made::Statics;
+use mir::{Generics, Static};
+use object::{Contents, Data};
+use x64_backend::compile_static;
+
+/// The addresses that a static takes up.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: u64,
+    pub size: u64,
+}
+
+/// One past the last address of the chip.
+const LIMIT: u64 = 1 << 32;
+
+/// Where the image has the static, if its first value is there.
+#[partial]
+pub(crate) fn place_of(item: &Static<'_>, items: &ItemMap, statics: &Statics, starts: &Starts) -> Option<Span>
+    ensures {
+        (program : Declarations)
+        → program.target ≡ thumbv8m_main
+        → Includes program items.now
+        → IfSome result λ span.
+            IsPlaced program statics.now (starts_of starts.now) (static_of item.now) (range_of span)
+    }
+{
+    let generics = Generics {
+        parameter_count: 0,
+        terms: item.terms.clone(),
+    };
+    let mut source = items;
+    let layouts = Layouts::new_on(Arch::Thumbv8mMain, &generics, &mut source).ok()?;
+    let (contents, _) = compile_static(item, &layouts).ok()?;
+    let span = Span {
+        start: static_address(item.id.to_bits(), &statics.places),
+        size: contents.size() as u64,
+    };
+    if is_allowed(span, contents.align()) && is_there(&contents, span, statics, starts) {
+        Some(span)
+    } else {
+        None
+    }
+}
+
+fn is_allowed(span: Span, align: u64) -> bool
+    ensures {
+        result ≡ true
+        → (0 < span.start) × (span.start % align ≡ 0) × (span.start + span.size < 2 ^ 32)
+    }
+{
+    span.start != 0
+        && align != 0
+        && span.start % align == 0
+        && span.start < LIMIT
+        && span.size < LIMIT - span.start
+}
+
+/// Whether the part for such contents has them there.
+fn is_there(contents: &Contents, span: Span, statics: &Statics, starts: &Starts) -> bool
+    ensures {
+        (is_writable : Bool) (written : Written)
+        → span.size ≡ size_of contents.now
+        → HasBytes is_writable written.bytes contents.now
+        → with_pointers (pointers_of contents.now) [] ≡ written.references
+        → result ≡ true
+        → AreToStatics written.references
+          × IsInPart statics.now (starts_of starts.now) is_writable (range_of span)
+              (final_byte (address_in statics.now.places) written)
+    }
+{
+    match contents {
+        Contents::Constant(data) => has_data(data, span, statics, &statics.rodata, starts.rodata),
+        Contents::Variable(data) => has_data(data, span, statics, &statics.data, starts.data),
+        Contents::Zeroed(size, _) => {
+            starts.bss <= span.start && span.start - starts.bss <= statics.bss as u64
+                && *size <= statics.bss as u64 - (span.start - starts.bss)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the part from `start` on has these bytes, with each pointer filled in.
+fn has_data(data: &Data, span: Span, statics: &Statics, part: &[u8], start: u64) -> bool
+    ensures {
+        (written : Written)
+        → span.size ≡ length data.now.bytes
+        → ((i : ℕ) → i < length data.now.bytes → get_or data.now.bytes i 0 ≡ written.bytes i)
+        → with_pointers data.now.pointers [] ≡ written.references
+        → result ≡ true
+        → AreToStatics written.references
+          × HasPart part.now start (range_of span) (final_byte (address_in statics.now.places) written)
+    }
+{
+    let mut bytes = data.bytes().to_vec();
+    fill(&mut bytes, data.pointers(), &statics.places) && has_part(part, start, span.start, &bytes)
+}
+
+/// Whether the span shares no address with one of these.
+pub(crate) fn is_apart(spans: &[Span], span: Span) -> bool
+    ensures { result ≡ true → Each (λ old. IsApart old (range_of span)) (map range_of spans.now) }
+{
+    for old in spans {
+        if !are_apart(old, &span) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_apart(one: &Span, other: &Span) -> bool
+    ensures { result ≡ true → IsApart (range_of one.now) (range_of other.now) }
+{
+    let (first, second) = if one.start <= other.start { (one, other) } else { (other, one) };
+    first.size <= second.start - first.start
+}

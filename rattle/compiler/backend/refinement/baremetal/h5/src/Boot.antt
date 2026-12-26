@@ -1,0 +1,383 @@
+-- The start code on the H5 chip. Out of reset, every run of the chip gets to `main`'s entry with
+-- `.data` and `.bss` set up and the link to the hook's call on the stack (`Entered`), or stops where
+-- the chip has no step. From `main`'s return, or from the panic routine's first instruction, every
+-- run gets to the safe-state hook (`Hooked`), or stops. None of them makes a device access.
+--
+-- The proofs are the Core Machine's (`RattleBaremetalRuntime.Boot`), made the Thumb processor's by
+-- the plug-in's `Isa` and the chip's by `Lift.lift`. That needs the rights to read only memory and
+-- write only SRAM, and the code, with the three bytes after it that the decoder reads, in flash,
+-- which no instruction writes. The `-plain` versions also keep the chip plain, so the chip has each
+-- of the processor's steps and the runs don't stop before the goal.
+
+use ChipThumb.Chip.{Resets, State, chip}
+use ChipThumb.Memory.{in_flash, readable_mem}
+use ChipThumb.Plain.{Plain, reset-plain}
+use ChipThumb.View.{InMemory}
+use ChipThumb.Exceptions.{Entry as XEntry, XState}
+use ChipThumb.Nvic.{h5_nvic}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleArmv8m.Memory use read-agrees
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Simulate use isa
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Machine use both_true
+from RattleBaremetalH5.Ends use Lends, Masks, thumb-modulus
+from RattleBaremetalH5.Leads use Leads
+from RattleBaremetalH5.Lift use
+    Agrees, Lifted, LiftedPlain, Moving, Quiet, cm-leads, lift, lift-plain
+from RattleBaremetalRuntime.Boot use
+    Entered, Fits, Grants, Hooked, Masking, boot, main-returns, mask-done, panic-masked, panics,
+    to-mask
+from RattleBaremetalRoutines.Interrupts use mask-runs
+from RattleBaremetalRuntime.Steps use leads-then, machine
+from native.Bool use all_below_of_forall
+from RattleBaremetalRuntime.Start use Placed, Settings
+from RattleBaremetalRuntime.Steps use read-word
+use RattleCoreMachine.Isa as I
+from RattleCoreMachine.Isa use Isa
+from RattleCoreMachine.Machine use Listed, Listing, permits, view
+from RattleCoreMachine.Ops use return, sp, word32, word_bytes
+use RattleCoreMachine.Words as W
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use in_range
+from RattleThumbMachine.Calm use any-allows, wider-leads
+from RattleThumbMachine.Execute use read
+from RattleThumbMachine.State use Registers, value
+use RattleThumb.Inst as T
+use RattleThumbMachine.Step as TS
+from RattleThumbMachine.Step use code_bytes, is_calm
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb, leb-eq-true_iff, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Option use Option, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- The Cortex-M plug-in, with its proof that its expansions do what the ops say.
+abbrev pub thumb_isa : Isa
+thumb_isa = isa
+
+-- ## The layout
+
+-- The image's code, and the three bytes after each byte of it, lie in flash.
+abbrev pub CodeInFlash : Image → Type 0
+CodeInFlash image = (a k : ℕ) → in_range image.code a ≡ true → k < 4 → in_flash (a + k) ≡ true
+
+-- Flash holds the image's code, and the vector table's reset entry, the word at 0x0800_0004, is the
+-- start code's first address with bit 0 set, as Armv8-M's reset reads it.
+pub record Flashed (image : Image) (flash : ℕ → Option ℕ) (start : ℕ) : Type 0 where
+  pub code : (a k : ℕ)
+      → in_range image.code a ≡ true
+      → k < 4
+      → flash (a + k) ≡ some (code_bytes image (a + k))
+  pub vector : (k : ℕ) → k < 4 → flash (134217732 + k) ≡ some ((start + 1) / 2 ^ (8 * k) % 256)
+  pub vector_fits : start + 1 < 4294967296
+
+pub code-readable : (image : Image)
+    → CodeInFlash image
+    → (a : ℕ) → in_range image.code a ≡ true
+    → readable_mem a ≡ true
+code-readable image inside a h =
+    let zero : a + 0 ≡ a = omega in
+    let here : in_flash a ≡ true = subst (λ x. in_flash x ≡ true) zero (inside a 0 h omega) in
+    rw here refl
+
+flash-not-sram : (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → (x : ℕ) → in_flash x ≡ true
+    → (b : Bool) → writable x ≡ b
+    → writable x ≡ false
+flash-not-sram readable writable rights x flash false w = w
+flash-not-sram readable writable rights x flash true w =
+    let sram = both_true _ _ (rights.writes x w) in
+    let rom = both_true _ _ flash in
+    absurd (
+      omega only ((leb-eq-true_iff 536870912 x).0 sram.0, (ltb-eq-true_iff x 537526272).0 sram.1,
+        (leb-eq-true_iff 134217728 x).0 rom.0, (ltb-eq-true_iff x 136314880).0 rom.1))
+
+-- No instruction with the rights writes the code, which is in flash.
+pub code-fixed : (image : Image) (readable writable : ℕ → Bool)
+    → InMemory readable writable
+    → CodeInFlash image
+    → (a k : ℕ) → in_range image.code a ≡ true
+    → k < 4
+    → writable (a + k) ≡ false
+code-fixed image readable writable rights inside a k h lt =
+    flash-not-sram readable writable rights (a + k) (inside a k h lt) (writable (a + k)) refl
+
+-- ## Out of reset
+
+vector-in-flash : (k : ℕ) → k < 4 → in_flash (134217732 + k) ≡ true
+vector-in-flash k lt =
+    rw ((leb-eq-true_iff _ _).1 (omega only lt), (ltb-eq-true_iff _ _).1 (omega only lt)) refl
+
+-- The core starts at the start code's first address.
+pub reset-pc : {rev : Revision} (image : Image) (flash : ℕ → Option ℕ) (start : ℕ)
+    → Flashed image flash start
+    → (s : State rev) → Resets rev flash s
+    → s.cpu.registers.pc ≡ start
+unfolding W.modulus RattleCoreMachine.Ops.word_bits word_bytes
+reset-pc image flash start flashed s r =
+    let bytes = s.cpu.bytes in
+    let each : (k : ℕ)
+        → k < word_bytes word32
+        → bytes (134217732 + k) ≡ (start + 1) / 2 ^ (8 * k) % 256 =
+      λ k lt. r.flashed (134217732 + k) _ (vector-in-flash k lt) (flashed.vector k lt) in
+    let word : read bytes 134217732 4 ≡ start + 1 =
+      read-agrees bytes 134217732 4 omega
+      ∙ read-word word32 bytes 134217732 (start + 1) each
+      ∙ mod-eq_of_lt flashed.vector_fits in
+    r.pc ∙ ap (λ x. x - 1) word ∙ omega
+
+-- Out of reset, the chip's bytes hold the code.
+pub reset-agrees : {rev : Revision} (image : Image) (flash : ℕ → Option ℕ) (start : ℕ)
+    → CodeInFlash image
+    → Flashed image flash start
+    → (s : State rev) → Resets rev flash s
+    → Agrees image s.cpu.bytes
+reset-agrees image flash start inside flashed s r a k h lt =
+    r.flashed (a + k) _ (inside a k h lt) (flashed.code a k h lt)
+
+-- ## The start code on the chip
+
+-- Before `main` the core has made no device access, so no line is enabled, and only the NMI could
+-- start a handler.
+pub no-entry-before-main : {rev : Revision} (s : XState rev) (line : ℕ) (t : XState rev)
+    → s.exc.accesses ≡ [] → eqb line h5_nvic.nmi ≡ false → XEntry rev s line t → ⊥
+no-entry-before-main s line t quiet not_nmi e =
+    let may = rw (quiet) at e.may in
+    absurd (grind_qf only (may, not_nmi))
+
+-- What the start code's ops get to, their expansions get to on the core.
+pub thumb-leads : (listing : Listing) (image : Image) (rights : Rights)
+    {Goal : Cpu Registers → Type 0} {now : Cpu Registers}
+    → I.Leads (machine thumb listing) image rights Goal now
+    → I.Leads TS.chip image rights Goal now
+thumb-leads listing image rights leads =
+    wider-leads (any-allows is_calm) image rights (cm-leads thumb_isa listing image rights leads)
+
+mod _ {rev : Revision} (listing : Listing) (image : Image) (at : ℕ → ℕ) (settings : Settings)
+    (readable writable : ℕ → Bool) (placed : Placed thumb listing image at settings)
+    (fits : Fits thumb settings) (grants : Grants thumb settings readable writable)
+    (rights : InMemory readable writable) (inside : CodeInFlash image) where
+  -- What the start code gets to: `main`'s entry with the work done on `orig`, the reset state's
+  -- bytes, and the hook's entry with the link to the final loop on the stack and the rest of memory
+  -- as `left`.
+  abbrev pub AtMain : (orig : ℕ → ℕ) → Cpu Registers → Type 0
+  AtMain orig = Entered thumb listing image at settings readable writable placed orig
+
+  abbrev pub AtHook : (left : ℕ → ℕ) → Cpu Registers → Type 0
+  AtHook left = Hooked thumb listing image at settings readable writable placed left
+
+  -- The start code's three runs on the processor.
+  pub boot-cpu : (c : Cpu Registers)
+      → c.registers.pc ≡ at 0
+      → I.Leads TS.code_chip image (plain readable writable) (AtMain c.bytes) c
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+  boot-cpu c here =
+      cm-leads thumb_isa listing image (plain readable writable)
+        (boot thumb listing image at settings readable writable placed fits grants c here)
+
+  -- At the hook's entry with the link to the final loop on the stack, whatever memory below it
+  -- held after `mask_interrupts`.
+  abbrev pub Ends : Cpu Registers → Type 0
+  Ends c = AtHook c.bytes c
+
+  -- Back from `mask_interrupts` at `at back`, with `sp` at `under - 4` and interrupts masked.
+  abbrev pub Back : (back under : ℕ) → Cpu Registers → Type 0
+  Back back under c =
+      (c.registers.pc ≡ at back) × (view thumb c.registers sp ≡ under - 4) × (c.registers.primask ≡ true)
+
+  pub masks-cpu :
+      Masks listing image at settings → (back under : ℕ) → thumb.link (at back) < W.modulus thumb.word → at back % 2 ≡ 0
+      → Lends listing image at settings readable writable placed under → (left : ℕ → ℕ) (c : Cpu Registers)
+      → Masking thumb listing image at settings readable writable placed back under left c
+      → I.Leads TS.chip image (plain readable writable) (Back back under) c
+  unfolding
+      RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+      RattleCoreMachine.Machine.view RattleArmv8m.Expand.reg RattleArmv8m.Plugin.code_address W.wrap
+  masks-cpu masks back under fits even lends left c m =
+      let room = lends.room in
+      let modulus : W.modulus thumb.word ≡ 4294967296 = thumb-modulus in
+      let sp0 : value c.registers T.sp ≡ under - 8 = m.1 ∙ omega only (room.low) in
+      let run =
+          mask-runs image readable writable c (rw (m.0) masks.holds) (rw (m.0) masks.in_code)
+            (rw (sp0) (omega only (room.in_word, room.low, modulus)))
+            (rw (sp0) (all_below_of_forall 4 (λ i. readable (under - 8 + i))
+               λ i l. lends.reads _ (omega) (omega only (l, room.low))))
+            (rw (sp0) (all_below_of_forall 4 (λ i. writable (under - 8 + 4 + i))
+               λ i l. lends.answer _ (omega only (room.low)) (omega only (l, room.low)))) in
+      let link : W.read c.bytes (under - 4 - word_bytes thumb.word) (word_bytes thumb.word) ≡ thumb.link (at back) =
+          read-word thumb.word c.bytes _ _ m.2 ∙ mod-eq_of_lt fits in
+      let addr : under - 4 - word_bytes thumb.word ≡ under - 8 = omega only (room.low) in
+      let link8 : W.read c.bytes (under - 8) 4 ≡ thumb.link (at back) = rw (addr) at link in
+      let back_pc : W.read c.bytes (value c.registers T.sp) 4 / 2 * 2 ≡ at back =
+          rw (sp0, link8) (thumb.links_back (at back) even) in
+      let up0 : W.wrap word32 (under - 8 + 4) ≡ under - 4 =
+          mod-eq_of_lt (omega only (room.in_word, room.low, modulus)) ∙ omega only (room.low) in
+      let up : W.wrap word32 (value c.registers T.sp + 4) ≡ under - 4 = rw (sp0) up0 in
+      I.steps run.0 λ next st.
+        I.leads-map TS.chip image (plain readable writable)
+          (λ c2 done.
+             ( done.is_back ∙ back_pc
+             , done.pops sp ∙ up
+             , done.sets_mask ))
+          (run.1 next st)
+
+  -- Back at `at 21` from `mask_interrupts`, called from the stack's top: the start code drops the
+  -- answer's word and calls the hook.
+  pub masked-main : Masks listing image at settings → Lends listing image at settings readable writable placed settings.stack_top → (left : ℕ → ℕ) (c : Cpu Registers)
+      → Masking thumb listing image at settings readable writable placed 21 settings.stack_top left c
+      → I.Leads TS.chip image (plain readable writable) Ends c
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+  masked-main masks lends left c m =
+      leads-then TS.chip image (plain readable writable)
+        (λ c2 b.
+           I.leads-map TS.chip image (plain readable writable) (λ c3 h. (h.0, h.1, h.2, λ a o. refl))
+             (thumb-leads listing image (plain readable writable)
+               (mask-done thumb listing image at settings readable writable placed fits grants c2 b.0 b.1
+                 (omega only (lends.room.low)))))
+        (masks-cpu masks 21 settings.stack_top masks.fits_main masks.even_main lends left c m)
+
+  -- After `main` has returned, at `at 19` with `sp` at the stack's top: the start code masks
+  -- interrupts and calls the hook.
+  pub done-cpu : Masks listing image at settings → Lends listing image at settings readable writable placed settings.stack_top → (c : Cpu Registers)
+      → c.registers.pc ≡ at 19 → view thumb c.registers sp ≡ settings.stack_top
+      → I.Leads TS.chip image (plain readable writable) Ends c
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+  done-cpu masks lends c here top =
+      leads-then TS.chip image (plain readable writable) (λ c1 m. masked-main masks lends c.bytes c1 m)
+        (thumb-leads listing image (plain readable writable)
+          (to-mask thumb listing image at settings readable writable placed lends.room c here top))
+
+  -- When `main` returns, with `sp` where the call to `main` left it and the link still in its word,
+  -- the start code masks interrupts and calls the hook.
+  pub returns-cpu :
+      Masks listing image at settings → Lends listing image at settings readable writable placed settings.stack_top
+      → thumb.link (at 19) < W.modulus thumb.word
+      → at 19 % 2 ≡ 0
+      → (c : Cpu Registers) (next : ℕ) → Listed thumb listing image c return next
+      → permits thumb (plain readable writable) return (view thumb c.registers) ≡ true
+      → view thumb c.registers sp ≡ settings.stack_top - word_bytes thumb.word
+      → ((k : ℕ)
+          → k < word_bytes thumb.word
+          → c.bytes (settings.stack_top - word_bytes thumb.word + k)
+            ≡ thumb.link (at 19) / 2 ^ (8 * k) % 256)
+      → I.Leads TS.chip image (plain readable writable) Ends c
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+  returns-cpu masks lends link_fits even c next listed allowed low link =
+      leads-then TS.chip image (plain readable writable) (λ c1 m. masked-main masks lends c.bytes c1 m)
+        (thumb-leads listing image (plain readable writable) (
+          main-returns thumb listing image at settings readable writable placed fits lends.room link_fits
+            even c next listed allowed low link))
+
+  -- From the panic routine's first instruction, with room below `sp` for the call, the start code
+  -- masks interrupts, puts `sp` back at the stack's top and calls the hook.
+  pub panics-cpu : Masks listing image at settings → (c : Cpu Registers)
+      → c.registers.pc ≡ at 25
+      → Lends listing image at settings readable writable placed (view thumb c.registers sp)
+      → I.Leads TS.chip image (plain readable writable) Ends c
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+  panics-cpu masks c here lends =
+      leads-then TS.chip image (plain readable writable)
+        (λ c1 m.
+           leads-then TS.chip image (plain readable writable)
+             (λ c2 b.
+                I.leads-map TS.chip image (plain readable writable) (λ c3 h. (h.0, h.1, h.2, λ a o. refl))
+                  (thumb-leads listing image (plain readable writable)
+                    (panic-masked thumb listing image at settings readable writable placed fits grants c2 b.0)))
+             (masks-cpu masks 27 (view thumb c.registers sp) masks.fits_panic masks.even_panic lends c.bytes c1 m))
+        (thumb-leads listing image (plain readable writable)
+          (panics thumb listing image at settings readable writable placed c here lends.room))
+
+  -- Out of reset, with flash holding the image, every run of the chip gets to `main`'s entry with
+  -- the start code's work done on the reset state's bytes, or stops, and makes no access on the way.
+  pub boots : (flash : ℕ → Option ℕ)
+      → Flashed image flash (at 0)
+      → (s : State rev) → Resets rev flash s
+      → Leads (chip rev) (Quiet []) (Lifted image (AtMain s.cpu.bytes) []) [] s
+  boots flash flashed s r =
+      lift image readable writable rights (code-fixed image readable writable rights inside)
+        (wider-leads (any-allows is_calm) image (plain readable writable)
+          (boot-cpu s.cpu (reset-pc image flash (at 0) flashed s r))) [] s refl
+        (reset-agrees image flash (at 0) inside flashed s r)
+
+  -- When `main` returns, with `sp` where the call to `main` left it and the link still in its word,
+  -- every run of the chip gets to the hook, or stops, and makes no access on the way.
+  pub returns :
+      Masks listing image at settings → Lends listing image at settings readable writable placed settings.stack_top
+      → thumb.link (at 19) < W.modulus thumb.word
+      → at 19 % 2 ≡ 0
+      → (made : List DeviceEvent) (s : State rev) (next : ℕ)
+      → Listed thumb listing image s.cpu return next
+      → permits thumb (plain readable writable) return (view thumb s.cpu.registers) ≡ true
+      → view thumb s.cpu.registers sp ≡ settings.stack_top - word_bytes thumb.word
+      → ((k : ℕ)
+          → k < word_bytes thumb.word
+          → s.cpu.bytes (settings.stack_top - word_bytes thumb.word + k)
+            ≡ thumb.link (at 19) / 2 ^ (8 * k) % 256)
+      → Agrees image s.cpu.bytes
+      → Leads (chip rev) (Quiet made) (Lifted image Ends made) made s
+  returns masks lends link_fits even made s next listed allowed low link agrees =
+      lift image readable writable rights (code-fixed image readable writable rights inside)
+        (returns-cpu masks lends link_fits even s.cpu next listed allowed low link) made s refl agrees
+
+  -- From the panic routine's first instruction, whatever the program left, every run of the chip
+  -- gets to the hook, or stops, and makes no access on the way.
+  pub panicked : Masks listing image at settings → (made : List DeviceEvent) (s : State rev)
+      → s.cpu.registers.pc ≡ at 25
+      → Lends listing image at settings readable writable placed (view thumb s.cpu.registers sp)
+      → Agrees image s.cpu.bytes
+      → Leads (chip rev) (Quiet made) (Lifted image Ends made) made s
+  panicked masks made s here lends agrees =
+      lift image readable writable rights (code-fixed image readable writable rights inside)
+        (panics-cpu masks s.cpu here lends) made s refl agrees
+
+  -- ## The same, with the chip plain
+
+  -- From a plain state the chip has each step that the processor takes, so these runs don't stop
+  -- before the goal, and the chip is plain there. They rest on `Stm32h5Lean.Base.Choice.eps` too,
+  -- through chip-model's proof that the H5 stays plain (`ChipThumb.Plain.step-plain`).
+
+  pub boots-plain : (flash : ℕ → Option ℕ)
+      → Flashed image flash (at 0)
+      → (s : State rev) → Resets rev flash s
+      → Leads (chip rev) (Moving []) (LiftedPlain image (AtMain s.cpu.bytes) []) [] s
+  boots-plain flash flashed s r =
+      lift-plain image readable writable rights (code-readable image inside)
+        (code-fixed image readable writable rights inside)
+        (wider-leads (any-allows is_calm) image (plain readable writable)
+          (boot-cpu s.cpu (reset-pc image flash (at 0) flashed s r))) [] s refl (reset-plain flash s r)
+        (reset-agrees image flash (at 0) inside flashed s r)
+
+  pub returns-plain :
+      Masks listing image at settings → Lends listing image at settings readable writable placed settings.stack_top
+      → thumb.link (at 19) < W.modulus thumb.word
+      → at 19 % 2 ≡ 0
+      → (made : List DeviceEvent) (s : State rev) (next : ℕ)
+      → Listed thumb listing image s.cpu return next
+      → permits thumb (plain readable writable) return (view thumb s.cpu.registers) ≡ true
+      → view thumb s.cpu.registers sp ≡ settings.stack_top - word_bytes thumb.word
+      → ((k : ℕ)
+          → k < word_bytes thumb.word
+          → s.cpu.bytes (settings.stack_top - word_bytes thumb.word + k)
+            ≡ thumb.link (at 19) / 2 ^ (8 * k) % 256)
+      → Plain s
+      → Agrees image s.cpu.bytes
+      → Leads (chip rev) (Moving made) (LiftedPlain image Ends made) made s
+  returns-plain masks lends link_fits even made s next listed allowed low link calm agrees =
+      lift-plain image readable writable rights (code-readable image inside)
+        (code-fixed image readable writable rights inside)
+        (returns-cpu masks lends link_fits even s.cpu next listed allowed low link) made s refl calm agrees
+
+  pub panicked-plain : Masks listing image at settings → (made : List DeviceEvent) (s : State rev)
+      → s.cpu.registers.pc ≡ at 25
+      → Lends listing image at settings readable writable placed (view thumb s.cpu.registers sp)
+      → Plain s
+      → Agrees image s.cpu.bytes
+      → Leads (chip rev) (Moving made) (LiftedPlain image Ends made) made s
+  panicked-plain masks made s here lends calm agrees =
+      lift-plain image readable writable rights (code-readable image inside)
+        (code-fixed image readable writable rights inside) (panics-cpu masks s.cpu here lends) made s refl
+        calm agrees

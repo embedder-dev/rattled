@@ -1,0 +1,85 @@
+-- What an atomic does in MIR when it reads the latest message, as a context of one core does.
+
+from Prim.Native.Nat use ℕ
+from RattleBaremetalHandlers.Sharing.Secrets use
+    IsPublic, Known, Source, message_view, of_fence, of_message, view_from
+from RattleDenotation.Operations use AtomicOp, atomic
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use Target, little_endian, x86_64
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Location, Message, View, join
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Proofs.Landing.Facts use either_true
+from RattleThreads.Proofs.Landing.Performing use Pick
+from native.List use get_elem?
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- The bytes of an atomic are a number the same way on every little-endian target.
+pub perform_little : (target : Target)
+    → target.endianness ≡ little_endian
+    → (me : ThreadId) (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size age : ℕ)
+      (world : World)
+    → perform target me (atomic order o pointer size) age world
+      ≡ perform x86_64 me (atomic order o pointer size) age world
+perform_little target little me acquire_release o pointer size age world = λ i.
+    perform (record target { endianness = little i }) me (atomic acquire_release o pointer size) age
+      world
+perform_little target little me seq_cst o pointer size age world = λ i.
+    perform (record target { endianness = little i }) me (atomic seq_cst o pointer size) age world
+
+-- The latest message of a location, and the older ones.
+abbrev pub first_of : (current : Bytes) → List Message → Message
+first_of current [] = record { access = 0; bytes = current; view = λ _. false; is_update = false }
+first_of _ (first ∷ _) = first
+
+abbrev pub rest_of : List Message → List Message
+rest_of [] = []
+rest_of (_ ∷ rest) = rest
+
+first_view : (current : Bytes) (messages : List Message) (number : ℕ)
+    → (first_of current messages).view number ≡ true
+    → message_view (get_elem? messages 0) number ≡ true
+first_view _ [] _ never = absurd (false≢true never)
+first_view _ (_ ∷ _) _ sees = sees
+
+mod _ (g : Known) (me : ThreadId) (location : Location) (current : Bytes) where
+  abbrev pub first : Message
+  first = first_of current (g.history.messages location)
+
+  -- What the context may learn from it.
+  abbrev pub offered : View
+  offered = join g.history.fenced first.view
+
+  abbrev pub latest_pick : Pick offered me g.history location current
+  latest_pick = record {
+    newer = [];
+    found = first;
+    older = rest_of (g.history.messages location);
+    splits = by_messages (g.history.messages location);
+    are_listed = grind_qf only tt;
+    are_unseen = λ _ never. absurd never;
+    are_stores = λ _ never. absurd never;
+  }
+    where
+      by_messages : (messages : List Message)
+          → elim messages [
+            | [] ↦ [ record { access = 0; bytes = current; view = λ _. false; is_update = false } ]
+            | one ∷ rest ↦ one ∷ rest
+          ]
+            ≡ first_of current messages ∷ rest_of messages
+      by_messages [] = refl
+      by_messages (_ ∷ _) = refl
+
+  pub offered_is_told : (number : ℕ)
+      → offered number ≡ true
+      → (from : Source) × IsPublic from × (view_from g from number ≡ true)
+  offered_is_told number sees = elim (either_true (g.history.fenced number) _ sees) [
+    | inl fenced ↦ (of_fence, tt, fenced)
+    | inr message ↦
+        (of_message location 0, tt, first_view current (g.history.messages location) number message)
+  ]

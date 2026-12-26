@@ -1,0 +1,95 @@
+//! A USART as a byte pipe. `base` is USART2's or USART3's base address, and its clock is on
+//! (`rcc::enable_apb1l`).
+
+use stm32h5_registers::usart;
+use stm32h5_access::usart as access;
+
+use crate::poll;
+
+/// CR1 with the USART (UE, bit 0), its receiver (RE, bit 2) and its transmitter (TE, bit 3) on: 8 data bits,
+/// no parity, and oversampling by 16.
+const ON: u32 = 0b1101;
+
+/// Starts the USART at `brr` (its kernel clock over the baud rate): BRR, then CR1.
+#[partial]
+pub fn start(base: u32, brr: u32)
+    requires { base + 12 < 2 ^ 32 × 16 ≤ brr × brr < 65536 }
+    ensures io { specs.Does io.old io.new [ specs.device_write (base + 12) 4 brr, specs.device_write base 4 13 ] }
+{
+    access::write_brr(base, brr);
+    access::write_cr1(base, ON);
+}
+
+/// Whether TDR can take a byte: one read of ISR.
+#[partial]
+pub fn can_send(base: u32) -> bool
+    requires { base + 28 < 2 ^ 32 }
+    ensures io {
+        (isr : ℕ) × specs.Does io.old io.new [ specs.device_read (base + 28) 4 isr ]
+        × (result ≡ eqb (isr / 2 ^ 7 % 2) 1)
+    }
+{
+    usart::isr_txe(access::read_isr(base))
+}
+
+/// Sends `byte`: one write of TDR.
+#[partial]
+pub fn send(base: u32, byte: u32)
+    requires { base + 40 < 2 ^ 32 × byte < 256 }
+    ensures io { specs.Does io.old io.new [ specs.device_write (base + 40) 4 byte ] }
+{
+    access::write_tdr(base, byte);
+}
+
+/// Whether RDR holds a byte: one read of ISR.
+#[partial]
+pub fn can_receive(base: u32) -> bool
+    requires { base + 28 < 2 ^ 32 }
+    ensures io {
+        (isr : ℕ) × specs.Does io.old io.new [ specs.device_read (base + 28) 4 isr ]
+        × (result ≡ eqb (isr / 2 ^ 5 % 2) 1)
+    }
+{
+    usart::isr_rxne(access::read_isr(base))
+}
+
+/// Takes the received byte: one read of RDR, which also clears RXNE.
+#[partial]
+pub fn receive(base: u32) -> u32
+    requires { base + 36 < 2 ^ 32 }
+    ensures io {
+        (rdr : ℕ) × specs.Does io.old io.new [ specs.device_read (base + 36) 4 rdr ] × (result ≡ rdr / 2 ^ 0 % 2 ^ 9)
+    }
+{
+    usart::rdr_rdr(access::read_rdr(base))
+}
+
+/// Sends `byte` once TDR can take it: reads of ISR until TXE, then a write of TDR.
+#[partial]
+pub fn write_byte(base: u32, byte: u32)
+    requires { base + 40 < 2 ^ 32 × byte < 256 }
+    ensures io {
+        (busy : List ℕ) × (isr : ℕ) × specs.Does io.old io.new (
+            (specs.polls (base + 28) busy ++ [ specs.device_read (base + 28) 4 isr ])
+            ++ [ specs.device_write (base + 40) 4 byte ])
+        × specs.AllBit 7 0 busy × (isr / 2 ^ 7 % 2 ≡ 1)
+    }
+{
+    poll::until(base + 28, 7, true);
+    send(base, byte);
+}
+
+/// Waits for a byte and takes it: reads of ISR until RXNE, then a read of RDR.
+#[partial]
+pub fn read_byte(base: u32) -> u32
+    requires { base + 36 < 2 ^ 32 }
+    ensures io {
+        (busy : List ℕ) × (isr : ℕ) × (rdr : ℕ) × specs.Does io.old io.new (
+            (specs.polls (base + 28) busy ++ [ specs.device_read (base + 28) 4 isr ])
+            ++ [ specs.device_read (base + 36) 4 rdr ])
+        × specs.AllBit 5 0 busy × (isr / 2 ^ 5 % 2 ≡ 1) × (result ≡ rdr / 2 ^ 0 % 2 ^ 9)
+    }
+{
+    poll::until(base + 28, 5, true);
+    receive(base)
+}

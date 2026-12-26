@@ -1,0 +1,64 @@
+-- What contexts have released on two cores whose accesses are numbered differently.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleInterrupts.Core use join_all
+from RattleMachine.History use View
+from RattleMachine.Machine use State, halted, running
+from RattleMirOptimizer.Proofs.Programs.Histories use SameView, renumber_view, same_empty, same_join
+from native.List use length
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+mod _ (e : ℕ → ℕ) (count : ℕ) where
+  abbrev pub SameLists : List View → List View → Type 0
+  SameLists [] [] = Unit
+  SameLists (v ∷ vs) (w ∷ ws) = SameView e count v w × SameLists vs ws
+  SameLists _ _ = ⊥
+
+  pub both_joined : (a b : List View) → SameLists a b → SameView e count (join_all a) (join_all b)
+  both_joined [] [] _ = same_empty
+  both_joined (_ ∷ a) (_ ∷ b) same = same_join same.0 (both_joined a b same.1)
+  both_joined [] (_ ∷ _) never = absurd never
+  both_joined (_ ∷ _) [] never = absurd never
+
+  pub both_appended :
+      (a b c d : List View) → SameLists a b → SameLists c d → SameLists (a ++ c) (b ++ d)
+  both_appended [] [] _ _ _ more = more
+  both_appended (_ ∷ a) (_ ∷ b) c d same more = (same.0, both_appended a b c d same.1 more)
+  both_appended [] (_ ∷ _) _ _ never _ = absurd never
+  both_appended (_ ∷ _) [] _ _ never _ = absurd never
+
+pub renumber_lists : (e : ℕ → ℕ) (count : ℕ) (e' : ℕ → ℕ) (count' : ℕ)
+    → count ≤ count'
+    → ((i : ℕ) → e i < count → e' i ≡ e i)
+    → ((i : ℕ) → e i ≤ e' i)
+    → (a b : List View) → SameLists e count a b
+    → SameLists e' count' a b
+renumber_lists _ _ _ _ _ _ _ [] [] _ = tt
+renumber_lists e count e' count' grows old new (_ ∷ a) (_ ∷ b) same =
+    (renumber_view e count e' count' grows old new same.0,
+      renumber_lists e count e' count' grows old new a b same.1)
+renumber_lists _ _ _ _ _ _ _ [] (_ ∷ _) never = absurd never
+renumber_lists _ _ _ _ _ _ _ (_ ∷ _) [] never = absurd never
+
+mod _ (j : ℕ) where
+  pub lacked_by_first : (a b : List View) → join_all (a ++ b) j ≡ false → join_all a j ≡ false
+  lacked_by_first [] _ _ = refl
+  lacked_by_first (view ∷ a) b p =
+      let rest = lacked_by_first a b (grind_qf only p) in grind_qf only (p, rest)
+
+  pub lacked_by_second : (a b : List View) → join_all (a ++ b) j ≡ false → join_all b j ≡ false
+  lacked_by_second [] _ p = p
+  lacked_by_second (view ∷ a) b p = lacked_by_second a b (grind_qf only p)
+
+  pub lacked_by_both :
+      (a b : List View) → join_all a j ≡ false → join_all b j ≡ false → join_all (a ++ b) j ≡ false
+  lacked_by_both [] _ _ q = q
+  lacked_by_both (view ∷ a) b p q =
+      let rest = lacked_by_both a b (grind_qf only p) q in grind_qf only (p, rest)
+
+-- The state's own count of accesses says how they are numbered.
+abbrev pub ListsIn : (e : ℕ → ℕ) → State → List View → List View → Type 0
+ListsIn e (running _ w) a b = SameLists e (length w.history.accesses) a b
+ListsIn _ (halted _ _) _ _ = Unit

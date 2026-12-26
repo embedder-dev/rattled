@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: ported from the baseline generator's lemmas, for the Core Machine.
+
+-- A cast between word-sized scalars keeps the word, and a truncating one extends its low bits: an
+-- assignment of either stores MIR's value in the local's home.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleCoreMachine.Ops use WordSize, r0
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, Heap, PublicIn, along, the_context, the_runner
+from RattleCoreRefinement.Codegen use IsScalar, as_scalar
+from RattleCoreRefinement.Constants use ScalarType, concrete_scalar, scalar_type
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fragments use Label
+from RattleCoreRefinement.Frame use an_int, repr_of, repr_of_scalar
+from RattleCoreRefinement.Invariant use Ready, Scope
+from RattleCoreRefinement.Number use CastValue, TruncatedValue
+from RattleCoreRefinement.Operands use loaded, put-same, run_load_scalar
+from RattleCoreRefinement.Representing use int_scalar
+from RattleCoreRefinement.Running use Core, placement_of
+from RattleCoreRefinement.Scalars.Operators use
+    Agrees, exact_agrees, extended-low_bits, extended_word, to_word-small, wrapped_represents
+from RattleCoreRefinement.Scalars.Rvalues use
+    WithValue, as_value, finishes, giving, read_typed, unless_undefined
+from RattleCoreRefinement.Scalars.Words use r0_is_scratch, run_extend
+from RattleCoreRefinement.Statement use AssignCode
+from RattleCoreRefinement.Values use IsWordSized, Represents, to_word
+from RattleDenotation.Context use gives
+from RattleDenotation.Denotation use finish_with
+from RattleDenotation.Expressions use Locals, cast_by, read_as
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use cast_value, truncated_value
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy, Local, Operand, Ty, local_types, strict
+from RattleLanguage.Value use Provenance, Value, bool, fits, float, int, maybe_nan, ptr
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use Bool, cond, true
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## A `bool` as a number
+
+pub bit_fits : (ty : IntTy) (b : Bool) → fits ty (pos (cond b 1 0)) ≡ true
+bit_fits ty b = grind_qf
+
+pub bit-lt_modulus : (w : WordSize) (b : Bool) → cond b 1 0 < W.modulus w
+unfolding W.modulus
+bit-lt_modulus w b = grind_qf
+
+pub bit-to_word : (w : WordSize) (b : Bool) → to_word w (pos (cond b 1 0)) ≡ cond b 1 0
+bit-to_word w b = to_word-small w (cond b 1 0) (bit-lt_modulus w b)
+
+-- 0 and 1 have no bits to extend.
+pub extended_bit : (w : WordSize) (ty : IntTy) (b : Bool)
+    → IsWordSized w ty
+    → extended_word w (an_int ty) (cond b 1 0) ≡ cond b 1 0
+extended_bit w ty b sized =
+    extended-low_bits w ty (pos (cond b 1 0)) (cond b 1 0) sized (bit_fits ty b)
+      (bit-lt_modulus w b) refl
+    ∙ bit-to_word w b
+
+-- ## What a cast gives
+
+mod _ (w : WordSize) (Public : Provenance → Type 0) where
+  pub cast_agrees : (own : Ty) (a : Value) (x : ℕ)
+      → IsScalar (repr_of_scalar w own)
+      → Represents w Public x a
+      → Agrees w Public Unit x (cast_value own a)
+  cast_agrees (Ty.int ty) (int _ n) x is_scalar (_, is_n, _) =
+      exact_agrees w Public ty n x (int_scalar w ty is_scalar).1 is_n
+  cast_agrees (Ty.int ty) (bool b) x is_scalar is_b =
+      (tt, (bit_fits ty b, is_b ∙ sym (bit-to_word w b), (int_scalar w ty is_scalar).1))
+  cast_agrees (Ty.int _) (float _ _) _ _ never = absurd never
+  cast_agrees (Ty.int _) (maybe_nan _ _) _ _ never = absurd never
+  cast_agrees (Ty.float _) _ _ never _ = absurd (cc only never)
+  cast_agrees (Ty.maybe_nan _) _ _ never _ = absurd (cc only never)
+  cast_agrees _ (int _ _) _ _ _ = tt
+  cast_agrees _ (bool _) _ _ _ = tt
+  cast_agrees _ (ptr _) _ _ _ = tt
+  cast_agrees _ _ _ _ never = absurd never
+
+  pub truncated_agrees : (own : Ty) (a : Value) (x : ℕ)
+      → IsScalar (repr_of_scalar w own)
+      → Represents w Public x a
+      → Agrees w Public Unit
+          (extended_word w (as_scalar (repr_of_scalar w own)) x)
+          (truncated_value own a)
+  truncated_agrees (Ty.int ty) (int _ n) x is_scalar (_, is_n, _) =
+      let (same, sized) = int_scalar w ty is_scalar in
+      rw same (tt, wrapped_represents w Public ty n x sized is_n)
+  truncated_agrees (Ty.int ty) (bool b) x is_scalar is_b =
+      let (same, sized) = int_scalar w ty is_scalar in
+      rw (same, is_b)
+        (tt, (bit_fits ty b, extended_bit w ty b sized ∙ sym (bit-to_word w b), sized))
+  truncated_agrees (Ty.int _) (float _ _) _ _ never = absurd never
+  truncated_agrees (Ty.int _) (maybe_nan _ _) _ _ never = absurd never
+  truncated_agrees _ (int _ _) _ _ _ = tt
+  truncated_agrees _ (bool _) _ _ _ = tt
+  truncated_agrees _ (ptr _) _ _ _ = tt
+  truncated_agrees _ _ _ _ never = absurd never
+
+-- ## The code's side
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  pub run_cast : (from to : Ty) (source : Operand) (a result : Value) {pc next : ℕ} {s : Core}
+      → CastValue {p = this.host.plugin} this.plan from to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read_as (the_context this) locals from source ≡ some a
+      → (found : ScalarType this.plan to) → cast_value found.own a ≡ some result
+      → WithValue {this = this} {scope = scope} {aim = aim} {tree = tree} {h = h} {at_sp = at_sp}
+          {locals = locals} labels next result
+      → At aim tree h pc s
+  run_cast from to source a result {s = s} code ready has_a found applies rest =
+      let (is_read, _) = read_typed this locals from source a has_a in
+      run_load_scalar labels r0 source a r0_is_scratch code.code.code ready is_read
+        λ word is_a loaded_ready.
+          let agrees = subst (Agrees this.plan.word (PublicIn this h.shared) Unit word) applies (
+            cast_agrees this.plan.word (PublicIn this h.shared) found.own a word found.is_scalar
+              is_a) in
+          rest (loaded r0 word s)
+            (subst⁻¹ (λ n. Represents this.plan.word (PublicIn this h.shared) n result)
+              (put-same s.view r0 word) agrees.1)
+            loaded_ready
+
+  pub run_truncate : (from to : Ty) (source : Operand) (a result : Value) {pc next : ℕ} {s : Core}
+      → TruncatedValue {p = this.host.plugin} this.plan from to source
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → read_as (the_context this) locals from source ≡ some a
+      → (found : ScalarType this.plan to) → truncated_value found.own a ≡ some result
+      → WithValue {this = this} {scope = scope} {aim = aim} {tree = tree} {h = h} {at_sp = at_sp}
+          {locals = locals} labels next result
+      → At aim tree h pc s
+  run_truncate from to source a result {s = s} code ready has_a found applies rest =
+      let (is_read, _) = read_typed this locals from source a has_a in
+      let new = as_scalar (repr_of this.plan.word this.plan.shapes to) in
+      run_load_scalar labels r0 source a r0_is_scratch code.code.code.first ready is_read
+        λ word is_a loaded_ready.
+          let agrees =
+            subst
+              (Agrees this.plan.word (PublicIn this h.shared) Unit (
+                extended_word this.plan.word (as_scalar (repr_of_scalar this.plan.word found.own))
+                  word))
+              applies
+              (truncated_agrees this.plan.word (PublicIn this h.shared) found.own a word
+                found.is_scalar is_a) in
+          let represents : Represents this.plan.word (PublicIn this h.shared)
+              (extended_word this.plan.word new word) result =
+            subst
+              (λ r.
+                Represents this.plan.word (PublicIn this h.shared)
+                  (extended_word this.plan.word (as_scalar r) word) result)
+              (sym found.same_repr) agrees.1 in
+          run_extend labels new code.code.code.rest loaded_ready λ t has_word still.
+            as_value labels word (λ v. extended_word v new word) result represents rest t
+              (has_word ∙ ap (extended_word this.host.plugin.word new) (put-same s.view r0 word))
+              still
+
+-- ## Assignments
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub cast_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (old new : Ty)
+      (source : Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.cast old new source)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.cast old new source))
+  cast_performs aim here from to local old new source code locals h s rest ready after =
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      let found = scalar_type this.plan new code.first.code.fact in
+      along (bind_assoc _ _ rest) (
+        unless_undefined next (cast_by (the_context this) locals cast_value old new source) gives
+          λ result is_result.
+            let (a, has_a, converts) =
+              bind_found (read_as (the_context this) locals old source) _ is_result in
+            let applies : cast_value found.own a ≡ some result =
+              rw (concrete_scalar this h.shared new found) at converts in
+            run_cast labels old new source a result code.first ready has_a found applies
+              λ t represents ready_t. giving next strict result represents (
+                finishes labels this aim here local result locals h t rest code.rest ready_t
+                  represents after))
+
+  pub truncate_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local) (old new : Ty)
+      (source : Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.truncating_cast old new source)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to
+          (Mir.assign local (Mir.truncating_cast old new source))
+  truncate_performs aim here from to local old new source code locals h s rest ready after =
+      let next : Value → Computation =
+        λ v. finish_with (the_context this) (local_types this.plan.f) locals local v >>= rest in
+      let found = scalar_type this.plan new code.first.code.fact in
+      along (bind_assoc _ _ rest) (
+        unless_undefined next (cast_by (the_context this) locals truncated_value old new source)
+          gives
+          λ result is_result.
+            let (a, has_a, converts) =
+              bind_found (read_as (the_context this) locals old source) _ is_result in
+            let applies : truncated_value found.own a ≡ some result =
+              rw (concrete_scalar this h.shared new found) at converts in
+            run_truncate labels old new source a result code.first ready has_a found applies
+              λ t represents ready_t. giving next strict result represents (
+                finishes labels this aim here local result locals h t rest code.rest ready_t
+                  represents after))

@@ -1,0 +1,55 @@
+-- A constant's word, as the generator works it out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleCoreMachine.Ops use WordSize, word_bits
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Codegen use extended, has_sign, scalar_bits
+from RattleCoreRefinement.Frame use Scalar
+from native.Bool use leb, ltb, ltb-eq-false_iff
+from Rattle.cm_backend.specs.Emits use Codegen, Emits
+from Rattle.cm_backend.specs.Lemmas.Emitting use emits_weaker
+from Rattle.cm_backend.specs.Values use CopyLeads, address_from
+from Rattle.cm_backend.types use value-Address as Address
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Codegen use CopyFixed, CopyFrom
+use RattleCoreRefinement.Codegen as Core
+from RattleCoreRefinement.Fragments use Placement
+from native.Nat use mod-eq_of_lt, mod-mod, zero-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use refl, sym, ◌≡◌
+
+wrap_cond : (w : WordSize) (x bits : ℕ) (b : Bool) → bits < W.modulus w
+    → cond b (x % W.modulus w) bits ≡ W.wrap w (cond b (W.wrap w x) bits)
+unfolding W.wrap
+wrap_cond w x bits true small = sym (mod-mod x (W.modulus w))
+wrap_cond w x bits false small = sym (mod-eq_of_lt small)
+
+pub wrap_extended : (w : WordSize) (kind : Scalar) (bits : ℕ) (negative : Bool)
+    → bits < W.modulus w
+    → negative
+      ≡ (has_sign kind && ltb (scalar_bits kind) (word_bits w)
+          && leb (2 ^ (scalar_bits kind - 1)) bits)
+    → cond negative ((bits + W.modulus w - 2 * 2 ^ (scalar_bits kind - 1)) % W.modulus w) bits
+      ≡ W.wrap w (extended w kind bits)
+wrap_extended w kind bits negative small is_negative =
+    rw (← is_negative) (wrap_cond w (bits + W.modulus w - 2 * 2 ^ (scalar_bits kind - 1)) bits negative small)
+
+copy_rest_ends : {p : Plugin} (to from : Core.Address) (size count done : ℕ) (at : Placement p)
+    (here : ℕ) → size ≤ done → CopyFrom {p = p} to from size count done at here here
+copy_rest_ends to from size zero done at here ends = record { fact = ends; code = refl }
+copy_rest_ends to from size (suc count) done at here ends =
+    let past : ltb done size ≡ false = (ltb-eq-false_iff done size).1 ends in
+    rw past refl
+
+-- Once all the bytes are copied, the copy so far is the whole copy.
+pub copy_end : (a b : Codegen) (to from : Address) (size count done : ℕ)
+    → Emits a b (CopyLeads to from size count done)
+    → size ≤ done
+    → Emits a b (λ p plan. CopyFixed {p = p} (address_from to) (address_from from) size)
+copy_end a b to from size count done emits ends =
+    emits_weaker a b _ _ emits λ plan agrees p same at start finish lead.
+      lead finish (copy_rest_ends (address_from to) (address_from from) size count done at finish ends)
+
+pub wrap_zero : (w : WordSize) → W.wrap w 0 ≡ 0
+unfolding W.wrap
+wrap_zero w = zero-mod (W.modulus w)

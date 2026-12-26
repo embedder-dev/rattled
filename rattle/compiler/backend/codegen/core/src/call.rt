@@ -1,0 +1,360 @@
+//! Calls and returns, by the core's convention: the core's `Call.antt`.
+
+ghost { from Rattle.cm_backend.specs.Emits use Agrees, Emits, Uncounted };
+ghost { from Rattle.cm_backend.specs.Meaning use word_of };
+ghost { from Rattle.cm_backend.specs.Values use address_from };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { use RattleCoreRefinement.Codegen as spec };
+ghost { use RattleCoreRefinement.Call as calls };
+ghost { from RattleCoreRefinement.Frame use Plan, result_home };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from Rattle.cm_backend.specs.Meaning use IsSmall, repr_from };
+ghost { from Rattle.cm_backend.specs.Calls use Enters, Names };
+ghost { from Rattle.cm_backend.specs.Statements use CountsStatement };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, ty_of };
+ghost { from RattleCoreRefinement.Frame use local_ty };
+ghost { from RattleCoreMachine.Plugin use Plugin };
+ghost { use RattleLanguage.Syntax as Written };
+ghost { from native.List use get_elem? };
+ghost { from Rattle.cm_backend.specs.Listing use service_name };
+ghost { from Rattle.mir.specs.Meaning use name_of };
+ghost { from std.List use map };
+
+use crate::codegen::{word_width, Codegen};
+use crate::frame::{Home, Repr};
+use crate::listing::{AluOp, Callee, Op, Register, Service};
+use crate::refusal::Refusal;
+use crate::value::{at_home, Address};
+use limits::MAX_FIXED_VALUE_BYTES;
+use mir::{Entry, FunctionRef, List, Local, Operand, SystemCall, Ty};
+
+impl<'a> Codegen<'a> {
+    /// Where the caller wants the result: above the arguments.
+    fn result_home(&self) -> Result<Address, Refusal>
+        ensures {
+            IfOk result λ it. (plan : Plan) → Agrees plan self.now
+              → address_from it ≡ spec.at_home plan.word (result_home plan)
+        }
+    {
+        let parameters = self.frame.parameters;
+        if parameters == 0 {
+            return Ok(at_home(self.word, Home::Above(2 * self.word.bytes())));
+        }
+        if parameters > u32::MAX as usize {
+            return Err(Refusal::LargeFrame);
+        }
+        let last = self.slot((parameters - 1) as u32)?;
+        let Home::Above(offset) = last.home else {
+            return Err(Refusal::IllTyped);
+        };
+        if let Repr::Fixed(size, _) = last.repr {
+            if size > MAX_FIXED_VALUE_BYTES {
+                return Err(Refusal::LargeType);
+            }
+        }
+        let Some(end) = offset.checked_add(last.repr.home_size(self.word)) else {
+            return Err(Refusal::LargeFrame);
+        };
+        Ok(at_home(self.word, Home::Above(end)))
+    }
+
+    /// Frees the frame, restores the caller's `fp` and returns.
+    fn leave<level l>(&mut self)
+    where
+        l >= 1,
+        logic l
+        ensures emits { Emits self.old self.new (λ p plan. calls.Leave {p = p}) }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let bytes = self.word.bytes();
+        let width = word_width(self.word);
+        self.op(Op::Mov(Register::Sp, Register::Fp));
+        self.op(Op::Load(width, Register::Fp, Register::Sp, 0));
+        self.op(Op::AluImm(AluOp::Add, Register::Sp, bytes));
+        self.op(Op::Return);
+    }
+
+    /// Writes the result to the caller's place for it, and returns.
+    pub fn return_value<level l>(&mut self, source: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new (λ p plan. calls.ReturnValue {p = p} plan (operand_of source)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let to = self.result_home()?;
+        self.write(to, source)?;
+        self.leave();
+        Ok(())
+    }
+
+    /// A local's type, as the function declares it.
+    pub(crate) fn local_type(&self, local: Local) -> Result<Ty, Refusal>
+        ensures {
+            IfOk result λ ty. (plan : Plan) → Agrees plan self.now → ty_of ty ≡ local_ty plan local
+        }
+    {
+        if !matches!(self.function.entry, Entry::Start) {
+            return Err(Refusal::Unsupported);
+        }
+        let index = local as usize;
+        let parameters = self.function.parameters.len();
+        if index < parameters {
+            nth(self.function.parameters.clone(), index)
+        } else {
+            nth(self.function.variables.clone(), index - parameters)
+        }
+    }
+
+    /// What an operand's type needs.
+    pub(crate) fn operand_repr<level l>(&self, operand: Operand) -> Result<Repr, Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures {
+            IfOk result λ it.
+              ((plan : Plan) → Agrees plan self.now → (p : Plugin)
+                → repr_from it ≡ spec.operand_repr {p = p} plan (operand_of operand))
+              × IsSmall it
+        }
+    {
+        let repr = match operand {
+            Operand::Copy(local) => self.home(local)?.1,
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => self.constant_repr(ty),
+        };
+        if let Repr::Fixed(size, _) = repr {
+            if size > MAX_FIXED_VALUE_BYTES {
+                return Err(Refusal::LargeType);
+            }
+        }
+        Ok(repr)
+    }
+
+    /// The bytes that the arguments take above `sp`.
+    fn arguments_room<level l>(&self, arguments: List<'_, Operand>) -> Result<u64, Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures {
+            IfOk result λ it. (plan : Plan) → Agrees plan self.now → (p : Plugin) → p.word ≡ plan.word
+              → it ≡ calls.arguments_room {p = p} plan (map operand_of arguments)
+        }
+    {
+        let mut room: u64 = 0;
+        for argument in arguments {
+            let repr = self.operand_repr(argument)?;
+            let Some(more) = room.checked_add(repr.home_size(self.word)) else {
+                return Err(Refusal::LargeFrame);
+            };
+            room = more;
+        }
+        Ok(room)
+    }
+
+    /// Writes an argument at `to`: a scalar as its whole word.
+    fn pass<level l>(&mut self, to: Address, argument: Operand) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan.
+                  calls.PassAs {p = p} plan (spec.operand_repr {p = p} plan (operand_of argument))
+                    (address_from to) (operand_of argument)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        if let Repr::Scalar(_) = self.operand_repr(argument)? {
+            self.load_scalar(Register::R0, argument)?;
+            self.op(Op::Store(word_width(self.word), to.base, to.offset, Register::R0));
+        } else {
+            self.write(to, argument)?;
+        }
+        Ok(())
+    }
+
+    /// Writes each argument above `sp`, in order.
+    fn pass_each<level l>(&mut self, arguments: List<'_, Operand>) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan. calls.PassEach {p = p} plan 0 (map operand_of arguments)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+    {
+        let mut offset: u64 = 0;
+        for argument in arguments {
+            let repr = self.operand_repr(argument)?;
+            let to = Address { base: Register::Sp, offset: self.word.wrap(offset) };
+            self.pass(to, argument)?;
+            let Some(more) = offset.checked_add(repr.home_size(self.word)) else {
+                return Err(Refusal::LargeFrame);
+            };
+            offset = more;
+        }
+        Ok(())
+    }
+
+    /// Goes to the callee's code, once the arguments are passed, for a result of this type. A call
+    /// that names generics is refused, as the spec refuses it.
+    fn enter<level l>(&mut self, callee: FunctionRef<'_>, ty: Ty) -> Result<Callee, Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (Emits self.old self.new (Enters (function_ref_of callee) (ty_of ty)))
+        }
+        ensures uncounted { Uncounted self.old self.new }
+        ensures names { IfOk result λ it. Names it (function_ref_of callee) }
+    {
+        match callee {
+            FunctionRef::Function(id, generics) => {
+                if generics.len() != 0 {
+                    return Err(Refusal::Unsupported);
+                }
+                self.op(Op::Call(id, ty));
+                Ok(Callee::Function(id))
+            }
+            FunctionRef::Indirect(pointer) => {
+                self.load_scalar(Register::R0, pointer)?;
+                self.op(Op::CallRegister(Register::R0));
+                Ok(Callee::Pointer)
+            }
+            _ => Err(Refusal::Unsupported),
+        }
+    }
+
+    /// Calls a function, directly or through a pointer, and reads its result into the local.
+    pub fn call<level l>(
+        &mut self,
+        local: Local,
+        callee: FunctionRef<'_>,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan.
+                  calls.CallCode {p = p} plan local (function_ref_of callee) (map operand_of arguments)))
+        }
+        ensures counts {
+            OnOk result (
+              CountsStatement self.old self.new
+                (Written.call local (function_ref_of callee) (map operand_of arguments)))
+        }
+    {
+        let ty = self.local_type(local)?;
+        let (_, repr) = self.home(local)?;
+        if repr == Repr::Nothing {
+            return Err(Refusal::LargeType);
+        }
+        if let Repr::Fixed(size, _) = repr {
+            if size > MAX_FIXED_VALUE_BYTES {
+                return Err(Refusal::LargeType);
+            }
+        }
+        let passed = self.arguments_room(arguments.clone())?;
+        let Some(room) = passed.checked_add(repr.home_size(self.word)) else {
+            return Err(Refusal::LargeFrame);
+        };
+        self.op(Op::AluImm(AluOp::Sub, Register::Sp, room));
+        self.pass_each(arguments)?;
+        let target = self.enter(callee, ty)?;
+        let result = Address { base: Register::Sp, offset: self.word.wrap(passed) };
+        self.read(local, result)?;
+        self.op(Op::AluImm(AluOp::Add, Register::Sp, room));
+        if room > self.room {
+            self.room = room;
+        }
+        self.calls.push(target);
+        Ok(())
+    }
+
+    /// Calls the linker's routine for a system call, by the convention for calls, and reads its
+    /// answer, a word, into the local. The routine has no frame, but its call pushes a link below
+    /// the arguments, so that word counts in the room that the call takes.
+    pub fn system_call<level l>(
+        &mut self,
+        local: Local,
+        call: SystemCall<'_>,
+        arguments: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+    where
+        l >= 1,
+        logic l
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ p plan.
+                  calls.SystemCallCode {p = p} plan local (name_of call) (map operand_of arguments)))
+        }
+        ensures counts {
+            OnOk result (
+              CountsStatement self.old self.new
+                (Written.assign local
+                  (Written.intrinsic (Written.system_call (name_of call))
+                    (map operand_of arguments))))
+        }
+    {
+        let service = service_of(call.name())?;
+        let (_, repr) = self.home(local)?;
+        let Repr::Scalar(_) = repr else {
+            return Err(Refusal::IllTyped);
+        };
+        let passed = self.arguments_room(arguments.clone())?;
+        let Some(room) = passed.checked_add(repr.home_size(self.word)) else {
+            return Err(Refusal::LargeFrame);
+        };
+        let Some(taken) = room.checked_add(self.word.bytes()) else {
+            return Err(Refusal::LargeFrame);
+        };
+        self.op(Op::AluImm(AluOp::Sub, Register::Sp, room));
+        self.pass_each(arguments)?;
+        self.op(Op::CallService(service));
+        let result = Address { base: Register::Sp, offset: self.word.wrap(passed) };
+        self.read(local, result)?;
+        self.op(Op::AluImm(AluOp::Add, Register::Sp, room));
+        if taken > self.room {
+            self.room = taken;
+        }
+        Ok(())
+    }
+}
+
+/// The linker's routine for the system call with this name.
+fn service_of(name: &[u8]) -> Result<Service, Refusal>
+    ensures { IfOk result λ service. service_name service ≡ name_of name.now }
+{
+    match name {
+        b"report" => Ok(Service::Report),
+        b"device_read" => Ok(Service::DeviceRead),
+        b"device_write" => Ok(Service::DeviceWrite),
+        b"mask_interrupts" => Ok(Service::MaskInterrupts),
+        b"restore_interrupts" => Ok(Service::RestoreInterrupts),
+        _ => Err(Refusal::Unsupported),
+    }
+}
+
+/// The item at the index.
+fn nth(list: List<'_, Ty>, index: usize) -> Result<Ty, Refusal>
+    ensures { IfOk result λ ty. get_elem? list index ≡ Some ty }
+{
+    let mut left = index;
+    for ty in list {
+        if left == 0 {
+            return Ok(ty);
+        }
+        left -= 1;
+    }
+    Err(Refusal::IllTyped)
+}

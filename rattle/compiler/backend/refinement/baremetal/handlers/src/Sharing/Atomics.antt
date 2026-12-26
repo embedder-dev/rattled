@@ -1,0 +1,691 @@
+-- An atomic of the innermost context, which reads the latest message.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleBaremetalHandlers.Picture use Misses, covers, touches, writes_to
+from RattleBaremetalHandlers.Sharing.Effect use
+    BlockChange, Effect, formed_reshaped, is_rewritten, is_untouched
+from RattleBaremetalHandlers.Sharing.Performing use
+    first, first_of, latest_pick, offered, offered_is_told, perform_little, rest_of
+from RattleBaremetalHandlers.Sharing.Recorded use longer_by_one, with_history
+from RattleBaremetalHandlers.Sharing.Scene use
+    Core, Formed, Global, HasBytes, HasImage, IsLatest, Latest, on_stack
+from RattleBaremetalHandlers.Sharing.Secrets use
+    Keeps, Known, Origin, Source, Steps, had, held_before, is_new, is_not_context, keeps_after,
+    message_view, of_completed, of_context, of_fence, of_message, of_released, same_context, tells,
+    told, view_from
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic
+from RattleFunction.Agreement use Encodes, has_byte, is_real, is_visible
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_found, by_test, when_done
+from RattleLanguage.Bytes use Bytes, Range, in_range, overwrite, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
+from RattleLanguage.Syntax use Ordering, seq_cst
+from RattleLanguage.Target use Target, little_endian, x86_64
+from RattleLanguage.Value use BlockId, Pointer, Provenance, uninit
+from RattleMachine.History use Access, Location, Message, collide, same_location
+from RattleMachine.World use World, atomic_answer, may_write, perform, written
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use done, undefined
+from RattleThreads.Proofs.Landing.Facts use
+    both_true, covers_parts, eqb_same, found_after, found_in_longer, is_false, never_both, not_both,
+    one_true, same_location_path, same_or_not, share_a_byte
+from RattleThreads.Proofs.Landing.Ledger use atomic_at, location_at
+from RattleThreads.Proofs.Landing.Performing use
+    Accessed, AtomicOutcome, HasPerformed, HasWrittenAs, atomic_succeeds, new_message, succeeded
+from RattleThreads.Proofs.Sharing.Blocks use block_at, shape_has
+from RattleThreads.Proofs.Sharing.Words use
+    Aims, Alike, IsFitFor, aimed_block, aimed_has, alike_encodes, alike_itself, atomic_stores,
+    can_store_writable, digits_are_numbers, finds_number, left_by, load_aimed,
+    number_has_one_encoding, option_cases, rewritten, rewritten_alike, rewritten_byte,
+    rewritten_here, rewritten_replaces, store_writable, word_in, word_in_at
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (little : target.endianness ≡ little_endian) (setting : Setting)
+    (Describes : Provenance → Type 0) {g : Global} (core : Core target setting Describes g)
+    {me : ThreadId} (holds_nothing : g.held me ≡ []) (world : World)
+    (same_memory : world.memory ≡ g.memory) (same_history : world.history ≡ g.known.history)
+    (order : Ordering) (o : AtomicOp) {pointer : Pointer} {size : ℕ} {block : BlockId}
+    (aims : Aims g.memory pointer size block)
+    (defined : ¬ (perform target me (atomic order o pointer size) 0 world ≡ undefined)) where
+  abbrev here : Location
+  here = location_at block (range pointer.address size)
+
+  -- What it reads.
+  abbrev pub old : Bytes
+  old = word_in (range pointer.address size) (block_at g.memory block).contents
+
+  abbrev message : Message
+  message = first g.known me here old
+
+  abbrev pub wrote : Option Bytes
+  wrote = written little_endian o size old
+
+  abbrev start : World
+  start = record world { memory = g.memory; history = g.known.history }
+
+  reads_memory : message.bytes ≡ old
+  reads_memory = by_messages (g.known.history.messages here) refl
+    where
+      by_messages : (messages : List Message)
+          → g.known.history.messages here ≡ messages
+          → (first_of old messages).bytes ≡ old
+      by_messages [] _ = refl
+      by_messages (one ∷ _) is =
+          let latest = core.latest here one (ap (λ list. get_elem? list 0) is) in
+          λ j i. each latest i j
+        where
+          each : IsLatest g.memory here one → (i : ℕ) → one.bytes i ≡ old i
+          each latest i =
+              by_test (in_range (range 0 size) i)
+                (λ inside.
+                  latest.inside i (grind_qf only inside)
+                  ∙ rw inside (
+                      ap (λ n. (block_at g.memory block).contents (pointer.address + n)) {x = i}
+                        {y = i - 0} omega))
+                λ outside. latest.outside i (grind_qf only outside) ∙ sym (rw outside refl)
+
+  is_start :
+      perform target me (atomic order o pointer size) 0 world
+      ≡ perform x86_64 me (atomic order o pointer size) 0 start
+  is_start = perform_little target little me order o pointer size 0 world ∙ λ i.
+      perform x86_64 me (atomic order o pointer size) 0
+        (record world { memory = same_memory i; history = same_history i })
+
+  went :
+      (result : AtomicAnswer o × World) × (perform x86_64 me (atomic order o pointer size) 0 start
+        ≡ done result)
+      × AtomicOutcome start pointer block size
+          (latest_pick g.known me here old)
+          aims.has_block
+          (λ number fenced. one_true _ _ (inl fenced))
+          (load_aimed aims)
+          o
+          (λ _ number sees. inr (one_true _ _ (inr sees)))
+          order result
+  went =
+      succeeded _ _
+        (atomic_succeeds start pointer block size (latest_pick g.known me here old) aims.has_block
+          (λ number fenced. one_true _ _ (inl fenced)) (load_aimed aims) o
+          (λ _ number sees. inr (one_true _ _ (inr sees))) order)
+        λ never. defined (is_start ∙ never)
+
+  pub after : World
+  after = went.0.1
+
+  pub is_done :
+      perform target me (atomic order o pointer size) 0 world ≡ done (atomic_answer o old, after)
+  unfolding after
+  is_done =
+      is_start ∙ went.1 ∙ λ i. done ((went.2.0 ∙ ap (atomic_answer o) reads_memory) i, went.0.1)
+
+  performed :
+      Accessed
+        (offered g.known me here old)
+        me g.known.history
+        (atomic_at here (is_some wrote))
+        after.history.accesses after.history.views after.history.woken
+      × HasWrittenAs
+          (offered g.known me here old)
+          me start pointer block size old
+          (latest_pick g.known me here old)
+          o wrote after
+  unfolding after
+  performed =
+      subst
+        (λ bytes.
+          HasPerformed (offered g.known me here old) me start pointer block size old
+            (latest_pick g.known me here old) o (written little_endian o size bytes) went.0.1)
+        reads_memory went.2.1
+
+  abbrev pub known_after : Known
+  known_after = with_history g.known after.history
+
+  abbrev new_access : Access
+  new_access = atomic_at here (is_some wrote)
+
+  fenced : (number : ℕ)
+      → after.history.fenced number ≡ true
+      → (offered g.known me here old number ≡ true)
+        ⊎ ((order ≡ seq_cst)
+            × (is_some (written little_endian o size message.bytes) ≡ true)
+            × (after.history.views me number ≡ true))
+  unfolding after
+  fenced = went.2.2
+
+  -- ## What it tells others
+
+  from_me : (source : Source) (number : ℕ)
+      → after.history.views me number ≡ true
+      → Origin g.known known_after me Unit source number
+  from_me source number sees = elim (performed.0.own number sees) [
+    | inl (inl before) ↦ tells tt before
+    | inl (inr offers) ↦
+        let it = offered_is_told g.known me here old number offers in told it.0 it.1 it.2
+    | inr is_last ↦
+        is_new is_last
+          (omega only
+            (ap length performed.0.appends, longer_by_one g.known.history.accesses new_access))
+          (inr tt)
+  ]
+
+  message_origins : (location : Location) (index number : ℕ) {result : Option Bytes}
+      → wrote ≡ result
+      → HasWrittenAs
+          (offered g.known me here old)
+          me start pointer block size old
+          (latest_pick g.known me here old)
+          o result after
+      → message_view (get_elem? (after.history.messages location) index) number ≡ true
+      → Origin g.known known_after me Unit (of_message location index) number
+  message_origins location index number {result = none} _ written sees =
+      had
+        (ap (λ list. message_view (get_elem? list index) number) (sym (written.1 location)) ∙ sees)
+  message_origins location index number {result = some new} _ written sees =
+      by_place (same_location location here) refl (collide location here)
+        (ap (λ list. message_view (get_elem? list index) number) (sym (written.1 location)) ∙ sees)
+    where
+      message_new : Message
+      message_new = new_message g.known.history o size new (after.history.views me)
+
+      in_place : (index : ℕ)
+          → message_view
+              (get_elem? (message_new ∷ message ∷ rest_of (g.known.history.messages here)) index)
+              number
+            ≡ true
+          → Origin g.known known_after me Unit (of_message location index) number
+      in_place zero sees = from_me _ number sees
+      in_place (suc index) sees =
+          told (of_message here index) tt (earlier (g.known.history.messages here) index sees)
+        where
+          earlier : (messages : List Message) (index : ℕ)
+              → message_view (get_elem? (first_of old messages ∷ rest_of messages) index) number
+                ≡ true
+              → message_view (get_elem? messages index) number ≡ true
+          earlier [] zero never = absurd (false≢true never)
+          earlier [] (suc _) never = absurd (false≢true never)
+          earlier (_ ∷ _) zero it = it
+          earlier (_ ∷ _) (suc _) it = it
+
+      by_place : (same : Bool)
+          → same_location location here ≡ same
+          → (clash : Bool)
+          → message_view
+              (get_elem?
+                (cond same
+                  (message_new ∷ message ∷ rest_of (g.known.history.messages here))
+                  (cond clash [] (g.known.history.messages location)))
+                index)
+              number
+            ≡ true
+          → Origin g.known known_after me Unit (of_message location index) number
+      by_place true _ _ it = in_place index it
+      by_place false _ true never = absurd (false≢true never)
+      by_place false _ false it = had it
+
+  steps : Steps g.known known_after me Unit
+  steps = record {
+    grows = λ number it found.
+        ap (λ list. get_elem? list number) performed.0.appends
+        ∙ found_in_longer g.known.history.accesses [ new_access ] number found;
+    longer = λ number less.
+        omega only
+          (less, ap length performed.0.appends, longer_by_one g.known.history.accesses new_access);
+    origins = origins;
+  }
+    where
+      origins : (source : Source) (number : ℕ)
+          → view_from known_after source number ≡ true
+          → Origin g.known known_after me Unit source number
+      origins (of_context id) number sees = elim (same_or_not id me) [
+        | inl same ↦
+            from_me (of_context id) number
+              (ap (λ it. after.history.views it number) (sym same) ∙ sees)
+        | inr differs ↦ had (sym (performed.0.others id number differs) ∙ sees)
+      ]
+      origins of_fence number sees = elim (fenced number sees) [
+        | inl offers ↦
+            let it = offered_is_told g.known me here old number offers in told it.0 it.1 it.2
+        | inr (_, _, mine) ↦ from_me of_fence number mine
+      ]
+      origins (of_released _) _ sees = had sees
+      origins (of_completed _) _ sees = had sees
+      origins (of_message location index) number sees =
+          message_origins location index number refl performed.1 sees
+
+  keeps_known : Keeps known_after g.held
+  keeps_known = keeps_after core.keeps steps λ id index it found. held_before index found λ same _.
+      not_both refl (
+        ap (λ list. get_elem? list index) (sym holds_nothing)
+        ∙ ap (λ one. get_elem? (g.held one) index) (sym same)
+        ∙ found)
+
+  -- ## Races
+
+  never_conflicts : (id : ThreadId)
+      → ¬ (id ≡ me)
+      → (index : ℕ) (it : Access) → get_elem? (g.held id) index ≡ some it
+      → (address : ℕ) → in_range (range pointer.address size) address ≡ true
+      → covers it.location block address ≡ true
+      → it.writes || is_some wrote ≡ true
+      → ⊥
+  never_conflicts id differs index it found address inside also one_writes =
+      let hidden = core.keeps.hides id index it found in
+      let place = covers_parts it.location block address also in
+      let collides = share_a_byte it.location here address place.0 place.1 inside in
+      elim (performed.0.sees hidden.number it hidden.found
+        (grind_qf only (collides, one_writes, hidden.is_plain))) [
+          | inl mine ↦
+              never_both mine
+                (hidden.is_secret (of_context me) λ same. differs (sym (same_context me id same)))
+          | inr offers ↦
+              let from = offered_is_told g.known me here old _ offers in
+              never_both from.2 (hidden.is_secret from.0 (is_not_context from.0 id from.1))
+        ]
+
+  -- No other context holds a write where the atomic reads.
+  pub no_other_wrote : (id : ThreadId) (address : ℕ)
+      → in_range (range pointer.address size) address ≡ true
+      → writes_to (g.held id) block address ≡ false
+  no_other_wrote id address inside = is_false _ λ held_write.
+      let found = any_found _ (g.held id) held_write in
+      let parts = both_true found.1.writes _ found.3 in
+      elim (same_or_not id me) [
+        | inl same ↦ not_both refl (
+            ap (λ list. get_elem? list found.0) (sym holds_nothing)
+            ∙ ap (λ one. get_elem? (g.held one) found.0) (sym same)
+            ∙ found.2)
+        | inr differs ↦
+            never_conflicts id differs found.0 found.1 found.2 address inside parts.1
+              (rw parts.0 refl)
+      ]
+
+  -- Nor touches what it writes.
+  no_other_touches : (id : ThreadId) (address : ℕ)
+      → ¬ (id ≡ me)
+      → is_some wrote ≡ true
+      → in_range (range pointer.address size) address ≡ true
+      → touches (g.held id) block address ≡ false
+  no_other_touches id address differs writes inside = is_false _ λ touched.
+      let found = any_found _ (g.held id) touched in
+      never_conflicts id differs found.0 found.1 found.2 address inside found.3
+        (grind_qf only writes)
+
+  -- ## Memory
+
+  abbrev word : Range
+  word = range pointer.address size
+
+  is_as_x86 :
+      perform x86_64 me (atomic order o pointer size) 0 start ≡ done (atomic_answer o old, after)
+  is_as_x86 = sym is_start ∙ is_done
+
+  pub finds_a_number : IsFitFor o size old
+  finds_a_number = finds_number me order o pointer size 0 old start after is_as_x86
+
+  pub is_writable : may_write o ≡ true → (block_at g.memory block).writable ≡ true
+  is_writable is_write =
+      can_store_writable aims
+        (when_done _ _ is_as_x86 (atomic_stores me order o pointer size 0 start is_write))
+
+  pub writes_if : is_some wrote ≡ true → may_write o ≡ true
+  writes_if writes =
+      by_test (may_write o) (λ it. it) λ never. absurd (grind_qf only (writes, never))
+
+  memory_after :
+      ((wrote ≡ none)
+        × (after.memory ≡ g.memory)
+        × ((location : Location)
+            → after.history.messages location ≡ g.known.history.messages location))
+      ⊎ ((new : Bytes) × (wrote ≡ some new)
+          × (after.memory ≡ rewritten g.memory block word new)
+          × ((location : Location)
+              → after.history.messages location
+                ≡ cond
+                    (same_location location here)
+                    (new_message g.known.history o size new (after.history.views me)
+                      ∷ message
+                      ∷ rest_of (g.known.history.messages here))
+                    (cond (collide location here) [] (g.known.history.messages location))))
+  memory_after = by_result wrote refl performed.1
+    where
+      by_result : (result : Option Bytes)
+          → wrote ≡ result
+          → HasWrittenAs
+              (offered g.known me here old)
+              me start pointer block size old
+              (latest_pick g.known me here old)
+              o result after
+          → ((wrote ≡ none)
+              × (after.memory ≡ g.memory)
+              × ((location : Location)
+                  → after.history.messages location ≡ g.known.history.messages location))
+            ⊎ ((new : Bytes) × (wrote ≡ some new)
+                × (after.memory ≡ rewritten g.memory block word new)
+                × ((location : Location)
+                    → after.history.messages location
+                      ≡ cond
+                          (same_location location here)
+                          (new_message g.known.history o size new (after.history.views me)
+                            ∷ message
+                            ∷ rest_of (g.known.history.messages here))
+                          (cond (collide location here) [] (g.known.history.messages location))))
+      by_result none is it = inl (is, it.0, it.1)
+      by_result (some new) is it =
+          let writable = is_writable (writes_if (ap is_some is)) in
+          inr (new, is, sym (done_same (sym (store_writable aims writable new) ∙ it.0)), it.1)
+        where
+          done_same : {a b : Memory} → done a ≡ done b → a ≡ b
+          done_same same = cc only same
+
+  mod _ (real : is_real (block_at g.memory block) ≡ true) where
+    pub memory_alike : Alike g.memory after.memory
+    memory_alike = elim memory_after [
+      | inl (_, same, _) ↦ subst (Alike g.memory) (sym same) (alike_itself g.memory)
+      | inr (new, _, changed, _) ↦
+          subst (Alike g.memory) (sym changed) (rewritten_alike aims real new)
+    ]
+
+    -- Each byte is as it was, or is of the word.
+    pub word_byte : (other : BlockId) (address : ℕ)
+        → (in_range word address ≡ true → other ≡ block)
+        → ((in_range word address ≡ true)
+            × (is_some wrote ≡ true)
+            × ((block_at after.memory other).contents address
+                ≡ left_by wrote old (address - pointer.address)))
+          ⊎ ((in_range word address ≡ true → wrote ≡ none)
+              × ((block_at after.memory other).contents address
+                  ≡ (block_at g.memory other).contents address))
+    word_byte other address only_there = elim memory_after [
+      | inl (nothing, same, _) ↦ inr (λ _. nothing, λ i. (block_at (same i) other).contents address)
+      | inr (new, something, changed, _) ↦
+          elim (rewritten_byte aims real new other address only_there) [
+            | inl (inside, now) ↦ inl (inside, ap is_some something,
+                (λ i. (block_at (changed i) other).contents address)
+                  ∙ now
+                  ∙ sym λ i. left_by (something i) old (address - pointer.address))
+            | inr (outside, same) ↦ inr (λ inside. absurd (never_both inside outside),
+                (λ i. (block_at (changed i) other).contents address) ∙ same)
+          ]
+    ]
+
+    latest_after : Latest after.history after.memory
+    latest_after location top found = elim memory_after [
+      | inl (_, same, messages) ↦
+          subst (λ memory. IsLatest memory location top) (sym same)
+            (core.latest location top
+              (ap (λ list. get_elem? list 0) (sym (messages location)) ∙ found))
+      | inr (new, _, changed, messages) ↦
+          subst (λ memory. IsLatest memory location top) (sym changed)
+            (by_place new (same_location location here) refl (collide location here) refl
+              (ap (λ list. get_elem? list 0) (sym (messages location)) ∙ found))
+    ]
+      where
+        by_place : (new : Bytes) (same : Bool)
+            → same_location location here ≡ same
+            → (clash : Bool) → collide location here ≡ clash
+            → get_elem?
+                (cond same
+                  (new_message g.known.history o size new (after.history.views me)
+                    ∷ message
+                    ∷ rest_of (g.known.history.messages here))
+                  (cond clash [] (g.known.history.messages location)))
+                0
+              ≡ some top
+            → IsLatest (rewritten g.memory block word new) location top
+        by_place _ false _ true _ never = absurd (not_both refl never)
+        by_place new false _ false apart_from it =
+            let was = core.latest location top it in
+            record {
+              is_block = omega only (was.is_block, (rewritten_replaces aims new).grows);
+              inside = λ offset less.
+                  was.inside offset less
+                  ∙ sym (elim ((rewritten_replaces aims new).at location.block) [
+                    | inr (_, is_old) ↦ λ i. (is_old i).contents (location.addresses.start + offset)
+                    | inl (same_block, renewed) ↦
+                        (λ i. (renewed i).contents (location.addresses.start + offset))
+                        ∙ overwrite_outside word new (block_at g.memory block).contents
+                            (location.addresses.start + offset)
+                            (is_false _ λ inside.
+                              never_both
+                                (share_a_byte location here (location.addresses.start + offset)
+                                  same_block (grind only less) inside)
+                                apart_from)
+                        ∙ sym λ i.
+                          (block_at g.memory (same_block i)).contents
+                            (location.addresses.start + offset)
+                  ]);
+              outside = was.outside;
+            }
+        by_place new true same _ _ it =
+            subst (λ place. IsLatest (rewritten g.memory block word new) place top)
+              (sym (same_location_path location here same))
+              (subst (IsLatest (rewritten g.memory block word new) here) (some-injective _ top it)
+                (record {
+                  is_block = omega only (aimed_block aims, (rewritten_replaces aims new).grows);
+                  inside = λ offset less.
+                      ap (overwrite (range 0 size) new λ _. uninit) {x = offset} {y = 0 + offset}
+                        omega
+                      ∙ overwrite_inside (range 0 size) new (λ _. uninit) offset less
+                      ∙ sym (
+                          (λ i. rewritten_here aims new i (pointer.address + offset))
+                          ∙ overwrite_inside word new (block_at g.memory block).contents offset
+                              less);
+                  outside = λ offset beyond.
+                      overwrite_outside (range 0 size) new (λ _. uninit) offset (grind only beyond);
+                }))
+
+    -- `ram` is what the instruction leaves. It writes only if the operation may.
+    mod _ (stack : Range) (formed : Formed target (on_stack setting stack) g.memory)
+        (ram : (address : ℕ) → ℕ) (is_bytes : HasBytes ram)
+        (changes : (address : ℕ)
+          → (ram address ≡ g.ram address) ⊎ ((may_write o ≡ true) × (in_range word address ≡ true)))
+        (means : (address : ℕ)
+          → in_range word address ≡ true
+          → Encodes Describes g.memory
+              (left_by wrote old (address - pointer.address))
+              (ram address)) where
+      in_word : (address : ℕ)
+          → in_range word address ≡ true
+          → has_byte address (block_at g.memory block) ≡ true
+      in_word = aimed_has aims real
+
+      only_there : (other : BlockId) (address : ℕ)
+          → has_byte address (block_at g.memory other) ≡ true
+          → in_range word address ≡ true
+          → other ≡ block
+      only_there other address has inside =
+          formed.disjoint other block address has (in_word address inside)
+
+      old_is_encoded : (address : ℕ)
+          → in_range word address ≡ true
+          → Encodes Describes g.memory (old (address - pointer.address)) (g.ram address)
+      old_is_encoded address inside =
+          subst (λ it. Encodes Describes g.memory it (g.ram address))
+            (sym (word_in_at word (block_at g.memory block).contents address inside))
+            (elim (core.encodes block address (in_word address inside)) [
+              | inl (id, held_write) ↦
+                  absurd (never_both held_write (no_other_wrote id address inside))
+              | inr it ↦ it
+            ])
+
+      -- An instruction that stores back what it found changes nothing.
+      ram_changes : (address : ℕ)
+          → (ram address ≡ g.ram address)
+            ⊎ ((is_some wrote ≡ true) × (in_range word address ≡ true))
+      ram_changes address = elim (changes address) [
+        | inl same ↦ inl same
+        | inr (is_write, inside) ↦ elim (option_cases wrote) [
+          | inr (_, something) ↦ inr (ap is_some something, inside)
+          | inl nothing ↦ inl (
+              number_has_one_encoding Describes g.memory g.memory (old (address - pointer.address))
+                (ram address) (g.ram address)
+                (digits_are_numbers size old (address - pointer.address)
+                  (grind_qf only (finds_a_number, nothing, is_write)) (grind_qf only inside))
+                (subst (λ it. Encodes Describes g.memory it (ram address))
+                  (λ i. left_by (nothing i) old (address - pointer.address)) (means address inside))
+                (old_is_encoded address inside))
+        ]
+      ]
+
+      abbrev pub global_after : Global
+      global_after = record g { memory = after.memory; known = known_after; ram = ram }
+
+      image_after : HasImage setting ram
+      image_after address n is_byte = elim (changes address) [
+        | inl same ↦ same ∙ core.has_image address n is_byte
+        | inr (is_write, inside) ↦ absurd (
+            (formed.fine block).is_apart address (rw is_byte refl)
+              (ap₂ ◌&&◌ (in_word address inside) (is_writable is_write)))
+      ]
+
+      pub core_after : Core target setting Describes global_after
+      core_after = record {
+        layout = core.layout;
+        encodes = λ other address has.
+            let had_byte = sym (shape_has (memory_alike.shape other) address) ∙ has in
+            by_test (in_range word address)
+              (λ inside. inr (
+                alike_encodes memory_alike Describes _ (ram address) (
+                  subst (λ it. Encodes Describes g.memory it (ram address))
+                    (sym (word_after other address had_byte inside)) (means address inside))))
+              λ outside. elim (core.encodes other address had_byte) [
+                | inl dirty ↦ inl dirty
+                | inr clean ↦ inr (
+                    alike_encodes memory_alike Describes _ (ram address) (
+                      transport
+                        (sym λ i.
+                          Encodes Describes g.memory (byte_outside other address had_byte outside i)
+                            (ram_outside address outside i))
+                        clean))
+              ];
+        has_bytes = is_bytes;
+        has_image = image_after;
+        keeps = keeps_known;
+        latest = latest_after;
+        held_writable = λ id other address held_write.
+            (memory_alike.shape other).writable ∙ core.held_writable id other address held_write;
+        apart = core.apart;
+        unborn = core.unborn;
+      }
+        where
+          word_after : (other : BlockId) (address : ℕ)
+              → has_byte address (block_at g.memory other) ≡ true
+              → in_range word address ≡ true
+              → (block_at after.memory other).contents address
+                ≡ left_by wrote old (address - pointer.address)
+          word_after other address has inside =
+              elim (word_byte other address (only_there other address has)) [
+                | inl (_, _, now) ↦ now
+                | inr (nothing, same) ↦
+                    same
+                    ∙ ap (λ it. (block_at g.memory it).contents address)
+                        (only_there other address has inside)
+                    ∙ sym (word_in_at word (block_at g.memory block).contents address inside)
+                    ∙ sym λ i. left_by (nothing inside i) old (address - pointer.address)
+              ]
+
+          byte_outside : (other : BlockId) (address : ℕ)
+              → has_byte address (block_at g.memory other) ≡ true
+              → in_range word address ≡ false
+              → (block_at after.memory other).contents address
+                ≡ (block_at g.memory other).contents address
+          byte_outside other address has outside =
+              elim (word_byte other address (only_there other address has)) [
+                | inl (inside, _, _) ↦ absurd (never_both inside outside)
+                | inr (_, same) ↦ same
+              ]
+
+          ram_outside : (address : ℕ) → in_range word address ≡ false → ram address ≡ g.ram address
+          ram_outside address outside = elim (changes address) [
+            | inl same ↦ same
+            | inr (_, inside) ↦ absurd (never_both inside outside)
+          ]
+
+      missed_before : (other : ThreadId) (at_block : BlockId) (address : ℕ)
+          → ¬ (other ≡ me)
+          → Misses g.known.history other at_block address
+          → Misses after.history other at_block address
+      missed_before other _ _ differs (number, it, found, is_write, covering, unseen) = (number, it,
+          steps.grows number it found, is_write, covering,
+          performed.0.others other number differs ∙ unseen)
+
+      missed_now : (other : ThreadId) (address : ℕ)
+          → ¬ (other ≡ me)
+          → is_some wrote ≡ true
+          → in_range word address ≡ true
+          → Misses after.history other block address
+      missed_now other address differs writes inside = (length g.known.history.accesses, new_access,
+          ap (λ list. get_elem? list (length g.known.history.accesses)) performed.0.appends
+            ∙ found_after g.known.history.accesses new_access [],
+          writes, ap₂ ◌&&◌ (eqb_same {a = block} refl) inside,
+          performed.0.others other _ differs
+            ∙ is_false _ λ sees. absurd (omega only (core.keeps.bounded (of_context other) _ sees)))
+
+      pub effect_after :
+          g.stacks me ≡ some stack → Effect target setting Describes me stack g global_after
+      effect_after has_stack = record {
+        has_stack = has_stack;
+        same_stacks = refl;
+        same_held = λ _ _. refl;
+        grows = grown;
+        blocks = blocks;
+        misses = missed_before;
+        in_blocks = λ other address has.
+            by_test (in_range word address && is_some wrote)
+              (λ both.
+                let parts = both_true _ _ both in
+                let same = only_there other address has parts.0 in
+                inr
+                  (ap (λ it. (block_at g.memory it).writable) same
+                      ∙ is_writable (writes_if parts.1),
+                    λ one differs.
+                      (subst (λ it. Misses after.history one it address) (sym same)
+                          (missed_now one address differs parts.1 parts.0),
+                        ap (λ it. touches (g.held one) it address) same
+                          ∙ no_other_touches one address differs parts.1 parts.0)))
+              λ neither. inl (shape_has (memory_alike.shape other) address ∙ has,
+                elim (word_byte other address (only_there other address has)) [
+                  | inl (inside, writes, _) ↦ absurd (never_both (ap₂ ◌&&◌ inside writes) neither)
+                  | inr (_, same) ↦ same
+                ],
+                elim (ram_changes address) [
+                  | inl same ↦ same
+                  | inr (writes, inside) ↦ absurd (never_both (ap₂ ◌&&◌ inside writes) neither)
+                ]);
+        elsewhere = λ address. elim (ram_changes address) [
+          | inl same ↦ inl same
+          | inr (_, inside) ↦ inr (inl (block, in_word address inside))
+        ];
+        forms = λ outer _ _ was_formed.
+            formed_reshaped target (on_stack setting outer) memory_alike.shape was_formed;
+      }
+        where
+          grown : length g.memory ≤ length after.memory
+          grown = elim memory_after [
+            | inl (_, same, _) ↦ omega only (ap length same)
+            | inr (new, _, changed, _) ↦
+                omega only (ap length changed, (rewritten_replaces aims new).grows)
+          ]
+
+          blocks : (other : BlockId)
+              → BlockChange target setting Describes stack
+                  (block_at g.memory other)
+                  (block_at after.memory other)
+          blocks other = elim (same_or_not other block) [
+            | inl same ↦ is_rewritten (memory_alike.shape other) (
+                ap (λ it. is_visible (on_stack setting stack) (block_at g.memory it)) same
+                ∙ rw real refl)
+            | inr differs ↦ elim memory_after [
+              | inl (_, same, _) ↦ is_untouched λ i. block_at (same i) other
+              | inr (new, _, changed, _) ↦ elim ((rewritten_replaces aims new).at other) [
+                | inl (same, _) ↦ absurd (differs same)
+                | inr (_, kept) ↦ is_untouched ((λ i. block_at (changed i) other) ∙ kept)
+              ]
+            ]
+          ]

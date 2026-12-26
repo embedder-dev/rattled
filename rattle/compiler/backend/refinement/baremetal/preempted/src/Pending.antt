@@ -1,0 +1,46 @@
+-- An access of one of the H5's devices leaves the NVIC's pending lines as they are: the H5 owns
+-- addresses from 0x40000000 to 0x5FFFFFFF only, and the registers that pend lines or clear them are
+-- the core's own.
+
+use ChipThumb.Chip.{Core, State, load, memory, store}
+use ChipThumb.Nvic.{h5_nvic}
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleBaremetal.Device use DeviceEvent, device_write
+from RattleBaremetal.Machine use both_true
+from RattleInterrupts.Nvic use hits, icpr, ispr, pending_from, stir
+use Stm32h5.Platform.{platform}
+from Stm32h5Lean.Stm32h5.Config use Revision
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, fun_ext, subst, sym, ◌≡◌
+
+device-below : (a : ℕ) → a < 4294967296 → platform.device a ≡ true → a < 1610612736
+device-below a below h = grind (below, h)
+
+no-hits : (base a z v line : ℕ) → 1610612736 < base → a < 1610612736 → hits base a z v line ≡ false
+no-hits base a z v line high low =
+    let apart : eqb a (base + 4 * (line / 32)) ≡ false = grind (high, low) in rw apart grind
+
+no-stir : (a z v line : ℕ) → a < 1610612736 → (eqb a stir && eqb z 4 && eqb (v % 512) line) ≡ false
+no-stir a z v line low = grind low
+
+quiet-write : (pending : ℕ → Bool) (a z v : ℕ)
+    → a < 1610612736
+    → pending_from h5_nvic pending [ device_write a z v ] ≡ pending
+quiet-write pending a z v low = fun_ext λ line.
+    rw
+      (no-hits ispr a z v line omega low, no-hits icpr a z v line omega low, no-stir a z v line low)
+      grind
+
+-- What `Chip` runs pends no line and clears none.
+pub core-pending :
+    {rev : Revision} {s t : State rev} {accesses : List DeviceEvent} (pending : ℕ → Bool)
+    → Core rev s accesses t
+    → pending_from h5_nvic pending accesses ≡ pending
+core-pending pending (memory _ _ made) = ap (pending_from h5_nvic pending) made
+core-pending pending (load a z v _ made) = ap (pending_from h5_nvic pending) made
+core-pending pending (store a z v l made) =
+    let owned = both_true (platform.device a) _ l.owned in
+    subst (λ xs. pending_from h5_nvic pending xs ≡ pending) (sym made)
+      (quiet-write pending a z v (device-below a l.below owned.0))

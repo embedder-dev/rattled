@@ -1,0 +1,324 @@
+-- One call of a function on the Core Machine, and what MIR's side of it holds: the core's
+-- counterpart of baseline's `lemmas/Activation.antt`.
+--
+-- On bare metal there are no tables, so what the thread shares is only its memory, and a pointer
+-- to a function is described by the image's entries (`PointsToCode`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use Listing, view
+use RattleCoreMachine.Machine as M
+from RattleCoreMachine.Ops use Op, sp, word_bytes
+from RattleCoreMachine.Plugin use Plugin
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Convention use Holds, PointsToCode, arguments_end, core_abi
+from RattleCoreRefinement.Call use ArmsListed, BodyListed, CallsListed, body_room, frame_size
+from RattleCoreRefinement.Frame use IsHoused, Plan, ShapeId, locals_depth
+from RattleCoreRefinement.Shapes use AreSound
+from RattleCoreRefinement.Running use
+    AfterReserves, Core, From, Goal, Runner, World, already, core_of, has_faulted, pass_reserves,
+    past_frame, past_table, same_address, same_core, the_processor
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use can_start, context_of, or_fault, reserving
+from RattleDenotation.Operations use for_frame, for_tables, reserve
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormedOn, address_limit
+from RattleFunction.Frames use Frame
+from RattleFunction.Function use CallSite, IsEntry
+from RattleFunction.Operations use HasFaulted, is_writable, resumed
+from RattleFunction.Processor use Image, Setting, function
+from RattleFunction.Proofs.Frame use Grows, grows_reflexive, grows_transitive
+from RattleFunction.Simulation use State
+use RattleLanguage.Target as Target
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Syntax use Arms, Body, FunctionId, Local, Statement, local_types
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleLanguage.Value use Callee, Provenance, Value
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from std.Bool use Bool, false, true
+from native.List use length
+from std.List use List
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+-- One thread of a program whose code the core wrote.
+pub record Host : Type 1 where
+  pub plugin : Plugin
+  pub listing : Listing
+  pub setting : Setting
+  -- Every address that MIR may use is a word.
+  pub fits_word : address_limit plugin.target ≤ W.modulus plugin.word
+  -- Its words are little-endian, as the Core Machine's are, and a pointer is a word.
+  pub is_little : plugin.target.endianness ≡ little_endian
+  pub pointer_is_word : Target.word_bytes plugin.target ≡ word_bytes plugin.word
+  -- MIR's layouts are for this target.
+  pub has_target : setting.program.declarations.target ≡ plugin.target
+  -- No address that MIR uses is 0.
+  pub has_pages : 0 < plugin.target.page_size
+  -- After a listed op, the code is at an even address, and a link back to it fits in a word.
+  pub links_after : (at : ℕ) (op : Op) (next : ℕ)
+      → listing at ≡ some op
+      → M.At plugin setting.image at op next
+      → (next % 2 ≡ 0) × (plugin.link next < W.modulus plugin.word)
+  -- A pointer to a function fits in a word, isn't null, and a jump to it goes to the function.
+  pub pointers_go : (callee : Callee) (result : Concrete) (address : ℕ)
+      → setting.image.entry (function callee result 1) ≡ some address
+      → (0 < address)
+        × (address < W.modulus plugin.word)
+        × (plugin.code_address address ≡ address)
+
+abbrev pub runner_of : Host → Runner
+runner_of host = record {
+  plugin = host.plugin;
+  listing = host.listing;
+  abi = core_abi host.plugin;
+  setting = host.setting;
+  spare = 0;
+}
+
+abbrev pub context_with : Host → Environment → Context
+context_with host environment = record {
+  declarations = host.setting.program.declarations;
+  environment = environment;
+}
+
+-- Every function that a pointer may hold is listed, since an image has a way in through a pointer
+-- for no other.
+abbrev pub ListsPointers : Image → (FunctionId → Bool) → Type 0
+ListsPointers image lists =
+    (callee : Callee) (result : Concrete) (address : ℕ)
+    → image.entry (function callee result 1) ≡ some address
+    → lists callee.id ≡ true
+
+pub record Activation : Type 1 where
+  pub host : Host
+  pub plan : Plan
+  pub site : CallSite
+  pub start : State (the_processor (runner_of host))
+  pub environment : Environment
+  pub is_entry : IsEntry (the_processor (runner_of host)) host.setting site start
+  pub is_valid : IsWellFormedOn host.plugin.target host.setting start.memory start.cpu.bytes
+  pub has_word : plan.word ≡ host.plugin.word
+  -- This is the callee, and its plan's shapes are its types'.
+  pub has_function : host.setting.program.functions site.callee.id ≡ some plan.f
+  pub has_context :
+      context_of host.setting.program.declarations plan.f site.callee.generic_args
+      ≡ some (context_with host environment)
+  pub Describes : ShapeId → Concrete → Type 0
+  pub has_shapes : AreSound plan.shapes (context_with host environment) Describes
+  -- What `Covers` gave the function: all the stack that it and its callees may use.
+  pub need : ℕ
+  -- And what stays free below that, for handlers.
+  pub spare : ℕ
+  pub has_room :
+      host.setting.stack.start + spare + need
+      ≤ arguments_end host.plugin host.setting start.cpu site.arguments
+  pub has_spare :
+      host.setting.stack.start + spare ≤ view host.plugin start.cpu.registers sp
+  -- The functions that it may call (the claim's `Frames.calls`), and what each of them needs.
+  pub lists : FunctionId → Bool
+  pub needs : FunctionId → ℕ
+  pub has_calls :
+      BodyListed {p = host.plugin} plan lists (ListsPointers host.setting.image lists)
+        (body_room {p = host.plugin} plan plan.f.body)
+        plan.f.body
+  -- `Covers`: room for its frame, and on top of it for each callee.
+  pub frame_fits : frame_size {p = host.plugin} plan ≤ need
+  pub covers : (callee : FunctionId)
+      → lists callee ≡ true
+      → frame_size {p = host.plugin} plan + needs callee ≤ need
+  -- A callee's frame holds at least its link and the caller's `fp`.
+  pub needs_frame : (callee : FunctionId)
+      → lists callee ≡ true
+      → 2 * word_bytes host.plugin.word ≤ needs callee
+  -- What the generator ensures of the plan: every local has a home, the homes and temporaries
+  -- fit in the fixed part, which is whole words, and the function can start.
+  pub has_reprs : (local : Local) → local < length (local_types plan.f) → IsHoused plan local
+  pub has_locals : locals_depth plan ≤ plan.greatest_depth
+  pub has_temporaries : plan.room ≤ plan.greatest_depth
+  pub is_whole : plan.greatest_depth % word_bytes host.plugin.word ≡ 0
+  pub has_started : can_start (context_with host environment) plan.f ≡ true
+  -- The caller's sp is a whole number of words (the convention's `IsStart.is_aligned`).
+  pub sp_is_whole : view host.plugin start.cpu.registers sp % word_bytes host.plugin.word ≡ 0
+
+mod _ (this : Activation) where
+  -- What the activation lists covers these calls, and their room fits its frame.
+  abbrev pub CallsListedIn : Statement → Type 0
+  CallsListedIn =
+      CallsListed {p = this.host.plugin} this.plan this.lists
+        (ListsPointers this.host.setting.image this.lists)
+        (body_room {p = this.host.plugin} this.plan this.plan.f.body)
+
+  abbrev pub BodyListedIn : Body → Type 0
+  BodyListedIn =
+      BodyListed {p = this.host.plugin} this.plan this.lists
+        (ListsPointers this.host.setting.image this.lists)
+        (body_room {p = this.host.plugin} this.plan this.plan.f.body)
+
+  abbrev pub ArmsListedIn : Arms → Type 0
+  ArmsListedIn =
+      ArmsListed {p = this.host.plugin} this.plan this.lists
+        (ListsPointers this.host.setting.image this.lists)
+        (body_room {p = this.host.plugin} this.plan this.plan.f.body)
+
+-- What the thread shares with others, as it last saw it.
+pub record Shared : Type 0 where
+  pub memory : Memory
+
+-- The reserves that MIR hasn't yet passed. It waits at them while the code may still run out.
+pub record Reserves : Type 0 where
+  pub frame : Bool
+  pub table : Bool
+
+abbrev pub no_reserves : Reserves
+no_reserves = record { frame = false; table = false }
+
+abbrev pub behind : Reserves → Computation → Computation
+behind waiting tree = reserving waiting.frame for_frame (reserving waiting.table for_tables tree)
+
+mod _ (Holds : Thread → Type 0) (callers : List Caller) where
+  behind_frame : (is_needed : Bool) (tree : Computation)
+      → AfterReserves Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (reserving is_needed for_frame tree) callers)
+  behind_frame false _ later = later
+  behind_frame true tree later =
+      subst⁻¹ (λ n. AfterReserves Holds (at_node n callers))
+        (root-node (op (inl (reserve for_frame)) λ _. tree)) (past_frame (λ _. tree) callers later)
+
+  behind_table : (is_needed : Bool) (tree : Computation)
+      → AfterReserves Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (reserving is_needed for_tables tree) callers)
+  behind_table false _ holds = holds
+  behind_table true tree holds =
+      subst⁻¹ (λ n. AfterReserves Holds (at_node n callers))
+        (root-node (op (inl (reserve for_tables)) λ _. tree)) (past_table (λ _. tree) callers holds)
+
+  pub stays_behind : (waiting : Reserves) (tree : Computation)
+      → AfterReserves Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (behind waiting tree) callers)
+  stays_behind waiting tree later =
+      behind_frame waiting.frame _ (behind_table waiting.table tree later)
+
+  pub is_behind : (waiting : Reserves) (tree : Computation)
+      → Holds (resumed tree callers)
+      → AfterReserves Holds (resumed (behind waiting tree) callers)
+  is_behind waiting tree holds = stays_behind waiting tree (already holds)
+
+-- MIR's state, apart from the thread itself.
+pub record Heap : Type 0 where
+  pub shared : Shared
+  pub touched : List History.Access
+  pub reserves : Reserves
+
+abbrev pub passed : Heap → Heap
+passed h = record h { reserves = no_reserves }
+
+mod _ (this : Activation) where
+  abbrev pub the_runner : Runner
+  the_runner = record (runner_of this.host) { spare = this.spare }
+
+  abbrev pub the_context : Context
+  the_context = context_with this.host this.environment
+
+  abbrev pub the_declarations : Declarations
+  the_declarations = this.host.setting.program.declarations
+
+  abbrev pub entry_core : Core
+  entry_core = core_of the_runner this.start.cpu
+
+  abbrev pub word : ℕ
+  word = word_bytes this.host.plugin.word
+
+  -- Where the prologue keeps the caller's `fp`, just below the link.
+  abbrev pub frame_base : ℕ
+  frame_base = entry_core.view sp - word
+
+  abbrev pub DescribedIn : Provenance → Type 0
+  DescribedIn = PointsToCode this.host.setting.image
+
+  abbrev pub PublicIn : Shared → Provenance → Type 0
+  PublicIn shared = IsPublic DescribedIn shared.memory
+
+  abbrev pub HoldsIn : Shared → Value → (actual : ℕ → ℕ) → Type 0
+  HoldsIn shared = Holds the_declarations (Encodes DescribedIn shared.memory)
+
+  abbrev pub Advances : (old new : Shared) → Type 0
+  Advances old new = Grows this.host.setting old.memory new.memory
+
+  abbrev pub world_at : List Frame → Computation → Heap → World the_runner
+  world_at frames tree h = record {
+    thread = resumed (behind h.reserves tree) this.site.callers;
+    memory = h.shared.memory;
+    frames = frames;
+    touched = h.touched;
+    tables = tt;
+  }
+
+  abbrev pub CanWrite : Heap → (address size : ℕ) → Type 0
+  CanWrite h address size =
+      (a : ℕ)
+      → address ≤ a
+      → a < address + size
+      → is_writable this.host.setting h.shared.memory h.touched a ≡ true
+
+  -- What doesn't change while one statement runs.
+  pub record Aim : Type 1 where
+    pub goal : Goal the_runner
+    pub frames : List Frame
+
+mod _ {this : Activation} where
+  -- The goal is reached, with this much left of the function's tree and the code at `pc`. The
+  -- registers outside the view are as the call found them.
+  pub record At (aim : Aim this) (tree : Computation) (h : Heap) (pc : ℕ) (s : Core) : Type 0 where
+    pub from : From aim.goal (world_at this aim.frames tree h) this.start.cpu.registers pc s
+
+  pub advances_reflexive : {shared : Shared} → Advances this shared shared
+  advances_reflexive = grows_reflexive
+
+  pub advances_transitive :
+      {a b c : Shared} → Advances this a b → Advances this b c → Advances this a c
+  advances_transitive first second = grows_transitive first second
+
+mod _ {this : Activation} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core} where
+  pub along : {tree same : Computation} → tree ≡ same → At aim same h pc s → At aim tree h pc s
+  along equal rest = subst⁻¹ (λ t. At aim t h pc s) equal rest
+
+  pub at_address :
+      {tree : Computation} {other : ℕ} → other ≡ pc → At aim tree h other s → At aim tree h pc s
+  at_address same rest = record { from = same_address same rest.from }
+
+  pub at_core : {tree : Computation} {t : Core} → t ≡ s → At aim tree h pc t → At aim tree h pc s
+  at_core same rest = record { from = same_core same rest.from }
+
+  -- MIR passes its reserves before any other move.
+  pub past_reserves : {tree : Computation} → At aim tree (passed h) pc s → At aim tree h pc s
+  past_reserves {tree} rest =
+      let w = world_at this aim.frames tree h in
+      let IsPast : Thread → Type 0 = λ thread. resumed tree this.site.callers ≡ thread in
+      record {
+        from =
+            pass_reserves aim.goal w this.start.cpu.registers pc s IsPast
+              (λ _ is_past.
+                subst
+                  (λ thread. From aim.goal (record w { thread = thread })
+                    this.start.cpu.registers pc s)
+                  is_past rest.from)
+              (is_behind IsPast this.site.callers h.reserves tree refl);
+      }
+
+  pub at_fault : At aim (node fault) h pc s
+  at_fault = past_reserves (record {
+    from =
+        has_faulted (subst⁻¹ (λ n. HasFaulted (at_node n this.site.callers)) (root-node fault) tt);
+  })
+
+  -- Where the tree faults there is nothing to prove.
+  pub unless_fault : {A : Type 0} (option : Option A) {next : A → Computation}
+      → ((a : A) → option ≡ some a → At aim (next a) h pc s)
+      → At aim (or_fault option >>= next) h pc s
+  unless_fault none {next} rest = along (fault-bind next) at_fault
+  unless_fault (some a) {next} rest = along (pure-bind a next) (rest a refl)

@@ -1,0 +1,89 @@
+//! A body of MIR as a list of its statements, in the order that numbers them.
+
+use mir::{Body, BodyBuf, List, Operand, Rvalue, Statement, Ty};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Storage,
+    Cond,
+    Switch,
+    Block,
+    Loop,
+    /// It sets a local to a constant `bool`, as every update of a drop flag does.
+    Flag,
+    Other,
+}
+
+pub struct Node {
+    pub shape: Shape,
+    /// The statement, with nothing in its bodies.
+    alone: BodyBuf,
+    /// Its bodies, each from its first statement to the one after its last.
+    pub bodies: Vec<(usize, usize)>,
+    /// The number of the statement after all of those.
+    pub end: usize,
+}
+
+pub fn nodes_of(body: Body<'_>) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    add(body, &mut nodes);
+    nodes
+}
+
+fn add(body: Body<'_>, nodes: &mut Vec<Node>) {
+    for statement in body {
+        let (shape, alone, inner) = parts(statement);
+        let mut buffer = BodyBuf::new();
+        buffer.push(&alone);
+        let at = nodes.len();
+        nodes.push(Node { shape, alone: buffer, bodies: Vec::new(), end: 0 });
+        for body in inner {
+            let start = nodes.len();
+            add(body, nodes);
+            let end = nodes.len();
+            nodes[at].bodies.push((start, end));
+        }
+        let end = nodes.len();
+        nodes[at].end = end;
+    }
+}
+
+/// A statement without its bodies, and those.
+fn parts(statement: Statement<'_>) -> (Shape, Statement<'_>, Vec<Body<'_>>) {
+    match statement {
+        Statement::WithStorage(local, ty, body) => {
+            (Shape::Storage, Statement::WithStorage(local, ty, Body::empty()), vec![body])
+        }
+        Statement::WithWitness(table, id, terms, variables, body) => {
+            (Shape::Other, Statement::WithWitness(table, id, terms, variables, Body::empty()), vec![body])
+        }
+        Statement::Cond(test, first, second) => {
+            (Shape::Cond, Statement::Cond(test, Body::empty(), Body::empty()), vec![first, second])
+        }
+        Statement::Switch(test, arms, last) => {
+            let mut bodies: Vec<Body<'_>> = arms.map(|arm| arm.body).collect();
+            bodies.push(last);
+            (Shape::Switch, Statement::Switch(test, List::empty(), Body::empty()), bodies)
+        }
+        Statement::Block(body) => (Shape::Block, Statement::Block(Body::empty()), vec![body]),
+        Statement::Loop(body) => (Shape::Loop, Statement::Loop(Body::empty()), vec![body]),
+        Statement::Assign(local, Rvalue::Operand(Operand::Constant(Ty::Bool, bits))) => {
+            let same = Rvalue::Operand(Operand::Constant(Ty::Bool, bits));
+            (Shape::Flag, Statement::Assign(local, same), Vec::new())
+        }
+        other => (Shape::Other, other, Vec::new()),
+    }
+}
+
+/// Whether the statements of `part` are those of `whole` from `at` on.
+pub fn starts_with(whole: &[Node], at: usize, part: &[Node]) -> bool {
+    let Some(rest) = whole.get(at..at + part.len()) else {
+        return false;
+    };
+    rest.iter().zip(part).all(|(a, b)| {
+        a.end - at == b.end
+            && a.bodies.len() == b.bodies.len()
+            && a.bodies.iter().zip(&b.bodies).all(|(a, b)| a.1 - at == b.1)
+            && a.alone.as_body().is_same(&b.alone.as_body())
+    })
+}

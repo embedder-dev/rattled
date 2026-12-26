@@ -1,0 +1,424 @@
+-- Out of reset, up to `main`'s first instruction. The start code enables no line, so no handler
+-- starts, and the core runs it alone. MIR's core has taken no step but for the lines that devices
+-- raise. Once the start code gets to `main`, MIR calls it, and the simulation of `main` starts.
+
+use ChipThumb.Chip.{State}
+use ChipThumb.Exceptions.{Exc, XResets, XState, XStep}
+use ChipThumb.Nvic.{h5_nvic}
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from RattleArmv8m.Memory use read-agrees
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Simulate use isa
+from RattleBaremetal.Device use DeviceEvent
+from RattleBaremetal.Interrupts use is_masked
+from RattleBaremetal.Platform use device_view
+from RattleBaremetalException.Alike use alike-refl
+use RattleBaremetalH5.Boot as Boot
+from RattleBaremetalH5.Lift use cm-leads
+use RattleBaremetalH5.Start as Start
+from RattleBaremetalH5.Statics use is-static
+from RattleBaremetalHandlers.Awake use
+    core_steps, no_awake_steps, on_awake, then_awake_step, then_core_step
+use RattleBaremetalHandlers.Sharing.Beginning as Beginning
+from RattleBaremetalHandlers.Sharing.Beginning use all_begin, beginning
+from RattleBaremetalHandlers.Sharing.Laws use AllKnow, on_thinking
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local, Shared
+from RattleBaremetalInterrupted.Build use
+    Build, Describes, Facts, Reached, StartCode, first, program, vectors
+from RattleBaremetalInterrupted.Code use Origin, Running, whole
+from RattleBaremetalInterrupted.Follow use Holds, exact, image-stays, starts-in-code, step-keeps
+from RattleBaremetalInterrupted.Parts use Explained, IsMain, IsTracked
+from RattleBaremetalInterrupted.Scene use Contexts, Pictures, Scene
+from RattleBaremetalPreempted.Access use Intervenes, raised, taken
+from RattleBaremetalRuntime.Boot use Entered, boot-runs
+from RattleBaremetalRuntime.Steps use leads-then, machine, read-word
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleCoreMachine.Isa use Leads, Runs, arrives, runs-cm, steps
+use RattleCoreMachine.Words as W
+from RattleFunction.Agreement use IsWellFormedOn, has_byte
+from RattleFunction.Processor use Cpu, Rights, plain
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleGuarantees.Guarantee use main_call
+from RattleInstances.Proofs.ToMir use thread_step
+use RattleInstances.Thread as OwnThread
+from RattleInterrupts.Core use Core, awaits_reply, pends
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Value use BlockId
+from RattleMachine.Machine use trace_of
+from RattleMachine.Thread use Thread, ThreadStep, new_thread
+from RattleMemory.Memory use Block
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use never_both
+from RattleThreads.Proofs.Sharing.Blocks use block_at, block_cases, some_has
+from RattleThumbMachine.Calm use any-allows, code-keeps-mask, narrower-step, wider-may
+from RattleThumbMachine.State use Registers
+from RattleThumbMachine.Step use code_chip, is_calm
+from RattleTrees.Tree use pure
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Build) (facts : Facts b) where
+  abbrev code : StartCode b
+  code = facts.start_code
+
+  abbrev start_rights : Rights
+  start_rights = plain code.readable code.writable
+
+  -- MIR's core, with these lines pending.
+  abbrev pub waiting : (pending : (line : ℕ) → Bool) → Core
+  waiting pending = record (first b) { pending = pending }
+
+  -- `main`'s entry, with the start code's work done on what memory held out of reset.
+  abbrev pub AtMain : (orig : ℕ → ℕ) → Cpu Registers → Type 0
+  AtMain orig =
+      Entered thumb b.listing b.setting.image b.at b.settings code.readable code.writable
+        code.placed orig
+
+  pub record Booting (s : XState b.rev) : Type 0 where
+    pub s0 : XState b.rev
+    pub reset : XResets b.rev b.flash s0
+    pub reached : Reached b (waiting s.exc.pending)
+    pub same_active : s.exc.active ≡ []
+    pub same_accesses : s.exc.accesses ≡ []
+    pub unmasked : s.core.cpu.registers.primask ≡ false
+    pub holds : Holds b.setting s.core.cpu.bytes
+    pub runs : Runs code_chip b.setting.image start_rights (AtMain s0.core.cpu.bytes) s.core.cpu
+
+  -- ## Out of reset
+
+  -- The ops' run as Thumb's.
+  as_thumb : {Goal : Cpu Registers → Type 0} {now : Cpu Registers}
+      → Runs (machine thumb b.listing) b.setting.image start_rights Goal now
+      → Runs code_chip b.setting.image start_rights Goal now
+  as_thumb {now = now} runs =
+      let first = runs-cm isa b.listing b.setting.image start_rights now runs.0 in
+      (first.0,
+        λ c stepped.
+          leads-then isa.plugin.chip b.setting.image start_rights
+            (λ c' performs.
+              cm-leads isa b.listing b.setting.image start_rights (runs.1 c' performs))
+            (first.1 c stepped))
+
+  pub boot_reset : (s : XState b.rev) → XResets b.rev b.flash s → Booting s
+  unfolding RattleCoreMachine.Machine.program_counter RattleThumbMachine.Step.program_counter
+  boot_reset s reset = record {
+    s0 = s;
+    reset = reset;
+    reached =
+        subst (λ (exc : Exc). Reached b (waiting exc.pending)) (sym reset.exc) (no_awake_steps _);
+    same_active = ap (λ (exc : Exc). exc.active) reset.exc;
+    same_accesses = ap (λ (exc : Exc). exc.accesses) reset.exc;
+    unmasked = reset.unmasked;
+    holds = λ a n found.
+        let there = code.laid.image_flashed a n found in reset.core.flashed a n there.0 there.1;
+    runs = as_thumb (
+        boot-runs thumb b.listing b.setting.image b.at b.settings code.readable code.writable
+          code.placed code.fits code.grants s.core.cpu
+          (Boot.reset-pc b.setting.image b.flash (b.at 0) code.flashed s.core reset.core));
+  }
+
+  boot_in_code :
+      (s : XState b.rev) → Booting s → in_range b.setting.image.code s.core.cpu.registers.pc ≡ true
+  boot_in_code s it =
+      starts-in-code b.setting facts.layout code.readable code.writable code.rights s.core.cpu
+        (wider-may (any-allows is_calm) b.setting.image start_rights s.core.cpu it.runs.0)
+
+  pub boot_explained : (s : XState b.rev) → Booting s → Explained b s
+  boot_explained s it =
+      ∣ (record {
+        first = first b;
+        last = waiting s.exc.pending;
+        starts = (Start.first b.main b.statics,
+            Start.mir-starts b.setting b.main b.statics code.laid.placement code.laid.has_statics,
+            refl);
+        steps = core_steps it.reached;
+        same_accesses = sym it.same_accesses;
+        has_ended = λ at_hook. absurd (
+            never_both (boot_in_code s it) (
+              ap (in_range b.setting.image.code) ((eqb-eq-true_iff _ _).0 at_hook)
+              ∙ facts.hook_off_code));
+      },
+        it.reached) ∣₁
+
+  -- ## At `main`
+
+  mod _ (s0 : XState b.rev) (reset : XResets b.rev b.flash s0) (c : Cpu Registers)
+      (entered : AtMain s0.core.cpu.bytes c) where
+    pub main_origin : Origin b facts b.setting.stack b.spare_main
+    main_origin = record {
+      site = Start.main_site b.main;
+      start = Start.start b.setting b.main b.statics c;
+      is_entry =
+          Start.is-entry b.setting b.main b.statics b.rev b.flash s0.core reset.core b.listing
+            b.setting.image b.at b.settings code.readable code.writable code.placed code.fits
+            code.laid c entered;
+      has_room = (omega only (code.main_room, code.main_spare, entered.1),
+          omega only (code.main_spare, entered.1));
+    }
+
+    pub is_main : IsMain b facts main_origin
+    unfolding W.modulus main_origin
+    is_main = record {
+      site_is = refl;
+      has_sp = entered.1;
+      has_link =
+          read-agrees c.bytes (b.settings.stack_top - 4) 4
+            (omega only (code.main_spare, code.fits.in_word))
+          ∙ read-word thumb.word c.bytes (b.settings.stack_top - 4) (thumb.link (b.at 19)) entered.4
+          ∙ mod-eq_of_lt code.link_fits;
+    }
+
+    main_local : Local
+    main_local = record {
+      stack = b.setting.stack;
+      sp = thumb_sp c.registers;
+      memory = b.statics;
+      touched = [];
+      bytes = c.bytes;
+    }
+
+    knows :
+        Shared
+          (program b).declarations.target
+          b.setting
+          (Describes b)
+          (beginning b.statics c.bytes b.setting.stack)
+          0
+          (assigned (λ _. none) 0 (some main_local))
+    unfolding main_local
+    knows =
+        let on_target = sym facts.on_target in
+        let well_formed =
+          subst (λ target. IsWellFormedOn target b.setting b.statics c.bytes) on_target
+            (Start.is-valid b.setting b.main b.statics b.rev b.flash s0.core reset.core b.listing
+              b.setting.image b.at b.settings code.readable code.writable code.placed code.fits
+              code.laid c entered).0 in
+        Beginning.main_knows (program b).declarations.target b.setting (Describes b) b.statics
+          c.bytes b.setting.stack (thumb_sp c.registers) well_formed well_formed
+          (subst (λ target. 0 < target.page_size) on_target omega)
+          (λ id block found stacked.
+            let (_, kind, _) =
+              is-static code.laid.placement.of_static (program b).declarations.target b.statics
+                (Start.only-statics b.setting b.main b.statics b.rev b.flash s0.core reset.core
+                  b.listing b.setting.image b.at b.settings code.readable code.writable code.placed
+                  code.fits code.laid c entered)
+                id block found in
+            absurd (grind_qf only (kind, stacked)))
+          (Start.in-sync b.setting b.main b.statics b.rev b.flash s0.core reset.core b.listing
+            b.setting.image b.at b.settings code.readable code.writable code.placed code.fits
+            code.laid c entered)
+          (record {
+            above = omega only (code.main_spare, entered.1);
+            below = omega only (code.top_is, entered.1);
+            blocks = λ id block found. absurd (
+                none-ne-some block (
+                  sym (
+                    Start.none-own b.setting b.main b.statics b.rev b.flash s0.core reset.core
+                      b.listing b.setting.image b.at b.settings code.readable code.writable
+                      code.placed code.fits code.laid c entered id)
+                  ∙ found));
+          })
+
+    -- MIR calls `main`.
+    abbrev in_main : Thread
+    in_main = (Start.start b.setting b.main b.statics c).thread
+
+    calls_main : ThreadStep (program b) (new_thread (main_call b.main)) in_main
+    calls_main = thread_step {program = program b} (
+        subst (λ it. OwnThread.ThreadStep it (new_thread (main_call b.main)) in_main)
+          facts.plain_program (OwnThread.calls (main_call b.main) pure []))
+
+    abbrev at_start : Global
+    at_start = beginning b.statics c.bytes b.setting.stack
+
+    -- MIR's core before the call, whatever lines are pending.
+    all_waiting : (pending : (line : ℕ) → Bool)
+        → AllKnow
+            (program b)
+            b.chip
+            (vectors b)
+            b.setting
+            (Describes b)
+            (waiting pending)
+            at_start
+            (λ _. new_thread (main_call b.main))
+            (assigned (λ _. none) 0 (some main_local))
+            []
+    all_waiting pending =
+        let all =
+          all_begin (program b) b.chip (vectors b) b.setting (Describes b) (main_call b.main)
+            b.statics knows in
+        record {
+          on = record {
+            threads = all.on.threads;
+            world = all.on.world;
+            state = all.on.state;
+            finds = all.on.finds;
+            awake = all.on.awake;
+            memory = all.on.memory;
+            history = all.on.history;
+            released = all.on.released;
+            completed = all.on.completed;
+            same_trace = all.on.same_trace;
+          };
+          shared = all.shared;
+        }
+
+  writes_there : (block : BlockId) (address : ℕ)
+      → has_byte address (block_at b.statics block) && (block_at b.statics block).writable ≡ true
+      → any (λ (it : Block). has_byte address it && it.writable) b.statics ≡ true
+  writes_there block address has = elim (block_cases b.statics block) [
+    | inl (found, _) ↦
+        any_at (λ (it : Block). has_byte address it && it.writable) b.statics block _ found has
+    | inr (_, unknown, _) ↦ absurd (false≢true
+          (sym (ap (λ (it : Block). has_byte address it && it.writable) unknown) ∙ has))
+  ]
+
+  -- What `boot_steps` gives once the core is at `main`.
+  abbrev pub InMain : XState b.rev → Type 0
+  InMain t =
+      (origin : Origin b facts b.setting.stack b.spare_main) × IsMain b facts origin
+      × (core : Core) × (g : Global) × (contexts : Contexts b) × (locals : Pictures b)
+      × (own : Local) × (core.active ≡ [])
+      × Scene b t core g contexts locals
+      × (locals 0 ≡ some own)
+      × Running b facts b.setting.stack b.spare_main origin (contexts 0) own t.core.cpu.registers
+
+  in_main_now : (s0 : XState b.rev) (reset : XResets b.rev b.flash s0) (t : XState b.rev)
+      → AtMain s0.core.cpu.bytes t.core.cpu
+      → Reached b (waiting t.exc.pending)
+      → t.exc.active ≡ []
+      → t.exc.accesses ≡ []
+      → t.core.cpu.registers.primask ≡ false
+      → InMain t
+  unfolding main_origin main_local
+  in_main_now s0 reset t entered reached same_active same_accesses unmasked =
+      let c = t.core.cpu in
+      let laid = code.laid in
+      let origin = main_origin s0 reset c entered in
+      let all = whole b facts b.setting.stack b.spare_main origin in
+      let thread = in_main s0 reset c entered in
+      let went =
+        on_thinking (program b) b.chip (vectors b) b.setting (Describes b)
+          (all_waiting s0 reset c entered t.exc.pending) thread (calls_main s0 reset c entered) in
+      let traced : trace_of went.0 ≡ [] = ap trace_of went.2.on.state ∙ went.2.on.same_trace in
+      (origin, is_main s0 reset c entered, record (waiting t.exc.pending) { state = went.0 },
+        beginning b.statics c.bytes b.setting.stack,
+        assigned (λ _. new_thread (main_call b.main)) 0 thread,
+        assigned (λ _. none) 0 (some (main_local s0 reset c entered)),
+        main_local s0 reset c entered, refl,
+        record {
+          trace = [];
+          reached =
+              then_core_step reached (on_awake (all_waiting s0 reset c entered t.exc.pending).on)
+                went.1;
+          all = went.2;
+          same_bytes = refl;
+          matches = record {
+            same_mask = unmasked ∙ sym (ap is_masked traced);
+            same_active = same_active;
+            same_pending = refl;
+            same_accesses = same_accesses ∙ sym (ap device_view traced);
+            is_ready = ap awaits_reply traced;
+          };
+          placed = record {
+            reads = λ block address has.
+                laid.statics_in_memory address (some_has b.statics block address has);
+            writes =
+                λ block address has. laid.writable_in_sram address (writes_there block address has);
+          };
+        },
+        refl,
+        record {
+          now = Start.start b.setting b.main b.statics c;
+          from = Start.start b.setting b.main b.statics c;
+          stands = record { same_thread = refl; same_local = refl; alike = alike-refl _ };
+          reaches = all.is_kept (Start.start b.setting b.main b.statics c) all.at_start;
+        })
+
+  -- ## A step
+
+  pub boot_steps : (s : XState b.rev) (accesses : List DeviceEvent) (t : XState b.rev)
+      → IsTracked b s
+      → Booting s
+      → XStep b.rev s accesses t
+      → Booting t ⊎ InMain t
+  boot_steps s accesses t tracked it step =
+      let cpu = s.core.cpu in
+      let may = wider-may (any-allows is_calm) b.setting.image start_rights cpu it.runs.0 in
+      elim ((exact b.setting facts.layout code.readable code.writable code.rights s it.holds may
+        accesses t step).1) [
+          | inl by ↦ inl (interrupted by)
+          | inr (stepped, exc) ↦
+              let calm =
+                narrower-step (any-allows is_calm) b.setting.image start_rights cpu t.core.cpu
+                  it.runs.0 stepped in
+              let reached : Reached b (waiting t.exc.pending) =
+                subst (λ (exc : Exc). Reached b (waiting exc.pending)) (sym exc) it.reached in
+              let active = ap (λ (exc : Exc). exc.active) exc ∙ it.same_active in
+              let quiet = ap (λ (exc : Exc). exc.accesses) exc ∙ it.same_accesses in
+              let unmasked =
+                code-keeps-mask b.setting.image start_rights cpu t.core.cpu calm ∙ it.unmasked in
+              then (it.runs.1 t.core.cpu calm) reached active quiet unmasked (
+                image-stays b.setting facts.layout code.readable code.writable code.rights cpu.bytes
+                  t.core.cpu.bytes (step-keeps b.setting.image start_rights cpu t.core.cpu stepped)
+                  it.holds)
+        ]
+    where
+      then :
+          Leads code_chip b.setting.image start_rights (AtMain it.s0.core.cpu.bytes) t.core.cpu
+          → Reached b (waiting t.exc.pending)
+          → t.exc.active ≡ []
+          → t.exc.accesses ≡ []
+          → t.core.cpu.registers.primask ≡ false
+          → Holds b.setting t.core.cpu.bytes
+          → Booting t ⊎ InMain t
+      then (arrives entered) reached active quiet unmasked _ =
+          inr (in_main_now it.s0 it.reset t entered reached active quiet unmasked)
+      then (steps may go) reached active quiet unmasked holds = inl (record {
+        s0 = it.s0;
+        reset = it.reset;
+        reached = reached;
+        same_active = active;
+        same_accesses = quiet;
+        unmasked = unmasked;
+        holds = holds;
+        runs = (may, go);
+      })
+
+      interrupted : Intervenes s t → Booting t
+      interrupted (taken line en) =
+          let nmi : eqb line h5_nvic.nmi ≡ true =
+            by_test (eqb line h5_nvic.nmi) (λ is. is)
+              λ other. absurd (Boot.no-entry-before-main s line t it.same_accesses other en) in
+          let waits : s.exc.pending line ≡ true = grind_qf only en.may in
+          absurd (
+            never_both waits
+              (ap s.exc.pending ((eqb-eq-true_iff _ _).0 nmi) ∙ facts.no_nmi _ it.reached))
+      interrupted (raised line raises same exc) =
+          let is_raised : b.chip.raises [] line ≡ true =
+            subst (λ accesses. b.chip.raises accesses line ≡ true) it.same_accesses
+              (facts.raises s.exc.accesses s.core.dev line tracked raises) in
+          let same_cpu : t.core.cpu ≡ s.core.cpu = ap (λ (core : State b.rev). core.cpu) same in
+          record {
+            s0 = it.s0;
+            reset = it.reset;
+            reached =
+                subst (λ (exc : Exc). Reached b (waiting exc.pending)) (sym exc)
+                  (then_awake_step it.reached
+                    (pends (waiting s.exc.pending) _ _ line refl is_raised) tt);
+            same_active = ap (λ (exc : Exc). exc.active) exc ∙ it.same_active;
+            same_accesses = ap (λ (exc : Exc). exc.accesses) exc ∙ it.same_accesses;
+            unmasked = ap (λ (cpu : Cpu Registers). cpu.registers.primask) same_cpu ∙ it.unmasked;
+            holds =
+                subst (λ (cpu : Cpu Registers). Holds b.setting cpu.bytes) (sym same_cpu) it.holds;
+            runs =
+                subst (Runs code_chip b.setting.image start_rights (AtMain it.s0.core.cpu.bytes))
+                  (sym same_cpu) it.runs;
+          }

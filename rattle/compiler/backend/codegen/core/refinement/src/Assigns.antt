@@ -1,0 +1,248 @@
+-- Assigning an operand to a local: the core's counterpart of `copy_performs` in baseline's
+-- `lemmas/Control/Assignments.antt`.
+--
+-- A scalar's home holds its whole extended word, so a scalar target takes the operand's word
+-- through `r0`. Any other home takes the operand's bytes, as `Write` moves them, and every byte of
+-- its value is among them.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Ops use r0
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, CanWrite, PublicIn, along, at_fault, the_context, the_declarations
+from RattleCoreRefinement.Changes use local_is_own, of_in_part, with_written
+from RattleCoreRefinement.Codegen use
+    IsScalar, LoadScalar, StoreScalar, Write, WriteAs, home_of, operand_repr
+from RattleCoreRefinement.Constructs use operand_moves
+from RattleCoreRefinement.Continuations use Position, at
+from RattleCoreRefinement.Convention use type_of, type_size
+from RattleCoreRefinement.Copies use ReadsFirst, copying, effective
+from RattleCoreRefinement.Correct use Performs
+from RattleCoreRefinement.Fields use effective_lt, finish_by, reads_first_of
+from RattleCoreRefinement.Fitting use value_moves
+from RattleCoreRefinement.Fragments use Label, ◌▹◌
+from RattleCoreRefinement.Frame use
+    IsHoused, Repr, fixed_repr, local_repr, long_repr, no_repr, scalar_repr, unit_repr
+from RattleCoreRefinement.Holding use holds_moves
+from RattleCoreRefinement.Homes use homes_are_apart, place_size
+from RattleCoreRefinement.Invariant use HasValue, Ready, home_address
+from RattleCoreRefinement.Loads use finishing, r0_is_scratch
+from RattleCoreRefinement.Operands use
+    loaded, private_of_frame, put-same, ready_loaded, run_load_scalar
+from RattleCoreRefinement.Passing use local_moved_in_home
+from RattleCoreRefinement.Running use assume_valid
+from RattleCoreRefinement.Statement use AssignCode, CopyOperand
+from RattleCoreRefinement.Stores use frame_is_addressable, home_base
+from RattleCoreRefinement.Transfers use home_at, moved_size, run_write, update-other, update-same
+from RattleCoreRefinement.Typing use by_option
+from RattleCoreRefinement.Values use Represents
+from RattleDenotation.Denotation use finish_with, run_action
+from RattleDenotation.Expressions use read, update
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use range
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, copy, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+mod _ (labels : Label → ℕ) (this : Activation) where
+  pub operand_performs :
+      (aim : Aim this) (here : Position labels this) (from to : ℕ) (local : Local)
+      (source : Operand)
+      → AssignCode {p = this.host.plugin} this.plan local
+          (Mir.operand source)
+          (at labels this)
+          from to
+      → Performs labels this aim here from to (Mir.assign local (Mir.operand source))
+  operand_performs aim here from to local source code locals h s rest ready after =
+      along (bind_assoc _ _ rest) (
+        by_option (read (the_context this) locals source) (λ is_none. rw is_none if_fault)
+          λ value found.
+            rw found (
+              along (pure-bind value next) (by_repr (local_repr this.plan local) refl value found)))
+    where
+      next : Value → Computation
+      next value =
+          finish_with (the_context this) (local_types this.plan.f) locals local value >>= rest
+
+      if_fault : At aim (run_action none >>= next) h from s
+      if_fault = along (fault-bind next) at_fault
+
+      code_as : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → CopyOperand {p = this.host.plugin} this.plan repr local source (at labels this) from to
+      code_as _ is_repr =
+          subst
+            (λ r.
+              CopyOperand {p = this.host.plugin} this.plan r local source (at labels this) from to)
+            is_repr code
+
+      -- The operand's word goes through `r0` into the whole word of the home.
+      by_word : (value : Value)
+          → read (the_context this) locals source ≡ some value
+          → (LoadScalar {p = this.host.plugin} this.plan r0 source
+                ▹ StoreScalar {p = this.host.plugin} this.plan local r0)
+              (at labels this)
+              from to
+          → At aim (next value) h from s
+      by_word value found word_code =
+          run_load_scalar labels r0 source value r0_is_scratch word_code.first ready found
+            λ word represents ready_word.
+              finishing labels this aim here local value locals h (loaded r0 word s) rest
+                word_code.rest ready_word
+                (λ _.
+                  subst (λ x. Represents this.plan.word (PublicIn this h.shared) x value)
+                    (sym (put-same s.view r0 word)) represents)
+                after
+
+      -- The operand's bytes go to the home, and they are all of the value's.
+      by_bytes : (value : Value)
+          → read (the_context this) locals source ≡ some value
+          → ¬ IsScalar (local_repr this.plan local)
+          → Write {p = this.host.plugin} this.plan
+              (home_of {p = this.host.plugin} this.plan local)
+              source
+              (at labels this)
+              from to
+          → At aim (next value) h from s
+      by_bytes value found not_scalar writing = finish_by local value locals rest λ can_hold.
+          let w = this.host.plugin.word in
+          let exists = can_hold.exists in
+          let home = home_address this local in
+          let target = home_of {p = this.host.plugin} this.plan local in
+          let target_at = effective w target s.view in
+          let housed : IsHoused this.plan local = here.scope.prepared.has_reprs local exists in
+          let source_housed : ¬ (operand_repr {p = this.host.plugin} this.plan source ≡ no_repr) =
+            λ is_none.
+              subst
+                (λ r.
+                  WriteAs {p = this.host.plugin} this.plan r target source (at labels this) from to)
+                is_none writing in
+          let moved = moved_size w (operand_repr {p = this.host.plugin} this.plan source) in
+          let moves : type_size (the_declarations this) (type_of value) ≡ moved =
+            operand_moves this locals source value
+              (λ l v found_l. (ready.frame.has_values l v found_l).can_hold) found source_housed in
+          let own_moves : type_size (the_declarations this) (type_of value)
+              ≡ moved_size w (local_repr this.plan local) =
+            value_moves this local value can_hold housed in
+          let in_home : moved_size w (local_repr this.plan local) ≤ place_size this local =
+            local_moved_in_home this local housed in
+          let inside : moved ≤ place_size this local = omega only (moves, own_moves, in_home) in
+          let limit = frame_is_addressable ready in
+          let part = range home (place_size this local) in
+          let when_moved : 0 < moved → (target_at ≡ home) × (home + moved ≤ W.modulus w) =
+            λ positive.
+              let last = home + moved - 1 in
+              let (_, last_below) =
+                local_is_own ready.frame local last exists
+                  (of_in_part part last (omega only (positive, inside))) in
+              (home_at local exists (omega only (positive, inside)) ready,
+                omega only (last_below, limit, positive)) in
+          let target_fits : target_at + moved ≤ W.modulus w =
+            by_test (ltb 0 moved)
+              (λ is_positive. omega only (when_moved (grind_qf only is_positive)))
+              λ not_positive.
+                let is_zero : moved ≡ 0 = grind_qf only not_positive in
+                omega only (is_zero, effective_lt w target s.view) in
+          let reads_first : (l : Local)
+              → source ≡ copy l
+              → ReadsFirst target_at (home_address this l) moved =
+            λ l is_copy. reads_first_of target_at (home_address this l) moved λ positive.
+              let found_l : read (the_context this) locals (copy l) ≡ some value =
+                subst (λ x. read (the_context this) locals x ≡ some value) is_copy found in
+              let has_l = ready.frame.has_values l value found_l in
+              let (is_target, _) = when_moved positive in
+              by_test (eqb l local)
+                (λ is_same.
+                  let same : l ≡ local = grind_qf only is_same in
+                  inl (omega only (ap (home_address this) same, is_target)))
+                λ differs.
+                  by_test (ltb l local)
+                    (λ is_less.
+                      elim (homes_are_apart here.scope.prepared l local (grind_qf only is_less)
+                        exists) [
+                          | inl before ↦ inr (omega only (before, is_target, moves, has_l.fits))
+                          | inr beyond ↦ inl (omega only (beyond, is_target))
+                        ])
+                    λ not_less.
+                      elim (homes_are_apart here.scope.prepared local l
+                        (grind_qf only (not_less, differs)) has_l.can_hold.exists) [
+                          | inl before ↦ inl (omega only (before, is_target, inside))
+                          | inr beyond ↦ inr (omega only (beyond, is_target, moves, has_l.fits))
+                        ] in
+          let from_base : ¬ (target.base ≡ r0) =
+            λ e. cc only (home_base {this = this} {scope = here.scope} local, e) in
+          record {
+            from = assume_valid λ valid.
+                let can_write : CanWrite this h target_at moved = λ a low high.
+                  let (is_target, _) = when_moved (omega only (low, high)) in
+                  grind_qf only (
+                    private_of_frame ready.frame _ valid.well_formed a (
+                      inl
+                        (local_is_own ready.frame local a exists
+                          (of_in_part part a (omega only (low, high, is_target, inside)))).0)) in
+                (run_write labels target target_at value source writing ready found from_base refl
+                  (omega only moves) can_write target_fits reads_first
+                  λ junk bytes keeps holds _.
+                    let changes = λ (a : ℕ).
+                      by_test (ltb a target_at) (λ below. inl (keeps a (inl (grind_qf only below))))
+                        λ not_below.
+                          by_test (ltb a (target_at + moved))
+                            (λ is_in.
+                              let within : (target_at ≤ a) × (a < target_at + moved) =
+                                grind_qf only (not_below, is_in) in
+                              let (is_target, _) = when_moved (omega only within) in
+                              let inside_a =
+                                of_in_part part a (omega only (within, is_target, inside)) in
+                              inr (inr inside_a,
+                                (local_is_own ready.frame local a exists inside_a).1))
+                            λ above. inl (keeps a (inr (grind_qf only above))) in
+                    let has_value : HasValue here.scope h.shared bytes local value = record {
+                      can_hold = can_hold;
+                      fits = omega only (own_moves, in_home);
+                      holds = holds_moves _ holds λ i is_early.
+                          let (is_target, _) = when_moved (omega only (is_early, moves)) in
+                          ap bytes (omega only is_target);
+                      is_extended = λ is_scalar. absurd (not_scalar is_scalar);
+                    } in
+                    let finished : Ready here.scope here.scope.bottom (update locals local value)
+                        h.shared (copying s junk bytes) =
+                      ready_loaded r0 junk r0_is_scratch (record {
+                        frame =
+                            with_written ready.frame valid.well_formed local exists
+                              (update locals local value) bytes changes
+                              (λ l v found_l differ.
+                                update-other locals local value l v found_l differ)
+                              λ v found_v.
+                                subst (λ it. HasValue here.scope h.shared bytes local it)
+                                  (update-same locals local value v found_v) has_value;
+                        has_sp = ready.has_sp;
+                        has_fp = ready.has_fp;
+                      }) in
+                    after (update locals local value) h (copying s junk bytes) finished).from;
+          }
+
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → (value : Value) → read (the_context this) locals source ≡ some value
+          → At aim (next value) h from s
+      by_repr (scalar_repr kind) is_repr value found =
+          by_word value found (code_as (scalar_repr kind) is_repr)
+      by_repr unit_repr is_repr value found =
+          by_bytes value found (λ is_scalar. absurd (cc only (rw is_repr at is_scalar)))
+            (code_as unit_repr is_repr)
+      by_repr (long_repr signed) is_repr value found =
+          by_bytes value found (λ is_scalar. absurd (cc only (rw is_repr at is_scalar)))
+            (code_as (long_repr signed) is_repr)
+      by_repr (fixed_repr size shape) is_repr value found =
+          by_bytes value found (λ is_scalar. absurd (cc only (rw is_repr at is_scalar)))
+            (code_as (fixed_repr size shape) is_repr)
+      by_repr no_repr is_repr value found =
+          by_bytes value found (λ is_scalar. absurd (cc only (rw is_repr at is_scalar)))
+            (code_as no_repr is_repr)

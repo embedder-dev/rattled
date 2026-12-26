@@ -1,0 +1,290 @@
+-- The code that copies bytes in line, through `r0`: the core's counterpart of baseline's
+-- `lemmas/Copies.antt`. On bare metal there are no copy or fill routines to call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use
+    View, counter_after, memory_after, permits, put, readable_all, registers_after
+from RattleCoreMachine.Ops use
+    Register, Width, WordSize, bits16, bits32, bits64, bits8, load, r0, same_register, sp, store,
+    width_bytes, word32, word64
+use RattleCoreMachine.Words as W
+from RattleCoreMachine.Plugin use Plugin
+from RattleCoreRefinement.Activation use
+    Activation, Aim, At, CanWrite, Heap, at_address, at_core, the_runner, world_at
+from RattleCoreRefinement.Codegen use Address, CopyFixed, CopyFrom, Load, Store, plus, widest
+from RattleCoreRefinement.Fragments use Fragment, Label, Placement, When
+from RattleCoreRefinement.Operands use put-other, put-same, same_register-refl, same_register-true
+from RattleCoreRefinement.Representing use byte_of, written-inside, written-outside
+from RattleCoreRefinement.Top use fits_of_le
+from RattleCoreRefinement.Running use
+    Core, after_op, forget_instruction, is_live, is_live_from, may_read, placement_of, run_is,
+    same_core
+from RattleCoreRefinement.Top use fits_of_le
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.Thread use Computation
+from native.Bool use all_below_of_forall, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers and addresses
+
+pub differs : (r d : Register) → same_register r d ≡ false → ¬ (r ≡ d)
+differs r d is_other same = absurd (cc only (is_other, ap (same_register r) same, same_register-refl r))
+
+pub put-self : (v : View) (d : Register) → put v d (v d) ≡ v
+put-self v d = fun_ext λ r.
+    by_test (same_register r d)
+      (λ is_same. ap (put v d (v d)) (same_register-true r d is_same)
+        ∙ put-same v d (v d) ∙ ap v (sym (same_register-true r d is_same)))
+      λ is_other. put-other v d (v d) r (differs r d is_other)
+
+pub put-put : (v : View) (d : Register) (x y : ℕ) → put (put v d x) d y ≡ put v d y
+put-put v d x y = fun_ext λ r.
+    by_test (same_register r d)
+      (λ is_same.
+        let same = same_register-true r d is_same in
+        ap (put (put v d x) d y) same ∙ put-same (put v d x) d y
+        ∙ sym (ap (put v d y) same ∙ put-same v d y))
+      λ is_other.
+        let other = differs r d is_other in
+        put-other (put v d x) d y r other ∙ put-other v d x r other ∙ sym (put-other v d y r other)
+
+-- Where an address points, in a view.
+abbrev pub effective : WordSize → Address → View → ℕ
+effective w address v = W.wrap w (v address.base + address.offset)
+
+pub effective-plus : (w : WordSize) (address : Address) (v : View) (more : ℕ)
+    → effective w address v + more < W.modulus w
+    → effective w (plus w address more) v ≡ effective w address v + more
+unfolding W.wrap W.modulus
+effective-plus word32 _ _ _ is_small = omega only is_small
+effective-plus word64 _ _ _ is_small = omega only is_small
+
+pub same_effective : (w : WordSize) (address : Address) (v : View) (d : Register) (x : ℕ)
+    → ¬ (address.base ≡ d)
+    → effective w address (put v d x) ≡ effective w address v
+same_effective w address v d x differ =
+    ap (λ n. W.wrap w (n + address.offset)) (put-other v d x address.base differ)
+
+-- ## Bytes
+
+pub byte_of-read : (bytes : ℕ → ℕ) (address size i : ℕ)
+    → i < size
+    → byte_of (W.read bytes address size) i ≡ bytes (address + i) % 256
+unfolding W.read byte_of
+byte_of-read _ _ zero _ is_inside = absurd (omega only is_inside)
+byte_of-read bytes address (suc size) zero _ =
+    let low : (bytes address % 256 + 256 * W.read bytes (suc address) size) % 256
+        ≡ bytes address % 256 = omega in
+    low ∙ ap (λ a. bytes a % 256) {x = address} {y = address + 0} omega
+byte_of-read bytes address (suc size) (suc i) is_inside =
+    let high : W.read bytes address (suc size) / 256 ≡ W.read bytes (suc address) size = omega in
+    ap (λ n. byte_of n i) high
+    ∙ byte_of-read bytes (suc address) size i (omega only is_inside)
+    ∙ ap (λ a. bytes a % 256) {x = suc address + i} {y = address + suc i} omega
+
+pub width_positive : (width : Width) → 0 < width_bytes width
+width_positive bits8 = omega
+width_positive bits16 = omega
+width_positive bits32 = omega
+width_positive bits64 = omega
+
+-- A copy upward may overlap its source only from below.
+abbrev pub ReadsFirst : (target source size : ℕ) → Type 0
+ReadsFirst target source size = (target ≤ source) ⊎ (source + size ≤ target)
+
+-- The first `count` bytes are copied, and no other byte has changed.
+pub record Copied (target source count : ℕ) (old new : ℕ → ℕ) : Type 0 where
+  pub copies : (i : ℕ) → i < count → new (target + i) ≡ old (source + i) % 256
+  pub keeps : (a : ℕ) → (a < target) ⊎ (target + count ≤ a) → new a ≡ old a
+
+pub nothing_copied : (target source : ℕ) (old : ℕ → ℕ) → Copied target source 0 old old
+nothing_copied _ _ _ = record {
+  copies = λ _ never. absurd (omega only never);
+  keeps = λ _ _. refl;
+}
+
+pub copied_more : {target source size done more : ℕ} {old now : ℕ → ℕ}
+    → Copied target source done old now
+    → ReadsFirst target source size
+    → done + more ≤ size
+    → Copied target source (done + more) old
+        (W.write now (target + done) more (W.read now (source + done) more))
+copied_more {target} {source} {size} {done} {more} {old} {now} copied reads_first has_room =
+    let moved = W.read now (source + done) more in
+    record {
+      copies = λ i is_inside.
+          by_test (ltb i done)
+            (λ is_before.
+              written-outside now (target + done) more moved (target + i) (inl (grind_qf only is_before))
+              ∙ copied.copies i (grind_qf only is_before))
+            λ is_late.
+              let is_after : done ≤ i = grind_qf only is_late in
+              let j = i - done in
+              let at : target + i ≡ target + done + j = omega only is_after in
+              let from : source + done + j ≡ source + i = omega only is_after in
+              ap (W.write now (target + done) more moved) at
+              ∙ written-inside now (target + done) more moved j (omega only (is_after, is_inside))
+              ∙ byte_of-read now (source + done) more j (omega only (is_after, is_inside))
+              ∙ ap (λ a. now a % 256) from
+              ∙ ap (λ n. n % 256)
+                  (copied.keeps (source + i)
+                    (elim reads_first [
+                      | inl below ↦ inr (omega only (below, is_after))
+                      | inr above ↦ inl (omega only (above, is_inside, has_room))
+                    ]));
+      keeps = λ a is_outside.
+          written-outside now (target + done) more moved a (omega only is_outside)
+          ∙ copied.keeps a (omega only is_outside);
+    }
+
+-- ## The code
+
+pub by_when : {p : Plugin} {Claim : Type 0} (b : Bool) (fragment : Fragment p) (at : Placement p)
+    (from to : ℕ)
+    → When b fragment at from to
+    → (b ≡ false → to ≡ from → Claim)
+    → (b ≡ true → fragment at from to → Claim)
+    → Claim
+by_when false _ _ _ _ code if_empty _ = if_empty refl code
+by_when true _ _ _ _ code _ if_emitted = if_emitted refl code
+
+pub widest-fits : (p : Plugin) (left : ℕ) → 0 < left → width_bytes (widest {p = p} left) ≤ left
+widest-fits p left is_positive = grind_qf only is_positive
+
+-- The code may read the source and write the target, with `sp` at `top`.
+pub record CanCopy (this : Activation) (h : Heap) (top target source size : ℕ) : Type 0 where
+  pub can_read : (a : ℕ)
+      → source ≤ a
+      → a < source + size
+      → (is_live_from this.host.setting top a
+          && is_readable this.host.setting h.shared.memory h.touched a)
+        ≡ true
+  pub can_write : CanWrite this h target size
+  pub reads_first : ReadsFirst target source size
+  pub target_fits : target + size ≤ W.modulus this.host.plugin.word
+  pub source_fits : source + size ≤ W.modulus this.host.plugin.word
+
+-- `r0` holds `junk`, and memory is `bytes`.
+abbrev pub copying : Core → (junk : ℕ) (bytes : ℕ → ℕ) → Core
+copying first junk bytes = record { view = put first.view r0 junk; bytes = bytes }
+
+mod _ {this : Activation} {aim : Aim this} {tree : Computation} {h : Heap} (labels : Label → ℕ)
+    (to from : Address) {size target source : ℕ} (first : Core)
+    (can_copy : CanCopy this h (first.view sp) target source size) (to_base : ¬ (to.base ≡ r0))
+    (from_base : ¬ (from.base ≡ r0))
+    (is_target : effective this.host.plugin.word to first.view ≡ target)
+    (is_source : effective this.host.plugin.word from first.view ≡ source) {next : ℕ}
+    (rest : (junk : ℕ) (bytes : ℕ → ℕ)
+        → Copied target source size first.bytes bytes
+        → At aim tree h next (copying first junk bytes)) where
+  -- One load and one store.
+  run_move : (width : Width) (done : ℕ) {pc middle after : ℕ} (junk : ℕ) (bytes : ℕ → ℕ)
+      → Load {p = this.host.plugin} width r0 (plus this.host.plugin.word from done)
+          (placement_of (the_runner this) labels) pc middle
+      → Store {p = this.host.plugin} width (plus this.host.plugin.word to done) r0
+          (placement_of (the_runner this) labels) middle after
+      → done + width_bytes width ≤ size
+      → Copied target source done first.bytes bytes
+      → (let moved = W.read bytes (source + done) (width_bytes width) in
+          let written = W.write bytes (target + done) (width_bytes width) moved in
+          Copied target source (done + width_bytes width) first.bytes written
+          → At aim tree h after (copying first moved written))
+      → At aim tree h pc (copying first junk bytes)
+  unfolding permits readable_all registers_after memory_after counter_after put
+  run_move width done {middle = middle} {after = after} junk bytes loads stores has_room copied
+        next_rest =
+      let p = this.host.plugin in
+      let w = p.word in
+      let k = width_bytes width in
+      let s = copying first junk bytes in
+      let moved = W.read bytes (source + done) k in
+      let s2 = copying first moved bytes in
+      let written = W.write bytes (target + done) k moved in
+      let from_at : effective w (plus w from done) s.view ≡ source + done =
+        same_effective w (plus w from done) first.view r0 junk from_base
+        ∙ effective-plus w from first.view done
+            (rw is_source (omega only (has_room, can_copy.source_fits, width_positive width)))
+        ∙ ap (λ n. n + done) is_source in
+      let to_at : effective w (plus w to done) s2.view ≡ target + done =
+        same_effective w (plus w to done) first.view r0 moved to_base
+        ∙ effective-plus w to first.view done
+            (rw is_target (omega only (has_room, can_copy.target_fits, width_positive width)))
+        ∙ ap (λ n. n + done) is_target in
+      let after_load : s2 ≡ after_op p (load width r0 from.base (W.wrap w (from.offset + done)))
+            middle s =
+        rw (from_at, put-put first.view r0 junk moved) refl in
+      let after_store : copying first moved written
+          ≡ after_op p (store width to.base (W.wrap w (to.offset + done)) r0) after s2 =
+        rw (to_at, put-same first.view r0 moved) refl in
+      let readable : (i : ℕ)
+          → i < k
+          → (is_live {runner = the_runner this} s.view (source + done + i)
+              && may_read (world_at this aim.frames tree h) (source + done + i))
+            ≡ true =
+        λ i is_inside.
+          grind_qf only (
+            can_copy.can_read (source + done + i) (omega only)
+              (omega only (is_inside, has_room))) in
+      let writable : (i : ℕ)
+          → i < k
+          → is_writable this.host.setting h.shared.memory h.touched (target + done + i) ≡ true =
+        λ i is_inside.
+          can_copy.can_write (target + done + i) (omega only) (omega only (is_inside, has_room)) in
+      let copied_now = copied_more {size = size} copied can_copy.reads_first has_room in
+      let stored =
+        run_is stores refl
+          (rw (to_at,
+              fits_of_le {this = this} (target + done) k
+                (omega only (has_room, can_copy.target_fits)))
+            (all_below_of_forall k _ writable))
+          (forget_instruction (same_core after_store (next_rest copied_now).from)) in
+      record {
+        from =
+            run_is loads refl
+              (rw (from_at,
+                  fits_of_le {this = this} (source + done) k
+                    (omega only (has_room, can_copy.source_fits)))
+                (all_below_of_forall k _ readable))
+              (forget_instruction (same_core after_load stored));
+      }
+
+  run_copy_from : (count done : ℕ) {pc : ℕ} (junk : ℕ) (bytes : ℕ → ℕ)
+      → CopyFrom {p = this.host.plugin} to from size count done
+          (placement_of (the_runner this) labels) pc next
+      → done ≤ size
+      → Copied target source done first.bytes bytes
+      → At aim tree h pc (copying first junk bytes)
+  run_copy_from zero done junk bytes code is_below copied =
+      at_address code.code
+        (rest junk bytes
+          (subst (λ n. Copied target source n first.bytes bytes) (omega only (code.fact, is_below))
+            copied))
+  run_copy_from (suc count) done {pc} junk bytes code is_below copied =
+      by_when (ltb done size) _ (placement_of (the_runner this) labels) pc next code
+        (λ is_over is_empty.
+          at_address is_empty
+            (rest junk bytes
+              (subst (λ n. Copied target source n first.bytes bytes)
+                (grind_qf only (is_over, is_below)) copied)))
+        λ has_more parts.
+          let width = widest {p = this.host.plugin} (size - done) in
+          let has_room : done + width_bytes width ≤ size =
+            omega only
+              (widest-fits this.host.plugin (size - done) (grind_qf only has_more), is_below) in
+          run_move width done junk bytes parts.first parts.rest.first has_room copied
+            λ copied_now.
+              run_copy_from count (done + width_bytes width) _ _ parts.rest.rest has_room copied_now
+
+  -- `CopyFixed` copies the source's bytes to the target, and changes only `r0` and those bytes.
+  pub run_copy_fixed : {pc : ℕ}
+      → CopyFixed {p = this.host.plugin} to from size (placement_of (the_runner this) labels) pc
+          next
+      → At aim tree h pc first
+  run_copy_fixed code =
+      at_core
+        (ap (λ v. record { view = v; bytes = first.bytes }) (put-self first.view r0))
+        (run_copy_from size 0 (first.view r0) first.bytes code (omega only)
+          (nothing_copied target source first.bytes))

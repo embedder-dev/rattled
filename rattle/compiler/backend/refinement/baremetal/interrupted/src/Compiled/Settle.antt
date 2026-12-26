@@ -1,0 +1,405 @@
+-- MIR makes its own steps from where compiled code is (`Running`), and the chip none, until the
+-- code is to move: at an instruction of its own, in a routine that it calls, or at its end
+-- (`Settled`). MIR's core never faults, so each of its steps is defined.
+
+use ChipThumb.Exceptions.{XState}
+from Prim.Native.Nat use ℕ
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalChip.Valid use valid-of
+from RattleBaremetalException.Alike use Alike
+from RattleBaremetalHandlers.Reaching use
+    IsShielded, ReachesAnyway, aborts, arrives, assumes, by_atomic, by_instruction, by_memory,
+    by_routine, by_step, faults, panics
+from RattleBaremetalHandlers.Sharing.Afresh use present_is_valid
+from RattleBaremetalHandlers.Sharing.Laws use on_plain, on_thinking
+use RattleBaremetalHandlers.Sharing.OnCore as OnCore
+from RattleBaremetalHandlers.Sharing.OnCore use MayFault
+from RattleBaremetalHandlers.Sharing.Scene use Global, Local
+from RattleBaremetalInterrupted.Build use Build, Describes, Facts, P, program, vectors
+from RattleBaremetalInterrupted.Code use
+    Calls, Exits, Goal, Origin, Running, Settled, Stands, Stop, at_atomic, at_instruction, inner,
+    local_of, whole
+from RattleBaremetalInterrupted.Compiled.Onward use assigned-same, assigned-twice, mir-moves
+from RattleBaremetalInterrupted.Compiled.Readable use placed-reshaped
+from RattleBaremetalInterrupted.Parts use IsPart
+from RattleBaremetalInterrupted.Scene use Contexts, Goes, Pictures, Scene
+from RattleBaremetalThumb.Core use thumb_sp
+from RattleFunction.Agreement use IsWellFormedOn
+from RattleFunction.Operations use HasFaulted, IsPanicking, perform_local_on
+from RattleFunction.Processor use Cpu, panic
+from RattleFunction.Simulation use IsAt, State
+from RattleInstances.Proofs.ToMir use thread_step
+from RattleInstances.Thread use ThreadStep
+from RattleInterrupts.Core use Core
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Target use Target
+from RattleMachine.Machine use ending, faulted
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, impossible
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Landing.Facts use assigned_at
+from RattleThumbMachine.State use Registers
+from RattleTrees.Node use choose, fault, op, ret
+from native.List use length
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+fault-ends : (me : ThreadId) (thread : Thread) → HasFaulted thread → ending me thread ≡ some faulted
+fault-ends _ (at_node fault _) _ = refl
+fault-ends _ (at_node (ret _) _) never = absurd never
+fault-ends _ (at_node (choose _ _) _) never = absurd never
+fault-ends _ (at_node (op _ _) _) never = absurd never
+
+mod _ (b : Build) (facts : Facts b) {stack : Range} {spare : ℕ} (part : IsPart b stack)
+    (origin : Origin b facts stack spare) where
+  abbrev It : State P → Local
+  It = local_of stack
+
+  -- The simulation is at `now`, beside the chip.
+  record IsBeside (s : XState b.rev) (core : Core) (g : Global) (contexts : Contexts b)
+      (locals : Pictures b) (now : State P) : Type 0 where
+    scene : Scene b s core g contexts locals
+    is_local : locals (length core.active) ≡ some (It now)
+    is_thread : contexts (length core.active) ≡ now.thread
+
+  -- Where MIR can't go on by itself.
+  data Halt (from here : State P) : Type 0 where
+    at_goal : Goal b facts stack spare origin from here → Halt from here
+    at_code :
+        IsShielded P (inner b facts stack spare) thumb_sp spare here
+        → Stop b facts stack spare origin from here
+        → Halt from here
+    at_call : Calls b facts stack spare origin from here → Halt from here
+    at_panic :
+        IsShielded P (inner b facts stack spare) thumb_sp spare here
+        → IsAt P (inner b facts stack spare) panic here
+        → IsPanicking here.thread
+        → Halt from here
+
+  record Halted (s : XState b.rev) (core : Core) (contexts : Contexts b) (locals : Pictures b)
+      (from now : State P) : Type 0 where
+    core' : Core
+    g' : Global
+    here : State P
+    same_active : core'.active ≡ core.active
+    same_cpu : here.cpu ≡ now.cpu
+    same_instructions : here.instructions ≡ now.instructions
+    scene :
+        Scene b s core' g'
+          (assigned contexts (length core.active) here.thread)
+          (assigned locals (length core.active) (some (It here)))
+    halt : Halt from here
+
+  stays :
+      {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {from now : State P}
+      → IsBeside s core g contexts locals now
+      → Halt from now
+      → Halted s core contexts locals from now
+  stays {s} {core} {g} {contexts} {locals} {now = now} beside halt = record {
+    core' = core;
+    g' = g;
+    here = now;
+    same_active = refl;
+    same_cpu = refl;
+    same_instructions = refl;
+    scene =
+        subst
+          (λ (them : Contexts b).
+            Scene b s core g them (assigned locals (length core.active) (some (It now))))
+          (sym (assigned-same contexts (length core.active) beside.is_thread))
+          (subst (Scene b s core g contexts)
+            (sym (assigned-same locals (length core.active) beside.is_local)) beside.scene);
+    halt = halt;
+  }
+
+  -- After a step that changed only this context.
+  after-one :
+      {s : XState b.rev} {core : Core} {contexts : Contexts b} {locals : Pictures b}
+      {from now later : State P} {state : _} (thread : Thread) (own : Local)
+      → later.cpu ≡ now.cpu
+      → later.instructions ≡ now.instructions
+      → Halted s
+          (record core { state = state })
+          (assigned contexts (length core.active) thread)
+          (assigned locals (length core.active) (some own))
+          from later
+      → Halted s core contexts locals from now
+  after-one {s} {core} {contexts} {locals} thread own cpu instructions it =
+      let me = length core.active in
+      record {
+        core' = it.core';
+        g' = it.g';
+        here = it.here;
+        same_active = it.same_active;
+        same_cpu = it.same_cpu ∙ cpu;
+        same_instructions = it.same_instructions ∙ instructions;
+        scene =
+            subst
+              (λ (them : Contexts b).
+                Scene b s it.core' it.g' them (assigned locals me (some (It it.here))))
+              (assigned-twice contexts me thread it.here.thread)
+              (subst
+                (Scene b s it.core' it.g'
+                  (assigned (assigned contexts me thread) me it.here.thread))
+                (assigned-twice locals me (some own) (some (It it.here))) it.scene);
+        halt = it.halt;
+      }
+
+  mod _ {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {now : State P} (beside : IsBeside s core g contexts locals now) where
+    never : {A : Type 0} → MayFault (program b) b.chip (vectors b) core → A
+    never may = absurd (facts.never_faults core beside.scene.reached may)
+
+    well_formed : IsWellFormedOn P.target (inner b facts stack spare) now.memory now.cpu.bytes
+    well_formed =
+        subst
+          (λ (target : Target).
+            IsWellFormedOn target (inner b facts stack spare) now.memory now.cpu.bytes)
+          facts.on_target
+          (present_is_valid (program b).declarations.target b.setting (Describes b)
+            (beside.scene.all.shared.present _ (It now) beside.is_local))
+
+  settle :
+      {s : XState b.rev} {from now : State P} {core : Core} {g : Global} {contexts : Contexts b}
+      {locals : Pictures b}
+      → ReachesAnyway P
+          (inner b facts stack spare)
+          thumb_sp spare
+          (Goal b facts stack spare origin from)
+          now
+      → IsBeside s core g contexts locals now
+      → Halted s core contexts locals from now
+  settle (arrives goal) beside = stays beside (at_goal goal)
+  settle {now = now} {core = core} (faults has) beside = never beside (
+      OnCore.faults (program b) b.chip (vectors b) beside.scene.all.on
+        (ap (ending (length core.active)) beside.is_thread ∙ fault-ends _ now.thread has))
+  settle (panics shielded is_at why) beside = stays beside (at_panic shielded is_at why)
+  settle (aborts is_at _) _ = absurd (none-ne-some _ (sym facts.no_overflow ∙ is_at))
+  settle {now = now} (assumes next) beside =
+      settle
+        (next (
+          valid-of thumb (inner b facts stack spare) facts.layout.no_cache now refl
+            (well_formed beside)))
+        beside
+  settle (by_instruction shielded may keeps next) beside =
+      stays beside (at_code shielded (at_instruction may keeps next))
+  settle {now = now} {core = core} {contexts = contexts} {locals = locals}
+        (by_step {thread} move next) beside =
+      let me = length core.active in
+      let moves =
+        thread_step {program = program b}
+          (subst (λ it. ThreadStep it now.thread thread) facts.plain_program move) in
+      let led =
+        on_thinking (program b) b.chip (vectors b) b.setting (Describes b) beside.scene.all thread (
+          subst (λ before. RattleMachine.Thread.ThreadStep (program b) before thread)
+            (sym beside.is_thread) moves) in
+      after-one thread (It now) refl refl (
+        settle next (record {
+          scene =
+              subst (Scene b _ (record core { state = led.0 }) _ (assigned contexts me thread))
+                (sym (assigned-same locals me beside.is_local))
+                (mir-moves b beside.scene led refl beside.scene.placed);
+          is_local = assigned_at locals (some (It now)) refl;
+          is_thread = assigned_at contexts thread refl;
+        }))
+  settle {now = now} {core = core} {contexts = contexts} {locals = locals}
+        (by_memory {o} {next = onward} {callers} is_at choice is_local possible next) beside =
+      let me = length core.active in
+      let on_mir = sym facts.on_target in
+      elim (on_plain (program b) b.chip (vectors b) b.setting (Describes b) beside.scene.all
+        beside.is_local (beside.is_thread ∙ is_at) choice is_local
+        (subst
+          (λ (target : Target).
+            (skipped : ℕ) → ¬ (perform_local_on target now.memory o choice skipped ≡ impossible))
+          on_mir possible)) [
+            | inl may ↦ never beside may
+            | inr went ↦ after-one _ _ refl refl (
+                settle
+                  (next went.skipped went.answer went.picture (
+                    subst
+                      (λ (target : Target).
+                        perform_local_on target now.memory o choice went.skipped
+                        ≡ done (went.answer, went.picture))
+                      facts.on_target went.is_done))
+                  (record {
+                    scene = mir-moves b beside.scene went.leads_on went.same_ram (
+                        placed-reshaped (program b).declarations.target b.setting (Describes b)
+                          facts.layout stack part.same_start part.ends_inside went.blocks
+                          beside.scene.placed);
+                    is_local = assigned_at locals _ refl;
+                    is_thread = assigned_at contexts _ refl;
+                  }))
+          ]
+  settle (by_atomic shielded is_access in_sync runs next) beside =
+      stays beside (at_code shielded (at_atomic is_access in_sync runs next))
+  settle
+        (by_routine {o} {next = onward} {callers} {routine} {arguments} shielded is_at is_routine
+          is_call continues)
+        beside =
+      stays beside (
+        at_call (record {
+          shielded = shielded;
+          o = o;
+          next = onward;
+          callers = callers;
+          routine = routine;
+          arguments = arguments;
+          is_at = is_at;
+          is_routine = is_routine;
+          is_call = is_call;
+          continues = continues;
+        }))
+
+  -- A second round, whose core has the same handlers active.
+  rejoined :
+      {s : XState b.rev} {core middle : Core} {contexts : Contexts b} {locals : Pictures b}
+      {thread : Thread} {own : Local} {from now : State P}
+      → middle.active ≡ core.active
+      → Halted s middle
+          (assigned contexts (length core.active) thread)
+          (assigned locals (length core.active) (some own))
+          from now
+      → Halted s core contexts locals from now
+  rejoined {s} {core} {middle} {contexts} {locals} {thread} {own} {from} {now} same it =
+      let me = length core.active in
+      let there =
+        subst
+          (λ id.
+            Scene b s it.core' it.g' (assigned (assigned contexts me thread) id it.here.thread)
+              (assigned (assigned locals me (some own)) id (some (It it.here))))
+          (ap length same) it.scene in
+      after-one {core = core} {later = now} {state = core.state} thread own refl refl (record {
+        core' = it.core';
+        g' = it.g';
+        here = it.here;
+        same_active = it.same_active ∙ same;
+        same_cpu = it.same_cpu;
+        same_instructions = it.same_instructions;
+        scene = there;
+        halt = it.halt;
+      })
+
+  -- ## `CodePart.settles`
+
+  mod _ {s : XState b.rev} {core : Core} {contexts : Contexts b} {locals : Pictures b} {own : Local}
+      (same_stack : stack ≡ own.stack) where
+    abbrev Rests : Type 0
+    Rests = Goes b core contexts locals own (Settled b facts stack spare origin) s
+
+    -- What the code does at `now`, whose registers are the chip's. The next point of the whole
+    -- simulation comes after an instruction, so it isn't where MIR alone gets to.
+    settled : {from now : State P} (halted : Halted s core contexts locals from now)
+        → Settled b facts stack spare origin halted.here.thread
+            (It halted.here)
+            s.core.cpu.registers
+        → Rests
+    settled halted doing = record {
+      core' = halted.core';
+      g' = halted.g';
+      thread = halted.here.thread;
+      own' = It halted.here;
+      same_active = halted.same_active;
+      same_stack = same_stack;
+      scene = halted.scene;
+      doing = doing;
+    }
+
+    stands : {from now : State P} (halted : Halted s core contexts locals from now)
+        → Alike now.cpu.registers s.core.cpu.registers
+        → Stands stack halted.here halted.here.thread (It halted.here) s.core.cpu.registers
+    stands halted alike = record {
+      same_thread = refl;
+      same_local = refl;
+      alike =
+          subst (λ (cpu : Cpu Registers). Alike cpu.registers s.core.cpu.registers)
+            (sym halted.same_cpu) alike;
+    }
+
+    from-halt : {from now : State P} (halted : Halted s core contexts locals from now)
+        → Alike now.cpu.registers s.core.cpu.registers
+        → (Goal b facts stack spare origin from halted.here → Rests)
+        → Rests
+    from-halt {from} halted alike at_goal' = elim halted.halt [
+      | at_goal goal ↦ at_goal' goal
+      | at_code shielded stop ↦ settled halted (
+          inl (record {
+            now = halted.here;
+            from = from;
+            stands = stands halted alike;
+            shielded = shielded;
+            stop = stop;
+          }))
+      | at_call calls ↦ settled halted (
+          inr (inl (record {
+            now = halted.here;
+            from = from;
+            stands = stands halted alike;
+            calls = calls;
+          })))
+      | at_panic shielded is_at why ↦ settled halted (
+          inr (inr (inr (record {
+            now = halted.here;
+            stands = stands halted alike;
+            shielded = shielded;
+            is_at = is_at;
+            is_panicking = why;
+          }))))
+    ]
+
+    exited : {from now : State P} (halted : Halted s core contexts locals from now)
+        → Alike now.cpu.registers s.core.cpu.registers
+        → Exits b facts stack spare origin halted.here
+        → Rests
+    exited halted alike exits = settled halted (
+        inr (inr (inl (record { now = halted.here; stands = stands halted alike; exits = exits }))))
+
+    -- Where MIR has got to, for one more round.
+    again : {from now : State P} (halted : Halted s core contexts locals from now)
+        → IsBeside s halted.core' halted.g'
+            (assigned contexts (length core.active) halted.here.thread)
+            (assigned locals (length core.active) (some (It halted.here)))
+            halted.here
+    again halted = record {
+      scene = halted.scene;
+      is_local = assigned_at locals _ (ap length halted.same_active);
+      is_thread = assigned_at contexts _ (ap length halted.same_active);
+    }
+
+  pub code-settles :
+      {s : XState b.rev} {core : Core} {g : Global} {contexts : Contexts b} {locals : Pictures b}
+      {own : Local}
+      → Scene b s core g contexts locals
+      → locals (length core.active) ≡ some own
+      → Running b facts stack spare origin (contexts (length core.active)) own s.core.cpu.registers
+      → Goes b core contexts locals own (Settled b facts stack spare origin) s
+  code-settles {s} {core} {contexts = contexts} {locals = locals} {own = own} scene is_own_local
+        running =
+      let me = length core.active in
+      let now = running.now in
+      let same_stack : stack ≡ own.stack = sym λ i. (running.stands.same_local i).stack in
+      let alike = running.stands.alike in
+      let halted : Halted s core contexts locals running.from now = settle running.reaches (record {
+        scene = scene;
+        is_local = is_own_local ∙ ap some running.stands.same_local;
+        is_thread = running.stands.same_thread;
+      }) in
+      from-halt same_stack halted alike λ goal. elim goal [
+        | inl exits ↦ exited same_stack halted alike exits
+        | inr (_, invariant) ↦
+            let here = halted.here in
+            let second =
+              settle ((whole b facts stack spare origin).is_kept here invariant)
+                (again {own = own} same_stack halted) in
+            let joined : Halted s core contexts locals here here =
+              rejoined halted.same_active second in
+            let still : Alike here.cpu.registers s.core.cpu.registers =
+              subst (λ (cpu : Cpu Registers). Alike cpu.registers s.core.cpu.registers)
+                (sym halted.same_cpu) alike in
+            from-halt same_stack joined still λ later. elim later [
+              | inl exits ↦ exited same_stack joined still exits
+              | inr (moved, _) ↦ absurd (omega (moved.1, joined.same_instructions))
+            ]
+      ]

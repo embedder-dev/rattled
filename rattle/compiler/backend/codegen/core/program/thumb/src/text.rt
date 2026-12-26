@@ -1,0 +1,197 @@
+//! `.text` for the Cortex-M target: the linker's start code first, then the routines for system
+//! calls that have one, then the program's functions, with the start code's panic routine as the
+//! routines' address for panics and overflows.
+
+ghost { from Rattle.cm_program_thumb.specs use Chained, HasNoBarred, ProgramLands, entry_at, is_barred, routines_at, routines_code };
+ghost { from Rattle.link_baremetal_start.specs use at_of, laid, settings_of };
+ghost { from native.List use get_or };
+ghost { from std.Option use some };
+
+use crate::lay::{lay_program, Laid};
+use crate::ops::{entry_address, Routines, StaticPlace};
+use cm_backend::listing::{Op, Routine, Service};
+use cm_backend::Compiled;
+use cm_program::stack::Entry;
+use link_baremetal_start::{start_code, Settings, StartCode, PANIC, SIZE};
+
+/// The routines' bytes: `mask_interrupts`, `restore_interrupts`, `device_read`, then
+/// `device_write`, which are `RattleBaremetalRoutines`' `mask_insts`, `restore_insts`, `read_insts`
+/// and `write_insts`, encoded.
+const ROUTINES: [u8; 210] = [
+    239, 243, 16, 140, 205, 248, 4, 192, 114, 182, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1,
+    12, 96, 71, 221, 248, 4, 192, 140, 243, 16, 136, 64, 242, 0, 12, 205, 248, 8, 192, 221, 248,
+    0, 192, 13, 241, 4, 13, 76, 240, 1, 12, 96, 71, 221, 248, 8, 192, 188, 241, 1, 15, 0, 240,
+    10, 128, 188, 241, 2, 15, 0, 240, 12, 128, 221, 248, 4, 192, 220, 248, 0, 192, 0, 240, 10,
+    184, 221, 248, 4, 192, 156, 248, 0, 192, 0, 240, 4, 184, 221, 248, 4, 192, 188, 248, 0, 192,
+    205, 248, 12, 192, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1, 12, 96, 71, 205, 248, 16,
+    0, 221, 248, 12, 0, 221, 248, 8, 192, 188, 241, 1, 15, 0, 240, 10, 128, 188, 241, 2, 15, 0,
+    240, 12, 128, 221, 248, 4, 192, 204, 248, 0, 0, 0, 240, 10, 184, 221, 248, 4, 192, 140, 248,
+    0, 0, 0, 240, 4, 184, 221, 248, 4, 192, 172, 248, 0, 0, 221, 248, 16, 0, 64, 242, 0, 12,
+    205, 248, 16, 192, 221, 248, 0, 192, 13, 241, 4, 13, 76, 240, 1, 12, 96, 71,
+];
+
+/// Where each routine starts in `ROUTINES`.
+const RESTORE_AT: u64 = 24;
+const READ_AT: u64 = 54;
+const WRITE_AT: u64 = 124;
+
+/// The start code's `start.bytes` from `base`, and the code: `routines` from `code`, then
+/// `program.bytes`. The code is right after the start code, or wherever the caller asked, such as
+/// in SRAM.
+#[derive(Drop)]
+pub struct Text {
+    pub start: StartCode,
+    pub code: u64,
+    pub routines: Vec<u8>,
+    pub program: Laid,
+}
+
+impl Text {
+    /// The start code's bytes, then the code's: all of `.text` when the code is right after the
+    /// start code.
+    pub fn bytes(&self) -> Vec<u8>
+        ensures { result ≡ self.now.start.bytes ++ (self.now.routines ++ self.now.program.bytes) }
+    {
+        let mut out = self.start.bytes.clone();
+        out.extend_from_slice(&self.code_bytes());
+        out
+    }
+
+    /// The routines' bytes, then the program's, as they go from `code`.
+    pub fn code_bytes(&self) -> Vec<u8>
+        ensures { result ≡ self.now.routines ++ self.now.program.bytes }
+    {
+        let mut out = self.routines.clone();
+        out.extend_from_slice(&self.program.bytes);
+        out
+    }
+}
+
+/// The routines for system calls, as `routines_code` has them.
+fn routine_bytes() -> Vec<u8>
+    ensures { result ≡ routines_code }
+{
+    ROUTINES.to_vec()
+}
+
+/// The start code at `base` with `settings`, the routines for system calls at `code`, or right after
+/// the start code if it is `None`, and the functions after them, which go to the start code's panic routine for both routines and find each static where `statics`
+/// says. `settings`
+/// names `main` and the rest, which can change the start code's size, so the caller lays `.text`
+/// again with the settings it finds until they stay the same (`settles`). `None` if a function
+/// makes a system call that has no routine yet, which only `report` is now.
+pub fn lay_text(
+    base: u64,
+    settings: &Settings,
+    code: Option<u64>,
+    functions: &[Compiled],
+    entries: &[Entry],
+    statics: &[StaticPlace],
+) -> Option<Text>
+    ensures {
+        elim result [
+          None ↦ ⊤
+        | Some text ↦
+            (get_or text.start.at 0 0 ≡ base)
+            × (laid (at_of text.start.at) (settings_of settings.now) 30 ≡ some text.start.bytes)
+            × (base + length text.start.bytes ≡ get_or text.start.at 30 0)
+            × (text.code ≡ elim code [ None ↦ get_or text.start.at 30 0 | Some at ↦ at ])
+            × (text.routines ≡ routines_code)
+            × ProgramLands text.program.bytes (text.code + length routines_code)
+                functions.now text.program.at entries.now text.program.starts
+                statics.now (routines_at text.start.at text.code)
+            × Chained (text.code + length routines_code) functions.now text.program.at
+            × HasNoBarred functions.now ]
+    }
+{
+    if has_barred_ops(functions) {
+        return None;
+    }
+    let start = start_code(base, settings)?;
+    let end = start.at[SIZE];
+    if end < base || start.bytes.len() as u64 != end - base {
+        return None;
+    }
+    let routines = routine_bytes();
+    let from = match code {
+        None => end,
+        Some(at) => at,
+    };
+    if from > u32::MAX as u64 {
+        return None;
+    }
+    let after = from + routines.len() as u64;
+    let panic = start.at[PANIC];
+    let at = Routines {
+        panic,
+        overflow: panic,
+        report: 0,
+        device_read: from + READ_AT,
+        device_write: from + WRITE_AT,
+        mask_interrupts: from,
+        restore_interrupts: from + RESTORE_AT,
+    };
+    let program = lay_program(functions, entries, statics, at, after)?;
+    Some(Text { start, code: from, routines, program })
+}
+
+/// Whether a function's listing has an op that the chip theorem rules out: a jump to the overflow
+/// routine, which only a heap's overflow makes, or a call of `report`, which has no routine.
+pub fn has_barred_ops(functions: &[Compiled]) -> bool
+    ensures { result ≡ false → HasNoBarred functions.now }
+{
+    let mut i = 0;
+    while i < functions.len() {
+        let ops = functions[i].listing.ops();
+        let mut k = 0;
+        while k < ops.len() {
+            if barred(&ops[k]) {
+                return true;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn barred(op: &Op) -> bool
+    ensures { result ≡ is_barred op.now }
+{
+    match op {
+        Op::JumpTo(Routine::Overflow) => true,
+        Op::CallService(Service::Report) => true,
+        _ => false,
+    }
+}
+
+/// Where `id`'s function starts in `text`, or 0 if it isn't listed.
+pub fn address_of(text: &Text, entries: &[Entry], id: u64) -> u64
+    ensures { result ≡ entry_at entries.now text.now.program.starts id }
+{
+    entry_address(id, entries, &text.program.starts)
+}
+
+/// Whether `again`, laid with the settings found from `text`, put the start code and every
+/// function where `text` did.
+pub fn settles(text: &Text, again: &Text) -> bool {
+    if text.start.at[SIZE] != again.start.at[SIZE]
+        || text.start.at[PANIC] != again.start.at[PANIC]
+        || text.code != again.code
+    {
+        return false;
+    }
+    let a = &text.program.starts;
+    let b = &again.program.starts;
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

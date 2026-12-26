@@ -1,0 +1,97 @@
+//! The Intel HEX file. It holds the same bytes at the same addresses as the ELF file's two
+//! segments: data records of at most 16 bytes, each run starting with an extended linear address
+//! record, as does each 64 KiB boundary that a run crosses. Then the entry point (a start linear
+//! address record) and the end of the file.
+
+ghost { from RattleBaremetalLoadingLemmas.Hex use hex_digit, line, lines };
+ghost { from RattleBaremetalLoadingLemmas.Records use Places, record_of, run_records };
+
+use crate::layout::Image;
+
+const DATA: u8 = 0;
+
+const END: u8 = 1;
+
+const UPPER_ADDRESS: u8 = 4;
+
+const START_ADDRESS: u8 = 5;
+
+const PAGE: usize = 0x1_0000;
+
+pub fn write_hex(image: &Image) -> Vec<u8>
+    ensures {
+        Places result [
+          record { address = image.now.flash; bytes = specs.read_only image.now },
+          record { address = image.now.load; bytes = image.now.parts.«data» }
+        ]
+    }
+{
+    let mut file = Vec::new();
+    put_run(&mut file, image.flash, &image.read_only());
+    put_run(&mut file, image.load, &image.parts.data);
+    put_record(&mut file, 0, START_ADDRESS, &image.parts.entry.to_be_bytes());
+    put_record(&mut file, 0, END, &[]);
+    file
+}
+
+/// The records for `bytes` at `start`: data records that stop at each multiple of 16, so that none
+/// crosses 64 KiB, and an extended linear address record before the first and at each 64 KiB.
+fn put_run(out: &mut Vec<u8>, start: u32, bytes: &[u8])
+    requires { start + length bytes.now ≤ 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ lines (run_records (length bytes.now) start 0 bytes.now) }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        let address = start as usize + i;
+        let offset = address % PAGE;
+        if i == 0 || offset == 0 {
+            let [high, low, _, _] = (address as u32).to_be_bytes();
+            put_record(out, 0, UPPER_ADDRESS, &[high, low]);
+        }
+        let mut count = 16 - address % 16;
+        if bytes.len() - i < count {
+            count = bytes.len() - i;
+        }
+        put_record(out, offset as u16, DATA, &bytes[i..i + count]);
+        i += count;
+    }
+}
+
+/// `:`, then the byte count, the address, the type, the bytes and the checksum in hexadecimal, and a
+/// line break.
+fn put_record(out: &mut Vec<u8>, address: u16, kind: u8, bytes: &[u8])
+    requires { length bytes.now < 256 }
+    ensures { out.new ≡ out.old ++ line (record_of address kind bytes.now) }
+{
+    out.push(b':');
+    let count = bytes.len() as u8;
+    let [high, low] = address.to_be_bytes();
+    let mut sum = count.wrapping_add(high).wrapping_add(low).wrapping_add(kind);
+    put_byte(out, count);
+    put_byte(out, high);
+    put_byte(out, low);
+    put_byte(out, kind);
+    let mut i = 0;
+    while i < bytes.len() {
+        put_byte(out, bytes[i]);
+        sum = sum.wrapping_add(bytes[i]);
+        i += 1;
+    }
+    put_byte(out, 0u8.wrapping_sub(sum));
+    out.push(b'\r');
+    out.push(b'\n');
+}
+
+fn put_byte(out: &mut Vec<u8>, byte: u8)
+    ensures { out.new ≡ out.old ++ [ hex_digit (byte / 16), hex_digit (byte % 16) ] }
+{
+    out.push(digit(byte / 16));
+    out.push(digit(byte % 16));
+}
+
+fn digit(value: u8) -> u8
+    requires { value < 16 }
+    ensures { result ≡ hex_digit value }
+{
+    if value < 10 { b'0' + value } else { b'7' + value }
+}

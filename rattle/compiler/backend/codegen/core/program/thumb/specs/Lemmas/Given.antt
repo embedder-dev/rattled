@@ -1,0 +1,182 @@
+-- What the laid-out program gives of what the build makes (`CodeGiven`'s hosts): for each part of
+-- the stack, a host whose listing is the laid-out program's (`listing_of`) and whose image is the
+-- build's, and the shared core's `IsCore` for it, from the driver's results and what the image holds.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Compiled use Compiled, pointed_in
+from Rattle.cm_backend.specs.Listing use service_name
+from Rattle.cm_backend.types use frame-Word as Word, listing-Op as Op, listing-Register as Register,
+    listing-Routine as Routine, listing-Service as Service
+from Rattle.cm_backend.specs.Meaning use word_of
+from Rattle.cm_program.specs.Lemmas.Core use is_core
+from Rattle.cm_program.specs.Image use context_at
+from Rattle.cm_program.specs.Program use Driven, link_of
+from Rattle.cm_program.specs.Stack use frames_of
+from Rattle.cm_program.types use program-Item as Item, stack-Entry as Entry
+from Rattle.cm_program_thumb.specs.Lemmas.Image use IsLoaded, Loads, EntersOnly, lays, expansion-of, bytes-is, count-is
+from Rattle.cm_program_thumb.specs.Lemmas.Listing use ListedAt, apart-of, listed, listed-at
+from Rattle.cm_program_thumb.specs use
+    Chained, HasNoBarred, ProgramLands, entry_at, listing_of, op_in, service_at, static_at
+from Rattle.cm_program_thumb.types use ops-Routines as Routines, ops-StaticPlace as StaticPlace
+from Rattle.layout.specs.Layouts use IsForOn
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.types use ty-Ty as MirTy
+from RattleArmv8m.Plugin use thumb
+from RattleBaremetalCompose.Core use IsCore
+from RattleBaremetalHandlers.Sharing.Scene use on_stack
+from RattleBaremetalMade.Made use Made, image_of, setting_of
+from RattleBaremetalStack.Frames use contains
+from RattleCoreMachine.Machine use At, Listing, bytes_of, count_bytes
+use RattleArmv8m.Expand as X
+use RattleCoreMachine.Ops as Ops
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Host
+from RattleFunction.Agreement use address_limit
+from RattleFunction.Processor use function, overflow, panic, system_call
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Target use thumbv8m_main
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from native.List use get_elem?, get_or, length
+from std.Bool use false, true
+from std.List use List, []
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub thumb-fits : address_limit thumb.target ≤ W.modulus thumb.word
+unfolding W.modulus
+thumb-fits = omega
+
+-- A pointer can hold such a function's start, and a call through it, which clears the address's lowest
+-- bit, goes there.
+pub start-goes : (start : ℕ)
+    → (0 < start) × (start % 2 ≡ 0) × (start < 4294967296)
+    → (0 < start) × (start < W.modulus thumb.word) × (thumb.code_address start ≡ start)
+unfolding W.modulus RattleArmv8m.Plugin.code_address
+start-goes start (positive, even, fits) = (positive, omega only fits, omega only even)
+
+mod _ (m : Made) (word : Word) (items : List Item) (functions : List Compiled)
+    (entries : List Entry) (at : List (List ℕ)) (starts : List ℕ) (statics : List StaticPlace)
+    (routines : Routines) (base : ℕ) (bytes : List ℕ)
+    (driven : Driven word items functions entries)
+    (lands : ProgramLands bytes base functions at entries starts statics routines)
+    (chained : Chained base functions at)
+    (barred : HasNoBarred functions) where
+  abbrev pub listing : Listing
+  listing = listing_of functions at entries starts statics routines
+
+  -- After a listed op, the code is at an even address, and a link back to it fits in a word.
+  pub links-after : (a : ℕ) (o : Ops.Op) (next : ℕ)
+      → listing a ≡ some o
+      → At thumb (image_of m) a o next
+      → (next % 2 ≡ 0) × (thumb.link next < W.modulus thumb.word)
+  unfolding W.modulus RattleArmv8m.Plugin.link
+  links-after a o next found here =
+      let it = listed-at entries starts statics routines functions at a o found in
+      let (op_lands, _) = (lands it.i it.code it.row it.found_code it.found_row).0 it.k it.op it.found_op in
+      let (insts, expands, _, next_is, _) = here in
+      let exp_here : X.expansion_bytes a o ≡ some op_lands.expansion =
+        rw (it.address, sym it.is) at op_lands.expands in
+      let (insts', expands', concat) = expansion-of a o op_lands.expansion exp_here in
+      let same_insts : insts ≡ insts' = cc (expands, expands') in
+      let counted : count_bytes (bytes_of thumb insts) ≡ length op_lands.expansion =
+        ap count_bytes (ap (bytes_of thumb) same_insts ∙ bytes-is insts' ∙ concat)
+          ∙ count-is op_lands.expansion in
+      let next_row : next ≡ get_or it.row (suc it.k) 0 =
+        omega only (next_is, counted, op_lands.ends, it.address) in
+      rw next_row (op_lands.even, grind (op_lands.fits))
+
+  -- What the image holds and enters, and the program that it runs, whatever the stack.
+  pub record InImage : Type 1 where
+    pub loads : Loads (image_of m) base bytes
+    pub calls : (i k : ℕ) (code : Compiled) (callee : ℕ) (ty : MirTy) (result : Concrete)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.Call callee ty)
+        → m.entry (function (record { id = callee; generic_args = [] }) result 0)
+          ≡ some (entry_at entries starts callee)
+    pub finds : (i k : ℕ) (code : Compiled) (d : Register) (id : ℕ)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.StaticAddress d id)
+        → W.wrap thumb.word (m.static_address id) ≡ static_at statics id
+    pub pointers : (i k : ℕ) (code : Compiled) (d : Register) (id : ℕ) (result : Concrete)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.FunctionAddress d id)
+        → m.entry (function (record { id = id; generic_args = [] }) result 1)
+          ≡ some (entry_at entries starts id)
+    pub panics : m.entry panic ≡ some routines.panic
+    pub services : (i k : ℕ) (code : Compiled) (service : Service)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.CallService service)
+        → m.entry (system_call (service_name service)) ≡ some (service_at routines service)
+    pub enters : (callee : Callee) (result : Concrete) (way pc : ℕ)
+        → m.entry (function callee result way) ≡ some pc
+        → (callee.generic_args ≡ []) × (j : ℕ) × (e : Entry) × (get_elem? entries j ≡ some e)
+          × (e.id ≡ callee.id) × (get_or starts j 0 ≡ pc)
+    pub points : (callee : Callee) (result : Concrete) (pc : ℕ)
+        → m.entry (function callee result 1) ≡ some pc
+        → contains (pointed_in functions) callee.id ≡ true
+    -- The start of a function that the program makes a pointer to is an address that a pointer can
+    -- hold, and that a call through one goes to.
+    pub pointers_go : (callee : Callee) (result : Concrete) (address : ℕ)
+        → m.entry (function callee result 1) ≡ some address
+        → (0 < address) × (address % 2 ≡ 0) × (address < 4294967296)
+    pub has_word : thumb.word ≡ word_of word
+    pub on_target : m.program.declarations.target ≡ thumbv8m_main
+    pub has_functions : (i : ℕ) (item : Item) → get_elem? items i ≡ some item
+        → m.program.functions item.id ≡ some (function_of item.function.now)
+    pub are_sound : (i : ℕ) (item : Item) → get_elem? items i ≡ some item
+        → IsForOn m.program.declarations.target item.layouts.now m.program.declarations
+            (function_of item.function.now).generics
+
+  mod _ (given : InImage) where
+    -- The host on `stack`.
+    abbrev pub host_on : Range → Host
+    host_on stack = record {
+      plugin = thumb;
+      listing = listing;
+      setting = on_stack (setting_of m) stack;
+      fits_word = thumb-fits;
+      is_little = refl;
+      pointer_is_word = refl;
+      has_target = given.on_target;
+      has_pages = omega;
+      links_after = links-after;
+      pointers_go = λ callee result address enters.
+          start-goes address (given.pointers_go callee result address enters);
+    }
+
+    no-overflow : (i k : ℕ) (code : Compiled)
+        → get_elem? functions i ≡ some code
+        → get_elem? code.listing.items k ≡ some (Op.JumpTo Routine.Overflow)
+        → (image_of m).entry overflow ≡ some routines.overflow
+    no-overflow i k code found_code found = absurd (cc only (barred i k code _ found_code found))
+
+    loaded : (stack : Range)
+        → IsLoaded (host_on stack) refl functions at entries starts statics routines base bytes
+            (context_at (host_on stack) items)
+    loaded stack = record {
+      loads = given.loads;
+      lists = λ i k code row op found_code found_row found_op.
+          listed entries starts statics routines functions at
+            (apart-of bytes base functions at entries starts statics routines lands chained)
+            i k code row op found_code found_row found_op;
+      calls = λ i k code callee ty result found_code found _.
+          given.calls i k code callee ty result found_code found;
+      finds = given.finds;
+      pointers = given.pointers;
+      panics = given.panics;
+      overflows = no-overflow;
+      services = given.services;
+    }
+
+    -- The generated code on `stack`: a host for it, and `IsCore`.
+    pub hosts : (stack : Range)
+        → (host : Host) × (host.setting ≡ on_stack (setting_of m) stack) × (host.plugin ≡ thumb)
+          × IsCore host (frames_of (link_of word) entries)
+    hosts stack =
+        let host = host_on stack in
+        let laid =
+          lays host refl functions at entries starts statics routines base bytes (context_at host items)
+            word items driven lands chained.0 (loaded stack) given.enters given.points given.has_word
+            given.has_functions given.are_sound (λ i. refl) in
+        (host, refl, refl, is_core host word items functions entries driven laid)

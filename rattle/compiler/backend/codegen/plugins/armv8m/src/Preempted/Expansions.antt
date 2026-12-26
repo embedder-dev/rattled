@@ -1,0 +1,289 @@
+-- The expansions of the ops that `Walking` runs: all but the jumps, calls and returns.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+use RattleArmv8m.Expand as X
+from RattleArmv8m.Expand use
+    alu_inst, constant_into, expand, is_sp, kind, opposite, reg, same, thumb_width, when,
+    with_offset
+from RattleArmv8m.Offsets use Offset, offset-shape
+from RattleArmv8m.Plugin use thumb
+from RattleArmv8m.Preempted.Still use falls_through, is_still
+from RattleArmv8m.Preempted.Walking use Calm
+from RattleArmv8m.Straight use
+    alu-encodable, alu-ip-encodable, constant-shape, dp-encodable, encodable-high, encodable-low,
+    four-ok, high_op, low_op, pair-ok, reg-not-pc, shift-imm-encodable, skip-target, three-ok,
+    when-shape, with_carry-shape
+from RattleCoreMachine.Machine use append, bytes_of, count_bytes
+from RattleCoreMachine.Ops use
+    AluOp, Op, Register, address, alu, alu_imm, alu_pair, bits16, bits32, bits64, bits8, branch_if,
+    call, call_register, clz, constant, count, ctz, divide, extend, hint, jump, jump_register, load,
+    mov, multiply_wide, popcount, return, sdiv, select, set, shift, shift_imm, srem, store, trap,
+    udiv, urem, wfi
+from RattleThumb.Encode use encode, entry_of, reg_number
+use RattleThumb.Inst as T
+from RattleThumb.Inst use Inst
+from RattleThumb.RoundTrip use encodable
+use RattleThumbMachine.Execute as E
+from RattleThumbMachine.Run use usable
+from RattleThumbMachine.Step use is_calm
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The next op follows these ops, whatever they do.
+abbrev pub goes_on : Op → Bool
+goes_on (jump _) = false
+goes_on (branch_if _ _ _ _) = false
+goes_on (jump_register _) = false
+goes_on (call _) = false
+goes_on (call_register _) = false
+goes_on return = false
+goes_on trap = false
+goes_on _ = true
+
+mod _ (next : ℕ) where
+  last : (at : ℕ) (i : Inst) → usable is_calm i ≡ true → falls_through i ≡ true → Calm next at [ i ]
+  unfolding Calm
+  last at i ok falls = (ok, falls)
+
+  still : (at : ℕ) (i j : Inst) (is : List Inst)
+      → usable is_calm i ≡ true
+      → is_still i ≡ true
+      → Calm next (at + (entry_of i).size) (j ∷ is)
+      → Calm next at (i ∷ j ∷ is)
+  unfolding Calm
+  still at i j is ok is_so rest = (ok, inl is_so, rest)
+
+  skip : (at : ℕ) (c : T.Cond) (j : Inst)
+      → next ≡ at + 8
+      → at + 8 < 4294967296
+      → Calm next (at + 4) (j ∷ [])
+      → Calm next at [ T.b_cond c 2, j ]
+  unfolding Calm entry_of RattleThumb.Encode.branch_entry encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm
+  skip at c j ends small rest = (refl, inr (c, 2, refl, skip-target at small ∙ sym ends), rest)
+
+  general : (r : Register) → is_sp r ≡ false → not (E.is_sp (reg r)) ≡ true
+  unfolding is_sp reg E.is_sp reg_number
+  general r h = grind h
+
+  into : (at : ℕ) (t : T.Reg) (n : ℕ) → not (E.is_sp t) ≡ true → Calm next at (constant_into t n)
+  unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm falls_through is_still
+  into at t n h = elim (constant-shape t n) [
+    | inl (_, one) ↦
+        subst⁻¹ (Calm next at) one (last at (T.movw t (n % 65536)) (encodable-low n) refl)
+    | inr (_, two) ↦ subst⁻¹ (Calm next at) two (
+        still at (T.movw t (n % 65536)) (T.movt t (n % 4294967296 / 65536)) [] (encodable-low n) h
+          (last _ (T.movt t (n % 4294967296 / 65536)) (encodable-high n) refl))
+  ]
+
+  through : (at n : ℕ) (j : Inst) (is : List Inst)
+      → ((from : ℕ) → Calm next from (j ∷ is))
+      → Calm next at (X.append (constant_into T.r12 n) (j ∷ is))
+  unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm is_still X.append E.is_sp reg_number
+  through at n j is rest = elim (constant-shape T.r12 n) [
+    | inl (_, one) ↦
+        subst⁻¹ (λ l. Calm next at (X.append l (j ∷ is))) one
+          (still at (T.movw T.r12 (n % 65536)) j is (encodable-low n) refl (rest _))
+    | inr (_, two) ↦
+        subst⁻¹ (λ l. Calm next at (X.append l (j ∷ is))) two
+          (still at (T.movw T.r12 (n % 65536)) (T.movt T.r12 (n % 4294967296 / 65536)) (j ∷ is)
+            (encodable-low n) refl
+            (still _ (T.movt T.r12 (n % 4294967296 / 65536)) j is (encodable-high n) refl (rest _)))
+  ]
+
+  offsets :
+      (at : ℕ) (b : Register) (offset : ℕ) (positive negative : T.Reg → ℕ → Inst) (j : Inst)
+      (is : List Inst)
+      → ((n : ℕ)
+          → n < 4096
+          → (usable is_calm (positive (reg b) n) ≡ true) × (falls_through (positive (reg b) n) ≡ true))
+      → ((n : ℕ)
+          → n < 256
+          → (usable is_calm (negative (reg b) n) ≡ true) × (falls_through (negative (reg b) n) ≡ true))
+      → ((from : ℕ) → Calm next from (j ∷ is))
+      → Calm next at (with_offset b offset positive negative (j ∷ is))
+  unfolding Offset
+  offsets at b offset positive negative j is up down far =
+      elim (offset-shape b offset positive negative (j ∷ is) _ refl) [
+        | inl (small, is_it) ↦
+            let ok = up (offset % 4294967296) small in
+            subst⁻¹ (Calm next at) is_it (last at _ ok.0 ok.1)
+        | inr (inl (large, _, is_it)) ↦
+            let ok = down (4294967296 - offset % 4294967296) (omega only large) in
+            subst⁻¹ (Calm next at) is_it (last at _ ok.0 ok.1)
+        | inr (inr (_, _, is_it)) ↦ subst⁻¹ (Calm next at) is_it (through at offset j is far)
+      ]
+
+shaped : (next at : ℕ) (ok : Bool) (xs insts : List Inst)
+    → when ok xs ≡ some insts
+    → (ok ≡ true → Calm next at xs)
+    → Calm next at insts
+shaped next at ok xs insts e calm =
+    let shape = when-shape ok xs insts e in subst⁻¹ (Calm next at) shape.1 (calm shape.0)
+
+given : (next at : ℕ) (xs insts : List Inst)
+    → some xs ≡ some insts
+    → Calm next at xs
+    → Calm next at insts
+given next at xs insts e calm = subst (Calm next at) (some-injective _ _ e) calm
+
+some-cond : (c : Bool) (xs ys : List Inst) → some (cond c xs ys) ≡ cond c (some xs) (some ys)
+some-cond true xs ys = refl
+some-cond false xs ys = refl
+
+base-encodable :
+    (b : Register) (n : ℕ) → n < 4096 → (ltb n 4096 && not (eqb (reg_number (reg b)) 15)) ≡ true
+base-encodable b n small = let apart = reg-not-pc b in grind_qf only (small, apart)
+
+and-encodable : (s : Register) → usable is_calm (T.dp_imm T.and_op false T.r12 (reg s) 31) ≡ true
+unfolding encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm RattleThumb.Encode.dp_code reg_number
+and-encodable s = refl
+
+alu-falls : (op : AluOp) (d n m : T.Reg) → falls_through (alu_inst op d n m) ≡ true
+unfolding falls_through alu_inst
+alu-falls op d n m = grind
+
+chosen : (next at : ℕ) (c : Bool) (xs ys : List Inst)
+    → (c ≡ true → Calm next at xs)
+    → (c ≡ false → Calm next at ys)
+    → Calm next at (cond c xs ys)
+chosen next at true xs ys first second = first refl
+chosen next at false xs ys first second = second refl
+
+with-width :
+    (next at : ℕ) (width : Option T.Width) (f : T.Width → Option (List Inst)) (insts : List Inst)
+    → elim width [ none ↦ none | some w ↦ f w ] ≡ some insts
+    → ((w : T.Width) → f w ≡ some insts → Calm next at insts)
+    → Calm next at insts
+with-width next at none f insts e h = absurd (none-ne-some _ e)
+with-width next at (some w) f insts e h = h w e
+
+pub calm-expansion : (op : Op) (next at : ℕ) (insts : List Inst)
+    → goes_on op ≡ true
+    → expand at op ≡ some insts
+    → next ≡ at + count_bytes (bytes_of thumb insts)
+    → Calm next at insts
+unfolding expand encodable RattleThumbMachine.Run.usable RattleThumbMachine.Step.is_calm falls_through is_still E.is_sp reg_number X.pair_insts count_bytes
+    bytes_of append encode entry_of RattleThumb.Encode.bytes_of RattleThumb.Encode.dp_reg_entry
+    RattleThumb.Encode.dp_imm_entry RattleThumb.Encode.branch_entry RattleThumb.Encode.width_code
+calm-expansion (mov d s) next at insts on e ends =
+    let here : cond (same d s) [ T.nop ] [ T.mov_reg (reg d) (reg s) ] ≡ insts =
+      some-injective _ _ (some-cond (same d s) _ _ ∙ e) in
+    subst (Calm next at) here (
+      chosen next at (same d s) _ _ (λ _. last next at T.nop refl refl)
+        λ _. last next at (T.mov_reg (reg d) (reg s)) refl refl)
+calm-expansion (constant d n) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. into next at (reg d) n (general next d (grind_qf only ok))
+calm-expansion (address d b offset) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    offsets next at b offset (T.addw (reg d)) (T.subw (reg d))
+      (T.dp_reg T.add_op false (reg d) (reg b) T.r12) [] (λ n l. (base-encodable b n l, refl))
+      (λ n l. (base-encodable b n (omega only l), refl))
+      λ from.
+        last next from _
+          (dp-encodable T.add_op false (reg d) (reg b) T.r12 (reg-not-pc d) (reg-not-pc b)) refl
+calm-expansion (load width d b offset) next at insts on e ends =
+    with-width next at (thumb_width width) _ insts e λ w e. shaped next at _ _ insts e λ ok.
+      offsets next at b offset (T.load w (reg d)) (T.load_neg w (reg d))
+        (T.dp_reg T.add_op false T.r12 (reg b) T.r12) [ T.load w (reg d) T.r12 0 ]
+        (λ n l. (grind_qf only l, refl)) (λ n l. (grind_qf only l, refl))
+        λ from.
+          still next from _ _ []
+            (dp-encodable T.add_op false T.r12 (reg b) T.r12 refl (reg-not-pc b)) refl
+            (last next _ (T.load w (reg d) T.r12 0) refl refl)
+calm-expansion (store width b offset s) next at insts on e ends =
+    with-width next at (thumb_width width) _ insts e λ w e. shaped next at _ _ insts e λ ok.
+      offsets next at b offset (T.store w (reg s)) (T.store_neg w (reg s))
+        (T.dp_reg T.add_op false T.r12 (reg b) T.r12) [ T.store w (reg s) T.r12 0 ]
+        (λ n l. (grind_qf only l, refl)) (λ n l. (grind_qf only l, refl))
+        λ from.
+          still next from _ _ []
+            (dp-encodable T.add_op false T.r12 (reg b) T.r12 refl (reg-not-pc b)) refl
+            (last next _ (T.store w (reg s) T.r12 0) refl refl)
+calm-expansion (extend signed bits8 d) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ refl refl
+calm-expansion (extend signed bits16 d) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ refl refl
+calm-expansion (extend signed bits32 d) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ refl refl
+calm-expansion (extend signed bits64 d) next at insts on e ends = absurd (none-ne-some _ e)
+calm-expansion (alu op d s) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ (alu-encodable op d s) (alu-falls op _ _ _)
+calm-expansion (alu_imm op d n) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    through next at n _ [] λ from. last next from _ (alu-ip-encodable op d) (alu-falls op _ _ _)
+calm-expansion (alu_pair op dh dl sh sl) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    let apart = pair-ok dh dl sh sl ok in
+    let both : (from : ℕ) (m : T.Reg)
+        → Calm next from (X.with_carry op (reg dh) (reg dl) m (reg sl)) =
+      λ from m. subst⁻¹ (Calm next from) (with_carry-shape op (reg dh) (reg dl) m (reg sl)) (
+        still next from (T.dp_reg (low_op op) true (reg dl) (reg dl) (reg sl)) _ []
+          (dp-encodable _ true (reg dl) (reg dl) (reg sl) (reg-not-pc dl) (reg-not-pc dl))
+          (general next dl apart.1)
+          (last next _ (T.dp_reg (high_op op) false (reg dh) (reg dh) m)
+            (dp-encodable _ false (reg dh) (reg dh) m (reg-not-pc dh) (reg-not-pc dh)) refl)) in
+    chosen next at (same dl sh) _ _
+      (λ _.
+        subst⁻¹ (λ l. Calm next at (T.mov_reg T.r12 (reg sh) ∷ l))
+          (with_carry-shape op (reg dh) (reg dl) T.r12 (reg sl))
+          (still next at (T.mov_reg T.r12 (reg sh)) _ _ refl refl (
+            subst (Calm next (at + 4)) (with_carry-shape op (reg dh) (reg dl) T.r12 (reg sl))
+              (both (at + 4) T.r12))))
+      λ _. both at (reg sh)
+calm-expansion (multiply_wide signed dh dl s) next at insts on e ends =
+    shaped next at _ _ insts e
+      λ ok. chosen next at signed _ _ (λ _. last next at _ refl refl) λ _. last next at _ refl refl
+calm-expansion (shift op d s) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    still next at (T.dp_imm T.and_op false T.r12 (reg s) 31) _ [] (and-encodable s) refl
+      (last next _ (T.shift_reg (kind op) (reg d) (reg d) T.r12) refl refl)
+calm-expansion (shift_imm op d n) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    chosen next at (eqb (n % 32) 0) _ _ (λ _. last next at T.nop refl refl)
+      λ some_way. last next at _ (shift-imm-encodable op d n some_way) refl
+calm-expansion (divide udiv d s) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ refl refl
+calm-expansion (divide sdiv d s) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ refl refl
+calm-expansion (divide urem d s) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    still next at (T.udiv T.r12 (reg d) (reg s)) _ [] refl refl
+      (last next _ (T.mls (reg d) T.r12 (reg s) (reg d)) refl refl)
+calm-expansion (divide srem d s) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    still next at (T.sdiv T.r12 (reg d) (reg s)) _ [] refl refl
+      (last next _ (T.mls (reg d) T.r12 (reg s) (reg d)) refl refl)
+calm-expansion (count clz d) next at insts on e ends =
+    shaped next at _ _ insts e λ ok. last next at _ refl refl
+calm-expansion (count ctz d) next at insts on e ends = shaped next at _ _ insts e λ ok.
+    still next at (T.rbit T.r12 (reg d)) _ [] refl refl
+      (last next _ (T.clz (reg d) T.r12) refl refl)
+calm-expansion (count popcount d) next at insts on e ends = absurd (none-ne-some _ e)
+calm-expansion (set c d a b) next at insts on e ends =
+    let shape = when-shape _ _ insts e in
+    let ok = three-ok d a b (ltb (at + 16) 4294967296) shape.0 in
+    let top : at + 16 < 4294967296 = (ltb-eq-true_iff (at + 16) 4294967296).0 ok.3 in
+    let size : next ≡ at + 16 =
+      subst (λ l. next ≡ at + count_bytes (bytes_of thumb l)) shape.1 ends in
+    subst⁻¹ (Calm next at) shape.1 (
+      still next at (T.cmp_reg (reg a) (reg b)) _ _ refl refl (
+        still next (at + 4) (T.mov_imm (reg d) 0) _ _ refl (general next d ok.0) (
+          skip next (at + 4 + 4) (opposite c) (T.mov_imm (reg d) 1) (omega only size)
+            (omega only top) (last next _ (T.mov_imm (reg d) 1) refl refl))))
+calm-expansion (select c d s a b) next at insts on e ends =
+    let shape = when-shape _ _ insts e in
+    let ok = four-ok d s a b (ltb (at + 12) 4294967296) shape.0 in
+    let top : at + 12 < 4294967296 = (ltb-eq-true_iff (at + 12) 4294967296).0 ok.4 in
+    let size : next ≡ at + 12 =
+      subst (λ l. next ≡ at + count_bytes (bytes_of thumb l)) shape.1 ends in
+    subst⁻¹ (Calm next at) shape.1 (
+      still next at (T.cmp_reg (reg a) (reg b)) _ _ refl refl (
+        skip next (at + 4) (opposite c) (T.mov_reg (reg d) (reg s)) (omega only size)
+          (omega only top) (last next _ (T.mov_reg (reg d) (reg s)) refl refl)))
+calm-expansion hint next at insts on e ends =
+    given next at _ insts e (last next at T.yield refl refl)
+calm-expansion wfi next at insts on e ends = given next at _ insts e (last next at T.wfi refl refl)
+calm-expansion (jump _) next at insts on e ends = absurd (false≢true on)
+calm-expansion (branch_if _ _ _ _) next at insts on e ends = absurd (false≢true on)
+calm-expansion (jump_register _) next at insts on e ends = absurd (false≢true on)
+calm-expansion (call _) next at insts on e ends = absurd (false≢true on)
+calm-expansion (call_register _) next at insts on e ends = absurd (false≢true on)
+calm-expansion return next at insts on e ends = absurd (false≢true on)
+calm-expansion trap next at insts on e ends = absurd (false≢true on)

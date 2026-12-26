@@ -1,0 +1,81 @@
+//! The status frame of SR-045: every 64th step, the peak current of the last 64 steps.
+
+#![total]
+
+/// The largest count of the 12-bit ADC.
+pub const ADC_MAX: u16 = 4095;
+
+/// What the status keeps between steps: the peak magnitude in counts since the last frame, the
+/// steps since then, and the next frame's number.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub peak: u16,
+    pub tick: u8,
+    pub seq: u8,
+    ghost bounded: { (peak ≤ 4095) × (tick < 64) },
+}
+
+impl Window {
+    pub fn new() -> Window
+        ensures { (result.peak ≡ 0) × (result.tick ≡ 0) × (result.seq ≡ 0) }
+    {
+        Window { peak: 0, tick: 0, seq: 0 }
+    }
+}
+
+/// The frame's 16-bit current: the peak's current in mA, saturated at 65535.
+pub fn peak_current(peak: u16, gain: u16) -> u16
+    requires { peak ≤ 4095 }
+    ensures { result ≡ specs.saturated ((peak * gain) / 256) }
+{
+    let ma = ((peak as u32) * (gain as u32)) >> 8;
+    if ma > 65535 {
+        65535
+    } else {
+        ma as u16
+    }
+}
+
+/// The eight bytes of a frame.
+pub fn frame(mode: u8, cause: u8, current: u16, seq: u8) -> [u8; 8]
+    ensures { result ≡ specs.frame mode cause current seq }
+{
+    let low = (current % 256) as u8;
+    let high = (current / 256) as u8;
+    let check = 165 ^ 1 ^ mode ^ cause ^ low ^ high ^ seq;
+    [165, 1, mode, cause, low, high, seq, check]
+}
+
+/// One step of the status: it takes the sample's magnitude if the sample is valid, and gives a
+/// frame on every 64th step.
+pub fn record(window: &mut Window, magnitude: Option<u16>, gain: u16, mode: u8, cause: u8) -> Option<[u8; 8]>
+    requires { elim magnitude [ Some m ↦ m ≤ 4095 | None ↦ ⊤ ] }
+    ensures {
+        (result ≡ specs.output_of window.old.peak window.old.tick window.old.seq magnitude gain mode cause)
+        × (window.new.peak ≡ specs.next_peak window.old.peak window.old.tick magnitude)
+        × (window.new.tick ≡ specs.next_tick window.old.tick)
+        × (window.new.seq ≡ specs.next_seq window.old.tick window.old.seq)
+    }
+{
+    let peak = match magnitude {
+        Some(m) => {
+            if m > window.peak {
+                m
+            } else {
+                window.peak
+            }
+        }
+        None => window.peak,
+    };
+    if window.tick == 63 {
+        let out = frame(mode, cause, peak_current(peak, gain), window.seq);
+        window.peak = 0;
+        window.tick = 0;
+        window.seq = window.seq.wrapping_add(1);
+        Some(out)
+    } else {
+        window.peak = peak;
+        window.tick += 1;
+        None
+    }
+}

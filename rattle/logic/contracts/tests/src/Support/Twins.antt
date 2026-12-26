@@ -11,17 +11,17 @@ from RattleDenotation.Platform use Event as Call
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use bind
 from RattleLanguage.Value use Value
-from RattleMachine.Machine use MayEnd, Outcome, faulted, halted, returned
+from RattleMachine.Machine use MayEnd, Outcome, aborted, faulted, halted, returned, stopped
 from RattleMachineTests.Deadlock use Turns
 from RattleMachineTests.Run use Schedule, first_memory
 from RattleMachineTests.Script use no_scripts
-from RattleSep.Conclusion use Guarantee, Guarantees, IsPermitted
+from RattleSep.Conclusion use AllowedIn, EndsAs, Guarantee, Guarantees, IsPermitted
 from RattleSep.Outside use Exchange, calls_of
-from RattleSep.Proofs.Claim use IsAllowed
+from RattleSep.Proofs.Handlers use nothing_apart
 from RattleTriples.Fold use may_deadlock
-from RattleTriples.Outside use Outside, with_result
+from RattleTriples.Outside use Ending, ExitsAs, Outside, exited, with_result
 from std.Bool use Bool, false, true
-from std.List use List
+from std.List use List, []
 from std.Logic use ∥∥₁_elim
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use refl, subst, ◌≡◌
@@ -67,32 +67,68 @@ mod _ (program : Program) (main : Invocation) where
       shown how events (ending_with schedule)
         (by_running program (no_scripts program) main schedule)
 
-  pub ends_badly {κ} : (g : Guarantee {κ}) (how : Outcome) (calls : List Call)
+  pub never_permitted {κ} : (g : Guarantee {κ}) (how : Outcome) (calls : List Call)
       → MayEnd program main how calls
       → ¬ (IsPermitted g how calls)
       → ¬ (Guarantees program main g)
-  ends_badly g how calls (initial, starts, steps) bad kept =
+  never_permitted g how calls (initial, starts, steps) bad kept =
       ∥∥₁_elim ((kept initial starts).outcome how calls steps) hlevel bad
 
-  pub returns_badly {κ} : (g : Guarantee {κ}) (value : Value) (events : List Event)
-      → MayShow (returned value) events
+  -- These programs have no interrupt handlers, so the claim is about the whole trace.
+  abbrev pub HasNoHandlers {κ} : Guarantee {κ} → Type 0
+  HasNoHandlers g = g.outside.registers ≡ []
+
+  abbrev pub EndsWhole {κ} : Guarantee {κ} → Outcome → List Call → Type κ
+  EndsWhole g (returned value) calls = g.Final (with_result value) (calls_of calls)
+  EndsWhole g stopped calls = ExitsAs (λ how earlier. g.Final how (calls_of earlier)) calls
+  EndsWhole g how calls = IsPermitted g how calls
+
+  whole_end {κ} : (g : Guarantee {κ})
+      → HasNoHandlers g
+      → (how : Ending) (calls : List Call) → EndsAs g how calls
+      → g.Final how (calls_of calls)
+  whole_end g alone _ calls ends = (nothing_apart g.outside.registers alone calls ends).1
+
+  ends_whole {κ} : (g : Guarantee {κ})
+      → HasNoHandlers g
+      → (how : Outcome) (calls : List Call) → IsPermitted g how calls
+      → EndsWhole g how calls
+  ends_whole g alone (returned value) calls = whole_end g alone (with_result value) calls
+  ends_whole g alone stopped _ = λ (earlier, last, status, is_trace, is_exit, ends).
+      (earlier, last, status, is_trace, is_exit, whole_end g alone (exited status) earlier ends)
+  ends_whole _ _ (aborted _) _ = λ may. may
+  ends_whole _ _ faulted _ = λ never. never
+
+  pub ends_badly {κ} : (g : Guarantee {κ})
+      → HasNoHandlers g
+      → (how : Outcome) (calls : List Call) → MayEnd program main how calls
+      → ¬ (EndsWhole g how calls)
+      → ¬ (Guarantees program main g)
+  ends_badly g alone how calls ends bad =
+      never_permitted g how calls ends λ may. bad (ends_whole g alone how calls may)
+
+  pub returns_badly {κ} : (g : Guarantee {κ})
+      → HasNoHandlers g
+      → (value : Value) (events : List Event) → MayShow (returned value) events
       → ((calls : List Exchange) → events_of calls ≡ events → ¬ (g.Final (with_result value) calls))
       → ¬ (Guarantees program main g)
-  returns_badly g value events (calls, ends, same) bad =
-      ends_badly g (returned value) calls ends (bad (calls_of calls) same)
+  returns_badly g alone value events (calls, ends, same) bad =
+      ends_badly g alone (returned value) calls ends (bad (calls_of calls) same)
 
   pub faults {κ} : {events : List Call} (schedule : Schedule)
       → EndsWith schedule faulted events
       → (g : Guarantee {κ}) → ¬ (Guarantees program main g)
   faults {events} schedule found g =
-      ends_badly g faulted events (may_end schedule found) λ bad. bad.lower
+      never_permitted g faulted events (may_end schedule found) λ bad. bad.lower
 
-  pub breaks_protocol {κ} : {how : Outcome} (g : Guarantee {κ}) (events : List Event)
-      → MayShow how events
-      → ((calls : List Call) → file_events calls ≡ events → ¬ (IsAllowed g calls))
+  pub breaks_protocol {κ} : {how : Outcome} (g : Guarantee {κ})
+      → HasNoHandlers g
+      → (events : List Event) → MayShow how events
+      → ((calls : List Call) → file_events calls ≡ events → ¬ (AllowedIn g calls))
       → ¬ (Guarantees program main g)
-  breaks_protocol {how} g events (calls, (initial, starts, steps), same) bad kept =
-      ∥∥₁_elim ((kept initial starts).trace (halted how calls) steps) hlevel (bad calls same)
+  breaks_protocol {how} g alone events (calls, (initial, starts, steps), same) bad kept =
+      ∥∥₁_elim ((kept initial starts).trace (halted how calls) steps) hlevel
+        λ allowed. bad calls same (nothing_apart g.outside.registers alone calls allowed)
 
   -- After these turns nobody has to move, though `main` hasn't returned.
   abbrev pub finds_deadlock : Outside → Turns → Bool

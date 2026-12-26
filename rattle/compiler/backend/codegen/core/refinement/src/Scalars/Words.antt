@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: ported from the baseline generator's lemmas, for the Core Machine.
+
+-- The code for a common operator leaves its word in `r0`: the core's counterpart of baseline's
+-- `lemmas/Scalars/Words.antt` and `Results.antt`.
+
+from Prim.Native.Nat use ℕ
+from RattleCoreMachine.Machine use counter_after, is_plain, memory_after, permits, registers_after
+from RattleCoreMachine.Ops use Op, extend, r0, r1, word_bits
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Activation, Aim, At, Heap, at_address, the_runner, world_at
+from RattleCoreRefinement.Codegen use bits_width, int_bits
+from RattleCoreRefinement.Fragments use Is, Label, When
+from RattleCoreRefinement.Frame use Scalar, a_bool, an_int
+from RattleCoreRefinement.Invariant use Ready, Scope
+from RattleCoreRefinement.Number use Extend, UnaryOperator, WordOperator
+from RattleCoreRefinement.Operands use IsScratchRegister, loaded, put-same, ready_loaded
+from RattleCoreRefinement.Running use
+    Core, after_op, forget_instruction, keeps_sp, placement_of, rights_of, run_is, same_address,
+    same_core
+from RattleCoreRefinement.Scalars.Operators use CanApply, binary_word, extended_word, unary_word
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, UnaryOp, bit_and, bit_or, bit_xor, ge, gt, le, lt, strict, wrapping
+from RattleLanguage.Value use is_signed
+from RattleMachine.Thread use Computation
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub r0_is_scratch : IsScratchRegister r0
+r0_is_scratch = (λ same. cc only same, λ same. cc only same)
+
+mod _ {this : Activation} {scope : Scope this} {aim : Aim this} {tree : Computation} {h : Heap}
+    {at_sp : ℕ} {locals : Locals} (labels : Label → ℕ) where
+  -- The goal is reached from any core that has this word in `r0` and is still ready.
+  abbrev pub WithWord : (to word : ℕ) → Type 0
+  WithWord to word =
+      (t : Core) → t.view r0 ≡ word → Ready scope at_sp locals h.shared t → At aim tree h to t
+
+  -- One op that leaves `word` in `r0` and changes nothing else.
+  pub run_into_r0 : (op : Op) (word : ℕ) {pc next : ℕ} {s : Core}
+      → keeps_sp op ≡ true
+      → Is {p = this.host.plugin} op (placement_of (the_runner this) labels) pc next
+      → permits this.host.plugin (rights_of (world_at this aim.frames tree h) s.view) op s.view
+        ≡ true
+      → loaded r0 word s ≡ after_op this.host.plugin op next s
+      → counter_after this.host.plugin op s.view s.bytes next ≡ next
+      → Ready scope at_sp locals h.shared s
+      → WithWord next word
+      → At aim tree h pc s
+  run_into_r0 op word {s = s} keeps code permitted after goes_on ready rest = record {
+    from = run_is code keeps permitted (
+        forget_instruction (
+          same_address (sym goes_on) (
+            same_core after
+              (rest (loaded r0 word s) (put-same s.view r0 word)
+                (ready_loaded r0 word r0_is_scratch ready)).from)));
+  }
+
+  -- Moves the goal along a word that is the same.
+  pub as_word : {to word other : ℕ} → word ≡ other → WithWord to other → WithWord to word
+  as_word same rest t has_word ready = rest t (has_word ∙ same) ready
+
+  run_extending : (ty : IntTy) (extends : Bool) {pc next : ℕ} {s : Core}
+      → ltb (int_bits ty) (word_bits this.host.plugin.word) ≡ extends
+      → When {p = this.host.plugin} extends
+          (Is (extend (is_signed ty) (bits_width (int_bits ty)) r0))
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → WithWord next (
+          cond extends
+            (W.extend this.host.plugin.word (is_signed ty) (bits_width (int_bits ty)) (s.view r0))
+            (s.view r0))
+      → At aim tree h pc s
+  unfolding permits is_plain registers_after memory_after counter_after
+  run_extending ty true _ code ready rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_extending ty false {s = s} _ code ready rest = at_address code (rest s refl ready)
+
+  pub run_extend : (kind : Scalar) {pc next : ℕ} {s : Core}
+      → Extend {p = this.host.plugin} kind (placement_of (the_runner this) labels) pc next
+      → Ready scope at_sp locals h.shared s
+      → WithWord next (extended_word this.host.plugin.word kind (s.view r0))
+      → At aim tree h pc s
+  run_extend a_bool {s = s} code ready rest = at_address code (rest s refl ready)
+  run_extend (an_int ty) code ready rest = run_extending ty _ refl code ready rest
+
+  -- An op into `r0`, then `Extend`.
+  run_then_extend : (op : Op) (word : ℕ) (kind : Scalar) {pc middle next : ℕ} {s : Core}
+      → keeps_sp op ≡ true
+      → Is {p = this.host.plugin} op (placement_of (the_runner this) labels) pc middle
+      → Extend {p = this.host.plugin} kind (placement_of (the_runner this) labels) middle next
+      → permits this.host.plugin (rights_of (world_at this aim.frames tree h) s.view) op s.view
+        ≡ true
+      → loaded r0 word s ≡ after_op this.host.plugin op middle s
+      → counter_after this.host.plugin op s.view s.bytes middle ≡ middle
+      → Ready scope at_sp locals h.shared s
+      → WithWord next (extended_word this.host.plugin.word kind word)
+      → At aim tree h pc s
+  run_then_extend op word kind {s = s} keeps code extending permitted after goes_on ready rest =
+      run_into_r0 op word keeps code permitted after goes_on ready λ t has_word still.
+        run_extend kind extending still
+          (as_word (ap (extended_word this.host.plugin.word kind) has_word) rest)
+
+  pub run_word_unary : (kind : Scalar) (operator : UnaryOp) {pc next : ℕ} {s : Core}
+      → UnaryOperator {p = this.host.plugin} kind operator
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → WithWord next (unary_word this.host.plugin.word kind operator (s.view r0))
+      → At aim tree h pc s
+  unfolding permits is_plain registers_after memory_after counter_after
+  run_word_unary a_bool UnaryOp.not code ready rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_unary (an_int ty) UnaryOp.not code ready rest =
+      run_then_extend _ _ (an_int ty) refl code.first code.rest refl refl refl ready rest
+  run_word_unary (an_int _) UnaryOp.neg code ready rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_unary _ _ never _ _ = absurd never
+
+  pub run_word_binary : (kind : Scalar) (operator : BinaryOp) {pc next : ℕ} {s : Core}
+      → WordOperator {p = this.host.plugin} kind operator
+          (placement_of (the_runner this) labels)
+          pc next
+      → Ready scope at_sp locals h.shared s
+      → CanApply this.host.plugin.word kind operator (s.view r0) (s.view r1)
+      → WithWord next (binary_word this.host.plugin.word kind operator (s.view r0) (s.view r1))
+      → At aim tree h pc s
+  unfolding permits is_plain registers_after memory_after counter_after
+  run_word_binary kind (BinaryOp.add wrapping) code ready _ rest =
+      run_then_extend _ _ kind refl code.first code.rest refl refl refl ready rest
+  run_word_binary kind (BinaryOp.sub wrapping) code ready _ rest =
+      run_then_extend _ _ kind refl code.first code.rest refl refl refl ready rest
+  run_word_binary kind (BinaryOp.mul wrapping) code ready _ rest =
+      run_then_extend _ _ kind refl code.first code.rest refl refl refl ready rest
+  run_word_binary _ (BinaryOp.add strict) code ready _ rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ (BinaryOp.sub strict) code ready _ rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ (BinaryOp.mul strict) code ready _ rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ (BinaryOp.div strict) code ready can rest =
+      run_into_r0 _ _ refl code can refl refl ready rest
+  run_word_binary _ (BinaryOp.rem strict) code ready can rest =
+      run_into_r0 _ _ refl code can refl refl ready rest
+  run_word_binary kind (BinaryOp.shl strict) code ready _ rest =
+      run_then_extend _ _ kind refl code.first code.rest refl refl refl ready rest
+  run_word_binary _ (BinaryOp.shr strict) code ready _ rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ bit_and code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ bit_or code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ bit_xor code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ BinaryOp.eq code ready _ rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ BinaryOp.ne code ready _ rest =
+      run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ lt code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ le code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ gt code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ ge code ready _ rest = run_into_r0 _ _ refl code refl refl refl ready rest
+  run_word_binary _ _ never _ _ _ = absurd never

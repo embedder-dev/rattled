@@ -1,0 +1,454 @@
+-- The bytes of each instruction, and the decoder that reads them back.
+--
+-- An instruction is a number of 32 bits: its first halfword in the low 16, as the bytes lie in
+-- memory. A narrow instruction leaves its top 16 bits to whatever follows it, which its format
+-- reads as a field and its builder ignores. Each format is one encoding group of the Armv8-M ARM
+-- (DDI0553), and its builder picks the instruction from the fields.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌%◌
+from RattleThumb.Format use Entry, Format, decode_with, field, fixed, pack
+from RattleThumb.Inst use
+    Cond, DpOp, Inst, Reg, ShiftKind, Width, adc_op, add_op, addw, and_op, asr, b, b_cond, bl, blx,
+    bx, byte, cc, clz, cmp_imm, cmp_reg, cpsid, cpsie, cs, dp_imm, dp_reg, eor_op, eq, extend, ge,
+    gt, half, hi, le, load, load_neg, lr, ls, lsl, lsr, lt, mi, mls, mov_imm, mov_reg, movt, movw,
+    mrs_primask, msr_primask, mul, ne, nop, orr_op, pc, pl, pop, push, r0, r1, r10, r11, r12, r2,
+    r3, r4, r5, r6, r7, r8, r9, rbit, sbc_op, sdiv, shift_imm, shift_reg, smull, sp, store,
+    store_neg, sub_op, subw, udf, udiv, umull, vc, vs, wfi, word, yield
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, map, none, some
+
+-- ## Numbers of the fields
+
+unfoldable pub reg_number : Reg → ℕ
+reg_number r0 = 0
+reg_number r1 = 1
+reg_number r2 = 2
+reg_number r3 = 3
+reg_number r4 = 4
+reg_number r5 = 5
+reg_number r6 = 6
+reg_number r7 = 7
+reg_number r8 = 8
+reg_number r9 = 9
+reg_number r10 = 10
+reg_number r11 = 11
+reg_number r12 = 12
+reg_number sp = 13
+reg_number lr = 14
+reg_number pc = 15
+
+-- A field of four bits names any register.
+unfoldable pub reg_of : ℕ → Reg
+reg_of n =
+    cond (eqb n 0) r0 (cond (eqb n 1) r1 (cond (eqb n 2) r2 (cond (eqb n 3) r3
+      (cond (eqb n 4) r4 (cond (eqb n 5) r5 (cond (eqb n 6) r6 (cond (eqb n 7) r7
+        (cond (eqb n 8) r8 (cond (eqb n 9) r9 (cond (eqb n 10) r10 (cond (eqb n 11) r11
+          (cond (eqb n 12) r12 (cond (eqb n 13) sp (cond (eqb n 14) lr pc))))))))))))))
+
+unfoldable pub dp_code : DpOp → ℕ
+dp_code and_op = 0
+dp_code orr_op = 2
+dp_code eor_op = 4
+dp_code add_op = 8
+dp_code adc_op = 10
+dp_code sbc_op = 11
+dp_code sub_op = 13
+
+unfoldable pub dp_of : ℕ → Option DpOp
+dp_of n =
+    cond (eqb n 0) (some and_op) (cond (eqb n 2) (some orr_op) (cond (eqb n 4) (some eor_op)
+      (cond (eqb n 8) (some add_op) (cond (eqb n 10) (some adc_op) (cond (eqb n 11) (some sbc_op)
+        (cond (eqb n 13) (some sub_op) none))))))
+
+unfoldable pub shift_code : ShiftKind → ℕ
+shift_code lsl = 0
+shift_code lsr = 1
+shift_code asr = 2
+
+unfoldable pub shift_of : ℕ → Option ShiftKind
+shift_of n = cond (eqb n 0) (some lsl) (cond (eqb n 1) (some lsr) (cond (eqb n 2) (some asr) none))
+
+unfoldable pub cond_code : Cond → ℕ
+cond_code eq = 0
+cond_code ne = 1
+cond_code cs = 2
+cond_code cc = 3
+cond_code mi = 4
+cond_code pl = 5
+cond_code vs = 6
+cond_code vc = 7
+cond_code hi = 8
+cond_code ls = 9
+cond_code ge = 10
+cond_code lt = 11
+cond_code gt = 12
+cond_code le = 13
+
+unfoldable pub cond_of : ℕ → Option Cond
+cond_of n =
+    cond (eqb n 0) (some eq) (cond (eqb n 1) (some ne) (cond (eqb n 2) (some cs)
+      (cond (eqb n 3) (some cc) (cond (eqb n 4) (some mi) (cond (eqb n 5) (some pl)
+        (cond (eqb n 6) (some vs) (cond (eqb n 7) (some vc) (cond (eqb n 8) (some hi)
+          (cond (eqb n 9) (some ls) (cond (eqb n 10) (some ge) (cond (eqb n 11) (some lt)
+            (cond (eqb n 12) (some gt) (cond (eqb n 13) (some le) none)))))))))))))
+
+unfoldable pub width_code : Width → ℕ
+width_code byte = 0
+width_code half = 1
+width_code word = 2
+
+unfoldable pub width_of : ℕ → Option Width
+width_of n = cond (eqb n 0) (some byte) (cond (eqb n 1) (some half) (cond (eqb n 2) (some word) none))
+
+abbrev pub bit : Bool → ℕ
+bit s = cond s 1 0
+
+-- The `J` bit of a wide branch, from its `I` bit and its sign: `I = NOT(J XOR S)` both ways.
+abbrev pub flip : ℕ → ℕ → ℕ
+flip i s = cond (eqb i s) 1 0
+
+-- ## Data processing, register (DDI0553 C2.2.3): `op{s}.w`, `mov.w`, `cmp.w`, and shifts by an amount
+
+unfoldable pub dp_reg_format : Format
+dp_reg_format =
+    field 4 ∷ field 1 ∷ field 4 ∷ fixed 7 117 ∷ field 4 ∷ field 2 ∷ field 2 ∷ field 4 ∷ field 3
+      ∷ fixed 1 0 ∷ []
+
+unfoldable pub moved : (kind amount : ℕ) → (d m : Reg) → Option Inst
+moved kind amount d m =
+    cond (eqb amount 0) (cond (eqb kind 0) (some (mov_reg d m)) none)
+      (map (λ k. shift_imm k d m amount) (shift_of kind))
+
+-- Fields: n, s, op, m, shift type, imm2, d, imm3.
+unfoldable pub dp_reg_build : List ℕ → Option Inst
+dp_reg_build (n ∷ s ∷ op ∷ m ∷ kind ∷ imm2 ∷ d ∷ imm3 ∷ []) =
+    cond (eqb op 2 && eqb n 15)
+      (cond (eqb s 0) (moved kind (imm3 * 4 + imm2) (reg_of d) (reg_of m)) none)
+      (cond (eqb kind 0 && eqb imm2 0 && eqb imm3 0)
+        (cond (eqb op 13 && eqb s 1 && eqb d 15) (some (cmp_reg (reg_of n) (reg_of m)))
+          (map (λ o. dp_reg o (eqb s 1) (reg_of d) (reg_of n) (reg_of m)) (dp_of op)))
+        none)
+dp_reg_build _ = none
+
+unfoldable pub dp_reg_entry : Entry Inst
+dp_reg_entry = record { format = dp_reg_format; size = 4; build = dp_reg_build }
+
+-- ## Data processing, modified immediate (C2.2.1)
+
+unfoldable pub dp_imm_format : Format
+dp_imm_format =
+    field 4 ∷ field 1 ∷ field 4 ∷ fixed 1 0 ∷ field 1 ∷ fixed 5 30 ∷ field 8 ∷ field 4 ∷ field 3
+      ∷ fixed 1 0 ∷ []
+
+-- Fields: n, s, op, i, imm8, d, imm3.
+unfoldable pub dp_imm_build : List ℕ → Option Inst
+dp_imm_build (n ∷ s ∷ op ∷ i ∷ imm8 ∷ d ∷ imm3 ∷ []) =
+    let imm12 = i * 2048 + imm3 * 256 + imm8 in
+    cond (eqb op 2 && eqb n 15) (cond (eqb s 0) (some (mov_imm (reg_of d) imm12)) none)
+      (cond (eqb op 13 && eqb s 1 && eqb d 15) (some (cmp_imm (reg_of n) imm12))
+        (map (λ o. dp_imm o (eqb s 1) (reg_of d) (reg_of n) imm12) (dp_of op)))
+dp_imm_build _ = none
+
+unfoldable pub dp_imm_entry : Entry Inst
+dp_imm_entry = record { format = dp_imm_format; size = 4; build = dp_imm_build }
+
+-- ## Data processing, plain binary immediate (C2.2.2): `addw`, `subw`, `movw`, `movt`
+
+unfoldable pub plain_format : Format
+plain_format =
+    field 4 ∷ field 5 ∷ fixed 1 1 ∷ field 1 ∷ fixed 5 30 ∷ field 8 ∷ field 4 ∷ field 3 ∷ fixed 1 0
+      ∷ []
+
+-- Fields: n (imm4 for a move), op, i, imm8, d, imm3.
+unfoldable pub plain_build : List ℕ → Option Inst
+plain_build (n ∷ op ∷ i ∷ imm8 ∷ d ∷ imm3 ∷ []) =
+    let imm12 = i * 2048 + imm3 * 256 + imm8 in
+    let imm16 = n * 4096 + imm12 in
+    cond (eqb op 0) (cond (eqb n 15) none (some (addw (reg_of d) (reg_of n) imm12)))
+      (cond (eqb op 10) (cond (eqb n 15) none (some (subw (reg_of d) (reg_of n) imm12)))
+        (cond (eqb op 4) (some (movw (reg_of d) imm16))
+          (cond (eqb op 12) (some (movt (reg_of d) imm16)) none)))
+plain_build _ = none
+
+unfoldable pub plain_entry : Entry Inst
+plain_entry = record { format = plain_format; size = 4; build = plain_build }
+
+-- ## Data processing, register (C2.3.1): shifts by a register, extends, `clz`, `rbit`
+
+unfoldable pub register_format : Format
+register_format = field 4 ∷ field 4 ∷ fixed 8 250 ∷ field 4 ∷ field 4 ∷ field 4 ∷ fixed 4 15 ∷ []
+
+-- Fields: n, op1, m, op2, d.
+unfoldable pub register_build : List ℕ → Option Inst
+register_build (n ∷ op1 ∷ m ∷ op2 ∷ d ∷ []) =
+    cond (eqb op2 0)
+      (cond (eqb (op1 % 2) 0) (map (λ k. shift_reg k (reg_of d) (reg_of n) (reg_of m)) (shift_of (op1 / 2)))
+        none)
+      (cond (eqb op2 8)
+        (cond (eqb op1 11) (cond (eqb n m) (some (clz (reg_of d) (reg_of m))) none)
+          (cond (eqb n 15)
+            (cond (eqb op1 0) (some (extend true half (reg_of d) (reg_of m)))
+              (cond (eqb op1 1) (some (extend false half (reg_of d) (reg_of m)))
+                (cond (eqb op1 4) (some (extend true byte (reg_of d) (reg_of m)))
+                  (cond (eqb op1 5) (some (extend false byte (reg_of d) (reg_of m))) none))))
+            none))
+        (cond (eqb op2 10 && eqb op1 9 && eqb n m) (some (rbit (reg_of d) (reg_of m))) none))
+register_build _ = none
+
+unfoldable pub register_entry : Entry Inst
+register_entry = record { format = register_format; size = 4; build = register_build }
+
+-- ## Multiply and divide (C2.3.4, C2.3.5)
+
+unfoldable pub multiply_format : Format
+multiply_format = field 4 ∷ field 4 ∷ fixed 8 251 ∷ field 4 ∷ field 4 ∷ field 4 ∷ field 4 ∷ []
+
+-- Fields: n, op, m, op2, d (hi for a long multiply), a (lo).
+unfoldable pub multiply_build : List ℕ → Option Inst
+multiply_build (n ∷ op ∷ m ∷ op2 ∷ d ∷ a ∷ []) =
+    let rd = reg_of d in
+    let rn = reg_of n in
+    let rm = reg_of m in
+    cond (eqb op 0)
+      (cond (eqb op2 0) (cond (eqb a 15) (some (mul rd rn rm)) none)
+        (cond (eqb op2 1) (some (mls rd rn rm (reg_of a))) none))
+      (cond (eqb op 9 && eqb op2 15 && eqb a 15) (some (sdiv rd rn rm))
+        (cond (eqb op 11 && eqb op2 15 && eqb a 15) (some (udiv rd rn rm))
+          (cond (eqb op 10 && eqb op2 0) (some (umull (reg_of a) rd rn rm))
+            (cond (eqb op 8 && eqb op2 0) (some (smull (reg_of a) rd rn rm)) none))))
+multiply_build _ = none
+
+unfoldable pub multiply_entry : Entry Inst
+multiply_entry = record { format = multiply_format; size = 4; build = multiply_build }
+
+-- ## Loads and stores of one register (C2.3.6 to C2.3.8), by an offset up or down
+
+unfoldable pub memory_format : Format
+memory_format = field 4 ∷ field 1 ∷ field 2 ∷ field 1 ∷ fixed 8 248 ∷ field 12 ∷ field 4 ∷ []
+
+-- Fields: n, l (a load), size, u (offset up, imm12), imm12, t.
+unfoldable pub memory_build : List ℕ → Option Inst
+memory_build (n ∷ l ∷ size ∷ u ∷ imm12 ∷ t ∷ []) =
+    let rt = reg_of t in
+    let rn = reg_of n in
+    cond (eqb u 1)
+      (map (λ w. cond (eqb l 1) (load w rt rn imm12) (store w rt rn imm12)) (width_of size))
+      (cond (eqb (imm12 / 256) 12)
+        (map (λ w. cond (eqb l 1) (load_neg w rt rn (imm12 % 256)) (store_neg w rt rn (imm12 % 256)))
+          (width_of size))
+        none)
+memory_build _ = none
+
+unfoldable pub memory_entry : Entry Inst
+memory_entry = record { format = memory_format; size = 4; build = memory_build }
+
+-- ## Branches and miscellaneous control (C2.2.4): `b.w`, `bl`, `b<c>.w`, hints, `udf.w`, and `msr`
+-- and `mrs` of PRIMASK (SYSm 16; `msr` writes with mask 2, all of it)
+
+unfoldable pub branch_format : Format
+branch_format =
+    field 10 ∷ field 1 ∷ fixed 5 30 ∷ field 11 ∷ field 1 ∷ field 1 ∷ field 1 ∷ field 1 ∷ fixed 1 1
+      ∷ []
+
+-- Fields: imm10, s, imm11, j2, bit 12, j1, bit 14.
+unfoldable pub branch_build : List ℕ → Option Inst
+branch_build (imm10 ∷ s ∷ imm11 ∷ j2 ∷ b12 ∷ j1 ∷ b14 ∷ []) =
+    let far = s * 8388608 + flip j1 s * 4194304 + flip j2 s * 2097152 + imm10 * 2048 + imm11 in
+    let c = imm10 / 64 in
+    cond (eqb b12 1) (cond (eqb b14 0) (some (b far)) (some (bl far)))
+      (cond (eqb b14 0)
+        (cond (ltb c 14)
+          (map (λ k. b_cond k (s * 524288 + j2 * 262144 + j1 * 131072 + imm10 % 64 * 2048 + imm11))
+            (cond_of c))
+          (cond (eqb imm10 943 && eqb s 0 && eqb j1 0 && eqb j2 0)
+            (cond (eqb imm11 1) (some yield)
+              (cond (eqb imm11 3) (some wfi) (cond (eqb imm11 0) (some nop) none)))
+            (cond (eqb s 1 && eqb (imm10 / 16) 63 && eqb j1 1)
+              (some (udf (imm10 % 16 * 4096 + j2 * 2048 + imm11)))
+              (cond (eqb s 0 && eqb j1 0 && eqb (imm10 / 16) 56 && eqb j2 1 && eqb imm11 16)
+                (some (msr_primask (reg_of (imm10 % 16))))
+                (cond (eqb s 0 && eqb j1 0 && eqb imm10 1007 && eqb (imm11 % 256) 16)
+                  (some (mrs_primask (reg_of (j2 * 8 + imm11 / 256))))
+                  none)))))
+        none)
+branch_build _ = none
+
+unfoldable pub branch_entry : Entry Inst
+branch_entry = record { format = branch_format; size = 4; build = branch_build }
+
+-- ## Push and pop (C2.2.6): `stmdb sp!` and `ldmia sp!`
+
+unfoldable pub push_pop_format : Format
+push_pop_format = field 9 ∷ fixed 7 116 ∷ field 16 ∷ []
+
+-- Fields: the low bits of the first halfword, the registers.
+unfoldable pub push_pop_build : List ℕ → Option Inst
+push_pop_build (low ∷ list ∷ []) =
+    cond (eqb low 301) (some (push list)) (cond (eqb low 189) (some (pop list)) none)
+push_pop_build _ = none
+
+unfoldable pub push_pop_entry : Entry Inst
+push_pop_entry = record { format = push_pop_format; size = 4; build = push_pop_build }
+
+-- ## Narrow: `bx` and `blx` (C2.1.3)
+
+unfoldable pub bx_format : Format
+bx_format = fixed 3 0 ∷ field 4 ∷ field 1 ∷ fixed 8 71 ∷ field 16 ∷ []
+
+-- Fields: m, l (a link), and the next halfword, which isn't this instruction's.
+unfoldable pub bx_build : List ℕ → Option Inst
+bx_build (m ∷ l ∷ _ ∷ []) = cond (eqb l 0) (some (bx (reg_of m))) (some (blx (reg_of m)))
+bx_build _ = none
+
+unfoldable pub bx_entry : Entry Inst
+bx_entry = record { format = bx_format; size = 2; build = bx_build }
+
+-- ## Narrow: `cpsid i` and `cpsie i` (C2.1, miscellaneous 16-bit), with the I bit alone
+
+unfoldable pub cps_format : Format
+cps_format = fixed 4 2 ∷ field 1 ∷ fixed 11 1459 ∷ field 16 ∷ []
+
+-- Fields: im (1 masks), and the next halfword, which isn't this instruction's.
+unfoldable pub cps_build : List ℕ → Option Inst
+cps_build (im ∷ _ ∷ []) = cond (eqb im 1) (some cpsid) (some cpsie)
+cps_build _ = none
+
+unfoldable pub cps_entry : Entry Inst
+cps_entry = record { format = cps_format; size = 2; build = cps_build }
+
+-- ## The table, and each instruction's place in it
+
+unfoldable pub table : List (Entry Inst)
+table =
+    dp_reg_entry ∷ dp_imm_entry ∷ plain_entry ∷ register_entry ∷ multiply_entry ∷ memory_entry
+      ∷ branch_entry ∷ push_pop_entry ∷ bx_entry ∷ cps_entry ∷ []
+
+unfoldable pub entry_of : Inst → Entry Inst
+entry_of (dp_reg _ _ _ _ _) = dp_reg_entry
+entry_of (mov_reg _ _) = dp_reg_entry
+entry_of (cmp_reg _ _) = dp_reg_entry
+entry_of (shift_imm _ _ _ _) = dp_reg_entry
+entry_of (dp_imm _ _ _ _ _) = dp_imm_entry
+entry_of (mov_imm _ _) = dp_imm_entry
+entry_of (cmp_imm _ _) = dp_imm_entry
+entry_of (addw _ _ _) = plain_entry
+entry_of (subw _ _ _) = plain_entry
+entry_of (movw _ _) = plain_entry
+entry_of (movt _ _) = plain_entry
+entry_of (shift_reg _ _ _ _) = register_entry
+entry_of (clz _ _) = register_entry
+entry_of (rbit _ _) = register_entry
+entry_of (extend _ _ _ _) = register_entry
+entry_of (mul _ _ _) = multiply_entry
+entry_of (mls _ _ _ _) = multiply_entry
+entry_of (umull _ _ _ _) = multiply_entry
+entry_of (smull _ _ _ _) = multiply_entry
+entry_of (udiv _ _ _) = multiply_entry
+entry_of (sdiv _ _ _) = multiply_entry
+entry_of (load _ _ _ _) = memory_entry
+entry_of (store _ _ _ _) = memory_entry
+entry_of (load_neg _ _ _ _) = memory_entry
+entry_of (store_neg _ _ _ _) = memory_entry
+entry_of (b _) = branch_entry
+entry_of (bl _) = branch_entry
+entry_of (b_cond _ _) = branch_entry
+entry_of (udf _) = branch_entry
+entry_of yield = branch_entry
+entry_of wfi = branch_entry
+entry_of nop = branch_entry
+entry_of (push _) = push_pop_entry
+entry_of (pop _) = push_pop_entry
+entry_of (bx _) = bx_entry
+entry_of (blx _) = bx_entry
+entry_of cpsid = cps_entry
+entry_of cpsie = cps_entry
+entry_of (mrs_primask _) = branch_entry
+entry_of (msr_primask _) = branch_entry
+
+abbrev pub split12 : ℕ → List ℕ → List ℕ
+split12 imm rest = imm / 2048 ∷ imm % 256 ∷ rest
+
+-- The fields' values, in the order of the entry's format.
+unfoldable pub values : Inst → List ℕ
+values (dp_reg op s d n m) = [ reg_number n, bit s, dp_code op, reg_number m, 0, 0, reg_number d, 0 ]
+values (mov_reg d m) = [ 15, 0, 2, reg_number m, 0, 0, reg_number d, 0 ]
+values (cmp_reg n m) = [ reg_number n, 1, 13, reg_number m, 0, 0, 15, 0 ]
+values (shift_imm k d m amount) =
+    [ 15, 0, 2, reg_number m, shift_code k, amount % 4, reg_number d, amount / 4 ]
+values (dp_imm op s d n imm) =
+    [ reg_number n, bit s, dp_code op, imm / 2048, imm % 256, reg_number d, imm / 256 % 8 ]
+values (mov_imm d imm) = [ 15, 0, 2, imm / 2048, imm % 256, reg_number d, imm / 256 % 8 ]
+values (cmp_imm n imm) = [ reg_number n, 1, 13, imm / 2048, imm % 256, 15, imm / 256 % 8 ]
+values (addw d n imm) = [ reg_number n, 0, imm / 2048, imm % 256, reg_number d, imm / 256 % 8 ]
+values (subw d n imm) = [ reg_number n, 10, imm / 2048, imm % 256, reg_number d, imm / 256 % 8 ]
+values (movw d imm) =
+    [ imm / 4096, 4, imm / 2048 % 2, imm % 256, reg_number d, imm / 256 % 8 ]
+values (movt d imm) =
+    [ imm / 4096, 12, imm / 2048 % 2, imm % 256, reg_number d, imm / 256 % 8 ]
+values (shift_reg k d n m) = [ reg_number n, shift_code k * 2, reg_number m, 0, reg_number d ]
+values (clz d m) = [ reg_number m, 11, reg_number m, 8, reg_number d ]
+values (rbit d m) = [ reg_number m, 9, reg_number m, 10, reg_number d ]
+values (extend s w d m) =
+    [ 15, cond s 0 1 + cond (eqb (width_code w) 0) 4 0, reg_number m, 8, reg_number d ]
+values (mul d n m) = [ reg_number n, 0, reg_number m, 0, reg_number d, 15 ]
+values (mls d n m a) = [ reg_number n, 0, reg_number m, 1, reg_number d, reg_number a ]
+values (umull low high n m) = [ reg_number n, 10, reg_number m, 0, reg_number high, reg_number low ]
+values (smull low high n m) = [ reg_number n, 8, reg_number m, 0, reg_number high, reg_number low ]
+values (udiv d n m) = [ reg_number n, 11, reg_number m, 15, reg_number d, 15 ]
+values (sdiv d n m) = [ reg_number n, 9, reg_number m, 15, reg_number d, 15 ]
+values (load w t n offset) = [ reg_number n, 1, width_code w, 1, offset, reg_number t ]
+values (store w t n offset) = [ reg_number n, 0, width_code w, 1, offset, reg_number t ]
+values (load_neg w t n offset) = [ reg_number n, 1, width_code w, 0, 3072 + offset, reg_number t ]
+values (store_neg w t n offset) = [ reg_number n, 0, width_code w, 0, 3072 + offset, reg_number t ]
+values (b k) =
+    [ k / 2048 % 1024, k / 8388608, k % 2048, flip (k / 2097152 % 2) (k / 8388608), 1,
+      flip (k / 4194304 % 2) (k / 8388608), 0 ]
+values (bl k) =
+    [ k / 2048 % 1024, k / 8388608, k % 2048, flip (k / 2097152 % 2) (k / 8388608), 1,
+      flip (k / 4194304 % 2) (k / 8388608), 1 ]
+values (b_cond c k) =
+    [ cond_code c * 64 + k / 2048 % 64, k / 524288, k % 2048, k / 262144 % 2, 0, k / 131072 % 2, 0 ]
+values (udf imm) = [ 1008 + imm / 4096, 1, imm % 2048, imm / 2048 % 2, 0, 1, 0 ]
+values yield = [ 943, 0, 1, 0, 0, 0, 0 ]
+values wfi = [ 943, 0, 3, 0, 0, 0, 0 ]
+values nop = [ 943, 0, 0, 0, 0, 0, 0 ]
+values (push list) = [ 301, list ]
+values (pop list) = [ 189, list ]
+values (bx m) = [ reg_number m, 0, 0 ]
+values (blx m) = [ reg_number m, 1, 0 ]
+values cpsid = [ 1, 0 ]
+values cpsie = [ 0, 0 ]
+values (mrs_primask d) = [ 1007, 0, reg_number d % 8 * 256 + 16, reg_number d / 8, 0, 0, 0 ]
+values (msr_primask n) = [ 896 + reg_number n, 0, 16, 1, 0, 0, 0 ]
+
+-- ## Bytes
+
+-- The low `size` bytes of `n`, lowest first.
+unfoldable pub bytes_of : (size n : ℕ) → List ℕ
+bytes_of size n =
+    cond (eqb size 2) [ n % 256, n / 256 % 256 ]
+      [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 % 256 ]
+
+unfoldable pub encode : Inst → List ℕ
+encode i = bytes_of (entry_of i).size (pack (entry_of i).format (values i))
+
+-- The four bytes from `at`, as one number.
+abbrev pub word_at : (ℕ → ℕ) → ℕ → ℕ
+word_at bytes at =
+    bytes at % 256 + 256 * (bytes (at + 1) % 256) + 65536 * (bytes (at + 2) % 256)
+      + 16777216 * (bytes (at + 3) % 256)
+
+-- The instruction at `at`, and its size in bytes.
+unfoldable pub decode : (bytes : ℕ → ℕ) → (at : ℕ) → Option (Inst × ℕ)
+decode bytes at = decode_with table (word_at bytes at)
+
+-- The same, from the start of a list, which ends in zeros.
+unfoldable pub decode_list : List ℕ → Option (Inst × ℕ)
+decode_list l = decode (λ k. get l k) 0
+  where
+    get : List ℕ → ℕ → ℕ
+    get [] _ = 0
+    get (x ∷ _) zero = x
+    get (_ ∷ xs) (suc k) = get xs k

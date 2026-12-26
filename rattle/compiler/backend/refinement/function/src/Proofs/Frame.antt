@@ -1,18 +1,20 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Embedder, 2026: generic over the target where the proof allows.
 
 -- What a function has done to memory since it started, and how each of its moves keeps that.
 
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleFunction.Agreement use
-    Agree, Encodes, IsPublic, IsWellFormed, MayBecome, block_is, has_byte, is_own, is_private,
-    is_real, is_visible, lies_on, own_part, shadow
+    Agree, Encodes, IsPublic, IsWellFormed, IsWellFormedOn, MayBecome, block_is, has_byte, is_own,
+    is_private, is_real, limit_is_low, is_visible, lies_on, own_part, shadow
 from RattleFunction.Processor use Setting
 from RattleFunction.Proofs.Blocks use
     Changes, any_at, any_found, by_equality, by_test, unknown_block
 from RattleIeee.Compare use below
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Options use any, bind, only_if
+from RattleLanguage.Target use Target
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Value use BlockId, Byte, Provenance, byte, to_block, uninit
 from RattleMemory.Memory use Block, Memory
@@ -178,8 +180,8 @@ mod _ (setting : Setting) where
         (same_place (is_real block) block part refl).0,
         (same_place (is_real block) block part refl).1)
 
-  pub private_unless_owned : (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
-      → IsWellFormed setting memory bytes
+  pub private_unless_owned : {target : Target} (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+      → IsWellFormedOn target setting memory bytes
       → in_range setting.stack address ≡ true
       → ((id : BlockId) (part : Block)
           → own_part setting memory id ≡ some part
@@ -307,24 +309,33 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
     slot_found id _ is_slot =
         frame.blocks id ∙ ap (λ it. or_else it (own_part setting start.memory id)) is_slot
 
+    pub callers_stay_private_on : {target : Target} {some_bytes : ℕ → ℕ}
+        → IsWellFormedOn target setting memory some_bytes
+        → (address : ℕ)
+        → start.top ≤ address
+        → is_callers start address ≡ true
+        → is_private setting memory address ≡ true
+    callers_stay_private_on {target} {some_bytes} well_formed address above was_private =
+        let on_stack : in_range setting.stack address ≡ true = grind_qf only was_private in
+        let mapped = well_formed.is_mapped address (grind_qf only on_stack) in
+        let low : address < 2 ^ 47 = omega only (mapped.1, limit_is_low target) in
+        private_unless_owned setting memory some_bytes address well_formed on_stack
+          λ id part found has. elim (whose_block id part found) [
+            | inl is_slot ↦ grind_qf only ((frame.are_new id part is_slot).1,
+                byte_is_in_range part address has, above, low, on_stack)
+            | inr is_old ↦
+                let old = own_found setting start.memory id part is_old in
+                let same = (same_place setting (is_real old.0) old.0 part old.3).1 address in
+                grind_qf only (any_at (has_byte address) start.memory id old.0 old.1 (same ∙ has),
+                  was_private)
+          ]
+
     mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed setting memory some_bytes) where
       pub callers_stay_private : (address : ℕ)
           → start.top ≤ address
           → is_callers start address ≡ true
           → is_private setting memory address ≡ true
-      callers_stay_private address above was_private =
-          let on_stack : in_range setting.stack address ≡ true = grind_qf only was_private in
-          let low = stack_is_low setting memory some_bytes address well_formed on_stack in
-          private_unless_owned setting memory some_bytes address well_formed on_stack
-            λ id part found has. elim (whose_block id part found) [
-              | inl is_slot ↦ grind_qf only ((frame.are_new id part is_slot).1,
-                  byte_is_in_range part address has, above, low.1, on_stack)
-              | inr is_old ↦
-                  let old = own_found setting start.memory id part is_old in
-                  let same = (same_place setting (is_real old.0) old.0 part old.3).1 address in
-                  grind_qf only (any_at (has_byte address) start.memory id old.0 old.1 (same ∙ has),
-                    was_private)
-            ]
+      callers_stay_private = callers_stay_private_on well_formed
 
       -- The frame's bytes that none of its slots has.
       pub is_spill : (address : ℕ)

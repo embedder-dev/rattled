@@ -1,0 +1,6 @@
+/* STM32H563ZI: 2 MB of flash, and SRAM1 to SRAM3 (640 KB) in one range. */
+MEMORY
+{
+  FLASH : ORIGIN = 0x08000000, LENGTH = 2048K
+  RAM   : ORIGIN = 0x20000000, LENGTH = 640K
+}

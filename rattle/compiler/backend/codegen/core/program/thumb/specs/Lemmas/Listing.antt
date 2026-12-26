@@ -1,0 +1,281 @@
+-- The laid-out program's listing (`listing_of`) has each op at its address: the functions follow one
+-- another, and each op's expansion takes at least a byte, so no two ops share an address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cm_backend.specs.Compiled use Compiled
+from Rattle.cm_backend.types use listing-Op as Op
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.cm_program_thumb.specs use
+    Chained, ProgramLands, listing_of, op_in, op_in_row, start_at
+from Rattle.cm_program_thumb.types use ops-Routines as Routines, ops-StaticPlace as StaticPlace
+from Rattle.cm_program_thumb.specs.Lemmas.Lands use below-or-at, found-below, get-below, get_or-found
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A row whose addresses go up, one for each op and one for the end.
+pub record Ascends (row : List ℕ) (n : ℕ) : Type 0 where
+  pub sized : length row ≡ n + 1
+  pub up : (k : ℕ) → k < n → get_or row k 0 < get_or row (suc k) 0
+
+pub below-or-same : (j k : ℕ) → j ≤ k → (j < k) ⊎ (j ≡ k)
+below-or-same j k le = below-or-at j k (omega only le)
+
+pub ascends-le : (row : List ℕ) (n : ℕ) → Ascends row n → (j k : ℕ) → j ≤ k → k ≤ n
+    → get_or row j 0 ≤ get_or row k 0
+ascends-le row n up j zero le within = let z : j ≡ 0 = omega only le in rw z (omega)
+ascends-le row n up j (suc k) le within =
+    elim (below-or-same j (suc k) le) [
+      | inl below ↦
+          let before = ascends-le row n up j k (omega only below) (omega only within) in
+          let step = up.up k (omega only within) in
+          omega only (before, step)
+      | inr same ↦ rw same (omega)
+    ]
+
+pub ascends-lt : (row : List ℕ) (n : ℕ) → Ascends row n → (j k : ℕ) → j < k → k ≤ n
+    → get_or row j 0 < get_or row k 0
+ascends-lt row n up j zero lt within = absurd (omega only lt)
+ascends-lt row n up j (suc k) lt within =
+    let before = ascends-le row n up j k (omega only lt) (omega only within) in
+    let step = up.up k (omega only within) in
+    omega only (before, step)
+
+pub drop-empty : {A : Type 0} (m : ℕ) (xs : List A) → drop m xs ≡ [] → length xs ≤ m
+unfolding drop length
+drop-empty zero [] _ = omega
+drop-empty zero (x ∷ xs) e = absurd (cc only e)
+drop-empty (suc m) [] _ = omega
+drop-empty (suc m) (x ∷ xs) e = let r = drop-empty m xs e in omega
+
+pub head-of : {A : Type 0} (m : ℕ) (xs : List A) (o : A) (ops : List A) → drop m xs ≡ o ∷ ops
+    → get_elem? xs m ≡ some o
+unfolding drop get_elem?
+head-of zero [] o ops e = absurd (cc only e)
+head-of zero (x ∷ xs) o ops e = ap some (cc only e)
+head-of (suc m) [] o ops e = absurd (cc only e)
+head-of (suc m) (x ∷ xs) o ops e = head-of m xs o ops e
+
+pub tail-of : {A : Type 0} (m : ℕ) (xs : List A) (o : A) (ops : List A) → drop m xs ≡ o ∷ ops
+    → drop (suc m) xs ≡ ops
+unfolding drop
+tail-of zero [] o ops e = absurd (cc only e)
+tail-of zero (x ∷ xs) o ops e = cc only e
+tail-of (suc m) [] o ops e = absurd (cc only e)
+tail-of (suc m) (x ∷ xs) o ops e = tail-of m xs o ops e
+
+pub eqb-same : (a : ℕ) → eqb a a ≡ true
+eqb-same a = (eqb-eq-true_iff a a).1 refl
+
+pub eqb-apart : (a b : ℕ) → a < b ⊎ b < a → eqb a b ≡ false
+eqb-apart a b apart = (eqb-eq-false_iff a b).1 (λ same. elim apart [ | inl l ↦ omega only (same, l) | inr l ↦ omega only (same, l) ])
+
+mod _ (code : Compiled) (row : List ℕ) (entries : List Entry) (starts : List ℕ)
+    (statics : List StaticPlace) (routines : Routines)
+    (up : Ascends row (length code.listing.items)) where
+  -- From the `m`th op on, the search finds the `k`th op at its address.
+  pub finds : (m : ℕ) (ops : List Op) → drop m code.listing.items ≡ ops
+      → (k : ℕ) (op : Op) → m ≤ k → get_elem? code.listing.items k ≡ some op
+      → op_in_row code row entries starts statics routines ops m (get_or row k 0)
+        ≡ some (op_in code row entries starts statics routines op)
+  unfolding op_in_row
+  finds m [] rest k op le at =
+      absurd (omega only (le, found-below code.listing.items k op at, drop-empty m code.listing.items rest))
+  finds m (o ∷ ops) rest k op le at =
+      let n = length code.listing.items in
+      let below = found-below code.listing.items k op at in
+      elim (below-or-same m k le) [
+        | inr same ↦
+            let here : get_elem? code.listing.items m ≡ some o = head-of m code.listing.items o ops rest in
+            let same_op : o ≡ op = cc (here, at, same) in
+            rw (same, same_op, eqb-same (get_or row k 0)) refl
+        | inl earlier ↦
+            let apart : get_or row m 0 < get_or row k 0 =
+              ascends-lt row n up m k earlier (omega only below) in
+            rw (eqb-apart (get_or row m 0) (get_or row k 0) (inl apart))
+              (finds (suc m) ops (tail-of m code.listing.items o ops rest) k op (omega only earlier) at)
+      ]
+
+  -- Outside the row's addresses, the search finds nothing.
+  pub misses : (m : ℕ) (ops : List Op) → drop m code.listing.items ≡ ops
+      → (a : ℕ) → (a < get_or row 0 0) ⊎ (get_or row (length code.listing.items) 0 ≤ a)
+      → op_in_row code row entries starts statics routines ops m a ≡ none
+  unfolding op_in_row
+  misses m [] rest a outside = refl
+  misses m (o ∷ ops) rest a outside =
+      let n = length code.listing.items in
+      let inside : m < n = found-below code.listing.items m o (head-of m code.listing.items o ops rest) in
+      let low = ascends-le row n up 0 m (omega) (omega only inside) in
+      let high = ascends-lt row n up m n inside (omega) in
+      let differs : eqb (get_or row m 0) a ≡ false =
+        eqb-apart (get_or row m 0) a
+          (elim outside [ | inl l ↦ inr (omega only (l, low)) | inr h ↦ inl (omega only (h, high)) ]) in
+      rw differs (misses (suc m) ops (tail-of m code.listing.items o ops rest) a outside)
+
+-- Functions laid out one after another: each row goes up, and each function ends before any later one
+-- starts.
+pub record Apart (functions : List Compiled) (at : List (List ℕ)) : Type 0 where
+  pub up : (j : ℕ) (code : Compiled) (row : List ℕ)
+      → get_elem? functions j ≡ some code → get_elem? at j ≡ some row
+      → Ascends row (length code.listing.items)
+  pub apart : (j j' : ℕ) (code code' : Compiled) (row row' : List ℕ) → j < j'
+      → get_elem? functions j ≡ some code → get_elem? at j ≡ some row
+      → get_elem? functions j' ≡ some code' → get_elem? at j' ≡ some row'
+      → get_or row (length code.listing.items) 0 ≤ get_or row' 0 0
+
+mod _ (entries : List Entry) (starts : List ℕ) (statics : List StaticPlace) (routines : Routines) where
+  -- Each op is in the listing at its address.
+  pub listed : (functions : List Compiled) (at : List (List ℕ)) → Apart functions at
+      → (i k : ℕ) (code : Compiled) (row : List ℕ) (op : Op)
+      → get_elem? functions i ≡ some code → get_elem? at i ≡ some row
+      → get_elem? code.listing.items k ≡ some op
+      → listing_of functions at entries starts statics routines (get_or row k 0)
+        ≡ some (op_in code row entries starts statics routines op)
+  unfolding listing_of get_elem?
+  listed [] at laid i k code row op found_code found_row found_op = absurd (cc only found_code)
+  listed (c ∷ fs) [] laid i k code row op found_code found_row found_op = absurd (cc only found_row)
+  listed (c ∷ fs) (r ∷ rows) laid zero k code row op found_code found_row found_op =
+      let same_code : c ≡ code = cc only found_code in
+      let same_row : r ≡ row = cc only found_row in
+      let up = laid.up 0 c r refl refl in
+      let hit = finds c r entries starts statics routines up 0 c.listing.items refl k op (omega)
+        (rw same_code found_op) in
+      subst (λ cd. listing_of (c ∷ fs) (r ∷ rows) entries starts statics routines (get_or row k 0)
+          ≡ some (op_in cd row entries starts statics routines op)) same_code
+        (subst (λ rw'. listing_of (c ∷ fs) (r ∷ rows) entries starts statics routines (get_or rw' k 0)
+            ≡ some (op_in c rw' entries starts statics routines op)) same_row (rw (listing_of, hit) refl))
+  listed (c ∷ fs) (r ∷ rows) laid (suc i) k code row op found_code found_row found_op =
+      let up0 = laid.up 0 c r refl refl in
+      let up = laid.up (suc i) code row found_code found_row in
+      let n = length code.listing.items in
+      let inside : k < n = found-below code.listing.items k op found_op in
+      let after : get_or r (length c.listing.items) 0 ≤ get_or row 0 0 =
+        laid.apart 0 (suc i) c code r row (omega) refl refl found_code found_row in
+      let at_least = ascends-le row n up 0 k (omega) (omega only inside) in
+      let none_here =
+        misses c r entries starts statics routines up0 0 c.listing.items refl (get_or row k 0)
+          (inr (omega only (after, at_least))) in
+      let rest : Apart fs rows = record {
+        up = λ j cd rw' f r'. laid.up (suc j) cd rw' f r';
+        apart = λ j j' cd cd' rw1 rw2 lt f1 r1 f2 r2. laid.apart (suc j) (suc j') cd cd' rw1 rw2 (omega only lt) f1 r1 f2 r2;
+      } in
+      rw (listing_of, none_here) (listed fs rows rest i k code row op found_code found_row found_op)
+
+mod _ (bytes : List ℕ) (base : ℕ) (functions : List Compiled) (at : List (List ℕ))
+    (entries : List Entry) (starts : List ℕ) (statics : List StaticPlace) (routines : Routines)
+    (lands : ProgramLands bytes base functions at entries starts statics routines)
+    (chained : Chained base functions at) where
+  rows-up : (j : ℕ) (code : Compiled) (row : List ℕ)
+      → get_elem? functions j ≡ some code → get_elem? at j ≡ some row
+      → Ascends row (length code.listing.items)
+  rows-up j code row found_code found_row = record {
+    sized = (chained.1 j code row found_code found_row).0;
+    up = λ k below.
+        let (op, found_op) = get-below code.listing.items k below in
+        let landed = ((lands j code row found_code found_row).0 k op found_op).0 in
+        omega only (landed.ends, landed.grows);
+  }
+
+  ends-at : (j : ℕ) (code : Compiled) (row : List ℕ)
+      → get_elem? functions j ≡ some code → get_elem? at j ≡ some row
+      → get_or row (length code.listing.items) 0 ≡ start_at base at (suc j)
+  unfolding start_at
+  ends-at j code row found_code found_row =
+      let sized = (chained.1 j code row found_code found_row).0 in
+      rw found_row (ap (λ n. get_or row n 0) (omega only (sized)))
+
+  starts-up : (p q : ℕ) → p ≤ q → q ≤ length at → start_at base at p ≤ start_at base at q
+  starts-up p zero le within = let z : p ≡ 0 = omega only le in rw z (omega)
+  starts-up p (suc q) le within =
+      let (row, found_row) = get-below at q (omega only within) in
+      let (code, found_code) = get-below functions q (omega only (within, chained.0)) in
+      let up = rows-up q code row found_code found_row in
+      let first = (chained.1 q code row found_code found_row).1 in
+      let grows = ascends-le row (length code.listing.items) up 0 (length code.listing.items) (omega) (omega) in
+      let step : start_at base at q ≤ start_at base at (suc q) =
+        omega only (first, grows, ends-at q code row found_code found_row) in
+      elim (below-or-same p (suc q) le) [
+        | inl below ↦ omega only (starts-up p q (omega only below) (omega only within), step)
+        | inr same ↦ rw same (omega)
+      ]
+
+  -- The laid-out functions are apart.
+  pub apart-of : Apart functions at
+  apart-of = record {
+    up = rows-up;
+    apart = λ j j' code code' row row' lt found_code found_row found_code' found_row'.
+        let within = found-below at j' row' found_row' in
+        omega only (ends-at j code row found_code found_row,
+          starts-up (suc j) j' (omega only lt) (omega only within),
+          (chained.1 j' code' row' found_code' found_row').1);
+  }
+
+-- What the listing has at an address is an op of some function, at that op's address.
+pub record ListedAt (functions : List Compiled) (at : List (List ℕ)) (entries : List Entry)
+    (starts : List ℕ) (statics : List StaticPlace) (routines : Routines) (a : ℕ) (o : _) : Type 0 where
+  pub i : ℕ
+  pub k : ℕ
+  pub code : Compiled
+  pub row : List ℕ
+  pub op : Op
+  pub found_code : get_elem? functions i ≡ some code
+  pub found_row : get_elem? at i ≡ some row
+  pub found_op : get_elem? code.listing.items k ≡ some op
+  pub address : get_or row k 0 ≡ a
+  pub is : o ≡ op_in code row entries starts statics routines op
+
+mod _ (entries : List Entry) (starts : List ℕ) (statics : List StaticPlace) (routines : Routines) where
+  in-row : (code : Compiled) (row : List ℕ) (m : ℕ) (ops : List Op) → drop m code.listing.items ≡ ops
+      → (a : ℕ) (o : _) → op_in_row code row entries starts statics routines ops m a ≡ some o
+      → (k : ℕ) × (op : Op) × (get_elem? code.listing.items k ≡ some op) × (get_or row k 0 ≡ a)
+        × (o ≡ op_in code row entries starts statics routines op)
+  unfolding op_in_row
+  in-row code row m [] rest a o found = absurd (cc only found)
+  in-row code row m (x ∷ ops) rest a o found =
+      elim-hit (eqb (get_or row m 0) a) refl
+        (in-row code row (suc m) ops (tail-of m code.listing.items x ops rest) a o)
+    where
+      elim-hit : (b : _) → eqb (get_or row m 0) a ≡ b
+          → (op_in_row code row entries starts statics routines ops (suc m) a ≡ some o
+              → (k : ℕ) × (op : Op) × (get_elem? code.listing.items k ≡ some op) × (get_or row k 0 ≡ a)
+                × (o ≡ op_in code row entries starts statics routines op))
+          → (k : ℕ) × (op : Op) × (get_elem? code.listing.items k ≡ some op) × (get_or row k 0 ≡ a)
+            × (o ≡ op_in code row entries starts statics routines op)
+      elim-hit true hit _ =
+          (m, x, head-of m code.listing.items x ops rest, (eqb-eq-true_iff _ _).0 hit,
+            sym (cc only (rw hit at found)))
+      elim-hit false miss next = next (rw miss at found)
+
+  pub listed-at : (functions : List Compiled) (at : List (List ℕ)) (a : ℕ) (o : _)
+      → listing_of functions at entries starts statics routines a ≡ some o
+      → ListedAt functions at entries starts statics routines a o
+  unfolding listing_of get_elem?
+  listed-at [] at a o found = absurd (cc only found)
+  listed-at (c ∷ fs) [] a o found = absurd (cc only found)
+  listed-at (c ∷ fs) (r ∷ rows) a o found =
+      elim-row (op_in_row c r entries starts statics routines c.listing.items 0 a) refl
+        (listed-at fs rows a o)
+    where
+      elim-row : (x : Option _) → op_in_row c r entries starts statics routines c.listing.items 0 a ≡ x
+          → (listing_of fs rows entries starts statics routines a ≡ some o
+              → ListedAt fs rows entries starts statics routines a o)
+          → ListedAt (c ∷ fs) (r ∷ rows) entries starts statics routines a o
+      elim-row (some o') hit _ =
+          let same : o' ≡ o = cc only (rw hit at found) in
+          let (k, op, found_op, address, is) = in-row c r 0 c.listing.items refl a o' hit in
+          record {
+            i = 0; k = k; code = c; row = r; op = op;
+            found_code = refl; found_row = refl; found_op = found_op; address = address;
+            is = sym same ∙ is;
+          }
+      elim-row none miss next =
+          let later = next (rw miss at found) in
+          record {
+            i = suc later.i; k = later.k; code = later.code; row = later.row; op = later.op;
+            found_code = later.found_code; found_row = later.found_row; found_op = later.found_op;
+            address = later.address; is = later.is;
+          }

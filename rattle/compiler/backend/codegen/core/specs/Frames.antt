@@ -1,0 +1,69 @@
+-- What the generator's frame holds: the plan's homes, one local at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.cm_backend.specs.Meaning use IsSmall, home_from, repr_from, shapes_of, word_of
+from Rattle.cm_backend.types use
+    frame-Frame as Frame, frame-Repr as Repr, frame-Slot as Slot, frame-Word as Word
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.limits.specs.TheConstants use MAX_OFFSET
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from RattleCoreMachine.Ops use WordSize, word_bytes
+from RattleCoreRefinement.Frame use
+    Home, Plan, above, below, depth_after, home, home_size, local_repr, parameter_offset
+from RattleLanguage.Syntax use Ty, local_types
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- The plan that the generator's inputs give, for some reading of the types as concrete ones.
+pub record IsPlanOf (plan : Plan) (word : Word) (function : Function) (layouts : Layouts) : Type 0 where
+  pub has_word : plan.word ≡ word_of word
+  pub has_function : plan.f ≡ function_of function
+  pub has_shapes : plan.shapes ≡ shapes_of layouts plan.shapes.concrete
+  pub has_no_coroutine : plan.coroutine ≡ none
+  pub has_no_room : plan.room ≡ 0
+
+-- The frame has the plan's homes, except for the last locals, which have these types.
+pub record Lacks (plan : Plan) (frame : Frame) (rest : List Ty) : Type 0 where
+  pub count : length frame.homes + length rest ≡ length (local_types plan.f)
+  pub parameters : frame.parameters ≡ length plan.f.parameters
+  pub above : frame.above ≡ parameter_offset plan (length frame.homes)
+  pub below : frame.below ≡ depth_after plan (length frame.homes)
+  pub each : (local : ℕ) (slot : Slot)
+      → get_elem? frame.homes local ≡ some slot
+      → (home_from slot.home ≡ home plan local)
+        × (repr_from slot.repr ≡ local_repr plan local)
+        × IsSmall slot.repr
+  pub later : (i : ℕ) → get_elem? (local_types plan.f) (length frame.homes + i) ≡ get_elem? rest i
+
+abbrev pub HasHomes : Plan → Frame → Type 0
+HasHomes plan frame = Lacks plan frame []
+
+-- Where the next local's home is.
+abbrev pub next_home : WordSize → Frame → (size : ℕ) → Home
+next_home word frame size =
+    cond (ltb (length frame.homes) frame.parameters)
+      (above (2 * word_bytes word + frame.above))
+      (below (frame.below + size))
+
+pub record AddsHome (word : WordSize) (old new : Frame) (repr : Repr) : Type 0 where
+  pub slot : Slot
+  pub is_last : new.homes ≡ old.homes ++ [ slot ]
+  pub has_repr : slot.repr ≡ repr
+  pub has_home : home_from slot.home ≡ next_home word old (home_size word (repr_from repr))
+  pub above : new.above ≡ old.above + home_size word (repr_from repr)
+  pub below : new.below
+      ≡ old.below + cond (ltb (length old.homes) old.parameters) 0 (home_size word (repr_from repr))
+  pub parameters : new.parameters ≡ old.parameters
+
+abbrev pub Fits : Frame → Type 0
+Fits frame = (frame.above ≤ MAX_OFFSET) × (frame.below ≤ MAX_OFFSET)
+
+-- Every home holds a value that the core can be given.
+abbrev pub Housed : Frame → Type 0
+Housed frame =
+    (local : ℕ) (slot : Slot) → get_elem? frame.homes local ≡ some slot → ¬ (slot.repr ≡ Repr.Nothing)

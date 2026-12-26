@@ -2,6 +2,7 @@
 
 //! Chooses how an enum's variants are told apart. Adapted from rustc's layout of enums.
 
+ghost { from Rattle.layout.specs.Arch use target_of };
 ghost { from Rattle.layout.specs.Errors use to_maybe };
 ghost {
   from Rattle.layout.specs.Internal.Bounds use
@@ -27,6 +28,7 @@ ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleUsable.Conditions use Each, IsProperNiche, IsTagSize, are_distinct };
 ghost { from std.Option use map as option_map, none, some };
 
+use crate::arch::Arch;
 use crate::fields::{fields_end, first_align, round_up};
 use crate::gaps::longest_gap;
 use crate::layout::{NO_NICHE, Niche};
@@ -40,25 +42,29 @@ use base::{Id, IdVec};
 /// Picks the best plan, and moves each variant's fields to where they go. `None` if two variants
 /// would have the same tag in front.
 #[inline]
-pub(crate) fn arrange(variants: &mut IdVec<Variant, Variant>, used: &mut Vec<u64>) -> Option<Plan>
+pub(crate) fn arrange(
+    arch: Arch,
+    variants: &mut IdVec<Variant, Variant>,
+    used: &mut Vec<u64>,
+) -> Option<Plan>
     requires prepared { Each IsPrepared variants.old }
     requires placed { Each (IsPlaced 0 none) variants.old }
     requires fields { AreFromFields (cases_in variants.old) }
     ensures {
         let cases = cases_in variants.old in
         IfSome result λ plan.
-          CarriesOut (best_plan x86_64 cases) variants.old variants.new plan
+          CarriesOut (best_plan (target_of arch) cases) variants.old variants.new plan
           × (1 < length (present cases)
-              → are_distinct (tags_in_front (tag_size x86_64 cases) cases) ≡ true)
+              → are_distinct (tags_in_front (tag_size (target_of arch) cases) cases) ≡ true)
     }
 {
     if count_present(variants.as_slice()) <= 1 {
         return Some(with_no_tag(variants.as_slice()));
     }
 
-    let size = tag_size(variants.as_slice());
+    let size = tag_size(arch, variants.as_slice());
     let in_niche = with_tag_in_niche(variants.as_slice());
-    let plain = put_tag_in_front(variants, size, used)?;
+    let plain = put_tag_in_front(arch, variants, size, used)?;
 
     let Some(other) = in_niche else {
         return Some(plain);
@@ -174,14 +180,14 @@ fn first_present(variants: &[Variant]) -> (Option<u32>, Niche)
 /// The fewest bytes that hold the discriminants, widened over any padding that would follow.
 /// `narrowest` in `types/src/definition.rt` has to agree with this for an enum with no fields.
 #[inline]
-fn tag_size(variants: &[Variant]) -> u64
+fn tag_size(arch: Arch, variants: &[Variant]) -> u64
     requires { Each IsPrepared variants.now }
-    ensures { result ≡ tag_size x86_64 (cases_in variants.now) }
+    ensures { result ≡ tag_size (target_of arch) (cases_in variants.now) }
 {
     let room = room_for_tag(variants);
     let (below_zero, above_zero) = discriminant_bounds(variants);
     let narrowest = narrowest_tag(below_zero, above_zero);
-    if room > 16 {
+    if room > arch.int_max_align() {
         return narrowest;
     }
     narrowest.max(room.min(8))
@@ -244,6 +250,7 @@ fn narrowest_tag(below_zero: u64, above_zero: u64) -> u64
 
 /// `None` if two variants would have the same tag.
 pub(crate) fn put_tag_in_front(
+    arch: Arch,
     variants: &mut IdVec<Variant, Variant>,
     size: u64,
     used: &mut Vec<u64>,
@@ -254,13 +261,13 @@ pub(crate) fn put_tag_in_front(
     ensures {
         let cases = cases_in variants.old in
         IfSome result λ plan.
-          CarriesOut (with_tag_in_front x86_64 cases size) variants.old variants.new plan
+          CarriesOut (with_tag_in_front (target_of arch) cases size) variants.old variants.new plan
           × (are_distinct (tags_in_front size cases) ≡ true)
     }
 {
     used_tags(variants.as_slice(), size, used);
     let gap = longest_gap(size, used.as_slice())?;
-    let align = size.min(16).max(variants_align(variants.as_slice()));
+    let align = size.min(arch.int_max_align()).max(variants_align(variants.as_slice()));
 
     let tagging = Tagging::InFront(Tag::new(0, size));
     follow(variants, &tagging);

@@ -1,0 +1,103 @@
+-- The codes that a trace shows for the STM32H5's events and inputs. A code's low three bits are
+-- its kind, the next eight its line, USART or channel, and the rest its payload:
+--
+--   kind  event or input          payload
+--   0     pin output              1 if high, else 0
+--   1     USART transmits         the frame's bits
+--   2     USART sends a break     0
+--   3     a channel drives        a timer's: 0 released, 1 low, 2 high, 3 + 4 × (high + 2^17 × period) PWM
+--                                 DAC1's: 0 released, 1 + the code
+--   4     pin input               1 if high, else 0
+--   5     USART receives          the frame's bits (below 2^12) + 2^12 × its flags
+--   6     USART line is idle      0
+--   7     ADC1 channel level      the conversion's code
+--
+-- A received frame's flags are its noise (0 none, 1 on the start bit, 2 on a data bit), plus 4 if
+-- its stop bit is bad, 8 if it is a break and 16 if its stop bit glitches. Lines, USARTs and
+-- channels are below 256, so two different events never share a code. A channel's line is its
+-- number for TIM1, 8 + it for TIM8 and 16 + it for DAC1.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from Stm32h5Lean.Init.Prelude use Option, Option-none-con, Option-some-con
+from Stm32h5Lean.Stm32h5.Periph.Signals use
+    Frame, Noise, Noise-data_bit-con, Noise-none-con, Noise-start_bit-con, Out-level-con,
+    Out-pwm-con, Out-released-con, Stm32h5-Tim-Out, Stm32h5-Tim-Unit, Unit-eight-con, Unit-one-con
+from Stm32h5Lean.Stm32h5.Platform.State use
+    Event, Event-dac_out-con, Event-pin-con, Event-serial_break-con, Event-serial_tx-con,
+    Event-tim_out-con, Input,
+    Input-analog-con, Input-pin-con, Input-serial_idle-con, Input-serial_rx-con
+
+abbrev pub code : (kind line payload : ℕ) → ℕ
+code k n x = k + 8 * (n + 256 * x)
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub of_out : Stm32h5-Tim-Out → ℕ
+of_out Out-released-con = 0
+of_out (Out-level-con high) = 1 + bit high
+of_out (Out-pwm-con high period) = 3 + 4 * (high + 2 ^ 17 * period)
+
+abbrev pub timer_line : Stm32h5-Tim-Unit → ℕ → ℕ
+timer_line Unit-one-con ch = ch
+timer_line Unit-eight-con ch = 8 + ch
+
+abbrev pub of_dac : Option {0} ℕ → ℕ
+of_dac Option-none-con = 0
+of_dac (Option-some-con c) = 1 + c
+
+abbrev pub encode : Event → ℕ
+encode (Event-pin-con line high) = code 0 line (bit high)
+encode (Event-serial_tx-con n frame) = code 1 n frame
+encode (Event-serial_break-con n) = code 2 n 0
+encode (Event-tim_out-con t ch o) = code 3 (timer_line t ch) (of_out o)
+encode (Event-dac_out-con ch c) = code 3 (16 + ch) (of_dac c)
+
+-- The pin levels that a payload may mean.
+abbrev pub level : ℕ → List Bool
+level x = cond (eqb x 0) [ false ] (cond (eqb x 1) [ true ] [])
+
+abbrev pub noise : ℕ → List Noise
+noise x =
+  cond (eqb x 0) [ Noise-none-con ]
+    (cond (eqb x 1) [ Noise-start_bit-con ] (cond (eqb x 2) [ Noise-data_bit-con ] []))
+
+abbrev pub frame : ℕ → Noise → ℕ → Frame
+frame bits n flags = record {
+  bits = bits;
+  noise = n;
+  bad_stop = eqb (flags / 4 % 2) 1;
+  brk = eqb (flags / 8 % 2) 1;
+  stop_glitch = eqb (flags / 16 % 2) 1;
+}
+
+abbrev pub map_noise : ℕ → ℕ → List Noise → List Frame
+map_noise bits flags [] = []
+map_noise bits flags (n ∷ ns) = frame bits n flags ∷ map_noise bits flags ns
+
+abbrev pub frames : ℕ → ℕ → List Frame
+frames bits flags =
+  cond (eqb (flags / 32) 0)
+    (map_noise bits flags (noise (flags % 4)))
+    []
+
+abbrev pub pins : ℕ → List Bool → List Input
+pins line [] = []
+pins line (b ∷ bs) = Input-pin-con line b ∷ pins line bs
+
+abbrev pub receives : ℕ → List Frame → List Input
+receives n [] = []
+receives n (f ∷ fs) = Input-serial_rx-con n f ∷ receives n fs
+
+-- The inputs that a code may mean: none if it is no input's code, else one.
+abbrev pub decode : ℕ → List Input
+decode c =
+  let k = c % 8 in
+  let n = c / 8 % 256 in
+  let x = c / 2048 in
+  cond (eqb k 4) (pins n (level x))
+    (cond (eqb k 5) (receives n (frames (x % 4096) (x / 4096)))
+      (cond (eqb k 6) (cond (eqb x 0) [ Input-serial_idle-con n ] [])
+        (cond (eqb k 7) [ Input-analog-con n x ] [])))

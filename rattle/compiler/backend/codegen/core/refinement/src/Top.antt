@@ -1,0 +1,110 @@
+-- The bytes that a load or a store may touch lie below the top of the address space, so the Core
+-- Machine's `fits_below` holds for them: no access wraps round to address 0.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleCoreMachine.Machine use fits_below
+use RattleCoreMachine.Words as W
+from RattleCoreRefinement.Activation use Activation, entry_core, frame_base, the_runner, word
+from RattleCoreRefinement.Running use Core, IsValidWorld, World, is_live, may_read
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleLanguage.Options use any
+from RattleMemory.Memory use Block
+from RattleFunction.Agreement use has_byte
+from native.Bool use eqb, eqb-eq-true_iff, leb-eq-true_iff
+from RattleCoreMachine.Ops use WordSize, sp, word32, word64, word_bytes
+from std.Bool use Bool, not, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+mod _ {this : Activation} {w : World (the_runner this)} {s : Core} where
+  -- A byte that the code may read is below the top.
+  pub read_below :
+      IsValidWorld w s
+      → (address : ℕ)
+      → (is_live {runner = the_runner this} s.view address && may_read w address) ≡ true
+      → address < W.modulus this.host.plugin.word
+  read_below valid address readable =
+      let in_block = λ (block : Block). has_byte address block && not block.writable in
+      let premise =
+        by_test (any in_block w.memory)
+          (λ found.
+            let it = any_found in_block w.memory found in
+            let has = any_at (has_byte address) w.memory it.0 it.1 it.2 (grind_qf only it.3) in
+            grind_qf only has)
+          λ not_found. grind_qf only (readable, not_found) in
+      let mapped = valid.well_formed.is_mapped address premise in
+      omega only (mapped.1, this.host.fits_word)
+
+  -- A byte that the core may write is below the top.
+  pub write_below :
+      IsValidWorld w s
+      → (address : ℕ) → is_writable this.host.setting w.memory w.touched address ≡ true
+      → address < W.modulus this.host.plugin.word
+  write_below valid address writable =
+      let mapped = valid.well_formed.is_mapped address (grind_qf only writable) in
+      omega only (mapped.1, this.host.fits_word)
+
+-- Bytes that are each below the top fit below it, when there is at least one.
+pub fits_of_each : {this : Activation} (allowed : ℕ → Bool) (start size : ℕ)
+    → ((address : ℕ) → allowed address ≡ true → address < W.modulus this.host.plugin.word)
+    → 0 < size
+    → ((i : ℕ) → i < size → allowed (start + i) ≡ true)
+    → fits_below this.host.plugin start size ≡ true
+fits_of_each {this} allowed start size below positive each =
+    let last = below (start + (size - 1)) (each (size - 1) (omega only positive)) in
+    (leb-eq-true_iff (start + size) (W.modulus this.host.plugin.word)).1
+      (omega only (last, positive))
+
+-- Bytes whose end is at most the top fit below it.
+pub fits_of_le : {this : Activation} (start size : ℕ)
+    → start + size ≤ W.modulus this.host.plugin.word
+    → fits_below this.host.plugin start size ≡ true
+fits_of_le {this} start size below =
+    (leb-eq-true_iff (start + size) (W.modulus this.host.plugin.word)).1 below
+
+-- ## Whole words
+
+pub wrap_whole : (w : WordSize) (n : ℕ)
+    → n % word_bytes w ≡ 0
+    → W.wrap w n % word_bytes w ≡ 0
+unfolding W.wrap W.modulus
+wrap_whole word32 n whole = omega only whole
+wrap_whole word64 n whole = omega only whole
+
+pub whole_plus : (w : WordSize) (a b : ℕ)
+    → a % word_bytes w ≡ 0
+    → b % word_bytes w ≡ 0
+    → (a + b) % word_bytes w ≡ 0
+whole_plus word32 a b first second = omega only (first, second)
+whole_plus word64 a b first second = omega only (first, second)
+
+pub whole_minus : (w : WordSize) (a b : ℕ)
+    → a % word_bytes w ≡ 0
+    → b % word_bytes w ≡ 0
+    → (a - b) % word_bytes w ≡ 0
+whole_minus word32 a b first second = omega only (first, second)
+whole_minus word64 a b first second = omega only (first, second)
+
+-- A whole number of words below the top leaves a word's room below it.
+pub word_below_top : (w : WordSize) (a : ℕ)
+    → a % word_bytes w ≡ 0
+    → a < W.modulus w
+    → a + word_bytes w ≤ W.modulus w
+unfolding W.modulus
+word_below_top word32 a whole below = omega only (whole, below)
+word_below_top word64 a whole below = omega only (whole, below)
+
+pub aligned_of : (w : WordSize) (x : ℕ) → x % word_bytes w ≡ 0 → eqb (x % word_bytes w) 0 ≡ true
+aligned_of w x whole = (eqb-eq-true_iff (x % word_bytes w) 0).1 whole
+
+pub word_whole : (w : WordSize) → word_bytes w % word_bytes w ≡ 0
+word_whole word32 = refl
+word_whole word64 = refl
+
+mod _ (this : Activation) where
+  -- Below the link there is the caller's `fp`, a whole number of words down.
+  pub frame_base_whole : word this ≤ (entry_core this).view sp → frame_base this % word this ≡ 0
+  frame_base_whole low =
+      whole_minus this.host.plugin.word ((entry_core this).view sp) (word this)
+        this.sp_is_whole (word_whole this.host.plugin.word)

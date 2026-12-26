@@ -1,0 +1,177 @@
+//! A crate's functions, and where in its files their statements are.
+
+use crate::matching::matched;
+use base::{ItemId, Span};
+use cli::{render, steps};
+use codegen::Unit;
+use driver::Session;
+use known::{Listing, Source, admit_unproved};
+use link_baremetal_lines::{Function, Lines, Place};
+use pool::Pool;
+use resolve::Expansion;
+use std::collections::{HashMap, HashSet};
+use syntax::ItemKind;
+use types::Tested;
+
+pub fn lines_of(session: &mut Session, pool: &Pool) -> Result<Lines, String> {
+    let mir = match session.check(pool) {
+        Ok(batches) => steps::whole_crate(&batches),
+        Err(errors) => return Err(render::errors(session, &errors)),
+    };
+    let session = &*session;
+    let files = session.modules().iter().map(|it| String::from(it.path())).collect();
+
+    let (mut ids, mut seen) = (Vec::new(), HashSet::new());
+    let modules = session.modules().iter().map(|it| it.id());
+    for file in modules.chain(session.expansions().iter().map(|it| it.id)) {
+        for (id, _) in session.items_in(file) {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+
+    let numbers: HashMap<ItemId, usize> = mir.functions().iter().enumerate().map(|(k, it)| (it.id(), k)).collect();
+    let mut functions = Vec::new();
+    for found in pool.map(&ids, |id| functions_of(session, &mir, &numbers, *id)) {
+        functions.extend(found);
+    }
+    Ok(Lines { files, functions })
+}
+
+/// The functions that an item leads to: its own, and those of its closures. A coroutine has none, since
+/// its MIR is of `poll`.
+fn functions_of(session: &Session, mir: &Unit, numbers: &HashMap<ItemId, usize>, id: ItemId) -> Vec<Function> {
+    let Ok(Some((elaborated, expansion))) = session.try_typed_bodies(id) else {
+        return Vec::new();
+    };
+    let Some(map) = Map::new(session, id, expansion) else {
+        return Vec::new();
+    };
+    let sources: Vec<(ItemId, Source<'_>)> = elaborated
+        .bodies()
+        .iter()
+        .filter(|it| it.1.coroutine().is_none())
+        .map(|it| (it.0, Source::Function(it.1.function())))
+        .collect();
+    let mut tested = Tested::new(session.items());
+    let (mut marks, mut listing) = (tested.marks(), Listing::new());
+    let Some(admission) = admit_unproved(&mut tested, &mut marks, &mut listing, elaborated.items(), &sources) else {
+        return Vec::new();
+    };
+
+    let mut functions = Vec::new();
+    for (its, body) in &admission.bodies {
+        let (known::Body::Function(admitted), Some(number)) = (*body, numbers.get(its)) else {
+            continue;
+        };
+        let packed = mir.functions()[*number].item();
+        let (statements, found) = matched(admitted, packed.get().body).unwrap_or((0, Vec::new()));
+        // A body starts by moving its arguments to where it keeps them. That has the span of the whole
+        // body and no place of its own, so it stays with what comes before, which is the call.
+        let whole = found.first().map(|it| it.1).filter(|it| map.is_block(*it));
+        let first = found.iter().position(|it| Some(it.1) != whole).unwrap_or(0);
+        let mut starts: Vec<(u32, Place)> = Vec::new();
+        for (statement, span) in found.into_iter().skip(first) {
+            let place = map.place(span);
+            if starts.last().is_some_and(|it| it.1 == place) {
+                continue;
+            }
+            starts.push((statement as u32, place));
+        }
+        let place = if *its == id { map.name() } else { None };
+        let place = place.or(starts.first().map(|it| it.1)).unwrap_or(map.place(Span::new(0, 0)));
+        functions.push(Function { id: *its, file: map.file, place, statements: statements as u32, starts });
+    }
+    functions
+}
+
+/// From the spans in an item's bodies to its module's file.
+struct Map<'a> {
+    session: &'a Session,
+    item: syntax::Item<'a>,
+    /// The module or expansion that the item is written in.
+    home: ItemId,
+    /// If its body calls macros, the item with the calls replaced, which the spans are then in.
+    body: Option<Expansion>,
+    /// The module's number.
+    file: u32,
+}
+
+impl<'a> Map<'a> {
+    fn new(session: &'a Session, id: ItemId, body: Option<Expansion>) -> Option<Self> {
+        let (home, item) = session.written(id)?;
+        let module = place_in_module(session, home, item.span()).0;
+        let file = session.modules().iter().position(|it| it.id() == module)? as u32;
+        Some(Map { session, item, home, body, file })
+    }
+
+    /// The text of the file that the spans of the item's bodies are in.
+    fn body_text(&self) -> Option<&str> {
+        match &self.body {
+            Some(body) => Some(body.file.file().input().as_str()),
+            None => self.text(),
+        }
+    }
+
+    fn is_block(&self, span: Span) -> bool {
+        self.body_text().is_some_and(|text| end_of_block(text, span) != span)
+    }
+
+    /// A statement with the span of a whole block runs at its end, as a function's return does.
+    fn place(&self, span: Span) -> Place {
+        // A derive that the compiler has built in writes no text, so its bodies have no spans.
+        if span == Span::new(0, 0) {
+            return self.in_file(self.item.span());
+        }
+        let span = self.body_text().map_or(span, |text| end_of_block(text, span));
+        self.in_file(match &self.body {
+            Some(body) => body.place(span),
+            None => span,
+        })
+    }
+
+    /// Of the module or expansion that the item is written in.
+    fn text(&self) -> Option<&'a str> {
+        match self.session.modules().iter().find(|it| it.id() == self.home) {
+            Some(module) => Some(module.source().as_str()),
+            None => {
+                let expansion = self.session.expansions().iter().find(|it| it.id == self.home)?;
+                Some(expansion.file.file().input().as_str())
+            }
+        }
+    }
+
+    /// Where the item's name is.
+    fn name(&self) -> Option<Place> {
+        match self.item.kind() {
+            ItemKind::Function(it) => Some(self.in_file(it.name().span())),
+            _ => None,
+        }
+    }
+
+    fn in_file(&self, span: Span) -> Place {
+        let span = place_in_module(self.session, self.home, span).1;
+        let source = self.session.modules()[self.file as usize].source();
+        Place { line: source.line(0, span) as u32, column: source.column(0, span) as u32 }
+    }
+}
+
+/// Moves a span out of the expansions of items.
+fn place_in_module(session: &Session, mut home: ItemId, mut span: Span) -> (ItemId, Span) {
+    for it in session.expansions().iter().rev() {
+        if it.id == home {
+            (home, span) = (it.parent, it.place(span));
+        }
+    }
+    (home, span)
+}
+
+/// The span of a block's closing brace, or the span itself if it isn't a block's.
+fn end_of_block(text: &str, span: Span) -> Span {
+    let (start, len) = (span.start() as usize, span.len() as usize);
+    match text.as_bytes().get(start..start + len) {
+        Some([b'{', .., b'}']) => Span::new(span.start() + span.len() - 1, 1),
+        _ => span,
+    }
+}

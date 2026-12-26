@@ -1,0 +1,241 @@
+-- How much stack a call of each function needs. The shared core reports each function's own
+-- frame and the functions that it may call. With no recursion, a function needs its frame plus the
+-- most that any of its callees needs, and that is the least amount that works.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- What the shared core reports of the functions that it lowered.
+pub record Frames : Type 0 where
+  -- The most bytes that the function's own code uses below the `frame_top` it was entered with:
+  -- the return address, saved registers, spills and its stack blocks, over its whole body.
+  pub frame : (function : ℕ) → ℕ
+  -- Every function that it may call, directly or through a pointer. Routines are not functions.
+  pub calls : (function : ℕ) → List ℕ
+
+unfoldable pub contains : List ℕ → ℕ → Bool
+contains [] _ = false
+contains (y ∷ ys) x = eqb y x || contains ys x
+
+unfoldable pub larger : ℕ → ℕ → ℕ
+larger a b = cond (leb a b) b a
+
+-- The most that any of these functions needs.
+unfoldable pub deepest : (need : ℕ → ℕ) → List ℕ → ℕ
+deepest _ [] = 0
+deepest need (g ∷ gs) = larger (need g) (deepest need gs)
+
+-- Room enough for each function and, on top of its frame, for whatever it calls.
+abbrev pub Covers : Frames → (need : ℕ → ℕ) → Type 0
+Covers frames need =
+    (f : ℕ)
+    → (frames.frame f ≤ need f)
+      × ((g : ℕ) → contains (frames.calls f) g ≡ true → frames.frame f + need g ≤ need f)
+
+-- No recursion: each callee comes earlier in some order.
+abbrev pub Ranked : Frames → (rank : ℕ → ℕ) → Type 0
+Ranked frames rank = (f g : ℕ) → contains (frames.calls f) g ≡ true → rank g < rank f
+
+-- With calls at most `depth` deep under it.
+unfoldable pub need_at : Frames → (depth function : ℕ) → ℕ
+need_at frames zero f = frames.frame f
+need_at frames (suc depth) f =
+    frames.frame f + deepest (λ g. need_at frames depth g) (frames.calls f)
+
+abbrev pub need : Frames → (rank : ℕ → ℕ) (function : ℕ) → ℕ
+need frames rank f = need_at frames (rank f) f
+
+-- ## Lists
+
+pub larger_is :
+    (a b : ℕ) → (a ≤ larger a b) × (b ≤ larger a b) × ((larger a b ≡ a) ⊎ (larger a b ≡ b))
+unfolding larger
+larger_is a b = grind
+
+pub contains-cons :
+    (y : ℕ) (ys : List ℕ) (x : ℕ) → contains (y ∷ ys) x ≡ true → (y ≡ x) ⊎ (contains ys x ≡ true)
+unfolding contains
+contains-cons y ys x has = grind
+
+pub contains-head : (y : ℕ) (ys : List ℕ) → contains (y ∷ ys) y ≡ true
+unfolding contains
+contains-head y ys = grind
+
+pub contains-tail :
+    (y : ℕ) (ys : List ℕ) (x : ℕ) → contains ys x ≡ true → contains (y ∷ ys) x ≡ true
+unfolding contains
+contains-tail y ys x has = grind
+
+pub deepest-ge :
+    (need : ℕ → ℕ) (xs : List ℕ) (g : ℕ) → contains xs g ≡ true → need g ≤ deepest need xs
+unfolding contains deepest
+deepest-ge need [] g has = absurd grind
+deepest-ge need (y ∷ ys) g has =
+    let it = larger_is (need y) (deepest need ys) in
+    elim (contains-cons y ys g has) [
+      | inl same ↦ rw (← same) it.0
+      | inr later ↦ omega (deepest-ge need ys g later, it.1)
+    ]
+
+pub deepest-le : (need : ℕ → ℕ) (xs : List ℕ) (bound : ℕ)
+    → ((g : ℕ) → contains xs g ≡ true → need g ≤ bound)
+    → deepest need xs ≤ bound
+unfolding deepest
+deepest-le need [] bound each = omega
+deepest-le need (y ∷ ys) bound each =
+    let it = larger_is (need y) (deepest need ys) in
+    let first = each y (contains-head y ys) in
+    let rest = deepest-le need ys bound λ g has. each g (contains-tail y ys g has) in
+    elim it.2 [ inl e ↦ rw e first | inr e ↦ rw e rest ]
+
+pub deepest-cong : (need other : ℕ → ℕ) (xs : List ℕ)
+    → ((g : ℕ) → contains xs g ≡ true → need g ≡ other g)
+    → deepest need xs ≡ deepest other xs
+unfolding deepest
+deepest-cong need other [] same = refl
+deepest-cong need other (y ∷ ys) same =
+    rw (same y (contains-head y ys),
+        deepest-cong need other ys λ g has. same g (contains-tail y ys g has))
+      refl
+
+pub deepest-none :
+    (need : ℕ → ℕ) (xs : List ℕ) → ((g : ℕ) → contains xs g ≡ true → ⊥) → deepest need xs ≡ 0
+deepest-none need xs none = omega (deepest-le need xs 0 λ g has. absurd (none g has))
+
+-- ## The amount
+
+pub frame-le-need_at : (frames : Frames) (depth f : ℕ) → frames.frame f ≤ need_at frames depth f
+unfolding need_at
+frame-le-need_at frames zero f = omega
+frame-le-need_at frames (suc depth) f = omega
+
+-- Once the depth reaches a function's rank, more changes nothing.
+pub need_at-settles : (frames : Frames) (rank : ℕ → ℕ)
+    → Ranked frames rank
+    → (depth other f : ℕ) → rank f ≤ depth
+    → rank f ≤ other
+    → need_at frames depth f ≡ need_at frames other f
+unfolding need_at
+need_at-settles frames rank ranked zero zero f a b = refl
+need_at-settles frames rank ranked zero (suc other) f a b =
+    rw
+      (deepest-none (λ g. need_at frames other g) (frames.calls f)
+        λ g has. absurd (omega (ranked f g has, a)))
+      omega
+need_at-settles frames rank ranked (suc depth) zero f a b =
+    rw
+      (deepest-none (λ g. need_at frames depth g) (frames.calls f)
+        λ g has. absurd (omega (ranked f g has, b)))
+      omega
+need_at-settles frames rank ranked (suc depth) (suc other) f a b =
+    rw
+      (deepest-cong (λ g. need_at frames depth g) (λ g. need_at frames other g) (frames.calls f)
+        λ g has.
+          need_at-settles frames rank ranked depth other g (omega (ranked f g has, a))
+            (omega (ranked f g has, b)))
+      refl
+
+-- With no recursion, `need` is enough.
+pub need-covers :
+    (frames : Frames) (rank : ℕ → ℕ) → Ranked frames rank → Covers frames (need frames rank)
+need-covers frames rank ranked f =
+    (frame-le-need_at frames (rank f) f, λ g has. under (rank f) refl g has)
+  where
+    under : (r : ℕ)
+        → rank f ≡ r
+        → (g : ℕ) → contains (frames.calls f) g ≡ true
+        → frames.frame f + need_at frames (rank g) g ≤ need_at frames (rank f) f
+    under zero e g has = absurd (omega (ranked f g has, e))
+    under (suc r) e g has =
+        let settled =
+          need_at-settles frames rank ranked (rank g) r g omega (omega (ranked f g has, e)) in
+        let deep = deepest-ge (λ h. need_at frames r h) (frames.calls f) g has in
+        rw e unfold need_at in omega (settled, deep)
+
+-- And it is the least that is: any amount that covers the frames is at least as large.
+pub need_at-least : (frames : Frames) (other : ℕ → ℕ)
+    → Covers frames other
+    → (depth f : ℕ) → need_at frames depth f ≤ other f
+unfolding need_at
+need_at-least frames other covers zero f = (covers f).0
+need_at-least frames other covers (suc depth) f =
+    let below =
+      deepest-le (λ g. need_at frames depth g) (frames.calls f) (other f - frames.frame f)
+        λ g has. omega (need_at-least frames other covers depth g, (covers f).1 g has) in
+    omega (below, (covers f).0)
+
+pub need-least : (frames : Frames) (rank other : ℕ → ℕ)
+    → Covers frames other
+    → (f : ℕ) → need frames rank f ≤ other f
+need-least frames rank other covers f = need_at-least frames other covers (rank f) f
+
+-- Whichever order puts each callee first, the amounts are the same.
+pub need-unique : (frames : Frames) (rank other : ℕ → ℕ)
+    → Ranked frames rank
+    → Ranked frames other
+    → (f : ℕ) → need frames rank f ≡ need frames other f
+need-unique frames rank other ranked ranked_other f =
+    omega (need-least frames rank (need frames other) (need-covers frames other ranked_other) f,
+      need-least frames other (need frames rank) (need-covers frames rank ranked) f)
+
+-- ## The check
+
+unfoldable pub all_of : (ℕ → Bool) → List ℕ → Bool
+all_of _ [] = true
+all_of test (x ∷ xs) = test x && all_of test xs
+
+-- Each listed function's callees come before it in the order.
+unfoldable pub is_ranked : Frames → (rank : ℕ → ℕ) (functions : List ℕ) → Bool
+is_ranked frames rank functions =
+    all_of (λ f. all_of (λ g. ltb (rank g) (rank f)) (frames.calls f)) functions
+
+pub all_of-at : (test : ℕ → Bool) (xs : List ℕ) (x : ℕ)
+    → all_of test xs ≡ true
+    → contains xs x ≡ true
+    → test x ≡ true
+unfolding all_of contains
+all_of-at test [] x all has = absurd grind
+all_of-at test (y ∷ ys) x all has = elim (contains-cons y ys x has) [
+  | inl same ↦ rw (← same) grind
+  | inr later ↦ all_of-at test ys x grind later
+]
+
+-- The listed functions are all that call anything.
+abbrev pub ListsCallers : Frames → (functions : List ℕ) → Type 0
+ListsCallers frames functions = (f : ℕ) → contains functions f ≡ false → frames.calls f ≡ []
+
+pub is_ranked-ranked : (frames : Frames) (rank : ℕ → ℕ) (functions : List ℕ)
+    → ListsCallers frames functions
+    → is_ranked frames rank functions ≡ true
+    → Ranked frames rank
+unfolding is_ranked
+is_ranked-ranked frames rank functions lists checked f g has = go (contains functions f) refl
+  where
+    go : (listed : Bool) → contains functions f ≡ listed → rank g < rank f
+    go true listed =
+        let each =
+          all_of-at (λ f. all_of (λ g. ltb (rank g) (rank f)) (frames.calls f)) functions f checked
+            listed in
+        let it = all_of-at (λ g. ltb (rank g) (rank f)) (frames.calls f) g each has in grind
+    go false unlisted =
+        let none : contains [] g ≡ true = rw (lists f unlisted) at has in
+        absurd unfold contains in grind none
+
+-- What the compiler checks: no recursion among the listed functions, and the most that `main`
+-- needs fits in the stack.
+unfoldable pub fits : Frames → (rank : ℕ → ℕ) (functions : List ℕ) (main stack_size : ℕ) → Bool
+fits frames rank functions main stack_size =
+    is_ranked frames rank functions && leb (need frames rank main) stack_size
+
+pub fits-sound : (frames : Frames) (rank : ℕ → ℕ) (functions : List ℕ) (main stack_size : ℕ)
+    → ListsCallers frames functions
+    → fits frames rank functions main stack_size ≡ true
+    → Ranked frames rank × Covers frames (need frames rank) × (need frames rank main ≤ stack_size)
+unfolding fits
+fits-sound frames rank functions main stack_size lists checked =
+    let ranked = is_ranked-ranked frames rank functions lists grind in
+    (ranked, need-covers frames rank ranked, grind)

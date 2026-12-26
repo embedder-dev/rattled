@@ -1,0 +1,210 @@
+-- What the loops over the lines that have a handler need, and what `AreLines` gives of a line.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cm_program.types use stack-Entry as Entry
+from Rattle.link_baremetal_made.specs.Lines use
+    AreLines, AreSmall, IsLine, on_line, pair_of, taken, veneers_of
+from Rattle.link_baremetal_made.types use lines-Line as Line
+from RattleBaremetalBuilt.Lines use veneer_bytes
+from RattleBaremetalInterrupted.Build use entry_bytes
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop, get_elem?, get_or, length, length-append, take
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Results
+
+pub ok-some : {T E : Type 0} (r : Result T E) (x : T)
+    → elim r [ Ok v ↦ some v | Err _ ↦ none ] ≡ some x
+    → r ≡ Ok x
+ok-some (Ok v) x is = grind is
+ok-some (Err _) x is = grind is
+
+-- What `is_none` found not to be there is.
+pub found_at : (o : Option ℕ) {asked : Option ℕ} {b : Bool}
+    → asked ≡ o
+    → b ≡ elim asked [ some _ ↦ false | none ↦ true ]
+    → b ≡ false
+    → (i : ℕ) × (o ≡ some i)
+found_at (some i) _ _ _ = (i, refl)
+found_at none is said not_none = absurd (true≢false (sym (rw is at said) ∙ not_none))
+
+-- ## Lists
+
+pub get-inside :
+    {A : Type 0} (xs : List A) (j : ℕ) (x : A) → get_elem? xs j ≡ some x → j < length xs
+get-inside [] _ _ found = absurd (none-ne-some _ found)
+get-inside (_ ∷ _) zero _ _ = omega
+get-inside (_ ∷ xs) (suc j) x found = omega (get-inside xs j x found)
+
+-- An item of a list with one more at its end is an item of the list, or the one more.
+pub snoc-cases : {A : Type 0} (xs : List A) (y : A) (j : ℕ) (x : A)
+    → get_elem? (xs ++ [ y ]) j ≡ some x
+    → (get_elem? xs j ≡ some x) ⊎ ((j ≡ length xs) × (y ≡ x))
+snoc-cases [] y zero x found = inr (refl, some-injective _ _ found)
+snoc-cases [] y (suc j) x found = absurd (none-ne-some _ found)
+snoc-cases (_ ∷ _) y zero x found = inl found
+snoc-cases (_ ∷ xs) y (suc j) x found = elim (snoc-cases xs y j x found) [
+  | inl old ↦ inl old
+  | inr (at, same) ↦ inr (ap suc at, same)
+]
+
+pub seen_item : {A : Type 0} (xs : List A) (j : ℕ) (x : A)
+    → get_elem? xs j ≡ some x
+    → take (j + 1) xs ≡ take j xs ++ [ x ]
+seen_item (_ ∷ _) zero x found = ap (λ y. [ y ]) (some-injective _ _ found)
+seen_item (y ∷ xs) (suc j) x found =
+    ap (λ n. take n (y ∷ xs)) (let n : suc j + 1 ≡ suc (j + 1) = omega in n)
+    ∙ ap (λ rest. y ∷ rest) (seen_item xs j x found)
+seen_item [] _ x found = absurd (none-ne-some _ found)
+
+-- ## Looking a line up
+
+pub hit : (lines : List Line) (i line : ℕ) (l : Line)
+    → get_elem? lines i ≡ some l
+    → l.line ≡ line
+    → on_line (drop i lines) line ≡ get_elem? lines i
+unfolding on_line
+hit [] _ _ _ found _ = absurd (none-ne-some _ found)
+hit (x ∷ _) zero line l found is =
+    let same : eqb x.line line ≡ true =
+      (eqb-eq-true_iff _ _).1 (ap (λ (y : Line). y.line) (some-injective _ _ found) ∙ is) in
+    rw same refl
+hit (_ ∷ rest) (suc i) line l found is = hit rest i line l found is
+
+pub miss : (lines : List Line) (i line : ℕ) (l : Line)
+    → get_elem? lines i ≡ some l
+    → eqb l.line line ≡ false
+    → on_line (drop i lines) line ≡ on_line (drop (i + 1) lines) line
+unfolding on_line
+miss [] _ _ _ found _ = absurd (none-ne-some _ found)
+miss (x ∷ rest) zero line l found isnt =
+    let other : eqb x.line line ≡ false =
+      ap (λ (y : Line). eqb y.line line) (some-injective _ _ found) ∙ isnt in
+    rw other refl
+miss (x ∷ rest) (suc i) line l found isnt =
+    miss rest i line l found isnt
+    ∙ ap (λ n. on_line (drop n (x ∷ rest)) line) let n : suc (i + 1) ≡ suc i + 1 = omega in n
+
+pub past : (lines : List Line) (i line : ℕ) → length lines ≤ i → on_line (drop i lines) line ≡ none
+unfolding on_line
+past [] zero _ _ = refl
+past [] (suc _) _ _ = refl
+past (_ ∷ _) zero _ over = absurd (omega over)
+past (_ ∷ rest) (suc i) line over = past rest i line (omega over)
+
+still_on : (lines : List Line) (y : Line) (line : ℕ) (l : Line)
+    → on_line lines line ≡ some l
+    → on_line (lines ++ [ y ]) line ≡ some l
+unfolding on_line
+still_on [] _ _ _ found = absurd (none-ne-some _ found)
+still_on (x ∷ rest) y line l found = go (still_on rest y line l) (eqb x.line line) refl
+  where
+    go :
+        (on_line rest line ≡ some l → on_line (rest ++ [ y ]) line ≡ some l)
+        → (own : Bool) → eqb x.line line ≡ own
+        → cond (eqb x.line line) (some x) (on_line (rest ++ [ y ]) line) ≡ some l
+    go _ true own = rw own (rw own at found)
+    go later false other = rw other (later (rw other at found))
+
+now_on : (lines : List Line) (y : Line)
+    → on_line lines y.line ≡ none
+    → on_line (lines ++ [ y ]) y.line ≡ some y
+unfolding on_line
+now_on [] y _ = let own : eqb y.line y.line ≡ true = grind in rw own refl
+now_on (x ∷ rest) y free = go (now_on rest y) (eqb x.line y.line) refl
+  where
+    go :
+        (on_line rest y.line ≡ none → on_line (rest ++ [ y ]) y.line ≡ some y)
+        → (own : Bool) → eqb x.line y.line ≡ own
+        → cond (eqb x.line y.line) (some x) (on_line (rest ++ [ y ]) y.line) ≡ some y
+    go _ true own = absurd (none-ne-some _ (sym (rw own at free)))
+    go later false other = rw other (later (rw other at free))
+
+-- A line that is looked up is one of the lines.
+pub on_line-listed : (lines : List Line) (line : ℕ) (l : Line)
+    → on_line lines line ≡ some l
+    → (j : ℕ) × (get_elem? lines j ≡ some l)
+unfolding on_line
+on_line-listed [] _ _ found = absurd (none-ne-some _ found)
+on_line-listed (x ∷ rest) line l found = go (on_line-listed rest line l) (eqb x.line line) refl
+  where
+    go :
+        (on_line rest line ≡ some l → (j : ℕ) × (get_elem? rest j ≡ some l))
+        → (own : Bool) → eqb x.line line ≡ own
+        → (j : ℕ) × (get_elem? (x ∷ rest) j ≡ some l)
+    go _ true own = (0, rw own at found)
+    go later false other = let (j, at) = later (rw other at found) in (suc j, at)
+
+-- ## The loops
+
+pub veneers-more : (lines : List Line) (i : ℕ) (l : Line)
+    → get_elem? lines i ≡ some l
+    → veneers_of (take (i + 1) lines) ≡ veneers_of (take i lines) ++ veneer_bytes l.at l.offset
+unfolding veneers_of
+veneers-more lines i l found = ap veneers_of (seen_item lines i l found) ∙ go (take i lines)
+  where
+    go : (xs : List Line) → veneers_of (xs ++ [ l ]) ≡ veneers_of xs ++ veneer_bytes l.at l.offset
+    go [] = append-nil _
+    go (x ∷ xs) =
+        ap (λ rest. veneer_bytes x.at x.offset ++ rest) (go xs)
+        ∙ sym (append_assoc (veneer_bytes x.at x.offset) _ _)
+
+pub taken-more : (need : ℕ → ℕ) (lines : List Line) (i : ℕ) (l : Line)
+    → get_elem? lines i ≡ some l
+    → taken need (take (i + 1) lines) ≡ taken need (take i lines) + (entry_bytes + need l.handler)
+unfolding taken
+taken-more need lines i l found = ap (taken need) (seen_item lines i l found) ∙ go (take i lines)
+  where
+    go :
+        (xs : List Line) → taken need (xs ++ [ l ]) ≡ taken need xs + (entry_bytes + need l.handler)
+    go [] = omega
+    go (x ∷ xs) = omega (go xs)
+
+-- One more line, for the next handler.
+pub one_more :
+    (count : ℕ) (entries : List Entry) (starts : List ℕ) (handlers : List (ℕ × ℕ)) (first j : ℕ)
+    (lines : List Line) (l : Line)
+    → AreLines count entries starts (take j handlers) first lines
+    → length lines ≡ j
+    → get_elem? handlers j ≡ some (pair_of l)
+    → on_line lines l.line ≡ none
+    → (on_line (lines ++ [ l ]) l.line ≡ some l
+        → IsLine count entries starts first (lines ++ [ l ]) j l)
+    → AreLines count entries starts (take (j + 1) handlers) first (lines ++ [ l ])
+one_more count entries starts handlers first j lines l are long given free fits = record {
+  handlers_are =
+      map-append pair_of lines [ l ]
+      ∙ ap (λ xs. xs ++ [ pair_of l ]) are.handlers_are
+      ∙ sym (seen_item handlers j (pair_of l) given);
+  each = λ i it found. elim (snoc-cases lines l i it found) [
+    | inl old ↦
+        let is = are.each i it old in
+        record {
+          at_is = is.at_is;
+          even = is.even;
+          small = is.small;
+          in_table = is.in_table;
+          alone = still_on lines l it.line it is.alone;
+          known = is.known;
+          entry_is = is.entry_is;
+          reaches = is.reaches;
+          near = is.near;
+        }
+    | inr (at, same) ↦
+        subst (λ k. IsLine count entries starts first (lines ++ [ l ]) k it) (sym (at ∙ long))
+          (subst (IsLine count entries starts first (lines ++ [ l ]) j) same
+            (fits (now_on lines l free)))
+  ];
+}
+
+pub small-lines :
+    {count : ℕ} {entries : List Entry} {starts : List ℕ} {handlers : List (ℕ × ℕ)} {first : ℕ}
+    {lines : List Line}
+    → AreLines count entries starts handlers first lines
+    → AreSmall lines
+small-lines are j l found = let is = are.each j l found in (is.small, is.near)
